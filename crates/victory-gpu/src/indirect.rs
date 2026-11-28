@@ -282,16 +282,34 @@ fn widest(amd: bool) -> u32 {
     if amd && on { 1 << 20 } else { 65_535 }
 }
 
-/// Whether `device` is an AMD card's.
+/// Looks up whether an adapter `key` (`(HighPart, LowPart)` LUID) is AMD,
+/// caching the first adapter's result lock-free and falling back to `query`
+/// if another adapter LUID is passed (e.g. multi-adapter or WARP unit tests).
+fn amd_cached(
+    key: (i32, u32),
+    cache: &std::sync::OnceLock<((i32, u32), bool)>,
+    query: impl Fn() -> bool,
+) -> bool {
+    let &(cached_key, cached_amd) = cache.get_or_init(|| (key, query()));
+    if cached_key == key { cached_amd } else { query() }
+}
+
+/// Whether `device` is an AMD card's, cached by adapter LUID so repeated
+/// checks avoid re-creating DXGI factories and enumerating adapters.
 pub(crate) fn amd(device: &ID3D12Device) -> bool {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
-    // SAFETY: plain queries.
-    unsafe {
-        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
-            .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
-            .and_then(|a| a.GetDesc1())
-            .is_ok_and(|d| d.VendorId == 0x1002)
-    }
+    static CACHED: std::sync::OnceLock<((i32, u32), bool)> = std::sync::OnceLock::new();
+    // SAFETY: plain query on a live device.
+    let luid = unsafe { device.GetAdapterLuid() };
+    amd_cached((luid.HighPart, luid.LowPart), &CACHED, || {
+        // SAFETY: plain queries.
+        unsafe {
+            CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(luid))
+                .and_then(|a| a.GetDesc1())
+                .is_ok_and(|d| d.VendorId == 0x1002)
+        }
+    })
 }
 
 /// Whether a record that does not fit in what is left of its list's budget
@@ -3418,6 +3436,29 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             let what = if run == 0 { "each clamped on its own".to_owned() } else { format!("a batch every {run}") };
             println!("{EXECUTIONS} indirect dispatches, {what}: {best:.2} ms");
         }
+    }
+
+    #[test]
+    fn amd_vendor_query_is_cached_per_adapter_luid() {
+        let cache = std::sync::OnceLock::new();
+        let queries = std::cell::Cell::new(0usize);
+        let query = |result: bool| {
+            queries.set(queries.get() + 1);
+            result
+        };
+
+        assert!(!amd_cached((0, 42), &cache, || query(false)));
+        assert_eq!(queries.get(), 1);
+        // Same LUID reuses the cached result without querying again.
+        assert!(!amd_cached((0, 42), &cache, || query(true)));
+        assert_eq!(queries.get(), 1);
+
+        // A different adapter LUID falls back to querying directly without
+        // overwriting the primary cache entry.
+        assert!(amd_cached((0, 99), &cache, || query(true)));
+        assert_eq!(queries.get(), 2);
+        assert!(!amd_cached((0, 42), &cache, || query(true)));
+        assert_eq!(queries.get(), 2);
     }
 }
 
