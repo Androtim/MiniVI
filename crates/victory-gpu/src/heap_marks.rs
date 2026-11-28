@@ -1,5 +1,5 @@
 //! The heaps' records asked for at the title's submit
-//! (`VICTORY_HEAP_SYNC_AT_SUBMIT=1`, off by default).
+//! (on by default; `VICTORY_HEAP_SYNC_AT_SUBMIT=0` disables it).
 //!
 //! Ported from Belobug/VIctory-Belobug-AMD 673be0e and a609a2f (renderer
 //! port 7, its heaps' records part; there under `VICTORY_PORT_JOURNAL` with
@@ -29,10 +29,14 @@
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+fn parse_on(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v != "0")
+}
+
 /// Whether the switch is on.
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_HEAP_SYNC_AT_SUBMIT"))
+    *ON.get_or_init(|| parse_on(std::env::var_os("VICTORY_HEAP_SYNC_AT_SUBMIT").as_deref()))
 }
 
 /// With rounds `asked` asked for and `done` done (one runs at a time, in
@@ -113,7 +117,7 @@ pub(crate) fn line(frames: f64) {
     }
     let f = frames.max(1.0);
     tracing::info!(
-        "the heaps' records asked for at the title's submit, per frame (VICTORY_HEAP_SYNC_AT_SUBMIT=1): the submitting thread \
+        "the heaps' records asked for at the title's submit, per frame (VICTORY_HEAP_SYNC_AT_SUBMIT=0: off): the submitting thread \
          waited {:.2} ms in {:.1} preparings; {:.1} rounds asked for at a submit, {:.1} preparings found theirs asked earlier, \
          {:.1} asked it at the preparing, {:.1} had no mark; {:.1} preparings wrote a heap's memory",
         s[HEAPS_NS] / 1e6 / f,
@@ -186,5 +190,14 @@ mod tests {
                 assert!(at > call, "round {round} began at {at}, before the call at {call}");
             }
         }
+    }
+
+    #[test]
+    fn heap_sync_at_submit_defaults_on_and_honors_zero_override() {
+        use std::ffi::OsStr;
+        assert!(parse_on(None));
+        assert!(parse_on(Some(OsStr::new("1"))));
+        assert!(parse_on(Some(OsStr::new(""))));
+        assert!(!parse_on(Some(OsStr::new("0"))));
     }
 }
