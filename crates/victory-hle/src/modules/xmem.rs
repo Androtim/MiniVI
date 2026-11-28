@@ -558,9 +558,13 @@ impl Pages {
     /// last given while they fit the title's 21 bits (as before), then the
     /// lowest run of `n` freed ones. `None` if there is no such run.
     fn take(&mut self, n: usize) -> Option<usize> {
+        self.take_in(FIRST_PAGE, PAGE_LIMIT, n)
+    }
+
+    fn take_in(&mut self, floor: usize, limit: usize, n: usize) -> Option<usize> {
         let len = n.checked_mul(FRAMES)?;
         let end = self.next_page.checked_add(len);
-        if let Some(end) = end.filter(|&end| end <= PAGE_LIMIT) {
+        if let Some(end) = end.filter(|&end| end <= limit) {
             let first = self.next_page;
             self.next_page = end;
             return Some(first);
@@ -571,7 +575,9 @@ impl Pages {
         });
         let mut used: Vec<usize> = self.pages.keys().copied().collect();
         used.sort_unstable();
-        free_run(used, len)
+        let first = free_run_in(floor, limit, used, len)?;
+        self.next_page = self.next_page.max(first + len);
+        Some(first)
     }
 }
 
@@ -579,8 +585,12 @@ impl Pages {
 /// [`FRAMES`]) numbers up to [`PAGE_LIMIT`] are all outside `used`
 /// (sorted).
 fn free_run(used: impl IntoIterator<Item = usize>, len: usize) -> Option<usize> {
-    let mut start = FIRST_PAGE;
-    for at in used.into_iter().chain([PAGE_LIMIT]) {
+    free_run_in(FIRST_PAGE, PAGE_LIMIT, used, len)
+}
+
+fn free_run_in(floor: usize, limit: usize, used: impl IntoIterator<Item = usize>, len: usize) -> Option<usize> {
+    let mut start = floor;
+    for at in used.into_iter().chain([limit]) {
         if at.checked_sub(start).is_some_and(|gap| gap >= len) {
             return Some(start);
         }
@@ -3023,6 +3033,47 @@ mod tests {
         assert_eq!(free_run([], PAGE_LIMIT - FIRST_PAGE + FRAMES), None);
         let p = free_run([PAGE_LIMIT - FRAMES], FRAMES).unwrap();
         assert_eq!((p >> 4 & 0x1f_ffff) << 4, p);
+
+        // Regression: when `free_run` straddles `next_page`, advancing
+        // `next_page` past the returned span prevents a later small `take`
+        // from handing out a duplicate page number.
+        // SAFETY: plain pagefile section handle closed when `Section` drops.
+        let handle = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE | SEC_RESERVE,
+                0,
+                PAGE as u32,
+                std::ptr::null(),
+            )
+        };
+        assert!(!handle.is_null());
+        let section = Arc::new(Section {
+            handle,
+            pages: 1,
+            window: std::sync::OnceLock::new(),
+            committed: vec![std::sync::atomic::AtomicU64::new(0)].into_boxed_slice(),
+        });
+        let slice = |index| Slice {
+            section: section.clone(),
+            index,
+        };
+        let mut straddle = Pages {
+            next_page: f(4),
+            pages: [(f(0), slice(0)), (f(1), slice(1)), (f(2), slice(2))]
+                .into_iter()
+                .collect(),
+        };
+        assert_eq!(straddle.take_in(FIRST_PAGE, f(6), 3), Some(f(3)));
+        assert_eq!(straddle.next_page, f(6));
+        straddle.pages.insert(f(3), slice(3));
+        straddle.pages.insert(f(4), slice(4));
+        straddle.pages.insert(f(5), slice(5));
+        assert_eq!(straddle.take_in(FIRST_PAGE, f(6), 1), None);
+        straddle.pages.remove(&f(1));
+        assert_eq!(straddle.take_in(FIRST_PAGE, f(6), 1), Some(f(1)));
+        assert_eq!(straddle.next_page, f(6));
     }
 
     #[test]
