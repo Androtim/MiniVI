@@ -324,6 +324,32 @@ pub(crate) fn journal_kept() -> bool {
     journal().kept
 }
 
+/// Sorts and merges overlapping or adjacent page intervals `[a, b)` in place so
+/// interval containment queries can use binary search.
+fn coalesce_intervals(intervals: &mut Vec<(usize, usize)>) {
+    if intervals.len() < 2 {
+        return;
+    }
+    intervals.sort_unstable();
+    let mut write = 0usize;
+    for read in 1..intervals.len() {
+        let next = intervals[read];
+        if next.0 <= intervals[write].1 {
+            intervals[write].1 = intervals[write].1.max(next.1);
+        } else {
+            write += 1;
+            intervals[write] = next;
+        }
+    }
+    intervals.truncate(write + 1);
+}
+
+/// Returns true when sorted, coalesced `intervals` contain all of `[first, last)`.
+fn contains_interval(intervals: &[(usize, usize)], first: usize, last: usize) -> bool {
+    let idx = intervals.partition_point(|&(a, _)| a <= first);
+    idx > 0 && intervals[idx - 1].1 >= last
+}
+
 /// Asks the kernel about many ranges `(start, end)` at once, before the
 /// [`writes`] of each: ranges close together are one asking, and `writes`
 /// then answers from the journal until [`ask_ahead_done`]. The world's
@@ -364,6 +390,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         ask_run(&pieces[i..k], &mut asked, &mut written);
         i = k;
     }
+    coalesce_intervals(&mut asked);
     note_hot(&written);
     let mut j = journal_mut();
     j.ahead_asked = next_asking();
@@ -580,6 +607,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
             ahead.push((first, last));
         }
     }
+    coalesce_intervals(&mut ahead);
     note_hot(&written);
     let mut j = journal_mut();
     // A number of its own, and the one this asking stands under: between
@@ -657,6 +685,44 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
     ask_run(b, asked, written);
 }
 
+/// A shared read-only view of [`JOURNAL`] that callers can acquire once per
+/// flush/chunk instead of locking on every copy in [`nothing_new`].
+pub(crate) struct ReadJournal(std::sync::RwLockReadGuard<'static, Journal>);
+
+/// Acquires [`ReadJournal`]. Must be dropped before calling anything that asks
+/// the kernel or mutates the journal (such as [`writes`]).
+pub(crate) fn read_journal() -> ReadJournal {
+    ReadJournal(journal())
+}
+
+impl ReadJournal {
+    /// Whether `[start, end)` is covered either by clean-guard bits ([`published`])
+    /// or by this submission's coalesced ahead asking (`j.ahead`).
+    #[inline]
+    pub(crate) fn covered(&self, start: usize, end: usize) -> bool {
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        published(start, end) || contains_interval(&self.0.ahead, first, last)
+    }
+
+    /// Whether nothing of `[start, end)` was written since `copied`/`ranged` took it.
+    pub(crate) fn nothing_new(&self, start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        let known = published(start, end);
+        #[cfg(feature = "diagnostics")]
+        if known {
+            crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
+        }
+        if !known && !contains_interval(&self.0.ahead, first, last) {
+            return false;
+        }
+        let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
+            return false;
+        };
+        (ranged != 0 || taken.iter().all(|&at| at != 0))
+            && self.0.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
+    }
+}
+
 /// What [`writes`] would say of `[start, end)` from the journal alone, if
 /// the range lies in one asked ahead ([`ask_ahead`], [`ask_once`]): the
 /// pages written since tracking began and the asking that last found each
@@ -665,9 +731,7 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
-    j.ahead
-        .iter()
-        .any(|&(a, b)| a <= first && last <= b)
+    contains_interval(&j.ahead, first, last)
         .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
 }
 
@@ -686,7 +750,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let of = |j: &Journal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
     // Asked ahead with the submission's other ranges: the journal has it.
-    let ahead = |j: &Journal| j.ahead.iter().any(|&(a, b)| a <= first && last <= b).then(|| (j.ahead_asked, of(j)));
+    let ahead = |j: &Journal| contains_interval(&j.ahead, first, last).then(|| (j.ahead_asked, of(j)));
     if let Some(known) = ahead(&journal()) {
         return Some(known);
     }
@@ -753,31 +817,6 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
     }
     Some(answer)
-}
-
-/// Whether nothing of `[start, end)` was written that a copy with the notes
-/// `copied` (the asking after which each page from page `base` on was taken)
-/// and `ranged` (the asking after which a range that holds this one was
-/// taken whole, or 0) does not hold, as [`writes`] would answer with nothing
-/// asked: the submission's asking covers the range, or its blocks are known
-/// by their bits. `false` if something would have to be asked.
-pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
-    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    // The bits first, then the journal, as in `writes`.
-    let known = published(start, end);
-    #[cfg(feature = "diagnostics")]
-    if known {
-        crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
-    }
-    let j = journal();
-    if !known && !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
-        return false;
-    }
-    let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
-        return false;
-    };
-    (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
 }
 
 impl Tracked {
@@ -5303,5 +5342,19 @@ mod many_askers_tests {
         BITS.clear_all(0, usize::MAX);
         assert!(!BITS.any(0, 1 << 31));
         assert!(!BITS.swap_on(70) && BITS.swap_on(70) && BITS.all(70, 71));
+    }
+
+    #[test]
+    fn ahead_intervals_coalesce_and_match() {
+        let mut intervals = vec![(20, 24), (10, 14), (14, 16), (12, 18), (30, 32)];
+        super::coalesce_intervals(&mut intervals);
+        assert_eq!(intervals, vec![(10, 18), (20, 24), (30, 32)]);
+        assert!(super::contains_interval(&intervals, 10, 18));
+        assert!(super::contains_interval(&intervals, 12, 16));
+        assert!(super::contains_interval(&intervals, 21, 23));
+        assert!(!super::contains_interval(&intervals, 17, 21));
+        assert!(!super::contains_interval(&intervals, 5, 11));
+        assert!(!super::contains_interval(&intervals, 30, 33));
+        assert!(!super::contains_interval(&[], 0, 1));
     }
 }

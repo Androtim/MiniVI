@@ -191,46 +191,74 @@ const RUNS_AT_A_TIME: usize = 4096;
 
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
+    const INLINE_WORDS: usize = 2048;
     let began = std::time::Instant::now();
     pass(host)?;
     // Runs of whole words of the copy: only those are pairs. (A byte beside
     // them in a word may be the card's.)
-    let short = |&(a, b): &(usize, usize)| short(a, b - a);
+    let is_short = |&(a, b): &(usize, usize)| short(a, b - a);
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
+    let mut total_moves = 0usize;
+    let mut total_words = 0usize;
+    let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
     for (_, ranges) in dirty {
-        let mut runs = Vec::new();
-        for &(a, b) in ranges.iter().filter(|r| !short(r)) {
-            runs.push((a, at, b - a));
-            at += ((b - a) as u64).next_multiple_of(16);
+        let mut long_count = 0usize;
+        let mut words = 0usize;
+        for &r in ranges {
+            if is_short(&r) {
+                words += (r.1 - r.0) / 4;
+            } else {
+                long_count += 1;
+            }
         }
-        let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
+        let mut runs = if long_count > 0 { Vec::with_capacity(long_count) } else { Vec::new() };
+        if long_count > 0 {
+            for &r @ (a, b) in ranges {
+                if !is_short(&r) {
+                    runs.push((a, at, b - a));
+                    at += ((b - a) as u64).next_multiple_of(16);
+                }
+            }
+            total_moves += long_count;
+        }
         copies.push(Copy { runs, pairs: (at, words as u32) });
+        total_words += words;
         at += (words as u64 * 8).next_multiple_of(16);
     }
     if at == 0 {
         return None;
     }
     let memory = memory(host, at)?;
-    let mut moves: Vec<(usize, usize, usize)> = Vec::new();
-    let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
+    let mut moves: Vec<(usize, usize, usize)> = if total_moves > 0 { Vec::with_capacity(total_moves) } else { Vec::new() };
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
         let from = shadow.card_data() as usize;
-        moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
-        // (80,000 runs of some words a frame: in pieces of work.)
-        let mut to = memory.data + copy.pairs.0 as usize;
-        for ranges in ranges.chunks(RUNS_AT_A_TIME) {
-            let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
-            if words > 0 {
-                work.push((from, ranges, to));
-                to += words * 8;
+        for &(a, to, n) in &copy.runs {
+            moves.push((from + a, memory.data + to as usize, n));
+        }
+        if copy.pairs.1 > 0 {
+            // (80,000 runs of some words a frame: in pieces of work.)
+            let mut to = memory.data + copy.pairs.0 as usize;
+            if ranges.len() <= RUNS_AT_A_TIME {
+                work.push((from, ranges.as_slice(), to));
+            } else {
+                for chunk in ranges.chunks(RUNS_AT_A_TIME) {
+                    let words: usize = chunk.iter().filter(|r| is_short(r)).map(|r| (r.1 - r.0) / 4).sum();
+                    if words > 0 {
+                        work.push((from, chunk, to));
+                        to += words * 8;
+                    }
+                }
             }
         }
     }
     let one = |i: usize| {
         let (from, ranges, to) = work[i];
         let mut to = to as *mut [u32; 2];
-        for &(a, b) in ranges.iter().filter(|r| short(r)) {
+        for &r @ (a, b) in ranges {
+            if !is_short(&r) {
+                continue;
+            }
             for offset in (a..b).step_by(4) {
                 // SAFETY: inside the copy's mapping (its CPU side, which
                 // the thread that asked, and waits, alone writes in these
@@ -244,10 +272,16 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             }
         }
     };
-    crate::land::each_under(work.len(), &one);
+    if work.len() <= 1 || total_words < INLINE_WORDS {
+        for i in 0..work.len() {
+            one(i);
+        }
+    } else {
+        crate::land::each_under(work.len(), &one);
+    }
     STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
-    STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
+    STATS[2].fetch_add(total_words as u64, Ordering::Relaxed);
     crate::shadow::copy_all(moves);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     Some(Own { memory, copies })
