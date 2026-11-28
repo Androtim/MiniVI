@@ -701,20 +701,18 @@ impl ReadJournal {
     #[inline]
     pub(crate) fn covered(&self, start: usize, end: usize) -> bool {
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        published(start, end) || contains_interval(&self.0.ahead, first, last)
-    }
-
-    /// Whether nothing of `[start, end)` was written since `copied`/`ranged` took it.
-    pub(crate) fn nothing_new(&self, start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
-        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
         let known = published(start, end);
         #[cfg(feature = "diagnostics")]
         if known {
             crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
         }
-        if !known && !contains_interval(&self.0.ahead, first, last) {
-            return false;
-        }
+        known || contains_interval(&self.0.ahead, first, last)
+    }
+
+    /// Whether nothing of `[start, end)` (already known to be [`covered`](Self::covered))
+    /// was written since `copied`/`ranged` took it.
+    pub(crate) fn nothing_new_covered(&self, start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
         let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
             return false;
         };

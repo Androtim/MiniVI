@@ -4019,12 +4019,21 @@ impl Shadow {
         if self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
             return true;
         }
+        // Query the write-watch journal before locking `self.copied` so `self.copied`
+        // is never held across `JOURNAL.read()` (avoiding lock-order inversion with
+        // `Shadow::nothing_new_in`, which takes `JOURNAL.read()` before `self.copied`).
+        let mut queried = Vec::with_capacity(busy.len());
+        for (a, e) in busy {
+            let Some((_, written)) = crate::watch::asked(a, e) else {
+                return true;
+            };
+            queried.push((a, e, written));
+        }
         let base = start / PAGE;
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        busy.into_iter().any(|(a, e)| match crate::watch::asked(a, e) {
-            Some((_, written)) => !stale_pages_in(base, &copied.pages, a, e, &written).is_empty(),
-            None => true,
-        })
+        queried
+            .into_iter()
+            .any(|(a, e, written)| !stale_pages_in(base, &copied.pages, a, e, &written).is_empty())
     }
 
     /// Where [`Shadow::stale_under_writes`] says yes: puts the bytes the
@@ -4303,7 +4312,7 @@ impl Shadow {
             return false;
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let same = journal.nothing_new(from, to, start / PAGE, &copied.pages, Self::ranged_in(&copied.ranged, from, to));
+        let same = journal.nothing_new_covered(from, to, start / PAGE, &copied.pages, Self::ranged_in(&copied.ranged, from, to));
         #[cfg(feature = "diagnostics")]
         if same {
             use crate::copystat::{C, add};
