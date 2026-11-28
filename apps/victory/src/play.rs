@@ -113,6 +113,9 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_SLOT_EVICT", "1"),
     ("VICTORY_ALLOCATOR_TRIM", "1"),
     ("VICTORY_BUDGET_PACK", "1"),
+    // Skip the title's 30 s hang watchdog during heavy first-world pipeline
+    // compilation on 8 GB GPUs (`--set VICTORY_NO_WATCHDOG=0` opts out).
+    ("VICTORY_NO_WATCHDOG", "1"),
 ];
 
 /// Path settings a start keeps from its surroundings; every other
@@ -994,7 +997,7 @@ mod tests {
             #[command(flatten)]
             play: Play,
         }
-        let exe = Path::new(r"C:\Games\GTA VI's\game_scarlett_master.exe");
+        let exe = Path::new(r"C:\Games\My Title's\game_scarlett_master.exe");
         let first = [
             "x", "--series-s", "--dlss", "performance", "--framegen", "2", "--fg-type", "dlss", "--set", "VICTORY_MFG_UNLOCKER=1", "--set",
             "VICTORY_X=a b", "--preload",
@@ -1003,7 +1006,7 @@ mod tests {
         let args = restart_args(&o, exe);
         assert_eq!(
             args,
-            r"play 'C:\Games\GTA VI''s\game_scarlett_master.exe' --series-s --res '1440' --dlss 'performance' --framegen 2 --fg-type 'dlss' --fps 1000 --set 'VICTORY_MFG_UNLOCKER=1' --set 'VICTORY_X=a b'"
+            r"play 'C:\Games\My Title''s\game_scarlett_master.exe' --series-s --res '1440' --dlss 'performance' --framegen 2 --fg-type 'dlss' --fps 1000 --set 'VICTORY_MFG_UNLOCKER=1' --set 'VICTORY_X=a b'"
         );
         // Read back as PowerShell reads it: the same options again, and no preload.
         let mut words: Vec<String> = Vec::new();
@@ -1027,7 +1030,7 @@ mod tests {
         let plain = Line::try_parse_from(["x"]).unwrap().play;
         assert_eq!(
             restart_args(&plain, exe),
-            r"play 'C:\Games\GTA VI''s\game_scarlett_master.exe' --res '1440' --dlss 'quality' --fg-type 'auto' --fps 1000"
+            r"play 'C:\Games\My Title''s\game_scarlett_master.exe' --res '1440' --dlss 'quality' --fg-type 'auto' --fps 1000"
         );
     }
 
@@ -1204,5 +1207,15 @@ mod tests {
         for k in ["VICTORY_SLOT_EVICT", "VICTORY_ALLOCATOR_TRIM", "VICTORY_BUDGET_PACK"] {
             assert_eq!(overridden.get(k).map(String::as_str), Some("0"), "{k}");
         }
+    }
+
+    #[test]
+    fn no_watchdog_defaults_on_and_overridable() {
+        let (s, _) = settings(&options(), &[], Some(Path::new("x")));
+        assert_eq!(s.get("VICTORY_NO_WATCHDOG").map(String::as_str), Some("1"));
+        let mut o = options();
+        o.more = vec!["VICTORY_NO_WATCHDOG=0".to_owned()];
+        let (overridden, _) = settings(&o, &[], Some(Path::new("x")));
+        assert_eq!(overridden.get("VICTORY_NO_WATCHDOG").map(String::as_str), Some("0"));
     }
 }
