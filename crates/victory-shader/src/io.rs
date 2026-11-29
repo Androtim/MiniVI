@@ -222,7 +222,17 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                         row: i.row,
                         channel,
                     };
-                    loaded.push((Reg::V(i.vgpr + channel), input));
+                    let reg = Reg::V(i.vgpr + channel);
+                    // An attribute in a system value's VGPR would be masked by
+                    // the earlier system-value entry and misread as vertex,
+                    // primitive, or instance id.
+                    if loaded.iter().any(|l| l.0 == reg) {
+                        return Err(unsupported(
+                            0,
+                            "a vertex attribute in the VGPR of a system value",
+                        ));
+                    }
+                    loaded.push((reg, input));
                 }
             }
             (loaded, &[][..], &outputs[..])
@@ -653,7 +663,7 @@ impl Halves<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native::ExportPatch;
+    use crate::native::{ExportPatch, VsInput};
 
     const S_ENDPGM: u32 = 0xBF81_0000;
 
@@ -689,6 +699,36 @@ mod tests {
         pack2: false,
         row2: 1,
     };
+
+    /// A vertex attribute in the VGPR of a system value (here v2, the
+    /// primitive id) would alias that system value if accepted; refuse it,
+    /// while attributes from v4 onward raise as before.
+    #[test]
+    fn an_attribute_in_a_system_values_vgpr_is_refused() {
+        let vertex = |vgpr: u8| NativeProgram {
+            stage: HwStage::Vs,
+            wave64: false,
+            vgprs: 256,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Vs {
+                inputs: vec![VsInput {
+                    usage: Usage::Generic,
+                    row: 0,
+                    mask: 1,
+                    vgpr,
+                }],
+                outputs: vec![],
+            },
+            code: vec![],
+        };
+        let p = program(&[S_ENDPGM]);
+        assert!(matches!(
+            raise(&p, &vertex(2)),
+            Err(ShaderError::Unsupported { what, .. }) if what.contains("system value")
+        ));
+        raise(&p, &vertex(4)).expect("an attribute after the system values");
+    }
 
     #[test]
     fn interpolation_pairs_and_color_exports() {
