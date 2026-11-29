@@ -677,10 +677,15 @@ pub(crate) fn sync_heaps() {
 #[cfg(windows)]
 static SYNC_SHORT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+#[cfg(windows)]
+fn parse_default_on(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v != "0")
+}
+
 /// Whether [`sync_heaps`] reads a changed page's records where they are, each
 /// once, and compares each with the one last seen as it reads it, 32 bytes at
-/// a time (`VICTORY_SYNC_IN_PLACE=1`; off by default: into a copy of the page
-/// first, through the kernel, then compared, as before).
+/// a time (on by default; `VICTORY_SYNC_IN_PLACE=0` copies pages first, through
+/// the kernel, then compares, as before).
 ///
 /// Ported from Belobug/VIctory-Belobug-AMD 15ab94e (measured there: the copy
 /// and the compare were each a pass over all of the page, 7.4 and 5.3 ms a
@@ -696,7 +701,7 @@ fn sync_in_place() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SYNC_IN_PLACE").is_some_and(|v| v != "0"))
+    *ON.get_or_init(|| parse_default_on(std::env::var_os("VICTORY_SYNC_IN_PLACE").as_deref()))
 }
 
 /// Of those mirrored, since the last frame line: no view, a view of an object,
@@ -737,8 +742,8 @@ const SYNC_PAGES_FINE: usize = 2;
 const SYNC_AT_A_TIME_FINE: usize = 64;
 
 /// Pages and records [`sync_heaps`] gives a thread at a time
-/// (`VICTORY_SYNC_FINE=1`: [`SYNC_PAGES_FINE`] and [`SYNC_AT_A_TIME_FINE`];
-/// off by default: [`SYNC_PAGES`] and [`SYNC_AT_A_TIME`], as before).
+/// (on by default: [`SYNC_PAGES_FINE`] and [`SYNC_AT_A_TIME_FINE`];
+/// `VICTORY_SYNC_FINE=0` uses [`SYNC_PAGES`] and [`SYNC_AT_A_TIME`] as before).
 ///
 /// Ported from Belobug/VIctory-Belobug-AMD a284ca7: a round for a submission
 /// finds a dozen pages or so; by eight a job that was two jobs, on two of the
@@ -751,7 +756,7 @@ fn sync_jobs() -> (usize, usize) {
         return if fine { (SYNC_PAGES_FINE, SYNC_AT_A_TIME_FINE) } else { (SYNC_PAGES, SYNC_AT_A_TIME) };
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| std::env::var_os("VICTORY_SYNC_FINE").is_some_and(|v| v != "0")) {
+    if *ON.get_or_init(|| parse_default_on(std::env::var_os("VICTORY_SYNC_FINE").as_deref())) {
         (SYNC_PAGES_FINE, SYNC_AT_A_TIME_FINE)
     } else {
         (SYNC_PAGES, SYNC_AT_A_TIME)
@@ -805,7 +810,7 @@ pub(crate) fn sync_line(frames: f64) {
     }
     if sync_in_place() {
         tracing::info!(
-            "the heaps' records read where they are (VICTORY_SYNC_IN_PLACE=1): {:.1} pages per frame, {short} of them not all \
+            "the heaps' records read where they are (VICTORY_SYNC_IN_PLACE=0: off): {:.1} pages per frame, {short} of them not all \
              there since the last line",
             pages as f64 / frames
         );
@@ -2569,5 +2574,15 @@ mod tests {
         // A size that does not match the count is not a placement.
         assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sync_in_place_and_sync_fine_default_on_and_honor_zero_override() {
+        use std::ffi::OsStr;
+        assert!(parse_default_on(None));
+        assert!(parse_default_on(Some(OsStr::new("1"))));
+        assert!(parse_default_on(Some(OsStr::new(""))));
+        assert!(!parse_default_on(Some(OsStr::new("0"))));
     }
 }
