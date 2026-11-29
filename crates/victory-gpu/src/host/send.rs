@@ -210,7 +210,7 @@ pub(super) struct Own {
 const RUNS_AT_A_TIME: usize = 4096;
 
 /// Takes what `dirty` sends up out of the CPU sides.
-pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
+pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, std::sync::Arc<Vec<(usize, usize)>>)]) -> Option<Own> {
     const INLINE_WORDS: usize = 2048;
     let began = std::time::Instant::now();
     pass(host)?;
@@ -225,7 +225,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     for (_, ranges) in dirty {
         let mut long_count = 0usize;
         let mut words = 0usize;
-        for &r in ranges {
+        for &r in ranges.iter() {
             if is_short(&r) {
                 words += (r.1 - r.0) / 4;
             } else {
@@ -234,7 +234,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         }
         let mut runs = if long_count > 0 { Vec::with_capacity(long_count) } else { Vec::new() };
         if long_count > 0 {
-            for &r @ (a, b) in ranges {
+            for &r @ (a, b) in ranges.iter() {
                 if !is_short(&r) {
                     runs.push((a, at, b - a));
                     at += ((b - a) as u64).next_multiple_of(16);
@@ -318,7 +318,7 @@ impl Own {
         &self,
         host: &Host,
         list: &ID3D12GraphicsCommandList,
-        dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
+        dirty: &[(std::sync::Arc<Shadow>, std::sync::Arc<Vec<(usize, usize)>>)],
         looked: impl Fn(&Shadow) -> bool,
     ) {
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
