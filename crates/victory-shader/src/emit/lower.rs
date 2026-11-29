@@ -498,20 +498,24 @@ fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
 /// a console wave takes together ([`Structured::wide`]) count as per-lane branches too, as
 /// two console waves of one group may take them different ways.
 fn all_lane_blocks_of(st: &Structured, group: bool) -> Option<Vec<bool>> {
-    let n = st.exits.len();
-    let mut all = vec![true; n];
-    for (_, region) in lane_regions_of(st, group)? {
-        for b in (0..n).filter(|&b| region[b]) {
-            all[b] = false;
-        }
-    }
-    Some(all)
+    all_lane_blocks_for(st, group, PAIR_MEETINGS.get())
 }
 
 /// [`all_lane_blocks`] for a native-wave program: includes each per-lane loop-latch block in
 /// its own region so a mask written on a later iteration is not treated as all-lanes.
 fn all_lane_blocks_native(st: &Structured) -> Option<Vec<bool>> {
-    all_lane_blocks(st)
+    all_lane_blocks_for(st, false, true)
+}
+
+fn all_lane_blocks_for(st: &Structured, group: bool, loops: bool) -> Option<Vec<bool>> {
+    let n = st.exits.len();
+    let mut all = vec![true; n];
+    for (_, region) in lane_regions_for(st, group, loops)? {
+        for b in (0..n).filter(|&b| region[b]) {
+            all[b] = false;
+        }
+    }
+    Some(all)
 }
 
 /// Every per-lane branch (by its block) with its region: the blocks reachable from it that do
@@ -522,9 +526,14 @@ fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
 }
 
 /// [`lane_regions`]; with `group`, the wave-wide branches too ([`all_lane_blocks_of`]).
-/// A branch that closes a loop (the code leads back to it) is in its own region: a lane
-/// that left the loop does not run it again.
+/// With console waves meeting on their own ([`with_pair_meetings`]), a branch that closes a
+/// loop (the code leads back to it) is in its own region: a lane that left the loop does not
+/// run it again. (Not yet for the other programs: their translations stay as they were.)
 fn lane_regions_of(st: &Structured, group: bool) -> Option<Vec<(usize, Vec<bool>)>> {
+    lane_regions_for(st, group, PAIR_MEETINGS.get())
+}
+
+fn lane_regions_for(st: &Structured, group: bool, loops: bool) -> Option<Vec<(usize, Vec<bool>)>> {
     let n = st.exits.len();
     let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (b, e) in st.exits.iter().enumerate() {
@@ -575,7 +584,7 @@ fn lane_regions_of(st: &Structured, group: bool) -> Option<Vec<(usize, Vec<bool>
         let mut seen = vec![false; n];
         let mut stack: Vec<usize> = succ[d].clone();
         while let Some(b) = stack.pop() {
-            if seen[b] || pdom[d][b / 64] >> (b % 64) & 1 == 1 && b != d {
+            if seen[b] || pdom[d][b / 64] >> (b % 64) & 1 == 1 && !(loops && b == d) {
                 continue;
             }
             seen[b] = true;
@@ -591,20 +600,24 @@ fn lane_regions_of(st: &Structured, group: bool) -> Option<Vec<(usize, Vec<bool>
 /// ([`crate::structure::structure_wide`]) so that every lane runs those blocks. None if one
 /// of them is a branch whose wave-wide meaning is not known ([`Structured::wave_any`]).
 pub(super) fn branches_around(st: &Structured, needs: &[usize]) -> Option<Vec<usize>> {
+    branches_around_for(st, needs, PAIR_MEETINGS.get())
+}
+
+/// [`branches_around`] for a native-wave program: includes self-loop latch regions so a
+/// per-lane loop latch can be widened when a mask defined there is read as data.
+pub(super) fn branches_around_native(st: &Structured, needs: &[usize]) -> Option<Vec<usize>> {
+    branches_around_for(st, needs, true)
+}
+
+fn branches_around_for(st: &Structured, needs: &[usize], loops: bool) -> Option<Vec<usize>> {
     let mut out = Vec::new();
-    for (d, region) in lane_regions_of(st, false)? {
+    for (d, region) in lane_regions_for(st, false, loops)? {
         if needs.iter().any(|&b| region.get(b).copied().unwrap_or(false)) {
             st.wave_any.get(d).copied().flatten()?;
             out.push(d);
         }
     }
     Some(out)
-}
-
-/// [`branches_around`] for a native-wave program: includes self-loop latch regions so a
-/// per-lane loop latch can be widened when a mask defined there is read as data.
-pub(super) fn branches_around_native(st: &Structured, needs: &[usize]) -> Option<Vec<usize>> {
-    branches_around(st, needs)
 }
 
 /// The per-lane branches (by block) that close a loop or leave one, whose wave-wide meaning

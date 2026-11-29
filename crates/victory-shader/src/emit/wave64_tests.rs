@@ -1274,8 +1274,9 @@ fn run_group64_on_hosts(shader: &HostShader, s0: u32, out_dwords: u32) -> Vec<(&
 /// and reading partner `t ^ 63` in the other half without a barrier. Tested for both a 1-block
 /// loop (`head == latch`) and a 2-block loop (`head -> latch`, write in `head`, read in `latch`,
 /// where treating `latch` as all-lane previously inserted deadlocking group barriers inside the
-/// divergent loop). Un-widened lowering must keep `wave == 64` and name `latch`; widened lowering
-/// must emit `wave == 32`, validate, and match the console on hardware and WARP.
+/// divergent loop). With `with_pair_meetings`, un-widened lowering must keep `wave == 64` and
+/// name `latch`; widened lowering must emit `wave == 32`, validate, and match the console on
+/// hardware and WARP.
 #[test]
 fn one_console_wave_divergent_loop_lds_widens_for_one_and_two_block_loops() {
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
@@ -1331,15 +1332,17 @@ fn one_console_wave_divergent_loop_lds_widens_for_one_and_two_block_loops() {
             .expect("latch block");
         assert_eq!(write_blk != latch, two_blocks);
 
-        lower::take_needs();
-        let (wave, _) = lowered_with_wave(&native, &p, &HashSet::new());
-        assert_eq!(wave, Some(64), "two_blocks={two_blocks}: un-widened loop must not split at wave32");
-        let needs = lower::take_needs();
-        let st = structure::structure(&p).expect("structure");
-        assert_eq!(lower::branches_around(&st, &needs), Some(vec![latch]));
+        lower::with_pair_meetings(|| {
+            lower::take_needs();
+            let (wave, _) = lowered_with_wave(&native, &p, &HashSet::new());
+            assert_eq!(wave, Some(64), "two_blocks={two_blocks}: un-widened loop must not split at wave32");
+            let needs = lower::take_needs();
+            let st = structure::structure(&p).expect("structure");
+            assert_eq!(lower::branches_around(&st, &needs), Some(vec![latch]));
+        });
 
         let wide = HashSet::from([latch]);
-        let (wave, shader) = lowered_with_wave(&native, &p, &wide);
+        let (wave, shader) = lower::with_pair_meetings(|| lowered_with_wave(&native, &p, &wide));
         assert_eq!(wave, Some(32));
         assert!(lower::take_needs().is_empty());
         if let Some(v) = &mut validator {
@@ -1379,8 +1382,9 @@ fn one_console_wave_divergent_loop_lds_widens_for_one_and_two_block_loops() {
 /// half-wave 1 (lanes 32..63) runs 4 rounds of a loop containing cross-half wave reduction
 /// (`WAVE_OR_V7_TO_S7`), cross-half `v_readfirstlane_b32`, or cross-half 64-bit wave ballot
 /// (`s_bcnt1_i32_b64 exec`), in both 1-block (`head == latch`) and 2-block (`head -> latch`)
-/// forms. Un-widened lowering must refuse and name `latch`; widened lowering must validate and
-/// produce exact 64-lane results on hardware (including rounds 2..3 where only half 1 is active).
+/// forms. With `with_pair_meetings`, un-widened lowering must refuse and name `latch`; widened
+/// lowering must validate and produce exact 64-lane results on hardware (including rounds 2..3
+/// where only half 1 is active).
 #[test]
 fn one_console_wave_divergent_loop_wave_ops_widen_for_one_and_two_block_loops() {
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
@@ -1454,24 +1458,26 @@ fn one_console_wave_divergent_loop_wave_ops_widen_for_one_and_two_block_loops() 
                 .find(|&b| p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execnz"))
                 .expect("latch block");
 
-            lower::take_needs();
-            let per_lane = lowered(&native, &p, &HashSet::new());
-            let want_err = match kind {
-                "reduction" => "a wave reduction where not every lane runs",
-                "firstlane" => "a first-lane read where not every lane runs",
-                "ballot" => lower::DIVERGENT_MASK_EXCHANGE,
-                _ => unreachable!(),
-            };
-            assert!(
-                matches!(&per_lane, Err(ShaderError::Unsupported { what, .. }) if *what == want_err),
-                "two_blocks={two_blocks}, kind={kind}: {:?}",
-                per_lane.err()
-            );
-            let needs = lower::take_needs();
-            let st = structure::structure(&p).expect("structure");
-            assert_eq!(lower::branches_around(&st, &needs), Some(vec![latch]));
+            let shader = lower::with_pair_meetings(|| {
+                lower::take_needs();
+                let per_lane = lowered(&native, &p, &HashSet::new());
+                let want_err = match kind {
+                    "reduction" => "a wave reduction where not every lane runs",
+                    "firstlane" => "a first-lane read where not every lane runs",
+                    "ballot" => lower::DIVERGENT_MASK_EXCHANGE,
+                    _ => unreachable!(),
+                };
+                assert!(
+                    matches!(&per_lane, Err(ShaderError::Unsupported { what, .. }) if *what == want_err),
+                    "two_blocks={two_blocks}, kind={kind}: {:?}",
+                    per_lane.err()
+                );
+                let needs = lower::take_needs();
+                let st = structure::structure(&p).expect("structure");
+                assert_eq!(lower::branches_around(&st, &needs), Some(vec![latch]));
 
-            let shader = lowered(&native, &p, &HashSet::from([latch])).expect("widened lower");
+                lowered(&native, &p, &HashSet::from([latch])).expect("widened lower")
+            });
             if let Some(v) = &mut validator {
                 let mut copy = shader.dxil.clone();
                 v.validate(&mut copy).expect("DXIL validation failed");
