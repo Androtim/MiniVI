@@ -292,13 +292,32 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
         }
     };
     let opcode = opcode as u16;
-    Ok(Instruction {
+    let inst = Instruction {
         offset,
         encoding,
         opcode,
         words: (0..len).map(word).collect::<Result<_, _>>()?,
         name: name(encoding, opcode),
-    })
+    };
+    if scalar_destination_past_registers(&inst) {
+        return Err(isa(offset, "a scalar destination past the machine's registers"));
+    }
+    Ok(inst)
+}
+
+/// A VALU instruction whose scalar destination is an 8-bit field (a VOP3
+/// compare's mask, `v_readlane_b32`'s and `v_readfirstlane_b32`'s value)
+/// holding a code from 128 on. No register has one (the SGPRs, VCC, the
+/// trap temporaries, M0, null and EXEC end at 127), so a compiler never
+/// writes it; the IR would take it for a parked scalar's code.
+fn scalar_destination_past_registers(inst: &Instruction) -> bool {
+    let w0 = inst.words.first().copied().unwrap_or(0);
+    let lane_read = matches!(inst.name(), Some("v_readlane_b32" | "v_readfirstlane_b32"));
+    match inst.encoding {
+        Encoding::Vop3 => (inst.opcode < 0x100 || lane_read) && (w0 & 0xFF) >= 128,
+        Encoding::Vop1 => lane_read && (w0 >> 17 & 0xFF) >= 128,
+        _ => false,
+    }
 }
 
 fn name(encoding: Encoding, opcode: u16) -> Option<&'static str> {
@@ -361,6 +380,20 @@ mod tests {
             .iter()
             .map(|i| (i.offset, i.words.len(), i.name().unwrap_or("?")))
             .collect()
+    }
+
+    #[test]
+    fn a_scalar_destination_past_the_registers_is_refused() {
+        let refused = |words: &[u32]| match decode(&bytes(words)) {
+            Err(ShaderError::Isa { offset: 0, reason }) => reason == "a scalar destination past the machine's registers",
+            _ => false,
+        };
+        // v_cmp_tru_f16 into 133, and into VCC (106).
+        assert!(refused(&[0xD4EF_3085, 0xBE86_246A, S_ENDPGM]));
+        assert!(decode(&bytes(&[0xD4EF_306A, 0xBE86_246A, S_ENDPGM])).is_ok());
+        // v_readfirstlane_b32 (VOP1) into 128, and into s16.
+        assert!(refused(&[0x7F00_0506, S_ENDPGM]));
+        assert!(decode(&bytes(&[0x7E20_0506, S_ENDPGM])).is_ok());
     }
 
     #[test]
