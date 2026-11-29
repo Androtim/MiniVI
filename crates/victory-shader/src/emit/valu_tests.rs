@@ -2535,3 +2535,5 @@ fn resource_heap_view_address_roundtrip() {
         assert_eq!(out[0][1], 0x0000_0123, "{backend}: hi dword mismatch");
     }
 }
+
+mod cost_checks;

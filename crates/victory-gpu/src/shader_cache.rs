@@ -83,6 +83,9 @@ fn build() -> [u8; 32] {
             "VICTORY_LDS_LOOP_ATOMICS",
             "VICTORY_LDS_BOUNDS",
             "VICTORY_HDR_CLAMP",
+            // Exact rewrites in `victory_shader::emit::cost`.
+            "VICTORY_MINMAX_NONZERO",
+            "VICTORY_MED3_CLAMP",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
