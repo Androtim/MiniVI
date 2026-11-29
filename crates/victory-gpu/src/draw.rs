@@ -575,6 +575,9 @@ pub(crate) struct State {
     /// The longest copy this list made of each table: its address in the
     /// title's heap -> slots, first dynamic slot, the hash of its records.
     fresh_longest: std::collections::HashMap<u64, (u32, u32, u64), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Calls to `SetGraphicsRootSignature` / `SetComputeRootSignature` on the host list (tests).
+    #[cfg(test)]
+    pub(crate) root_binds: [u64; 2],
 }
 
 impl Drop for State {
@@ -1412,6 +1415,11 @@ impl State {
         self.rebinds
     }
 
+    #[cfg(test)]
+    pub(crate) fn host_roots(&self) -> [usize; 2] {
+        self.host_roots
+    }
+
     fn roots(&mut self, compute: bool) -> &mut Vec<Root> {
         if compute {
             &mut self.compute
@@ -1968,6 +1976,10 @@ impl State {
         TESTED_DEPTH.set((tested, false));
         let root = p.root.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
+            #[cfg(test)]
+            {
+                self.root_binds[usize::from(compute)] += 1;
+            }
             // SAFETY: an open list and a live root signature.
             unsafe {
                 if compute {
