@@ -3281,6 +3281,7 @@ mod atomic_tests {
             param: resource::CODE,
             offset,
             dynamic: dynamic.then_some(ir::Value(0)),
+            dynamic2: None,
         };
         let (computed, fixed_after, fixed_inside) = (at(0, true), at(12, false), at(4, false));
         // A load at a computed offset from the code's start: the table is
