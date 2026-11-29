@@ -1388,6 +1388,8 @@ impl TextureQueue {
     /// 4, ... frames, at most `most`.
     fn later(&mut self, index: u32, write: u64, frame: u64, most: u64) {
         if let Some(w) = self.same(index, write) {
+            // A whole-upload fingerprint cannot survive a later look unchanged.
+            w.checked = Default::default();
             w.due = frame + (1u64 << w.looks.min(16)).min(most.max(1));
             w.looks = w.looks.saturating_add(1);
         }
@@ -1428,6 +1430,8 @@ impl TextureQueue {
     /// not all of it: looked at again from frame `due`.
     fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
         if let Some(w) = self.same(index, write) {
+            // A whole-upload fingerprint cannot describe a partial upload.
+            w.checked = Default::default();
             (w.due, w.looks, w.mapped) = (due, 0, mapped.max(1));
         }
     }
@@ -6449,6 +6453,31 @@ mod tests {
         for at in [0, 12, 20] {
             assert_eq!(q.due_and_census(at).1, q.census(at));
         }
+    }
+
+    #[test]
+    fn residency_changes_discard_whole_texture_fingerprints() {
+        let mut q = TextureQueue::default();
+        q.written(10, 1, 0, false);
+        q.written(20, 1, 0, false);
+        let write = |q: &TextureQueue, index: u32| q.due(u64::MAX, 100).iter().find(|d| d.0 == index).unwrap().1;
+        let (w10, w20) = (write(&q, 10), write(&q, 20));
+        q.recheck(10, w10, 8, (0x1000, 4096), 0xabc, 1, 5);
+        assert_eq!(q.checked(10), Some((0x1000, 4096, 0xabc, 1, 5)));
+
+        // A partial upload replaces the whole-upload recheck.
+        q.partly(10, w10, 9, 8192);
+        assert_eq!(q.mapped(10), 8192);
+        assert_eq!(q.checked(10), None);
+        let (due, known) = q.due_and_census(9).0.ordered(100);
+        let pos = due.iter().position(|&(slot, _)| slot == 10).unwrap();
+        assert_eq!(known[pos], None);
+
+        // Moving a rechecked slot to `later` discards the stale fingerprint too.
+        q.recheck(20, w20, 12, (0x2000, 1024), 99, 0, 5);
+        assert!(q.checked(20).is_some());
+        q.later(20, w20, 12, 4);
+        assert_eq!(q.checked(20), None);
     }
 
     /// Slots held back for lack of room on the card are not handed out
