@@ -8203,8 +8203,9 @@ impl HostList {
             let key = std::sync::Arc::as_ptr(copy) as usize;
             // A texture cut from a block may lie where another did: what the
             // card holds of that one is done with before the first upload
-            // into this one.
-            if crate::pool::on() && *first_upload {
+            // into this one. Committed fallback textures must not receive an
+            // aliasing barrier (`is_pooled`).
+            if crate::pool::on() && *first_upload && crate::pool::is_pooled(&copy.texture) {
                 aliasing.push(D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -10827,25 +10828,26 @@ impl Meter {
                         }
                     );
                     let [n, free, q0, h0, q1, h1, q2, h2, q3, h3, given] = crate::pool::fill();
+                    let block_mb = crate::pool::block_bytes() >> 20;
                     let [made, not_made, past] = crate::pool::BLOCKS.each_ref().map(|b| b.load(Ordering::Relaxed));
                     let no_place = crate::draw::HEAP_TEXTURES_NO_PLACE[0].load(Ordering::Relaxed);
                     let no_place_now = crate::draw::HEAP_TEXTURES_NO_PLACE[1].swap(0, Ordering::Relaxed);
                     tracing::info!(
                         "texture blocks{}: {n} blocks ({} MB), {} MB of them free; by how full: {q0} under a quarter (they hold {} \
                          MB), {q1} up to a half ({} MB), {q2} up to three quarters ({} MB), {q3} fuller ({} MB); a new block: {used} \
-                         MB in use + 64 MB + {buffers} MB kept for card copies of title buffers + {to_come} MB of render targets \
+                         MB in use + {block_mb} MB + {buffers} MB kept for card copies of title buffers + {to_come} MB of render targets \
                          still to come = {} MB against the line of {line} MB: {}; since the start {made} blocks made, {not_made} \
                          blocks not made for want of room, {past} made without room for textures that could not wait, {given} \
                          given back; textures waiting for a place: {no_place_now} looks since the last line, {no_place} since the \
                          start",
                         if crate::pool::gate() { "" } else { " (VICTORY_POOL_GATE=0: a block is made whenever none has room)" },
-                        n * 64,
+                        n * block_mb,
                         free >> 20,
                         h0 >> 20,
                         h1 >> 20,
                         h2 >> 20,
                         h3 >> 20,
-                        used + 64 + buffers + to_come,
+                        used + block_mb + buffers + to_come,
                         if block_room != 0 { "one may be made" } else { "none is made, textures take the free pieces" },
                     );
                 }

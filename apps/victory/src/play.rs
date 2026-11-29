@@ -418,8 +418,10 @@ fn settings_with_vram(
     let rt_on = bvh_value.is_some_and(|v| !v.is_empty() && v != "0");
 
     if low_vram {
-        set("VICTORY_SLOT_EVICT_PERCENT", if framegen { "84" } else { "86" });
-        set("VICTORY_SLOT_EVICT_LOW_PERCENT", if framegen { "78" } else { "80" });
+        set("VICTORY_SLOT_EVICT_PERCENT", if framegen { "76" } else { "78" });
+        set("VICTORY_SLOT_EVICT_LOW_PERCENT", if framegen { "68" } else { "70" });
+        set("VICTORY_SLOT_EVICT_MB", "384");
+        set("VICTORY_TEXTURE_BLOCK_MB", "16");
         set("VICTORY_CARD_BUFFERS_MB", if rt_on { "512" } else { "1024" });
         set("VICTORY_CARD_WINDOWS_MB", "256");
         set("VICTORY_CARD_ROOM_FOR_TARGETS_MB", "512");
@@ -1262,16 +1264,19 @@ mod tests {
         assert_eq!(get("VICTORY_READBACK_POOL"), Some("1"));
         assert_eq!(get("VICTORY_READBACK_POOL_MB"), Some("64"));
         assert_eq!(get("VICTORY_NAN_SCRUB"), Some("1"));
-        assert_eq!(get("VICTORY_SLOT_EVICT_PERCENT"), Some("86"));
-        assert_eq!(get("VICTORY_SLOT_EVICT_LOW_PERCENT"), Some("80"));
+        assert_eq!(get("VICTORY_SLOT_EVICT_PERCENT"), Some("78"));
+        assert_eq!(get("VICTORY_SLOT_EVICT_LOW_PERCENT"), Some("70"));
+        assert_eq!(get("VICTORY_SLOT_EVICT_MB"), Some("384"));
+        assert_eq!(get("VICTORY_TEXTURE_BLOCK_MB"), Some("16"));
         assert_eq!(get("VICTORY_RT_MEMORY_MB"), None);
 
         let mut fg = options();
         fg.framegen = Some(2);
         let (fg_s, _) = settings_with_vram(&fg, &[], Some(Path::new("x")), Some(7949));
         assert_eq!(fg_s.get("VICTORY_TEXTURE_ROOM_PERCENT").map(String::as_str), Some("86"));
-        assert_eq!(fg_s.get("VICTORY_SLOT_EVICT_PERCENT").map(String::as_str), Some("84"));
-        assert_eq!(fg_s.get("VICTORY_SLOT_EVICT_LOW_PERCENT").map(String::as_str), Some("78"));
+        assert_eq!(fg_s.get("VICTORY_SLOT_EVICT_PERCENT").map(String::as_str), Some("76"));
+        assert_eq!(fg_s.get("VICTORY_SLOT_EVICT_LOW_PERCENT").map(String::as_str), Some("68"));
+        assert_eq!(fg_s.get("VICTORY_SLOT_EVICT_MB").map(String::as_str), Some("384"));
     }
 
     #[test]
