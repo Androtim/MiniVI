@@ -214,6 +214,21 @@ fn air() -> f32 {
     })
 }
 
+/// How many times the estimate the title's own ambient result may keep
+/// (`VICTORY_AMBIENT_MOST=<multiple>`, `4.0` when unset).
+fn parse_most(raw: &str) -> f32 {
+    raw.trim()
+        .parse()
+        .ok()
+        .filter(|v: &f32| v.is_finite() && *v > 0.0)
+        .unwrap_or(4.0)
+}
+
+fn most() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| parse_most(&std::env::var("VICTORY_AMBIENT_MOST").unwrap_or_default()))
+}
+
 /// How the slow mean of the light around follows the frames
 /// (`VICTORY_AMBIENT_SETTLE=<time constant in ms>[,<jump factor>[,<fresh
 /// seconds>]]`; unset: 250,3; 0: 0.04 of the way a frame, as before, which is
@@ -842,7 +857,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[6] = views.depth_size[0];
     words[7] = views.depth_size[1];
     words[8] = follow(role).to_bits();
-    words[9] = 4.0f32.to_bits();
+    words[9] = most().to_bits();
     words[10] = air().to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     words[12] = settle().map_or(0.0, |s| s.jump).to_bits();
@@ -906,6 +921,16 @@ mod tests {
         assert_eq!(parse("0.8"), Set::Estimate(0.8));
         assert_eq!(parse("constant:0.3"), Set::Constant(0.3));
         assert_eq!(parse("constant:nan"), Set::Off);
+    }
+
+    #[test]
+    fn most_parses_positive_finite_or_defaults_to_four() {
+        assert_eq!(parse_most(""), 4.0);
+        assert_eq!(parse_most("0"), 4.0);
+        assert_eq!(parse_most("-2"), 4.0);
+        assert_eq!(parse_most("nan"), 4.0);
+        assert_eq!(parse_most("inf"), 4.0);
+        assert_eq!(parse_most(" 2.5 "), 2.5);
     }
 
     #[test]
