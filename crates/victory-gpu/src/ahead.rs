@@ -102,6 +102,17 @@ pub(crate) fn card() -> Option<ID3D12Resource> {
     Some(made.0)
 }
 
+/// A buffer of [`SIZE`] in the card's memory, if [`CARD_WANTED`] is already set and one is
+/// in store. Never starts [`fill`], so tools do not spawn the background allocator.
+pub(crate) fn card_if_ready() -> Option<ID3D12Resource> {
+    if first() == 0 || !CARD_WANTED.load(Ordering::Relaxed) {
+        return None;
+    }
+    let made = CARD.lock().unwrap_or_else(|e| e.into_inner()).pop()?;
+    TAKEN[1].fetch_add(1, Ordering::Relaxed);
+    Some(made.0)
+}
+
 // A failing speculative allocation must not turn the refill worker into a
 // tight retry loop. Keep the CPU-visible and card-local lanes independent.
 const RETRY_DELAY: Duration = Duration::from_millis(50);
@@ -181,7 +192,7 @@ fn fill() {
         }
         let try_card = card_retry.ready(more_card, Instant::now());
         if try_card {
-            let made = host.uav_buffer(SIZE);
+            let made = host.uav_buffer_resident_now(SIZE);
             card_retry.completed(Instant::now(), made.is_some());
             if let Some(buffer) = made {
                 CARD.lock().unwrap_or_else(|e| e.into_inner()).push(Card(buffer));
@@ -236,5 +247,13 @@ mod tests {
         card.completed(start + RETRY_DELAY, false);
         assert!(!card.ready(true, start + RETRY_DELAY));
         assert!(shared.ready(true, start + RETRY_DELAY));
+    }
+
+    #[test]
+    fn card_if_ready_stays_inert_without_starting_ahead_thread() {
+        if !CARD_WANTED.load(Ordering::Relaxed) {
+            assert!(card_if_ready().is_none());
+            assert!(!CARD_WANTED.load(Ordering::Relaxed));
+        }
     }
 }
