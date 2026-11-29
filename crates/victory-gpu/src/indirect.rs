@@ -552,6 +552,14 @@ fn record_clamp_as(
         ),
     ];
     let skip = usize::from(!waits);
+    // After the clamp only the state change: it orders the clamp's writes
+    // to `dst` before the execution reads them, and the clamp writes
+    // nothing else but the budget, which the next clamp's first wait
+    // orders. A wait for every shader write there made each of the about
+    // 2,000 clamps a frame of in-place records (port 1) hold up all the
+    // work after it, not only its execution (`VICTORY_CLAMP_AFTER_WAIT=1`:
+    // the wait as before).
+    let skip_after = if waits && clamp_after_wait() { 0 } else { 1 };
     unsafe {
         // Earlier shader writes (the title's argument and count passes) first.
         l.ResourceBarrier(&first[skip..]);
@@ -565,9 +573,17 @@ fn record_clamp_as(
             l.SetComputeRootUnorderedAccessView(4, budget);
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
-        l.ResourceBarrier(&second[skip..]);
+        l.ResourceBarrier(&second[skip_after..]);
     }
     true
+}
+
+/// Whether a clamp ends with a wait for every shader write as well as its
+/// scratch buffer's state change ([`record_clamp_as`];
+/// `VICTORY_CLAMP_AFTER_WAIT=1`).
+fn clamp_after_wait() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CLAMP_AFTER_WAIT").is_some_and(|v| v == "1"))
 }
 
 /// The batched clamp's pipeline ([`batch`]).
