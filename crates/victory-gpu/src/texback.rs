@@ -217,6 +217,7 @@ pub(crate) fn land(back: &Back) {
     if !crate::host::read_into(at as *const u8, &mut tiled) {
         return;
     }
+    let title = same().then(|| tiled.clone());
     let mut data = std::ptr::null_mut();
     // SAFETY: our read-back buffer, written by the list that has run.
     unsafe {
@@ -241,26 +242,87 @@ pub(crate) fn land(back: &Back) {
     }
     // SAFETY: mapped above.
     unsafe { back.buffer.resource().Unmap(0, None) };
-    crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
+    // With `same`: only from the first to the last byte that differs from
+    // title memory, and nothing when none does.
+    let (from, to) = match &title {
+        Some(title) => diff_range(&tiled, title),
+        None => (0, size),
+    };
+    if to > from {
+        crate::host::copy_mapped((at + from) as *mut u8, tiled[from..].as_ptr(), to - from, true);
+    }
+    PUT.fetch_add((to - from) as u64, Ordering::Relaxed);
+    if to == from {
+        SAME.fetch_add(1, Ordering::Relaxed);
+    }
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {
         let stats = back.buffer.stats();
-        tracing::info!(
-            copied,
-            bytes = size,
-            created = stats.created,
-            reused = stats.reused,
-            allocation_failures = stats.allocation_failures,
-            allocation_us = stats.allocation_us,
-            peak_allocation_us = stats.peak_allocation_us,
-            active_buffers = stats.active_buffers,
-            active_bytes = stats.active_bytes,
-            peak_active_bytes = stats.peak_active_bytes,
-            idle_bytes = stats.idle_bytes,
-            peak_idle_bytes = stats.peak_idle_bytes,
-            "texture readback landed"
-        );
+        if same() {
+            let (put, unchanged) = (PUT.load(Ordering::Relaxed), SAME.load(Ordering::Relaxed));
+            tracing::info!(
+                copied,
+                bytes = size,
+                unchanged,
+                put_mb = put as f64 / 1e6,
+                created = stats.created,
+                reused = stats.reused,
+                allocation_failures = stats.allocation_failures,
+                allocation_us = stats.allocation_us,
+                peak_allocation_us = stats.peak_allocation_us,
+                active_buffers = stats.active_buffers,
+                active_bytes = stats.active_bytes,
+                peak_active_bytes = stats.peak_active_bytes,
+                idle_bytes = stats.idle_bytes,
+                peak_idle_bytes = stats.peak_idle_bytes,
+                "texture readback landed (VICTORY_TEXBACK_SAME=1)"
+            );
+        } else {
+            tracing::info!(
+                copied,
+                bytes = size,
+                created = stats.created,
+                reused = stats.reused,
+                allocation_failures = stats.allocation_failures,
+                allocation_us = stats.allocation_us,
+                peak_allocation_us = stats.peak_allocation_us,
+                active_buffers = stats.active_buffers,
+                active_bytes = stats.active_bytes,
+                peak_active_bytes = stats.peak_active_bytes,
+                idle_bytes = stats.idle_bytes,
+                peak_idle_bytes = stats.peak_idle_bytes,
+                "texture readback landed"
+            );
+        }
     }
+}
+
+/// Half-open byte span `[from, to)` covering the first to the last byte where
+/// `tiled` differs from `title`, or `(0, 0)` when both slices match.
+fn diff_range(tiled: &[u8], title: &[u8]) -> (usize, usize) {
+    let len = tiled.len().min(title.len());
+    let Some(first) = tiled[..len].iter().zip(&title[..len]).position(|(a, b)| a != b) else {
+        return (0, 0);
+    };
+    let tail = tiled[..len]
+        .iter()
+        .zip(&title[..len])
+        .rev()
+        .position(|(a, b)| a != b)
+        .unwrap_or(0);
+    (first, len - tail)
+}
+
+/// Bytes put into title memory, and landings that put none.
+static PUT: AtomicU64 = AtomicU64::new(0);
+static SAME: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a landing puts only the bytes that differ from title memory
+/// (`VICTORY_TEXBACK_SAME=1`; off by default). Each landing is tiled and
+/// written before the title is told its submission ran.
+fn same() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_TEXBACK_SAME"))
 }
 
 
@@ -322,5 +384,25 @@ mod tests {
         released(93);
         assert!(!far.valid.load(Ordering::Acquire));
         assert!(track(94, 0x2000, 0x3000).valid.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn diff_range_finds_minimal_changed_span() {
+        let base = vec![0xAAu8; 64];
+        assert_eq!(diff_range(&base, &base), (0, 0));
+
+        let mut one = base.clone();
+        one[17] = 0x55;
+        assert_eq!(diff_range(&one, &base), (17, 18));
+
+        let mut span = base.clone();
+        span[8] = 1;
+        span[50] = 2;
+        assert_eq!(diff_range(&span, &base), (8, 51));
+
+        let mut ends = base.clone();
+        ends[0] = 9;
+        ends[63] = 9;
+        assert_eq!(diff_range(&ends, &base), (0, 64));
     }
 }
