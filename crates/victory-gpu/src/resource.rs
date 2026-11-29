@@ -1836,8 +1836,8 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         };
         let Some(texture) = texture else {
             // (Not one that only waits for a place in a block,
-            // `crate::pool::waiting`: it is asked for again.)
-            if !crate::pool::waits() {
+            // `crate::pool::waiting` / `crate::pool::existing_only`: it is asked for again.)
+            if !(crate::pool::waits() || crate::pool::is_existing_only()) {
                 r.host.refused.store(true, Relaxed);
             }
             return None;
@@ -3333,8 +3333,9 @@ fn host_texture_as(
         return Some(t);
     }
     // No block has a place for it and the card has no room for a new one
-    // (`crate::pool::gate`), and it can wait: not made with memory of its own.
-    if crate::pool::waits() {
+    // (`crate::pool::gate`) or caller restricted to existing blocks
+    // (`crate::pool::existing_only`): not made with memory of its own.
+    if crate::pool::waits() || crate::pool::is_existing_only() {
         return None;
     }
     let mut texture: Option<ID3D12Resource> = None;

@@ -176,6 +176,9 @@ thread_local! {
     /// ([`waiting`]), and the last one asked for did ([`waits`]).
     static CAN_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static WAITED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Restrict [`texture`] on this thread to free pieces inside already-allocated
+    /// pool blocks (`Grow::No`), never creating a new heap or committed resource.
+    static EXISTING_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Runs `make`, which may make a host texture that can wait: if no block
@@ -188,6 +191,23 @@ pub(crate) fn waiting<T>(make: impl FnOnce() -> T) -> (T, bool) {
     let made = make();
     CAN_WAIT.set(was);
     (made, WAITED.replace(false))
+}
+
+/// Runs `make` allowing new host textures ONLY when they fit inside already-allocated
+/// pool blocks (zero new D3D12 heap/committed VRAM allocation). Returns `(made, refused)`.
+pub(crate) fn existing_only<T>(make: impl FnOnce() -> T) -> (T, bool) {
+    let was_wait = CAN_WAIT.replace(true);
+    let was_existing = EXISTING_ONLY.replace(true);
+    WAITED.set(false);
+    let made = make();
+    EXISTING_ONLY.set(was_existing);
+    CAN_WAIT.set(was_wait);
+    (made, WAITED.replace(false))
+}
+
+/// Whether this thread is currently restricted to already-allocated pool blocks ([`existing_only`]).
+pub(crate) fn is_existing_only() -> bool {
+    EXISTING_ONLY.get()
 }
 
 /// Within [`waiting`]: whether the texture this thread just asked a block
@@ -1028,7 +1048,11 @@ pub(crate) unsafe fn texture(
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
 ) -> Option<ID3D12Resource> {
+    let existing_only = EXISTING_ONLY.get();
     if !on() {
+        if existing_only {
+            WAITED.set(true);
+        }
         return None;
     }
     // Small textures lie at multiples of 4 KiB where the host allows it
@@ -1044,6 +1068,9 @@ pub(crate) unsafe fn texture(
         info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
     }
     if info.SizeInBytes == u64::MAX {
+        if existing_only {
+            WAITED.set(true);
+        }
         return None;
     }
     // For the census ([`stats_on`]): what its piece would be at multiples of
@@ -1063,10 +1090,14 @@ pub(crate) unsafe fn texture(
     // Whether a block may be made for it if it fits none ([`gate`]).
     WAITED.set(false);
     let mut ripe = Ripe::now();
-    ripe.grow = match (may_grow(), CAN_WAIT.get()) {
-        (true, _) => Grow::Yes,
-        (false, false) => Grow::Must,
-        (false, true) => Grow::No,
+    ripe.grow = if existing_only {
+        Grow::No
+    } else {
+        match (may_grow(), CAN_WAIT.get()) {
+            (true, _) => Grow::Yes,
+            (false, false) => Grow::Must,
+            (false, true) => Grow::No,
+        }
     };
     let taken = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), ripe, || {
         let desc = D3D12_HEAP_DESC {
@@ -1103,9 +1134,11 @@ pub(crate) unsafe fn texture(
     });
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let Some((piece, heap, again)) = taken else {
-        // Not made for want of a place (and not for its size): it waits.
-        if ripe.grow == Grow::No && ripe.pooled(info.SizeInBytes) {
-            BLOCKS[NOT_MADE].fetch_add(1, Ordering::Relaxed);
+        // Not made for want of a place (or existing-only constraint): it waits.
+        if existing_only || (ripe.grow == Grow::No && ripe.pooled(info.SizeInBytes)) {
+            if ripe.pooled(info.SizeInBytes) {
+                BLOCKS[NOT_MADE].fetch_add(1, Ordering::Relaxed);
+            }
             WAITED.set(true);
         }
         return None;
@@ -1440,5 +1473,38 @@ mod tests {
             // SAFETY: plain query.
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
+    }
+
+    #[test]
+    fn existing_only_reuses_free_pool_hole_without_creating_blocks() {
+        assert!(!is_existing_only());
+        let (inside, waited) = existing_only(|| {
+            assert!(is_existing_only());
+            WAITED.set(true);
+            42
+        });
+        assert_eq!((inside, waited), (42, true));
+        assert!(!is_existing_only());
+        assert!(!waits());
+
+        let mut pool: Pool<u32> = Pool::new(2);
+        let creates = std::cell::Cell::new(0);
+        let make = || {
+            creates.set(creates.get() + 1);
+            Some(creates.get())
+        };
+        // Seed one block with half used, leaving a BLOCK/2 free hole.
+        let (first, ..) = pool.take(BLOCK / 2, 65536, 0, make).unwrap();
+        assert_eq!(creates.get(), 1);
+        assert_eq!(first.start, 0);
+
+        let no_grow = Ripe { grow: Grow::No, ..Ripe::ALL };
+        // Fits in the existing free hole with zero new block creation.
+        let (reused, ..) = pool.take_ripe(BLOCK / 4, 65536, 0, no_grow, make).unwrap();
+        assert_eq!(reused.block, 0);
+        assert_eq!(creates.get(), 1);
+        // Oversized request for remaining free hole fails cleanly without growing.
+        assert!(pool.take_ripe(BLOCK / 2, 65536, 0, no_grow, make).is_none());
+        assert_eq!(creates.get(), 1);
     }
 }
