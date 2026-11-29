@@ -692,9 +692,11 @@ pub(crate) enum Rule {
 }
 
 /// The first bytes of a placed texture that are its own under
-/// [`Rule::Start`]: the 4 KiB block its smallest levels share. (Of 129
+/// [`Rule::Start`]: up to the 4 KiB block its smallest levels share, or
+/// its entire allocation if smaller (linear material lookups can be
+/// only 256 bytes and several disjoint lookups share a page). Of 129
 /// pairs of overlapping neighbours in the listings of runs 188 and 189,
-/// none starts closer than 0x2000 to the one before it.)
+/// none starts closer than 0x2000 to the one before it.
 const HEAD: u64 = 4096;
 
 impl Spans {
@@ -738,11 +740,13 @@ impl Spans {
             return Vec::new();
         }
         let rule = self.rule;
+        let head_end = end.min(start.saturating_add(HEAD));
         // The spans the view cannot be there with.
         let clashing: Vec<u64> = match rule {
             Rule::Start => self
                 .by_start
                 .range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD))
+                .filter(|&(at, span)| *at < head_end && start < span.0.min(at.saturating_add(HEAD)))
                 .map(|(at, _)| *at)
                 .collect(),
             Rule::Overlap | Rule::Never => self.overlapping(start, end),
@@ -6543,6 +6547,30 @@ mod tests {
         // A draw makes a slot of the second texture: it is one of them.
         assert!(spans.note(9, b, b + 0x2c000, false).is_empty());
         assert_eq!(spans.by_slot.get(&9), Some(&b));
+    }
+
+    /// Small linear material lookup textures occupy less than a page.
+    /// Their disjoint allocations must coexist even if their starts are
+    /// closer than the tiled-texture 4 KiB exclusion range.
+    #[test]
+    fn small_linear_lookup_neighbours_stay() {
+        let desc = [2u32, 0, 0, 0, 13, 0, 1, 0x1_0001, 29, 1, 0, 1, 0, 0];
+        let mut spans = Spans::default();
+        let bytes = spans.bytes(&desc).unwrap();
+        assert_eq!(bytes, 256);
+        let at = 0x1_0900;
+        for (slot, offset) in [(1, 0), (2, 0x400), (3, 0x800)] {
+            assert!(spans.note(slot, at + offset, at + offset + bytes, true).is_empty());
+        }
+        assert_eq!(spans.by_slot.len(), 3);
+        // A second view of the middle lookup does not discard either neighbour.
+        assert!(spans.note(4, at + 0x400, at + 0x400 + bytes, false).is_empty());
+        assert_eq!(spans.by_slot.len(), 4);
+        // Actual overlap still invalidates the old lookup and all its views.
+        let mut stale = spans.note(5, at + 0x480, at + 0x680, true);
+        stale.sort_unstable();
+        assert_eq!(stale, [2, 4]);
+        assert!(spans.by_slot.contains_key(&1) && spans.by_slot.contains_key(&3));
     }
 
     /// A texture written where another starts replaces it: at the same
