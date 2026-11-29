@@ -142,6 +142,29 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
     out
 }
 
+/// `tail`'s path components without their separators, `.` dropped and `..`
+/// resolved with the drive's root as the floor, and whether the title's path
+/// ended with a separator; `None` when `tail` names no `.` or `..` component,
+/// the host's own clean-up then agreeing with the console's.
+fn clean_path(tail: &[u16]) -> Option<(Vec<&[u16]>, bool)> {
+    let dot = u16::from(b'.');
+    let mut parts: Vec<&[u16]> = Vec::new();
+    let mut dotted = false;
+    for part in tail.split(|c| SEPARATORS.contains(c)) {
+        match part {
+            [] => {}
+            [d] if *d == dot => dotted = true,
+            [d, e] if [*d, *e] == [dot; 2] => {
+                dotted = true;
+                // An empty stack is the drive's root: `..` stops there.
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    dotted.then_some((parts, tail.last().is_some_and(|c| SEPARATORS.contains(c))))
+}
+
 /// The host path, NUL-terminated, for `path` (without its NUL) if it is on
 /// a virtual drive.
 pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
@@ -162,6 +185,23 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     let tail = &rest[2..];
     if prefix.is_empty() && root.len() + tail.len() >= LONG {
         let mut out = verbatim(root, tail);
+        out.push(0);
+        return Some(out);
+    }
+    // `..` stops at the drive's root, as it does on the console and in the
+    // verbatim form above. The host's own clean-up of a plain path clamps
+    // `..` at the host volume's root instead, so a title path with enough of
+    // them would leave the folder the drive stands for.
+    if let Some((parts, trailing)) = clean_path(tail) {
+        let mut out = prefix.to_vec();
+        out.extend_from_slice(root);
+        for part in parts {
+            out.push(b'\\'.into());
+            out.extend_from_slice(part);
+        }
+        if trailing {
+            out.push(b'\\'.into());
+        }
         out.push(0);
         return Some(out);
     }
@@ -260,6 +300,130 @@ type File = *mut c_void;
 
 // kernel32 and its file API sets.
 
+/// `VICTORY_FILE_BUFFERED` (on by default, `=0` off): a read-only,
+/// synchronous open of a title file loses `FILE_FLAG_NO_BUFFERING` and
+/// `FILE_FLAG_RANDOM_ACCESS`, so the host's file cache and read-ahead serve
+/// it. The title opens its archives unbuffered and reads them at loading in
+/// tens of thousands of small synchronous calls, each of which then waits for
+/// the drive. The bytes are the same either way. Opens for writing keep
+/// their flags, and so do overlapped ones (`ReadFileScatter` needs no
+/// buffering).
+mod title_io {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    const NO_BUFFERING: u32 = 0x2000_0000;
+    const RANDOM_ACCESS: u32 = 0x1000_0000;
+    const OVERLAPPED: u32 = 0x4000_0000;
+    /// GENERIC_WRITE, GENERIC_ALL, FILE_WRITE_DATA, FILE_APPEND_DATA.
+    const WRITES: u32 = 0x4000_0000 | 0x1000_0000 | 0x0000_0002 | 0x0000_0004;
+
+    fn buffered() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = std::env::var_os("VICTORY_FILE_BUFFERED").is_none_or(|v| v != "0");
+            tracing::info!(on, "title files: read-only opens go through the host's file cache (VICTORY_FILE_BUFFERED)");
+            on
+        })
+    }
+
+    /// Formats a NUL-terminated UTF-16 path pointer for diagnostics logging.
+    pub(super) fn wide_lossy(ptr: *const u16) -> String {
+        if ptr.is_null() {
+            return String::new();
+        }
+        // SAFETY: callers pass a NUL-terminated wide string pointer.
+        unsafe {
+            let len = (0..).take_while(|&i| *ptr.add(i) != 0).count();
+            String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+        }
+    }
+
+    /// The flags a read-only open goes to the host with when `on`.
+    pub(super) fn sent(access: u32, flags: u32, on: bool) -> u32 {
+        if on && access & WRITES == 0 && flags & OVERLAPPED == 0 {
+            flags & !(NO_BUFFERING | RANDOM_ACCESS)
+        } else {
+            flags
+        }
+    }
+
+    /// The flags an open goes to the host with; the first open of each kind
+    /// of flags is logged with its path.
+    pub(super) fn flags(path: &str, access: u32, flags: u32) -> u32 {
+        let out = sent(access, flags, buffered());
+        let read_only = access & WRITES == 0;
+        static KINDS: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
+        let mut kinds = KINDS.lock().unwrap_or_else(|e| e.into_inner());
+        let kind = (flags & 0xFFFF_0000, read_only);
+        if !kinds.contains(&kind) {
+            kinds.push(kind);
+            tracing::info!(
+                flags = format_args!("{flags:#010x}"),
+                sent = format_args!("{out:#010x}"),
+                access = format_args!("{access:#010x}"),
+                path,
+                "title file opened, the first with these flags"
+            );
+        }
+        out
+    }
+
+    /// Since the last line: calls, bytes, nanoseconds in the host's
+    /// `ReadFile`, and of the calls those of 4 KiB or less.
+    static READS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    static LAST: AtomicU64 = AtomicU64::new(0);
+
+    /// A `ReadFile` of the title's, timed. A line every 2 s or more, when
+    /// at least 1,000 calls came since the last (the loading bursts).
+    pub(super) fn read(len: u32, ns: u64) {
+        READS[0].fetch_add(1, Relaxed);
+        READS[1].fetch_add(u64::from(len), Relaxed);
+        READS[2].fetch_add(ns, Relaxed);
+        if len <= 4096 {
+            READS[3].fetch_add(1, Relaxed);
+        }
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let now = START
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_millis() as u64;
+        let last = LAST.load(Relaxed);
+        if now.saturating_sub(last) < 2000
+            || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err()
+        {
+            return;
+        }
+        let v: [u64; 4] = std::array::from_fn(|i| READS[i].swap(0, Relaxed));
+        if v[0] >= 1000 {
+            let secs = (now - last).max(1) as f64 / 1000.0;
+            tracing::info!(
+                "title ReadFile, last {secs:.1} s: {} calls ({} of 4 KiB or less), {:.1} MB, {:.0} us a call in the host's ReadFile",
+                v[0],
+                v[3],
+                v[1] as f64 / 1e6,
+                v[2] as f64 / v[0] as f64 / 1e3,
+            );
+        }
+    }
+
+    #[test]
+    fn read_only_opens_lose_no_buffering_and_random_access() {
+        const READ: u32 = 0x8000_0000;
+        assert_eq!(sent(READ, NO_BUFFERING, true), 0);
+        assert_eq!(sent(READ, NO_BUFFERING | RANDOM_ACCESS | 0x80, true), 0x80);
+        // An overlapped open keeps its flags (`ReadFileScatter` needs no buffering).
+        assert_eq!(
+            sent(READ, OVERLAPPED | NO_BUFFERING, true),
+            OVERLAPPED | NO_BUFFERING
+        );
+        assert_eq!(sent(READ, NO_BUFFERING, false), NO_BUFFERING);
+        // An open that may write keeps its flags.
+        assert_eq!(sent(READ | 0x4000_0000, NO_BUFFERING, true), NO_BUFFERING);
+        assert_eq!(sent(0x0000_0002, NO_BUFFERING, true), NO_BUFFERING);
+    }
+}
+
 pub extern "system" fn CreateFileW(
     path: *const u16,
     access: u32,
@@ -270,6 +434,8 @@ pub extern "system" fn CreateFileW(
     template: Handle,
 ) -> Handle {
     let p = wide(path);
+    let shown = title_io::wide_lossy(p.ptr());
+    let flags = title_io::flags(&shown, access, flags);
     host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         p.ptr(),
         access,
@@ -292,6 +458,11 @@ pub extern "system" fn CreateFileA(
 ) -> Handle {
     match narrow(path) {
         Some(p) => {
+            let flags = title_io::flags(
+                &String::from_utf16_lossy(&p[..p.len().saturating_sub(1)]),
+                access,
+                flags,
+            );
             host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
                 p.as_ptr(),
                 access,
@@ -303,6 +474,15 @@ pub extern "system" fn CreateFileA(
             )
         }
         None => {
+            // SAFETY: the title passes a NUL-terminated path, or none.
+            let shown = if path.is_null() {
+                String::new()
+            } else {
+                unsafe { CStr::from_ptr(path) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            let flags = title_io::flags(&shown, access, flags);
             host!("kernel32.dll", "CreateFileA": extern "system" fn(*const c_char, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
                 path,
                 access,
@@ -325,6 +505,26 @@ pub extern "system" fn CreateFile2(
     params: *const c_void,
 ) -> Handle {
     let p = wide(path);
+    // CREATEFILE2_EXTENDED_PARAMETERS: dwSize, dwFileAttributes, dwFileFlags,
+    // dwSecurityQosFlags, then two pointers (32 bytes on x64). The flags are
+    // noted, and with `VICTORY_FILE_BUFFERED` changed in a copy.
+    let mut copy = [0u8; 32];
+    let mut params = params;
+    if !params.is_null() {
+        // SAFETY: the title's parameter block; its size is its first word.
+        let size = unsafe { *(params as *const u32) } as usize;
+        if size >= 12 && size <= copy.len() {
+            // SAFETY: as above, `size` bytes of it.
+            unsafe { std::ptr::copy_nonoverlapping(params as *const u8, copy.as_mut_ptr(), size) };
+            let flags = u32::from_le_bytes([copy[8], copy[9], copy[10], copy[11]]);
+            let shown = title_io::wide_lossy(p.ptr());
+            let sent = title_io::flags(&shown, access, flags);
+            if sent != flags {
+                copy[8..12].copy_from_slice(&sent.to_le_bytes());
+                params = copy.as_ptr() as *const c_void;
+            }
+        }
+    }
     host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
         p.ptr(),
         access,
@@ -402,6 +602,17 @@ pub extern "system" fn GetFileAttributesExW(
 pub extern "system" fn GetFileAttributesW(path: *const u16) -> u32 {
     let p = wide(path);
     host!("kernel32.dll", "GetFileAttributesW": extern "system" fn(*const u16) -> u32)(p.ptr())
+}
+
+/// A file for the host's crash report, by its host path when it is on a
+/// virtual drive; the host would not find the title's.
+pub extern "system" fn WerRegisterFile(path: *const u16, kind: u32, flags: u32) -> i32 {
+    let p = wide(path);
+    host!("kernel32.dll", "WerRegisterFile": extern "system" fn(*const u16, u32, u32) -> i32)(
+        p.ptr(),
+        kind,
+        flags,
+    )
 }
 
 pub extern "system" fn GetDiskFreeSpaceExW(
@@ -536,12 +747,15 @@ pub extern "system" fn ReadFile(
     overlapped: *mut c_void,
 ) -> i32 {
     let writing = victory_gpu::kernel_writing(buffer as usize, len as usize);
+    let began = std::time::Instant::now();
     let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
         file, buffer, len, read, overlapped,
     );
+    let ns = began.elapsed().as_nanos() as u64;
     // The call's error is the title's to ask for.
     // SAFETY: plain calls.
     let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+    title_io::read(len, ns);
     // shortcut: a read that goes on after the call (overlapped) is written
     // into pages the kernel has locked by now: it lands all the same, but a
     // refresh that guards its blocks before it does will not see it.
@@ -714,6 +928,7 @@ pub(crate) fn module() -> HleModule {
             "kernelbase.dll",
             "api-ms-win-core-file-*",
             "api-ms-win-core-processenvironment-*",
+            "api-ms-win-core-windowserrorreporting-*",
             "ucrtbase.dll",
             "api-ms-win-crt-stdio-*",
             "api-ms-win-crt-filesystem-*",
@@ -735,6 +950,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(GetFileAttributesW),
             hle_export!(GetFileAttributesExW),
             hle_export!(GetDiskFreeSpaceExW),
+            hle_export!(WerRegisterFile),
             hle_export!(GetDiskFreeSpaceW),
             hle_export!(FindFirstFileW),
             hle_export!(FindFirstFileExW),
@@ -1016,5 +1232,64 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names, ["present.txt"]);
+    }
+
+    /// A title path's `..` stops at the mounted drive's root, as it does on
+    /// the console: enough of them must not leave the folder the drive stands
+    /// for.
+    #[test]
+    fn dots_stop_at_the_mounted_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("storage");
+        std::fs::create_dir(&storage).unwrap();
+        let letter = mount(&storage).unwrap();
+        let tr = |s: String| translate(&w(&s)[..s.encode_utf16().count()]).map(|v| text(&v));
+        // A tree of one folder: two climbs stay at the drive's root.
+        assert_eq!(
+            tr(format!(r"{letter}:\a\..\..\b.txt")),
+            Some(format!(r"{}\b.txt", storage.display()))
+        );
+        // And what the host is asked for lands in the folder, not above it.
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const CREATE_ALWAYS: u32 = 2;
+        let path = w(&format!(r"{letter}:\..\escaped.bin"));
+        let h = CreateFileW(
+            path.as_ptr(),
+            GENERIC_WRITE,
+            0,
+            std::ptr::null_mut(),
+            CREATE_ALWAYS,
+            0,
+            std::ptr::null_mut(),
+        );
+        assert_ne!(h as isize, -1);
+        host!("kernel32.dll", "CloseHandle": extern "system" fn(Handle) -> i32)(h);
+        assert!(
+            storage.join("escaped.bin").is_file(),
+            "a path one level above the drive's root stays in the folder"
+        );
+    }
+
+    /// A file registered for the crash report on a virtual drive is
+    /// registered by its host path: the host then unregisters that path.
+    #[test]
+    fn crash_report_files_are_registered_by_their_host_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let letter = mount(dir.path()).unwrap();
+        let host = dir.path().join("title.log");
+        std::fs::write(&host, b"log").unwrap();
+        type Unregister = extern "system" fn(*const u16) -> i32;
+        let unregister = crate::host::function("kernel32.dll", "WerUnregisterFile").unwrap();
+        // SAFETY: the host's `WerUnregisterFile(PCWSTR)`.
+        let unregister = unsafe { std::mem::transmute::<usize, Unregister>(unregister) };
+        let host = w(&host.to_string_lossy());
+        // WerRegFileTypeOther, no flags.
+        let virtual_path = w(&format!(r"{letter}:\title.log"));
+        assert_eq!(WerRegisterFile(virtual_path.as_ptr(), 2, 0), 0);
+        assert_eq!(unregister(host.as_ptr()), 0, "registered by the host path");
+        assert_ne!(unregister(host.as_ptr()), 0, "and only once");
+        let dll = "api-ms-win-core-windowserrorreporting-l1-1-0.dll";
+        let ours = WerRegisterFile as *const () as usize;
+        assert_eq!(crate::registry::lookup(dll, "WerRegisterFile"), Some(ours));
     }
 }
