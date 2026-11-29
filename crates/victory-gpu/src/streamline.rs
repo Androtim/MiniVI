@@ -627,6 +627,11 @@ pub fn adapter_name() -> Option<String> {
     default_adapter().map(|a| a.0)
 }
 
+/// Dedicated video memory of the default adapter in MiB, if known.
+pub fn adapter_vram_mb() -> Option<u64> {
+    default_adapter_desc().map(|a| a.2)
+}
+
 /// Whether a card of this name runs DLSS Frame Generation: a GeForce RTX of
 /// the 40 or 50 series ("NVIDIA GeForce RTX 4070 SUPER", "... RTX 5090 Laptop GPU").
 pub fn dlss_framegen_card(name: &str) -> bool {
@@ -639,9 +644,17 @@ pub fn dlss_framegen_card(name: &str) -> bool {
 /// The card the host device is made on (`hardware_adapter`; else the first
 /// adapter, where a device made with no adapter named is), its name and LUID.
 fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
+    default_adapter_desc().map(|(name, luid, _)| (name, luid))
+}
+
+/// Name, LUID, and dedicated VRAM (MiB) of the default adapter.
+fn default_adapter_desc() -> Option<(String, windows::Win32::Foundation::LUID, u64)> {
+    let vram_mb = |bytes: usize| (bytes >> 20) as u64;
     if let Some((adapter, name, _)) = victory_shader::emit::host::hardware_adapter() {
         // SAFETY: a plain DXGI query.
-        return unsafe { adapter.GetDesc1() }.ok().map(|d| (name, d.AdapterLuid));
+        return unsafe { adapter.GetDesc1() }
+            .ok()
+            .map(|d| (name, d.AdapterLuid, vram_mb(d.DedicatedVideoMemory)));
     }
     // SAFETY: plain DXGI queries.
     unsafe {
@@ -649,7 +662,11 @@ fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
         let adapter = factory.EnumAdapters1(0).ok()?;
         let desc = adapter.GetDesc1().ok()?;
         let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-        Some((String::from_utf16_lossy(&desc.Description[..len]), desc.AdapterLuid))
+        Some((
+            String::from_utf16_lossy(&desc.Description[..len]),
+            desc.AdapterLuid,
+            vram_mb(desc.DedicatedVideoMemory),
+        ))
     }
 }
 
