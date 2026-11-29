@@ -183,7 +183,10 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
     let counts = [const { AtomicUsize::new(0) }; 5];
     for root in &paths {
         for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
-            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
+            if !entry.file_type().is_file()
+                || !may_hold_shaders(entry.path())
+                || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE
+            {
                 continue;
             }
             let Ok(data) = std::fs::read(entry.path()) else {
@@ -280,7 +283,10 @@ pub fn run(
             .into_iter()
             .filter_map(Result::ok)
         {
-            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
+            if !entry.file_type().is_file()
+                || !may_hold_shaders(entry.path())
+                || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE
+            {
                 continue;
             }
             let Ok(data) = std::fs::read(entry.path()) else {
@@ -414,6 +420,40 @@ fn for_sources<T: Sync>(jobs: &[T], threads: usize, work: impl Fn(&T) + Sync) {
     }
 }
 
+/// Skip known texture, media, audio, and metadata packs that cannot contain shader containers.
+fn may_hold_shaders(path: &std::path::Path) -> bool {
+    match path.extension().and_then(|e| e.to_str()) {
+        None => true,
+        Some(ext) => !matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "ttpf"
+                | "png"
+                | "jpg"
+                | "jpeg"
+                | "dds"
+                | "bik"
+                | "bk2"
+                | "wem"
+                | "bnk"
+                | "xml"
+                | "pri"
+                | "config"
+                | "alignmentchunk"
+        ),
+    }
+}
+
+/// `precompile`'s progress: the file being worked on out of all of them, and the bytes of
+/// the files before it out of all their bytes.
+fn progress_line(shaders: usize, at: (usize, usize, u64, u64), secs: f64) -> String {
+    let (file, files, bytes_before, total_bytes) = at;
+    format!(
+        "{shaders} shaders in the cache, file {file} of {files} ({} %, {} % of bytes), {secs:.0} s",
+        file * 100 / files.max(1),
+        bytes_before * 100 / total_bytes.max(1),
+    )
+}
+
 /// Every shader found into the cache runs translate from.
 pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let cfg = victory_core::Config::load()?;
@@ -425,35 +465,47 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let seen = Mutex::new(HashSet::new());
     let done = AtomicUsize::new(0);
     let failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
+    // Counted first, from metadata alone, so progress has a total to print against.
+    let mut files = Vec::new();
     for root in &paths {
         for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
-            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
+            if !entry.file_type().is_file() || !may_hold_shaders(entry.path()) {
                 continue;
             }
-            let Ok(data) = std::fs::read(entry.path()) else {
-                continue;
-            };
-            let jobs = sources(&data);
-            for_sources(&jobs, threads, |job| {
-                let Some(bytes) = job.bytes() else { return };
-                let hash = blake3::hash(&bytes);
-                if !lock(&seen).insert(hash) {
-                    return;
-                }
-                match victory_hle::modules::d3d12x::precompile(&bytes) {
-                    Ok(_) => {
-                        let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                        if n.is_multiple_of(1000) {
-                            println!("{n} shaders in the cache, {:.0} s", started.elapsed().as_secs_f64());
-                        }
-                    }
-                    Err(why) => {
-                        let mut failed = lock(&failed);
-                        failed.entry(why).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
-                    }
-                }
-            });
+            let len = entry.metadata().map_or(0, |m| m.len());
+            if len <= MAX_FILE {
+                files.push((entry.into_path(), len));
+            }
         }
+    }
+    let total_bytes: u64 = files.iter().map(|f| f.1).sum();
+    let mut bytes_before = 0;
+    for (index, (path, len)) in files.iter().enumerate() {
+        let at = (index + 1, files.len(), bytes_before, total_bytes);
+        bytes_before += len;
+        let Ok(data) = std::fs::read(path) else {
+            continue;
+        };
+        let jobs = sources(&data);
+        for_sources(&jobs, threads, |job| {
+            let Some(bytes) = job.bytes() else { return };
+            let hash = blake3::hash(&bytes);
+            if !lock(&seen).insert(hash) {
+                return;
+            }
+            match victory_hle::modules::d3d12x::precompile(&bytes) {
+                Ok(_) => {
+                    let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n.is_multiple_of(1000) {
+                        println!("{}", progress_line(n, at, started.elapsed().as_secs_f64()));
+                    }
+                }
+                Err(why) => {
+                    let mut failed = lock(&failed);
+                    failed.entry(why).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
+                }
+            }
+        });
     }
     let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
     println!(
@@ -993,6 +1045,52 @@ mod tests {
                 Some(victory_core::PolicyError::InsideRepo { .. })
             ),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn skips_known_non_shader_assets_case_insensitively() {
+        for extension in [
+            "ttpf",
+            "png",
+            "jpg",
+            "jpeg",
+            "dds",
+            "bik",
+            "bk2",
+            "wem",
+            "bnk",
+            "xml",
+            "pri",
+            "config",
+            "alignmentchunk",
+        ] {
+            assert!(!super::may_hold_shaders(std::path::Path::new(&format!(
+                "asset.{extension}"
+            ))));
+            assert!(!super::may_hold_shaders(std::path::Path::new(&format!(
+                "asset.{}",
+                extension.to_ascii_uppercase()
+            ))));
+        }
+    }
+
+    #[test]
+    fn keeps_unknown_and_extensionless_files() {
+        for path in ["title.exe", "chunk.bin", "shader.pack", "no-extension"] {
+            assert!(super::may_hold_shaders(std::path::Path::new(path)));
+        }
+    }
+
+    #[test]
+    fn progress_line_prints_against_the_totals() {
+        assert_eq!(
+            super::progress_line(25000, (812, 2410, 41, 100), 173.2),
+            "25000 shaders in the cache, file 812 of 2410 (33 %, 41 % of bytes), 173 s"
+        );
+        assert_eq!(
+            super::progress_line(1000, (1, 1, 0, 0), 0.0),
+            "1000 shaders in the cache, file 1 of 1 (100 %, 0 % of bytes), 0 s"
         );
     }
 }
