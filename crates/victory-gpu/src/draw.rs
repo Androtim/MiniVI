@@ -3315,6 +3315,10 @@ impl State {
         }
         let mut served = true;
         let mut tells = Tells { host, told: Vec::with_capacity(Tells::BATCH) };
+        const MAX_POOL_REUSE_MISSES: u32 = 64;
+        let mut pool_has_free =
+            !room && reuse_pool_when_full() && crate::pool::on() && crate::pool::texture_room() > 0;
+        let mut pool_reuse_misses = 0u32;
         use crate::descriptor::host::Told;
         for ((index, write), knew) in due.into_iter().zip(known) {
             let at_time = began.elapsed() > span;
@@ -3455,10 +3459,9 @@ impl State {
                     && rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
                 let mut reused_pool = false;
                 if !has_its_texture
-                    && reuse_pool_when_full()
-                    && crate::pool::on()
-                    && crate::pool::texture_room() > 0
-                    && !crate::residency::pressured()
+                    && pool_has_free
+                    && pool_reuse_misses < MAX_POOL_REUSE_MISSES
+                    && !crate::residency::critical_commit()
                     && !baking
                     && sync.is_none()
                     && !required
@@ -3471,14 +3474,18 @@ impl State {
                             crate::pool::existing_only(|| crate::resource::host_resource(wanted as This));
                         if made.is_some() && !waited {
                             reused_pool = true;
+                            let free_bytes = crate::pool::texture_room();
+                            pool_has_free = free_bytes > 0;
                             let n = HEAP_TEXTURES_REUSED_POOL.fetch_add(1, Ordering::Relaxed) + 1;
                             if n == 1 || n.is_multiple_of(1000) {
                                 tracing::info!(
                                     so_far = n,
-                                    free_in_blocks_mb = crate::pool::texture_room() >> 20,
+                                    free_in_blocks_mb = free_bytes >> 20,
                                     "new texture placed into already-allocated pool hole while card room is full (VICTORY_REUSE_POOL_WHEN_FULL=0: off)"
                                 );
                             }
+                        } else {
+                            pool_reuse_misses += 1;
                         }
                     }
                 }
