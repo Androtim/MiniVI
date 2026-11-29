@@ -425,22 +425,52 @@ static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 /// A callback waiting on a handle: what to submit, and to which queue.
 #[cfg(windows)]
 struct Waiter {
+    token: u64,
     queue: Arc<Queue>,
     port: u32,
     context: usize,
     callback: Callback,
 }
 
-/// Waiters by token: the system's wait and the boxed [`Waiter`] it calls
+/// Waiters by token: the system's wait and the ref-counted [`Waiter`] it calls
 /// back with, kept until the waiter is unregistered.
 #[cfg(windows)]
-static WAITERS: LazyLock<Mutex<HashMap<u64, (usize, usize)>>> = LazyLock::new(Default::default);
+static WAITERS: LazyLock<Mutex<HashMap<u64, (usize, Arc<Waiter>)>>> = LazyLock::new(Default::default);
+
+// Waiter tokens currently executing inside `waiter_signaled` on this thread,
+// so re-entrant `XTaskQueueUnregisterWaiter` calls (on `Mode::Immediate`
+// ports or monitor callbacks) avoid waiting on themselves.
+#[cfg(windows)]
+std::thread_local! {
+    static ACTIVE_WAITER_TOKENS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(windows)]
+struct ActiveWaiterGuard;
+
+#[cfg(windows)]
+impl Drop for ActiveWaiterGuard {
+    fn drop(&mut self) {
+        ACTIVE_WAITER_TOKENS.with(|stack| {
+            stack.borrow_mut().pop();
+        });
+    }
+}
 
 /// Submits a waiter's callback to its port once its handle is signaled.
 #[cfg(windows)]
 unsafe extern "system" fn waiter_signaled(waiter: *mut c_void, _timed_out: bool) {
-    // SAFETY: the boxed waiter, alive until unregistering has waited for us.
-    let w = unsafe { &*waiter.cast::<Waiter>() };
+    // SAFETY: `XTaskQueueRegisterWaiter` registered `Arc::as_ptr(&waiter)`.
+    // Either `WAITERS` holds a strong reference or non-reentrant unregistration
+    // is blocked in `UnregisterWaitEx(..., INVALID_HANDLE_VALUE)` until we
+    // return. Cloning an `Arc<Waiter>` keeps it alive if the callback itself
+    // calls `XTaskQueueUnregisterWaiter` re-entrantly.
+    let w = unsafe {
+        Arc::increment_strong_count(waiter.cast::<Waiter>());
+        Arc::from_raw(waiter.cast::<Waiter>())
+    };
+    ACTIVE_WAITER_TOKENS.with(|stack| stack.borrow_mut().push(w.token));
+    let _active = ActiveWaiterGuard;
     let hr = w
         .queue
         .submit(w.port, 0, Task::new(w.context as *mut c_void, w.callback));
@@ -471,36 +501,41 @@ pub fn XTaskQueueRegisterWaiter(
     if token.is_null() || wait_on.is_null() || port > COMPLETION {
         return E_INVALIDARG;
     }
+    if queue.terminated.load(Ordering::Acquire) {
+        return E_ABORT;
+    }
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Threading::{
             INFINITE, RegisterWaitForSingleObject, WT_EXECUTEONLYONCE,
         };
-        let waiter = Box::into_raw(Box::new(Waiter {
+        let id = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+        let waiter = Arc::new(Waiter {
+            token: id,
             queue,
             port,
             context: context as usize,
             callback,
-        }));
+        });
+        let waiter_ptr = Arc::as_ptr(&waiter).cast_mut().cast();
         let mut wait = std::ptr::null_mut();
-        // SAFETY: the title's handle; the waiter outlives the wait.
+        let mut waiters = lock(&WAITERS);
+        // SAFETY: `wait_on` is the title's handle; `waiter` stays in `WAITERS`
+        // until unregistered so `waiter_ptr` remains valid while registered.
         let ok = unsafe {
             RegisterWaitForSingleObject(
                 &mut wait,
                 wait_on,
                 Some(waiter_signaled),
-                waiter.cast(),
+                waiter_ptr,
                 INFINITE,
                 WT_EXECUTEONLYONCE,
             )
         };
         if ok == 0 {
-            // SAFETY: never handed to the system.
-            drop(unsafe { Box::from_raw(waiter) });
             return E_INVALIDARG;
         }
-        let id = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
-        lock(&WAITERS).insert(id, (wait as usize, waiter as usize));
+        waiters.insert(id, (wait as usize, waiter));
         // SAFETY: checked non-null.
         unsafe { token.write(id) };
         S_OK
@@ -512,7 +547,8 @@ pub fn XTaskQueueRegisterWaiter(
     }
 }
 
-/// Ends a waiter, after its callback's submission if that is under way.
+/// Ends a waiter, waiting for any in-flight submission unless called
+/// re-entrantly from inside that waiter's own callback.
 pub fn XTaskQueueUnregisterWaiter(_handle: *const Queue, token: u64) {
     #[cfg(windows)]
     {
@@ -521,12 +557,20 @@ pub fn XTaskQueueUnregisterWaiter(_handle: *const Queue, token: u64) {
         let Some((wait, waiter)) = lock(&WAITERS).remove(&token) else {
             return;
         };
-        // SAFETY: our wait; INVALID_HANDLE_VALUE waits out a running
-        // callback, after which the waiter is ours alone.
+        let reentrant = ACTIVE_WAITER_TOKENS.with(|stack| stack.borrow().contains(&token));
+        let completion = if reentrant {
+            std::ptr::null_mut()
+        } else {
+            INVALID_HANDLE_VALUE
+        };
+        // SAFETY: `wait` is our registered wait handle. Non-reentrant callers
+        // wait out any running callback; re-entrant callers unregister
+        // non-blockingly so Windows does not deadlock waiting for itself while
+        // `waiter_signaled` retains its own `Arc<Waiter>` until it returns.
         unsafe {
-            UnregisterWaitEx(wait as *mut c_void, INVALID_HANDLE_VALUE);
-            drop(Box::from_raw(waiter as *mut Waiter));
+            UnregisterWaitEx(wait as *mut c_void, completion);
         }
+        drop(waiter);
     }
     #[cfg(not(windows))]
     let _ = token;
@@ -1591,6 +1635,63 @@ mod tests {
             CloseHandle(event);
             CloseHandle(other);
         }
+        XTaskQueueCloseHandle(q);
+    }
+
+    /// A waiter on an `Immediate` port (mode `3`) whose callback unregisters
+    /// its own token must not deadlock in `UnregisterWaitEx`, and registering on
+    /// a terminated queue must return `E_ABORT`.
+    #[cfg(windows)]
+    #[test]
+    fn unregistering_a_waiter_from_its_immediate_callback_does_not_deadlock() {
+        use std::sync::mpsc::channel;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
+
+        struct State {
+            queue: *const Queue,
+            token: AtomicU64,
+            done: std::sync::mpsc::Sender<bool>,
+        }
+        extern "system" fn immediate_cb(context: *mut c_void, canceled: bool) {
+            // SAFETY: leaked test `State`.
+            let state = unsafe { &*context.cast::<State>() };
+            let token = state.token.load(Ordering::Acquire);
+            XTaskQueueUnregisterWaiter(state.queue, token);
+            let _ = state.done.send(canceled);
+        }
+
+        let mut q = std::ptr::null();
+        // Work port = Immediate (3).
+        assert_eq!(XTaskQueueCreate(3, 0, &mut q), S_OK);
+        // SAFETY: plain auto-reset event closed after unregistration.
+        let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        let (tx, rx) = channel();
+        let state: &'static State = Box::leak(Box::new(State {
+            queue: q,
+            token: AtomicU64::new(0),
+            done: tx,
+        }));
+        let mut token = 0u64;
+        assert_eq!(
+            XTaskQueueRegisterWaiter(q, WORK, event, std::ptr::from_ref(state).cast_mut().cast(), Some(immediate_cb), &mut token),
+            S_OK
+        );
+        state.token.store(token, Ordering::Release);
+        // SAFETY: our event.
+        unsafe { SetEvent(event) };
+        let canceled = rx.recv_timeout(Duration::from_secs(5)).expect("immediate callback must complete without deadlocking");
+        assert!(!canceled);
+        assert!(lock(&WAITERS).get(&token).is_none());
+
+        assert_eq!(XTaskQueueTerminate(q, true, std::ptr::null_mut(), None), S_OK);
+        let mut terminated_token = 0u64;
+        assert_eq!(
+            XTaskQueueRegisterWaiter(q, WORK, event, std::ptr::null_mut(), Some(immediate_cb), &mut terminated_token),
+            E_ABORT
+        );
+        // SAFETY: our event, no longer waited on.
+        unsafe { CloseHandle(event) };
         XTaskQueueCloseHandle(q);
     }
 
