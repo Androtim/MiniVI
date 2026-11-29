@@ -69,6 +69,22 @@ CRASH_RE = re.compile(r"0xc0000005|unhandled exception|DeviceRemoved|DXGI_ERROR_
 NO_HOST_TEXTURE_RE = re.compile(r"no host texture")
 UNTRANSLATED_RE = re.compile(r"shader does not translate")
 AMBIENT_ACTIVE_RE = re.compile(r"victory_gpu::ambient:.*?\b(\d+)\s+frames,\s*(\d+)\s+dispatches")
+NO_ROOM_RE = re.compile(
+    r"a texture already on the card is brought up to date although the card has no room for new ones\s+so_far=(\d+)"
+)
+TEXTURE_BLOCKS_RE = re.compile(
+    r"texture blocks:\s*(\d+)\s+blocks\s+\((\d+)\s+MB\),\s*(\d+)\s+MB of them free;.*?"
+    r"since the start\s+\d+\s+blocks made,\s*(\d+)\s+blocks not made for want of room,.*?(\d+)\s+given back"
+)
+BAKE_SOURCES_RE = re.compile(
+    r"decoration bakes' sources, since the start\s+"
+    r"bakes=(\d+)\s+sources=(\d+)\s+current=(\d+)\s+showed_another_view=(\d+)\s+"
+    r"no_host_copy=(\d+)\s+other_bytes=(\d+)\s+host_written_published=(\d+)\s+"
+    r"not_mapped=(\d+)\s+failed=(\d+)"
+)
+BAKE_FLUSH_RE = re.compile(
+    r"flushed deferred texture stand-ins before decoration bake\b.*?flushes=(\d+).*?\bsettled=(true|false)"
+)
 FRAME_PNG_RE = re.compile(r"^frame-(\d+)\.png$", re.IGNORECASE)
 
 
@@ -360,6 +376,21 @@ def analyze_run(
     untranslated_shaders = 0
     ambient_specular_active = False
     gpu_detile: dict[str, int] | None = None
+    no_room_reuploads_max = 0
+    pool_blocks_raw: tuple[datetime | None, dict[str, int]] | None = None
+    bakes_latest = {
+        "bakes": 0,
+        "sources": 0,
+        "current": 0,
+        "showed_another_view": 0,
+        "no_host_copy": 0,
+        "other_bytes": 0,
+        "host_written_published": 0,
+        "not_mapped": 0,
+        "failed": 0,
+        "flush_count": 0,
+        "flush_unsettled_events": 0,
+    }
 
     for idx, entry in enumerate(entries):
         text = entry.text
@@ -433,6 +464,39 @@ def analyze_run(
                 "verify_differed": int(m.group(4)),
             }
 
+        if m := NO_ROOM_RE.search(text):
+            no_room_reuploads_max = max(no_room_reuploads_max, int(m.group(1)))
+
+        if m := TEXTURE_BLOCKS_RE.search(text):
+            pool_blocks_raw = (
+                entry.ts,
+                {
+                    "pool_blocks": int(m.group(1)),
+                    "pool_blocks_mb": int(m.group(2)),
+                    "pool_free_mb": int(m.group(3)),
+                    "pool_not_made": int(m.group(4)),
+                    "pool_given_back": int(m.group(5)),
+                },
+            )
+
+        if m := BAKE_SOURCES_RE.search(text):
+            bakes_latest.update({
+                "bakes": int(m.group(1)),
+                "sources": int(m.group(2)),
+                "current": int(m.group(3)),
+                "showed_another_view": int(m.group(4)),
+                "no_host_copy": int(m.group(5)),
+                "other_bytes": int(m.group(6)),
+                "host_written_published": int(m.group(7)),
+                "not_mapped": int(m.group(8)),
+                "failed": int(m.group(9)),
+            })
+
+        if m := BAKE_FLUSH_RE.search(text):
+            bakes_latest["flush_count"] = max(bakes_latest["flush_count"], int(m.group(1)))
+            if m.group(2) == "false":
+                bakes_latest["flush_unsettled_events"] += 1
+
     world_windows = [w for w in fps_windows if w["draws"] >= 500]
     first_world_ts = world_windows[0]["ts"] if world_windows else None
     first_world_idx = world_windows[0]["idx"] if world_windows else None
@@ -445,14 +509,19 @@ def analyze_run(
         cb_ms_vals = [w["copyback_ms"] for w in world_windows]
         dropped_vals = [w["dropped_no_pipeline"] for w in world_windows]
         waiting_vals = [w["waiting_textures"] for w in world_windows]
+        median_fps_val = round(statistics.median(fps_vals), 2)
+        median_frame_ms_val = round(statistics.median(frame_ms_vals), 2)
         perf = {
             "world_windows": len(world_windows),
             "max_draws": max(w["draws"] for w in world_windows),
-            "median_fps": round(statistics.median(fps_vals), 2),
+            "median_fps": median_fps_val,
             "mean_fps": round(statistics.fmean(fps_vals), 2),
             "min_fps": round(min(fps_vals), 2),
             "p10_fps": round(percentile(fps_vals, 0.10), 2),
-            "median_frame_ms": round(statistics.median(frame_ms_vals), 2),
+            "median_frame_ms": median_frame_ms_val,
+            "target_fps": 30.0,
+            "fps_pct_of_30": round(median_fps_val / 30.0 * 100.0, 1),
+            "ms_over_33_3": round(max(0.0, median_frame_ms_val - 33.33), 2),
             "median_preparing_ms": round(statistics.median(prep_ms_vals), 2),
             "median_gpu_ms": round(statistics.median(gpu_ms_vals), 2),
             "median_copyback_ms": round(statistics.median(cb_ms_vals), 2),
@@ -471,6 +540,9 @@ def analyze_run(
             "min_fps": 0.0,
             "p10_fps": 0.0,
             "median_frame_ms": 0.0,
+            "target_fps": 30.0,
+            "fps_pct_of_30": 0.0,
+            "ms_over_33_3": 0.0,
             "median_preparing_ms": 0.0,
             "median_gpu_ms": 0.0,
             "median_copyback_ms": 0.0,
@@ -501,6 +573,18 @@ def analyze_run(
         [a["by_level_mb"] for a in in_world_acct] + [t[2] for t in in_world_tiles] + [0]
     )
 
+    pool_info = (
+        pool_blocks_raw[1]
+        if pool_blocks_raw is not None
+        else {
+            "pool_blocks": 0,
+            "pool_blocks_mb": 0,
+            "pool_free_mb": 0,
+            "pool_not_made": 0,
+            "pool_given_back": 0,
+        }
+    )
+
     if in_world_acct:
         room_false_count = sum(1 for a in in_world_acct if not a["room"])
         vram = {
@@ -518,6 +602,8 @@ def analyze_run(
             "levels_on_demand_requested": levels_on_demand_requested,
             "levels_on_demand_alive_max": tiles_alive_max,
             "levels_on_demand_tiles_mb_max": tiles_mb_max,
+            "no_room_reuploads_max": no_room_reuploads_max,
+            **pool_info,
         }
     else:
         vram = {
@@ -533,6 +619,8 @@ def analyze_run(
             "levels_on_demand_requested": levels_on_demand_requested,
             "levels_on_demand_alive_max": tiles_alive_max,
             "levels_on_demand_tiles_mb_max": tiles_mb_max,
+            "no_room_reuploads_max": no_room_reuploads_max,
+            **pool_info,
         }
 
     stalls = {
@@ -700,6 +788,38 @@ def analyze_run(
             f"current={perf['median_dropped_no_pipeline']} vs baseline={b_drop}",
         )
 
+        if "no_room_reuploads_max" in b_vram or "room_false_ratio" in b_vram:
+            no_room_ok = True
+            details: list[str] = []
+            if "no_room_reuploads_max" in b_vram:
+                b_no_room = int(b_vram["no_room_reuploads_max"])
+                limit = max(int(b_no_room * 1.15), b_no_room + 500)
+                no_room_ok &= vram["no_room_reuploads_max"] <= limit
+                details.append(f"no_room_so_far={vram['no_room_reuploads_max']} vs {b_no_room} (limit {limit})")
+            if vram["samples"] > 0 and "room_false_ratio" in b_vram:
+                b_room_false = float(b_vram["room_false_ratio"])
+                no_room_ok &= vram["room_false_ratio"] <= b_room_false + 0.10
+                details.append(f"room_false={vram['room_false_ratio']:.1%} vs {b_room_false:.1%}")
+            add_check("A/B No-room starvation non-regression", no_room_ok, "; ".join(details))
+
+        b_bakes = baseline.get("bakes", {})
+        if b_bakes and int(b_bakes.get("bakes", 0)) > 0 and bakes_latest["bakes"] > 0:
+            b_other = int(b_bakes.get("other_bytes", 0))
+            b_another = int(b_bakes.get("showed_another_view", 0))
+            b_failed = int(b_bakes.get("failed", 0))
+            bakes_ok = (
+                bakes_latest["other_bytes"] <= b_other + 50
+                and bakes_latest["showed_another_view"] <= b_another + 50
+                and bakes_latest["failed"] <= b_failed
+            )
+            add_check(
+                "A/B Decoration bake sources non-regression",
+                bakes_ok,
+                f"other_bytes={bakes_latest['other_bytes']} vs {b_other}, "
+                f"showed_another_view={bakes_latest['showed_another_view']} vs {b_another}, "
+                f"failed={bakes_latest['failed']} vs {b_failed}",
+            )
+
         if not allow_no_frames and b_vis.get("world_png_count", 0) > 0 and visuals["world_png_count"] > 0:
             b_luma = float(b_vis.get("median_mean_luma", 0.0))
             b_edge = float(b_vis.get("median_edge_energy", 0.0))
@@ -724,6 +844,7 @@ def analyze_run(
         "first_world_frame": first_world_frame,
         "performance": perf,
         "vram": vram,
+        "bakes": bakes_latest,
         "stalls": stalls,
         "stability": {
             "crashes": crashes,
@@ -741,6 +862,7 @@ def analyze_run(
 def format_markdown(summary: dict[str, Any], baseline: dict[str, Any] | None = None) -> str:
     p = summary["performance"]
     v = summary["vram"]
+    b = summary.get("bakes", {})
     s = summary["stalls"]
     vis = summary["visuals"]
     lines = [
@@ -755,10 +877,13 @@ def format_markdown(summary: dict[str, Any], baseline: dict[str, Any] | None = N
     lines.extend([
         "",
         "### Key Telemetry (In-World `draws >= 500`)",
-        f"- **FPS / Frame Time:** median `{p['median_fps']} fps` (`{p['median_frame_ms']} ms`), min `{p['min_fps']} fps`, max draws `{p['max_draws']}` across `{p['world_windows']}` windows",
+        f"- **FPS / Frame Time:** median `{p['median_fps']} fps` (`{p['median_frame_ms']} ms`; "
+        f"`{p.get('fps_pct_of_30', 0.0)}%` of 30 fps target, `+{p.get('ms_over_33_3', 0.0)} ms` over 33.33 ms), "
+        f"min `{p['min_fps']} fps`, max draws `{p['max_draws']}` across `{p['world_windows']}` windows",
         f"- **Breakdown:** preparing `{p['median_preparing_ms']} ms`, GPU `{p['median_gpu_ms']} ms`, copyback `{p['median_copyback_ms']} ms`",
-        f"- **VRAM:** max `{v['used_mb_max']} MB` / budget min `{v['budget_mb_min']} MB` (`over={v['max_over_budget_mb']} MB`, `room=false` `{v['room_false_ratio']:.1%}`), unmapped mips median `{v['unmapped_mips_mb_median']} MB`, tiled alive max `{v['levels_on_demand_alive_max']}` (`{v['levels_on_demand_tiles_mb_max']} MB`)",
+        f"- **VRAM:** max `{v['used_mb_max']} MB` / budget min `{v['budget_mb_min']} MB` (`over={v['max_over_budget_mb']} MB`, `room=false` `{v['room_false_ratio']:.1%}`, `no_room_so_far={v.get('no_room_reuploads_max', 0)}`), pool `{v.get('pool_blocks', 0)}` blocks (`{v.get('pool_free_mb', 0)} MB` free, `{v.get('pool_not_made', 0)}` not made, `{v.get('pool_given_back', 0)}` given back), unmapped mips median `{v['unmapped_mips_mb_median']} MB`, tiled alive max `{v['levels_on_demand_alive_max']}` (`{v['levels_on_demand_tiles_mb_max']} MB`)",
         f"- **Texture Queue:** uploaded `{p['final_uploaded_textures']}`, final waiting `{p['final_waiting_textures']}`, max waiting `{p['max_waiting_textures']}`",
+        f"- **Decoration Bakes:** bakes `{b.get('bakes', 0)}`, sources `{b.get('sources', 0)}`, `other_bytes={b.get('other_bytes', 0)}`, `showed_another_view={b.get('showed_another_view', 0)}`, `failed={b.get('failed', 0)}`, stand-in flushes `{b.get('flush_count', 0)}` (`settled=false` events `{b.get('flush_unsettled_events', 0)}`)",
         f"- **Residency Stalls:** `mapped()` rate `{s['mapped']['world_rate_ms_per_sec']} ms/s` (`{s['mapped']['total_calls']}` calls, `{s['mapped']['total_ms']} ms` total, max `{s['mapped']['longest_ms']} ms`)",
         f"- **Visual PNGs ({vis['world_png_count']}):** median luma `{vis['median_mean_luma']}`, near-black `{vis['median_near_black_pct']}%`, edge energy `{vis['median_edge_energy']}`, max magenta `{vis['max_magenta_pct']}%`",
     ])

@@ -9,6 +9,10 @@ param(
     [Parameter(Mandatory = $true)][string]$OutDir,
     [ValidateSet('series-s', 'series-x')][string]$Console = 'series-s',
     [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance')][string]$DlssMode = 'quality',
+    [switch]$PlayParity,
+    [ValidateSet('1440', '1080to1440', '4k')][string]$Res = '1440',
+    [switch]$FrameGen,
+    [switch]$LowVram,
     [switch]$LevelsOnDemand,
     [switch]$GpuDetile,
     [switch]$RayTracing,
@@ -18,6 +22,10 @@ param(
     [switch]$AutoNudgeMenu,
     [hashtable]$ExtraEnv = @{}
 )
+
+if ($PlayParity -and -not $PSBoundParameters.ContainsKey('Console')) {
+    $Console = 'series-x'
+}
 
 $ErrorActionPreference = 'Stop'
 
@@ -93,6 +101,9 @@ $envVars = @{
     VICTORY_TEXTURE_CATCHUP         = '0'
     VICTORY_TEXTURE_STAGE_MS        = '16'
     VICTORY_LEVELS_ON_DEMAND        = '0'
+    VICTORY_READBACK_POOL           = '1'
+    VICTORY_READBACK_POOL_MB        = '64'
+    VICTORY_NAN_SCRUB               = '1'
     VICTORY_PRELUDE_UPLOADS         = '1'
     VICTORY_SHOW_NEW_LATER          = '1'
     VICTORY_POOL_SMALL              = '0'
@@ -109,6 +120,9 @@ $envVars = @{
     VICTORY_EARLY_DEPTH             = '1'
     VICTORY_LEAVE_OUT               = '02384a60fda6f2d0,731a39171b568298'
     VICTORY_PIPELINE_BOOK           = '1'
+    VICTORY_SLOT_EVICT              = '1'
+    VICTORY_ALLOCATOR_TRIM          = '1'
+    VICTORY_BUDGET_PACK             = '1'
     VICTORY_FRAME_INTERVAL_US       = '1000'
     VICTORY_NO_WATCHDOG             = '1'
     VICTORY_SKIP_BINK               = '1'
@@ -141,6 +155,33 @@ if ($RayTracing) {
     $envVars.VICTORY_BVH_BUILDER = '1'
     $envVars.VICTORY_RAYS = '1'
 }
+if ($PlayParity) {
+    if ($Console -eq 'series-x') {
+        switch ($Res) {
+            '1440'       { $envVars.VICTORY_NATIVE_1440P = '1' }
+            '1080to1440' { $envVars.VICTORY_RENDER_1080P = '1' }
+        }
+    }
+    if (-not $LevelsOnDemand) {
+        $envVars.VICTORY_LEVELS_ON_DEMAND = '0'
+    }
+    if ($FrameGen -and $DlssMode -ne 'off' -and (Test-Path $slDir)) {
+        $envVars.VICTORY_FRAMEGEN = '1'
+        $envVars.VICTORY_FRAMEGEN_X = '2'
+        $envVars.VICTORY_TEXTURE_ROOM_PERCENT = '86'
+        $envVars.VICTORY_SLOT_EVICT_PERCENT = '84'
+        $envVars.VICTORY_SLOT_EVICT_LOW_PERCENT = '78'
+    }
+}
+if ($LowVram -or $PlayParity) {
+    $envVars.VICTORY_CARD_BUFFERS_MB = if ($RayTracing) { '512' } else { '1024' }
+    $envVars.VICTORY_CARD_WINDOWS_MB = '256'
+    $envVars.VICTORY_CARD_ROOM_FOR_TARGETS_MB = '512'
+    if ($RayTracing) {
+        $envVars.VICTORY_RT_MEMORY_MB = '768'
+        $envVars.VICTORY_BVH_FAULTS_ALL = '8192'
+    }
+}
 foreach ($k in $ExtraEnv.Keys) {
     $envVars[$k] = $ExtraEnv[$k]
 }
@@ -152,7 +193,7 @@ if ($AutoNudgeMenu) {
     $envVars.VICTORY_KEYS_FILE = $keysFile
 }
 
-$keep = @('VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR')
+$keep = @('VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_HOME')
 $saved = @{}
 foreach ($item in Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue) {
     if ($item.Name -notin $keep) {
@@ -165,7 +206,7 @@ foreach ($k in $envVars.Keys) {
 }
 
 Write-Host "=== In-World Verifier ==="
-Write-Host "Exe: $Exe | Console: $Console | DLSS: $DlssMode | LevelsOnDemand: $([bool]$LevelsOnDemand) | GpuDetile: $([bool]$GpuDetile) | RT: $([bool]$RayTracing)"
+Write-Host "Exe: $Exe | Console: $Console | PlayParity: $([bool]$PlayParity) | Res: $Res | DLSS: $DlssMode | FrameGen: $([bool]$FrameGen) | LevelsOnDemand: $([bool]$LevelsOnDemand) | GpuDetile: $([bool]$GpuDetile) | RT: $([bool]$RayTracing)"
 Write-Host "Output: $OutDir"
 
 $proc = Start-Process -FilePath $Exe -ArgumentList @('run', '--execute', '--console', $Console, $Game) `
