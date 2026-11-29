@@ -7,7 +7,7 @@
 #[cfg(windows)]
 use crate::frame_rate::Patched;
 
-/// First 16 hex digits of the BLAKE3 of the 1.0.2.1 title executable.
+/// First 16 hex digits of the BLAKE3 of the supported retail title executable.
 #[cfg(any(windows, test))]
 const BUILD_1_0_2_1: &str = "b99f876b74d4a77f";
 

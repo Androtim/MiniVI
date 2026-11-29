@@ -107,8 +107,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         // A record of MOST_DRAW vertices or indices an instance, or more, is
         // no draw of the title's (a slot it has not filled): it runs empty
-        // and charges nothing (victory-fork f85101b6, its window checker
-        // found 90 of 2^24 vertices in one list).
+        // and charges nothing (uninitialized indirect draws can otherwise ask
+        // for 2^24+ vertices).
         if (want.x >= MOST_DRAW) {
             want = uint2(0, 0);
         }

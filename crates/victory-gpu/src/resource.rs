@@ -1525,8 +1525,7 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
 }
 
 /// A title texture held alive by an owned reference ([`alias_of`]); the
-/// reference is let go when this is dropped. Fork PR #1336 (CwWwWwW,
-/// f8fab6fb), as carried in CuteBooty/victory-8gb.
+/// reference is released when this is dropped.
 #[cfg(windows)]
 pub(crate) struct Held(This);
 
@@ -1881,8 +1880,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
         // Let go by `slot_evict` (`VICTORY_SLOT_EVICT=1`) and back: counted,
-        // and not taken so again for a while (memory stack by skornuta,
-        // skornuta/victory-memory-stack 57fb136, GPL-3.0).
+        // and cooled down before becoming eligible again.
         let evicted = r.host.slot_evicted.swap(0, Relaxed);
         if evicted != 0 {
             let now = crate::host::moment();
@@ -2660,8 +2658,7 @@ pub(crate) fn let_go_idle() {
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
-    // Memory stack by skornuta (skornuta/victory-memory-stack 57fb136,
-    // GPL-3.0): `VICTORY_SLOT_EVICT=1`; without it, nothing.
+    // `VICTORY_SLOT_EVICT=1`; without it, no eviction runs.
     slot_evict(memory, idle_ms, IDLE_FRAMES);
     if went > 0 {
         crate::host::trail(|| {
@@ -2674,8 +2671,7 @@ pub(crate) fn let_go_idle() {
     }
 }
 
-// Slot eviction: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),
-// patches 06 and 07 and the slot eviction of their base.
+// Slot eviction (`slot_evict`).
 
 /// Counts of [`slot_evict`]: textures let go though slots showed them,
 /// their bytes, slots put back to waiting, textures made again since, of
@@ -4166,8 +4162,7 @@ mod tests {
     use super::*;
     use crate::object::slot;
 
-    // Slot eviction's tests: memory stack by skornuta (skornuta/victory-memory-stack 57fb136,
-    // GPL-3.0).
+    // Slot eviction tests.
 
     /// Between the lines nothing starts; over the high one eviction starts
     /// and takes the excess over the low one, a capped step at a time, until

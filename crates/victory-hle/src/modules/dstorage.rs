@@ -720,11 +720,10 @@ fn scheduler() -> Option<&'static Scheduler> {
     });
     let started = STARTED.get_or_init(|| {
         // As many workers as processors (`VICTORY_DSTORAGE_WORKERS=<n>`: that many), below
-        // normal priority (`VICTORY_DSTORAGE_PRIORITY=<-2..2>`, 0: normal, as before
-        // 2026-11-27). While a scene streams in, all of them unpack at once: in a crowded
-        // cutscene (timeline tl5, 176 s into a new game, 62 ms a frame) 16 workers ran 10 ms
-        // a frame each beside 8 listing threads of 20 ms, and the threads a frame waits for
-        // stood "woken, not running yet" for 9.5 ms of each frame's chain. Below them in
+        // normal priority (`VICTORY_DSTORAGE_PRIORITY=<-2..2>`, 0: normal). While a scene
+        // streams in, all of them unpack at once: in heavy streaming scenes 16 workers ran
+        // 10 ms a frame each beside 8 listing threads of 20 ms, leaving threads a frame waits
+        // for "woken, not running yet" for 9.5 ms of each frame's chain. Below them in
         // priority the workers take the processors nobody of the frame wants. The process
         // runs above normal (`runtime::ahead_of_other_programs`), so they still come before
         // other programs' threads.

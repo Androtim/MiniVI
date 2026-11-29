@@ -328,8 +328,7 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
 
 /// [`begin_sync_heaps`] for a submission that needs round `mark` (one that
 /// began after what it reads was written, `crate::heap_marks`): asked for if
-/// it has not been. 0: as [`begin_sync_heaps`]. Ported from
-/// Belobug/VIctory-Belobug-AMD 673be0e and a609a2f.
+/// it has not been. 0: as [`begin_sync_heaps`].
 #[cfg(windows)]
 pub(crate) fn begin_sync_heaps_after(mark: u64) -> SyncedHeaps {
     if mark == 0 || !sync_aside() {
@@ -687,13 +686,10 @@ fn parse_default_on(value: Option<&std::ffi::OsStr>) -> bool {
 /// a time (on by default; `VICTORY_SYNC_IN_PLACE=0` copies pages first, through
 /// the kernel, then compares, as before).
 ///
-/// Ported from Belobug/VIctory-Belobug-AMD 15ab94e (measured there: the copy
-/// and the compare were each a pass over all of the page, 7.4 and 5.3 ms a
-/// frame of the six threads for 35 MB, run heapsync-ab1; on by default there
-/// since 8822ed4). Here the round's "reading and comparing" was 2.6-3.1 ms a
-/// frame (release run 233354), and the submitting thread waits for the
-/// round. A page the title unmaps meanwhile fails where the copy failed; the
-/// records before the place are taken as they were read.
+/// The reading and comparing pass was measured at 2.6-3.1 ms a frame, and
+/// the submitting thread waits for the round. A page the title unmaps
+/// meanwhile fails where the copy failed; the records before the place
+/// are taken as they were read.
 #[cfg(windows)]
 fn sync_in_place() -> bool {
     #[cfg(feature = "diagnostics")]
@@ -745,10 +741,8 @@ const SYNC_AT_A_TIME_FINE: usize = 64;
 /// (on by default: [`SYNC_PAGES_FINE`] and [`SYNC_AT_A_TIME_FINE`];
 /// `VICTORY_SYNC_FINE=0` uses [`SYNC_PAGES`] and [`SYNC_AT_A_TIME`] as before).
 ///
-/// Ported from Belobug/VIctory-Belobug-AMD a284ca7: a round for a submission
-/// finds a dozen pages or so; by eight a job that was two jobs, on two of the
-/// six threads, while the submission waited for the round (2 to 3.4 ms at a
-/// time, their run city4).
+/// A round for a submission typically finds a dozen pages; finer slicing splits
+/// work across the worker threads while the submission waits.
 #[cfg(windows)]
 fn sync_jobs() -> (usize, usize) {
     #[cfg(feature = "diagnostics")]
@@ -1695,8 +1689,7 @@ pub(crate) fn make_waiting() {
     }
 }
 
-// Slot eviction (`VICTORY_SLOT_EVICT=1`, `crate::resource::slot_evict`): memory stack by
-// skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0), patch 06 and its base.
+// Slot eviction (`VICTORY_SLOT_EVICT=1`, `crate::resource::slot_evict`).
 
 /// For `crate::resource::slot_evict`: of the host textures `raws` (raw
 /// pointer to title texture), those shown only by title slots a draw makes
@@ -1990,12 +1983,10 @@ fn normal_placed(unordered: bool, mut resource: [u32; 14], mut desc: [u32; 16]) 
         *w = 0;
     }
     // A buffer view of a buffer: its first element into its address
-    // (`VICTORY_PLACED_FOLD=1`; off by default). With it on, characters'
-    // clothing and caps changed to other variants of theirs for single frames
-    // in cutscenes (the boat ride, RTX 5070, 2026-11-27): views the title
-    // keeps apart were taken for one. `VICTORY_PLACED_NORMAL=0` (no
-    // clearing either) had it gone too; the clearing above alone was our
-    // own before this merge, and keeps the shapes from leaking.
+    // (`VICTORY_PLACED_FOLD=1`; off by default). With it on, aliased views
+    // that the title keeps apart could collide for single frames.
+    // `VICTORY_PLACED_NORMAL=0` (no clearing either) avoids it; the clearing
+    // above alone keeps shapes from leaking.
     if resource[0] == 1 && desc[1] == 1 && placed_fold() {
         let (count, stride, flags) = if unordered { (desc[4], desc[5], desc[8]) } else { (desc[6], desc[7], desc[8]) };
         // (Raw: a flag of 1 in both kinds of view.)

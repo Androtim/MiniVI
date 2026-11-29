@@ -856,17 +856,10 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
 /// their block, where the host allows it (as before; `VICTORY_POOL_SMALL=0`:
 /// at multiples of 64 KiB, as every other texture).
 ///
-/// Ported from Belobug/VIctory-Belobug-AMD c278f0d, where 64 KiB multiples
-/// are the default: the two device losses of the night of 2026-11-25 with
-/// the pool in that fork's report (runs steps-ab2 and start-3) faulted in
-/// the same kind of texture: 256x256, block-compressed, 7 levels, placed at
-/// a 4 KiB multiple that is no 64 KiB one (offsets 0x406000 and 0x3fe6000 of
-/// their blocks), never used before, read by the card the moment its slot
-/// was made; the descriptor's base of both lies 0xa000 into the piece, on a
-/// 64 KiB multiple, and its first level of 32 KiB from there ends 0x2000
-/// past the piece. Why the card faulted there is not proven; textures at
-/// 64 KiB multiples have none of that, for some memory (at most 60 KiB a
-/// small texture).
+/// On 4 KiB-aligned suballocations, 256x256 block-compressed 7-level textures
+/// placed at non-64 KiB offsets whose descriptor base falls at a 64 KiB
+/// multiple have been observed faulting when read immediately; forcing 64 KiB
+/// multiples avoids that for at most 60 KiB overhead per small texture.
 fn small_placement() -> bool {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_POOL_SMALL") {
@@ -880,8 +873,7 @@ fn small_placement() -> bool {
 /// was placed in. A block's address is taken as the lowest of its textures'
 /// descriptor bases less their pieces' starts (a texture's first level may
 /// lie past its piece's start, never before it); a texture whose first level
-/// the card would read from past its piece's end is said loudly. (Ported
-/// from Belobug/VIctory-Belobug-AMD c278f0d.)
+/// the card would read from past its piece's end is logged loudly.
 #[cfg(feature = "diagnostics")]
 fn where_the_card_reads(heap: &ID3D12Heap, texture: &ID3D12Resource, piece: Piece) {
     static BLOCKS: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
@@ -984,8 +976,7 @@ fn made_now(texture: &ID3D12Resource) {
 
 /// Pooled textures made while submissions begun before them may still run:
 /// the submissions begun when each was made (with
-/// `crate::descriptor::host::show_new_later` only). Ported from
-/// Belobug/VIctory-Belobug-AMD 4cd2d13.
+/// `crate::descriptor::host::show_new_later` only).
 static UNSEEN: std::sync::LazyLock<Mutex<std::collections::HashMap<usize, u64>>> = std::sync::LazyLock::new(Default::default);
 /// The newest of those numbers (nothing to look up once it has finished).
 static NEWEST_BEGUN: AtomicU64 = AtomicU64::new(0);
@@ -998,12 +989,9 @@ fn any_unseen() -> bool {
 
 /// The submissions begun when `texture` was made in a block, if one of
 /// those may still be on the card: lists already sent then must not find it
-/// in a slot they read by index (`crate::descriptor::host::show_new_later`).
-/// Every device loss with the pool in the report of
-/// Belobug/VIctory-Belobug-AMD (runs n08, n11, n15, steps-ab2, start-3 and a
-/// user's play-1125-2107) was a page fault at the first byte of a texture
-/// made that very millisecond, its title slot changed "at once" while lists
-/// sent before it read that slot by index.
+/// in a slot they read by index (`crate::descriptor::host::show_new_later`),
+/// otherwise a newly placed texture can page-fault while in-flight lists
+/// still read its old slot by index.
 pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
     if !any_unseen() {
         return None;

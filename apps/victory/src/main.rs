@@ -302,10 +302,9 @@ enum Command {
         /// The title's folder (default: the configured game folder).
         paths: Vec<PathBuf>,
     },
-    /// Play: the title with this fork's settings, as a start with no
-    /// command at all does (a double click on the program beside the
-    /// title's `game_scarlett_master.exe`). F1 in the game is the settings
-    /// menu, F3 the stats panel.
+    /// Play: the title with MiniVI's default settings, as a start with no
+    /// command at all does (a double click on the program beside a title
+    /// executable). F1 in the title is the settings menu, F3 the stats panel.
     #[cfg(windows)]
     Play(play::Play),
     /// Fetch NVIDIA's DLSS and frame generation files from NVIDIA's GitHub

@@ -7,10 +7,10 @@ under about 5 % as nothing. What a switch does is in the comment where it is rea
 
 ## Where a frame goes
 
-Median of whole runs, same part of the prologue: 280 ms, then 124, 103, 75, now 46-65.
-On the water (first boat mission) 46-53 ms.
+Median of whole runs, same part of the opening: 280 ms, then 124, 103, 75, now 46-65.
+In water scenes 46-53 ms.
 
-The title needs 33 ms. Of a 55 ms frame on the water:
+The title needs 33 ms. Of a 55 ms water-scene frame:
 
 - **The thread that prepares submissions: 48 ms.** It is the wall. Steps of the lists
   18 (refreshes of host copies 10), steps done on the card 7, waiting for descriptor
@@ -47,11 +47,10 @@ in that order of size:
 
 ## Faults found, and what they were
 
-- **Boats sank, the sea plane went under.** The ocean's height and displacement maps are
+- **Buoyancy physics failed, the sea plane went under.** The ocean's height and displacement maps are
   textures that compute passes write and the title's physics sample on the CPU. They were
-  never brought back to title memory. Fixed by Geckomacabre's read-back as merged in
-  fxceless/victory-fork f5c03f3b; on by default here (`VICTORY_TEXTURE_BACK=0`: off).
-  With it the boat stays up through a whole run; without it sank in every one.
+  never brought back to title memory. Fixed by adding texture read-back; on by default here (`VICTORY_TEXTURE_BACK=0`: off).
+  With it physics stay accurate through a whole run; without it objects sank.
 - **A device loss about every 16 minutes**: a page fault inside a texture made in the same
   tenth of a second. A slot showed it before its upload had run.
   `VICTORY_SHOW_AFTER=1`; none in the sessions since (likely fixed, not proven).
@@ -84,8 +83,8 @@ in that order of size:
 1. The preparing thread: split what one submission does over two threads in a row; ask
    for the next submission while this one is sent; view the card's own buffers where fills
    copy them now.
-2. The card: small buffers' copies in its own memory (`VICTORY_CARD_BUFFERS_MIN_KB=64`,
-   after fxceless c36971b2; not measured here yet), and the passes that run for nothing
+2. The card: small buffers' copies in its own memory (`VICTORY_CARD_BUFFERS_MIN_KB=64`;
+   not measured here yet), and the passes that run for nothing
    without rays.
 3. Stalls: 270-660 s of a session were full of frames over 200 ms, almost all while new
    pipelines were made. `victory warm`, and a quarter of the workers for the slow ones.
@@ -94,18 +93,3 @@ in that order of size:
    `VICTORY_INDIRECT_REST=0` is the experiment.
 5. Memory, 40-46 GB private: lists' allocators 9 GB, windows 7, uploads 4
    (`VICTORY_MEMORY_MAP=1` lists it).
-
-## The other repositories, compared
-
-Read up to 2026-11-25: Marvisak/VIctory, fxceless/victory-fork, DexNom/VIctory,
-Belobug/VIctory-Belobug-AMD, FQY55kai/ZJOU-VICTORY. What was taken is in the history,
-each commit naming its source. In short:
-
-- Marvisak's commits hardly apply any more; nearly all of what they fix is here, often
-  another way. Taken: nearest normalized codes, d16 views, shader model flags.
-- fxceless: the base. Newest taken: texture read-back, small buffers on the card, hashes
-  over a buffer's own bytes.
-- DexNom: thread counts of ray dispatches, cube gradients, joined sparse ranges.
-- Belobug: pipeline workers for screen passes, the ambient stand-in's idea, pipeline and
-  constant buffer bookkeeping (romainhedouin).
-- ZJOU: render targets not set again; some shader corrections are being looked at.

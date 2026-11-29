@@ -144,7 +144,7 @@ pub const FFX_AUTO_EXPOSURE: u32 = 1 << 5;
 
 /// A FidelityFX resource state as the host resource state it means (as the
 /// PC backend reads it); `None` for generic read and indirect arguments,
-/// which a texture DLSS reads cannot be in. (From DexNom's `fidelityfx.rs`.)
+/// which a texture DLSS reads cannot be in.
 pub fn host_state(state: u32) -> Option<u32> {
     Some(match state {
         0x1 | 0x80 => 0,  // common, present

@@ -1,14 +1,13 @@
 //! The water light's tile lists on a host of 32-lane waves: one list slot a lane.
 //!
-//! `water_shading:CS_TransmissionVolumetrics_GenerateTiles` (the title, 1.0.2.1) puts every water
+//! `water_shading:CS_TransmissionVolumetrics_GenerateTiles` puts every water
 //! tile into one of two lists: tiles without lamps from the front, tiles with lamps from the
 //! back. The console takes the slots for a whole 64-lane wave at once: the wave's first lane
 //! adds the wave's count to the list's counter, and every lane's slot is that lane's rank
 //! among the wave's lanes on top of what the counter held. Run as two host waves, the rank of
 //! a lane of the second half needs the first half's lane mask, exchanged through group memory.
-//! On an RTX 4070 (run 421, frame 2822) the tiles the second half listed overwrote as many
-//! slots of the first half, a few slots in: those tiles got no light that frame and the water
-//! was dark there (blocks of 16 x 16 pixels around boats and piers).
+//! On wave32 hosts, tiles the second half listed could overwrite slots of the first half,
+//! leaving dark 16x16 water blocks.
 //!
 //! Here every lane of the list takes its own slot: it adds 1 to the counter and its slot is
 //! what the counter held. Slots are still each given once and the counters end the same; only
@@ -20,8 +19,7 @@
 //! the front of each append, with the rest of the append made no-operations. Branch targets
 //! and the code after the appends keep their places.
 //!
-//! After xss3009's "Fix transmission tile allocation on wave32 hosts" (Victory-NVIDIA forks,
-//! 69e7e00), written again for this tree. `VICTORY_WATER_TILE_SLOTS=0`: the program as it is.
+//! `VICTORY_WATER_TILE_SLOTS=0`: leaves the program unmodified.
 
 use crate::native::{HwStage, NativeProgram};
 

@@ -18,11 +18,7 @@
 //! Imports bound by the loader are wrapped ([`SkipMovies`]): those of the
 //! executable and its DLLs at startup (beneath the FidelityFX interposer,
 //! which only looks at its own DLL), and those of DLLs the title loads
-//! later; a Bink export looked up with `GetProcAddress` is not.
-//!
-//! Written by C-GDev (fork PR 613, 75fe122c; the idea from XCL PR #1053,
-//! code written anew for VIctory's loader), as carried in
-//! CuteBooty/victory-8gb; moved under `modules` for this tree.
+//! Later; a Bink export looked up with `GetProcAddress` is not.
 
 use std::collections::HashMap;
 use std::ffi::OsStr;

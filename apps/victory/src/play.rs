@@ -1,7 +1,6 @@
 //! `victory play`, and `victory` started with no command at all (a double
-//! click): the title with the settings this fork plays with, so that the
-//! program alone, put beside the title's `game_scarlett_master.exe`, is all
-//! there is to start. What `scripts\play-foxhound.ps1` does, built in.
+//! click): launches the title with MiniVI's default settings, so putting this
+//! binary beside the title's executable is all there is to start.
 //!
 //! Nothing is written beside the program or into the title's folder: the
 //! settings the F1 menu saves (`victory-settings.txt`), the logs and NVIDIA's
@@ -35,8 +34,28 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-/// The title's executable, looked for beside this program.
-const GAME: &str = "game_scarlett_master.exe";
+/// Finds the first non-launcher executable in `dir`.
+fn find_title_exe(dir: &Path, self_exe: Option<&Path>) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let self_name = self_exe.and_then(|p| p.file_name()).map(|n| n.to_ascii_lowercase());
+    let mut candidates: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_file())
+        .filter(|p| p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("exe")))
+        .filter(|p| {
+            let Some(name) = p.file_name().map(|n| n.to_ascii_lowercase()) else {
+                return false;
+            };
+            if self_name.as_ref() == Some(&name) {
+                return false;
+            }
+            let s = name.to_string_lossy();
+            !s.starts_with("victory") && !s.starts_with("minivi")
+        })
+        .collect();
+    candidates.sort();
+    candidates.into_iter().next()
+}
 
 /// `scripts\get-nvidia-sdks.ps1`, run by Windows PowerShell.
 const FETCH: &str = include_str!("../../../scripts/get-nvidia-sdks.ps1");
@@ -50,8 +69,7 @@ const FETCH_D3D12: &str = include_str!("../../../scripts/get-d3d12.ps1");
 /// The two AMD files FSR 3 frame generation loads.
 const FSR_FILES: [&str; 2] = ["amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll"];
 
-/// The settings the title is started with (`scripts\play-foxhound.ps1` has
-/// the same, with what each is for).
+/// Default environment settings applied when launching a title.
 const SETTINGS: &[(&str, &str)] = &[
     // Submission and copy machinery
     ("VICTORY_THIN", "1"),
@@ -70,10 +88,9 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_SHOW_AFTER", "1"),
     ("VICTORY_MAP_THREADS", "1"),
     // A frame's texture passes within 8 ms together; helpers woken at each submission's start
-    // (foxhound 0.2.0-pre.4, from its PR #13; its launcher sets 8 and 1)
     ("VICTORY_TEXSPK_PASS_MS", "8"),
     ("VICTORY_PASSES_HOT", "1"),
-    // The layer's threads a frame waits for, above normal priority (foxhound: cutscene worst second 74.8 -> 63.8 ms)
+    // The layer's threads a frame waits for, above normal priority
     ("VICTORY_HELPER_PRIORITY", "1"),
     // Shader writes into big write-combined copies stay on the card
     ("VICTORY_WC_NO_BACK", "1"),
@@ -111,8 +128,8 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_LEAVE_OUT", "02384a60fda6f2d0,731a39171b568298"),
     // Pipelines the title makes are written down, for `victory warm`
     ("VICTORY_PIPELINE_BOOK", "1"),
-    // Memory stack (skornuta): texture slots left unused are given back under pressure,
-    // old command allocators are taken anew, and small indirect budgets share card memory
+    // Unused texture slots are evicted under pressure, idle command
+    // allocators are trimmed, and small indirect budgets share card memory
     ("VICTORY_SLOT_EVICT", "1"),
     ("VICTORY_ALLOCATOR_TRIM", "1"),
     ("VICTORY_BUDGET_PACK", "1"),
@@ -150,8 +167,8 @@ const S_SIZES: [(&str, &str); 4] = [
 
 #[derive(clap::Args, Clone, Debug)]
 pub(crate) struct Play {
-    /// The title's executable. Without it: `game_scarlett_master.exe` beside
-    /// this program, else in the current folder.
+    /// The title's executable. Without it: searches beside this program,
+    /// else in the current directory for a title `.exe`.
     exe: Option<PathBuf>,
     /// The Series S profile (1280x720 inside: faster, softer).
     #[arg(long)]
@@ -499,9 +516,8 @@ fn log_file(logs: &Path) -> Result<PathBuf> {
     Ok(logs.join(format!("{LOG_PREFIX}{}-{}.log", stamp(now), std::process::id())))
 }
 
-/// The start of the built-in launcher's log names (scripts\play-foxhound.ps1's
-/// are `victory-nvidia-<date>-<time>.log`, kept apart from these).
-const LOG_PREFIX: &str = "victory-nvidia-play-";
+/// The start of the built-in launcher's log names.
+const LOG_PREFIX: &str = "minivi-play-";
 
 /// Runs the fetcher: NVIDIA's files from NVIDIA's GitHub into `to`.
 fn fetch(to: &Path) -> Result<()> {
@@ -889,13 +905,15 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let here = program.parent().map(Path::to_path_buf).unwrap_or_default();
     let exe = match &o.exe {
         Some(exe) => exe.clone(),
-        None => [here.join(GAME), PathBuf::from(GAME)].into_iter().find(|p| p.is_file()).with_context(|| {
-            format!(
-                "no {GAME} beside this program ({}): put the program into your own dump's folder, \
-                 or name the title's executable (`victory play <path to {GAME}>`)",
-                here.display()
-            )
-        })?,
+        None => find_title_exe(&here, Some(&program))
+            .or_else(|| std::env::current_dir().ok().and_then(|cwd| find_title_exe(&cwd, Some(&program))))
+            .with_context(|| {
+                format!(
+                    "no title executable beside this program ({}) or in the current folder: \
+                     put the program in the title's folder or run `victory play <path-to-exe>`",
+                    here.display()
+                )
+            })?,
     };
     anyhow::ensure!(exe.is_file(), "no {}", exe.display());
     let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
@@ -1316,5 +1334,22 @@ mod tests {
         assert_eq!(s.get("VICTORY_CARD_BUFFERS_MB").map(String::as_str), Some("2048"));
         assert_eq!(s.get("VICTORY_TEXTURE_MIP_DROP").map(String::as_str), Some("0"));
         assert_eq!(s.get("VICTORY_NO_WATCHDOG").map(String::as_str), Some("0"));
+    }
+
+    #[test]
+    fn finds_title_exe_skipping_launchers() {
+        let dir = std::env::temp_dir().join(format!("minivi-play-find-exe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let launcher = dir.join("victory.exe");
+        let helper = dir.join("minivi-helper.exe");
+        let title = dir.join("title_app.exe");
+        std::fs::write(&launcher, b"").unwrap();
+        std::fs::write(&helper, b"").unwrap();
+        std::fs::write(&title, b"").unwrap();
+
+        let found = find_title_exe(&dir, Some(&launcher));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(found.as_deref().and_then(|p| p.file_name()), title.file_name());
     }
 }

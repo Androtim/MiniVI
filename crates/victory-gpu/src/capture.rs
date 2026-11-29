@@ -31,8 +31,7 @@ pub(crate) fn listed(n: u64) -> bool {
     // `VICTORY_CAPTURE_WORLD`: also the 2nd and the 6th frame after the first
     // one that ran 500 draws or more (a title's first 3D frames: their
     // numbers depend on how long the menus were shown), and the 30th and
-    // the 80th (the title opens with a cutscene made in the
-    // engine: later shots of it, in case the first is dark by design).
+    // the 80th (later world frames, in case the first is dark by design).
     //
     // `VICTORY_CAPTURE_WORLD_ALSO` (comma-separated): more frames counted
     // from that first one (the title's blue patches show from
@@ -147,9 +146,9 @@ pub(crate) fn wanted(n: u64) -> bool {
     // Before the world, with `VICTORY_CAPTURE_WORLD`: every 16th frame too
     // (small pictures of menus, loading screens and title cards).
     let before_world = world_on() && n.is_multiple_of(16) && WORLD.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX;
-    // In the world: every 8th frame's picture, a timeline of the opening
-    // cutscene (its shots do not fall on the same frame numbers from run to
-    // run, so single frames cannot be compared between runs).
+    // In the world: every 8th frame's picture, a timeline of the scene
+    // (frame cadence is not deterministic from run to run, so single frames
+    // cannot be compared directly).
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
     let in_world = world_on() && first != u64::MAX && n > first && (n - first).is_multiple_of(8);
     folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world)

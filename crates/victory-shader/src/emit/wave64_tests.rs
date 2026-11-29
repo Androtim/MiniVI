@@ -741,7 +741,7 @@ fn scc_of_a_mask_operation_joined_with_a_scalar_test_needs_the_skip_wave_wide() 
 }
 
 /// A dispatch counted in threads: of the last group only the lanes below the
-/// count store (after DexNom/VIctory bc3cd4b0).
+/// count store.
 #[test]
 fn the_lanes_past_a_count_of_threads_do_not_run() {
     // Each lane that runs adds 1 to counter[local x].

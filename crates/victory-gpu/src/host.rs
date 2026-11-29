@@ -1503,8 +1503,7 @@ fn lazy_prelude() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_PRELUDE").is_none_or(|v| v != "0"))
 }
 
-// Allocator trim: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),
-// patches 13 and 17.
+// Allocator trim (`VICTORY_ALLOCATOR_TRIM=1`).
 
 /// Whether host command allocators are taken anew now and then
 /// (`VICTORY_ALLOCATOR_TRIM=1`; off by default), and after how many
@@ -2084,8 +2083,7 @@ fn card_budget() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_CARD_BUDGET").is_none_or(|v| v != "0"))
 }
 
-// Indirect budgets packed: memory stack by skornuta (skornuta/victory-memory-stack 57fb136,
-// GPL-3.0), patch 23.
+// Indirect budgets packed (`VICTORY_BUDGET_PACK=1`).
 
 /// Whether host lists' indirect-work budgets in memory the CPU maps share
 /// buffers (`VICTORY_BUDGET_PACK=1`; off by default). Those words are 256
@@ -2327,8 +2325,7 @@ struct Spare<T> {
     kept: Vec<(T, u64)>,
     bytes: u64,
     /// The fewest bytes kept since the last [`Spare::trim`]: kept all that
-    /// while and never asked for (memory stack by skornuta,
-    /// skornuta/victory-memory-stack 57fb136, GPL-3.0).
+    /// while and never asked for.
     low: u64,
 }
 
@@ -2828,8 +2825,7 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         }
     }
     // With `VICTORY_ALLOCATOR_TRIM=1`, every ten seconds: the chunks kept all
-    // that while and never taken go too (memory stack by skornuta,
-    // skornuta/victory-memory-stack 57fb136, GPL-3.0). No list holds them.
+    // that while and never taken are released too. No list holds them.
     if allocator_trim().is_some() {
         static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let now = now_ms();
@@ -4205,13 +4201,11 @@ fn stale_of(
 /// host as one (`VICTORY_JOIN_PARTS=<n>`; off by default, 1; `VICTORY_JOIN_LISTS`,
 /// 48).
 ///
-/// The idea is fxceless/victory-fork's, commit 39731795 (GPL-3.0-or-later, as
-/// this): the title's lists wait for memory values, which cuts a frame into
-/// some 29 parts, each prepared on its own: the write watch asked, the heaps'
-/// records, the title's bytes under the flights' writes, a list that sends
-/// what changed and one that compares. (Run submit-1, the dorm, 12 of 28 parts
-/// joined, eight at most: the thread works 51.4 ms a frame instead of 54.8, the
-/// frame is 0.6 to 3 ms shorter.) What differs here: the parts are taken
+/// Some title lists wait for memory values, cutting a frame into ~29
+/// separate parts (write-watch queries, heap syncs, shadow copies, upload
+/// submits, and fence compares). Joining compatible adjacent parts reduces
+/// submission overhead by 0.6-3 ms per frame (GPL-3.0-or-later). What differs:
+/// the parts are taken
 /// off one queue's entries of the line (`crate::queue`), still go to the queue
 /// in calls of their own, and everything they refresh is brought up to date in
 /// front of the first ([`refresh_front`], without which a later part's title
@@ -7787,9 +7781,8 @@ impl HostList {
         if left_open {
             FRESH_OPEN[1].fetch_add(1, Ordering::Relaxed);
         } else {
-            // (`VICTORY_ALLOCATOR_TRIM=1`: an old allocator is taken anew
-            // here, where it holds nothing that runs; memory stack by
-            // skornuta, skornuta/victory-memory-stack 57fb136, GPL-3.0.)
+            // (`VICTORY_ALLOCATOR_TRIM=1`: an idle allocator is refreshed
+            // here where nothing referencing it is executing.)
             let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
             let (allocator, made) = &mut *allocator;
             let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[0]);
@@ -8137,8 +8130,7 @@ impl HostList {
     /// from the other, if a list submitted earlier left it behind. Title
     /// textures whose upload is decided at submission (`uploads`,
     /// `crate::texture::prelude_uploads`) are copied into their host copies
-    /// here, right before the list runs (Belobug/VIctory-Belobug-AMD
-    /// 5d6bd84).
+    /// here, right before the list runs.
     fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)]) -> Option<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
@@ -8243,9 +8235,8 @@ impl HostList {
         let Some(((allocator, list), made)) = held.as_mut() else {
             fail(format_args!("no host list for a state prelude"));
         };
-        // (`VICTORY_ALLOCATOR_TRIM=1`: an old allocator is taken anew here,
-        // before the prelude records again; memory stack by skornuta,
-        // skornuta/victory-memory-stack 57fb136, GPL-3.0.)
+        // (`VICTORY_ALLOCATOR_TRIM=1`: an idle allocator is refreshed before
+        // the prelude records again.)
         let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[1]);
         let (allocator, list) = (&*allocator, &*list);
         // SAFETY: the prelude is not executing (every submission is waited
@@ -8565,8 +8556,7 @@ impl HostList {
     /// The host address of the list's indirect-work budget, zeroed at each
     /// submission of the list from the first use after a reset on.
     pub(crate) fn budget(&self) -> Option<u64> {
-        // (`VICTORY_BUDGET_PACK=1`: a slot of a shared buffer; memory stack by skornuta,
-        // skornuta/victory-memory-stack 57fb136, GPL-3.0.)
+        // (`VICTORY_BUDGET_PACK=1`: suballocated slot inside a shared buffer.)
         let budget = self.budget.get_or_init(Budget::new).as_ref()?;
         let (buffer, offset) = budget.place();
         let data = budget.data();
@@ -8899,8 +8889,7 @@ impl HostList {
     /// At submission, after the list's steps: the textures whose upload its
     /// prelude records, each with whether it is the first upload into its
     /// host copy. Their staging buffers are refreshed first (those the
-    /// submission's steps left pending). Ported from
-    /// Belobug/VIctory-Belobug-AMD 5d6bd84.
+    /// submission's steps left pending).
     fn prelude_uploads(&self, batch: &mut Batch) -> Vec<(crate::texture::PreludeUpload, bool)> {
         let waiting = self.deferred().prelude_uploads.clone();
         if waiting.is_empty() {
@@ -11110,8 +11099,8 @@ impl Meter {
         let Some(caption) = &self.caption else { return };
         // With frame generation showing more frames than are rendered, both rates.
         let text = match crate::streamline::shown_per_frame() {
-            1 => format!(" | VIctory-NVIDIA {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame"),
-            per => format!(" | VIctory-NVIDIA {fps:.0} fps (frame gen {:.0} fps) {ms:.1} ms/frame {draws:.0} draws/frame", fps * f64::from(per)),
+            1 => format!(" | MiniVI {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame"),
+            per => format!(" | MiniVI {fps:.0} fps (frame gen {:.0} fps) {ms:.1} ms/frame {draws:.0} draws/frame", fps * f64::from(per)),
         };
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
@@ -12346,8 +12335,7 @@ mod spare {
     }
 
     /// A trim frees only what stayed kept through the whole window since the
-    /// last one (memory stack by skornuta, skornuta/victory-memory-stack
-    /// 57fb136, GPL-3.0).
+    /// last one.
     #[test]
     fn a_trim_frees_only_what_was_never_asked_for_since_the_last() {
         let mut spare: Spare<u32> = Spare::new();

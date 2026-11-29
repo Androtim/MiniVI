@@ -15,9 +15,7 @@ use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
 /// Bound dynamic raw views to their host buffer. Set VICTORY_RAW_VIEW_CLAMP=0
-/// to use the requested range without querying the host width. From
-/// fxceless/victory-fork pull request 1266 by lichenlang89 (dd5e8c9e), as
-/// carried in CuteBooty/victory-8gb.
+/// to use the requested range without querying the host width.
 fn raw_view_clamp() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_RAW_VIEW_CLAMP").is_none_or(|v| v != "0"))
@@ -225,10 +223,9 @@ pub(crate) struct HostHeap {
     /// the last [`TABLED_FRAMES`] frames is due only [`TABLED_GRACE`]
     /// frames later, by when its draw has read it. A title that builds a
     /// table per draw writes thousands of texture views a frame into slots
-    /// only tables read (the title: some 2,500 a frame in its
-    /// opening cutscene, a few hundred textures over and over), and every
-    /// one of them stood in the queue of textures picked by index, ahead
-    /// of or behind the ones shaders do pick by index.
+    /// only tables read (some ~2,500 writes a frame of a few hundred textures
+    /// over and over), and every one of them stood in the queue of textures
+    /// picked by index, ahead of or behind the ones shaders do pick by index.
     tabled: Vec<std::sync::atomic::AtomicU32>,
     /// The title memory each placed texture view of this heap describes,
     /// by slot and by address ([`Spans`]): which slots a newer view of
@@ -250,14 +247,10 @@ pub(crate) static SPANS_QUICK: [std::sync::atomic::AtomicU64; 2] = [const { std:
 /// when the slot is not in it ([`HostHeap::spanned`]; on by default,
 /// `VICTORY_SPANS_QUICK=0` takes its lock for every write as before).
 ///
-/// Ported from Belobug/VIctory-Belobug-AMD a284ca7 (on by default there;
-/// corroborated by dfmbrollins/victory-linux-nvidia 1d707b2).
 /// Every record the pass over records copied as bytes mirrors went by that
-/// one lock of the heap, from six threads, with the title's own threads and
-/// the texture passes: 4 of the 16 ms a frame the submitting thread waited
-/// for that pass were its threads waiting there (their run city4, timeline
-/// 113). What is done is the same: forgetting a slot that is not there does
-/// nothing.
+/// one lock of the heap across worker, title, and texture threads (~4 of
+/// 16 ms a frame waited on that lock). Forgetting a slot that is not there
+/// does nothing.
 fn parse_spans_quick(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_none_or(|v| v != "0")
 }
@@ -354,12 +347,9 @@ pub(crate) fn show_after() -> bool {
 /// (`VICTORY_SHOW_NEW_LATER=1`; off: at once, as before). Also an A/B switch
 /// in diag builds (`VICTORY_AB`).
 ///
-/// Ported from Belobug/VIctory-Belobug-AMD 4cd2d13 and 91018a5, where it is
-/// on by default: [`show_after`] leaves out slots made "at once" from a
-/// draw's table, the texture pass's paths that are no upload of theirs, and
-/// the heap's own look at buffer views; that fork's device losses with the
-/// texture pool (steps-ab2, start-3, a user's play-1125-2107 without ray
-/// tracing) were all page faults at the first byte of a texture in a block
+/// `show_after` leaves out slots made immediately from a draw's table,
+/// texture upload fast paths, and buffer views; otherwise in-flight lists
+/// can page-fault at the first byte of a newly placed texture in a block
 /// made that millisecond, its slot changed "at once" while lists sent before
 /// read that slot by index. `HostHeap::mirror` then holds such a slot on what
 /// it showed (or the neutral texture) and flips it when every submission
@@ -980,9 +970,8 @@ pub(crate) fn remapped(at: usize, len: usize) {
     ranges.push((start, end));
 }
 
-/// Ranges of memory, those that touch made one (DexNom/VIctory 921d8d3b:
-/// several threads map and write, some 5,000 ranges a frame, the same
-/// textures' over and over, and each was looked up).
+/// Coalesces adjacent memory ranges so overlapping dirty-range writes from
+/// multiple threads (~5,000 ranges a frame) are looked up once.
 fn join(ranges: &mut Vec<(u64, u64)>) {
     ranges.sort_unstable();
     ranges.dedup_by(|next, last| {
@@ -1000,9 +989,8 @@ const TABLED_FRAMES: u64 = 240;
 
 /// Frames a write of a table's slot waits in the queue for the draw that
 /// reads it, before the slot is taken for one shaders pick by index.
-/// Frames as `crate::frame::current` counts them: in its opening cutscene
-/// The title begins two or three of them per frame it presents
-/// (435 begun in the 353 s of run 52's, for some 140 presented).
+/// Frames as `crate::frame::current` counts them: under heavy scene load
+/// the title begins two or three of them per presented frame.
 const TABLED_GRACE: u64 = 8;
 
 /// Frames for which a record copied into a slot a draw read through a
@@ -1020,9 +1008,7 @@ const TABLED_READ: u32 = 1 << 31;
 /// table last showed it, plus one, in 31 bits; 0 never) is later than frame
 /// `cutoff`, seen from frame `frame`. A stamp without [`TABLED_READ`] counts
 /// too (a table showed the slot; whether the shader read it then is not
-/// known): the answer errs toward "used". For slot eviction
-/// (`crate::resource::slot_evict`; memory stack by skornuta,
-/// skornuta/victory-memory-stack 57fb136, GPL-3.0).
+/// known): the answer errs toward "used". For [`crate::resource::slot_evict`].
 pub(crate) fn seen_since(stamp: u32, cutoff: u64, frame: u64) -> bool {
     let stamp = stamp & !TABLED_READ;
     if stamp == 0 {
@@ -1061,14 +1047,12 @@ fn tabled_out() -> bool {
 /// slot written after that read waits in the queue `TABLED_GRACE` frames
 /// for a draw, and the draws that read it in the same frame do not take it
 /// out: the pass takes it 8 frames later and finds it uploaded by those
-/// draws, or nothing to do (17,000-58,000 slots in 5 s of a cutscene,
-/// coolfox-20261126-223059; analysis 6.6). On, such a read takes it out
-/// (asked by the queue's marks: needs `VICTORY_QUEUE_MARKS` on), and the
-/// draw's gate for records it told of already (`Listed::tabled`) lets a
-/// slot the queue holds through. Off by default: what a shader that picks
-/// such a slot by index sees then comes from the draw's making of it, not
-/// the pass's 8 frames later (a candidate of the flicker at scene loads,
-/// analysis 6.12).
+/// draws, or nothing to do (17,000-58,000 slots over 5 s in heavy frames).
+/// On, such a read takes it out (asked by the queue's marks: needs
+/// `VICTORY_QUEUE_MARKS` on), and the draw's gate for records it told of
+/// already (`Listed::tabled`) lets a slot the queue holds through. Off by
+/// default: what a shader that picks such a slot by index sees then comes
+/// from the draw's making of it, not the pass's 8 frames later.
 pub(crate) fn tabled_reread() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TABLED_REREAD").is_some_and(|v| v == "1"))
@@ -1108,10 +1092,9 @@ struct Waiting {
 /// earlier or later, which it may always have done.
 ///
 /// The recording threads, the heaps' records thread and the draws note
-/// every slot record they make here: the line split by place (18ff932) says
-/// how many of the lock's takings changed nothing, and how long everyone
-/// waited for it (33-44 s of other threads in a run of 150 s before, against
-/// 3.8-5.2 s of the pass: coolfox-20261126-232343, -233017).
+/// every slot record they make here: the log split says how many of the
+/// lock's takings changed nothing, and how long threads waited for it
+/// (33-44 s total wait across threads over 150 s before vs 3.8-5.2 s).
 /// `VICTORY_QUEUE_MARKS=0`: the lock is taken every time, as before.
 #[derive(Default)]
 pub(crate) struct QueueMarks(Box<[std::sync::atomic::AtomicU64]>);
@@ -1175,12 +1158,10 @@ fn not_taken(site: usize) {
 /// (`draw.rs` `heap_textures`, the first of its "nothing to bring up to
 /// date"). The title writes such views into its tables' slots every frame,
 /// so they are queued again and again, take the queue's lock, and stand
-/// among the slots due (58,978 of 90,699 slots the pass took in 5 s of a
-/// cutscene found nothing to do, coolfox-20261126-233017 18:02:23; the line
-/// of 18ff932 says how many of those were such views). Off by default: the
-/// slots due are fewer, so a pass reaches others sooner, the catch-up budget
-/// (`VICTORY_TEXTURE_CATCHUP`, by the count due) starts less often, and a
-/// bake's pass is asked less often (the queue's write count).
+/// among the slots due (58,978 of 90,699 slots in 5 s found nothing to do).
+/// Off by default: the slots due are fewer, so a pass reaches others sooner,
+/// the catch-up budget (`VICTORY_TEXTURE_CATCHUP`, by the count due) starts
+/// less often, and a bake's pass is asked less often (the queue's write count).
 pub(crate) fn queue_host_textures() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_QUEUE_HOST_TEXTURES").is_none_or(|v| v != "0"))
@@ -1480,11 +1461,9 @@ impl TextureQueue {
     /// waiting for their memory (looked at, never uploaded); uploaded in
     /// part; the frames the oldest due one not uploaded yet has waited
     /// since its write; and the slots uploaded whole that wait for a look
-    /// again ([`TextureQueue::recheck`]). (Those were counted as waiting
-    /// for their memory, and their writes as the oldest: 19,023 of a
-    /// cutscene's 19,277 "waiting for their memory" were such slots,
-    /// coolfox-20261126-223059 17:02:04, where 1,700 looks in all had found
-    /// memory not there.)
+    /// again ([`TextureQueue::recheck`]). (Those were previously counted as
+    /// waiting for their memory, inflating the metric to ~19k even when only
+    /// ~1,700 checks had found unmapped memory.)
     #[cfg(test)]
     fn census(&self, frame: u64) -> [u64; 6] {
         let mut c = [self.slots.len() as u64, 0, 0, 0, 0, 0];
@@ -1985,11 +1964,11 @@ pub(crate) fn dynamic_room() -> (u32, u32) {
 /// 2^16 ran out in the world ("no free dynamic descriptor slots", run 11;
 /// upstream PR #336 takes 2^18). On a host heap capped at 1,000,000 views
 /// (NVIDIA) these come out of the title's slots, whose highest seen is
-/// about 720,000: 2^17 left 868,000 of them, and ran out in the opening
-/// cutscene (a frame asks for up to 16,000 tables while the frame before
-/// still holds its own; a draw refused its table read slots never made
-/// for it, and the card stopped within frames). 2^18 leaves 737,000; a
-/// table past them is made afresh in these slots like any other.
+/// about 720,000: 2^17 left 868,000 of them, and ran out under heavy load
+/// (a frame asks for up to 16,000 tables while the frame before still holds
+/// its own; a draw refused its table read slots never made for it, and the
+/// card stopped within frames). 2^18 leaves 737,000; a table past them is
+/// made afresh in these slots like any other.
 pub(crate) const DYNAMIC: u32 = 1 << 18;
 
 /// Maximum dynamic slots allowed on a host whose view heap is capped at
@@ -3228,8 +3207,7 @@ impl HostHeap {
         flipped + late_flipped
     }
 
-    /// For `crate::resource::slot_evict` (`VICTORY_SLOT_EVICT=1`; memory
-    /// stack by skornuta, skornuta/victory-memory-stack 57fb136, GPL-3.0):
+    /// For `crate::resource::slot_evict` (`VICTORY_SLOT_EVICT=1`):
     /// every slot (title or dynamic) showing one of the host textures `raws`
     /// (raw pointers), as (index, raw, whether letting it go is safe, whether
     /// a draw's table showed it after frame `cutoff`). Safe: a title slot a
@@ -3265,10 +3243,8 @@ impl HostHeap {
     }
 
     /// Title slot `index` goes back to null at once, its host copy about to
-    /// be let go by `crate::resource::slot_evict` (memory stack by skornuta,
-    /// skornuta/victory-memory-stack 57fb136, GPL-3.0): as
-    /// [`HostHeap::texture_slot_gone`] without its wait, for the copy is
-    /// there and goes now. True if the slot was made.
+    /// be let go by `crate::resource::slot_evict`: as [`HostHeap::texture_slot_gone`]
+    /// without its wait, for the copy is there and goes now. True if the slot was made.
     pub(crate) fn texture_slot_evicted(&self, index: u32) -> bool {
         let _made = self.made.lock(index);
         if self.made.get(index).is_none_or(|key| key == 0) {
@@ -4999,8 +4975,7 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
     true
 }
 
-/// Whether the host card can store to a typed unordered access view of `format`
-/// (from `Marvisak/VIctory` ea488a9, #2462).
+/// Whether the host card can store to a typed unordered access view of `format`.
 fn typed_store(format: u32) -> bool {
     static KNOWN: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
     let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());

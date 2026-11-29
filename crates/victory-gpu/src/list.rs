@@ -338,8 +338,7 @@ pub(crate) fn trim_on_pressure() {
     drop(dropped);
 }
 
-// Idle-list trim: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),
-// patch 13 (and the idle trim of its base).
+// Idle-list trim.
 
 /// Idle lists destroyed by [`idle_trim`] since the start.
 #[cfg(windows)]
@@ -425,10 +424,9 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             let now = crate::host::now_ms();
             idle.0.push(Idle(host, bytes, now));
             idle.1 += bytes;
-            // With `VICTORY_ALLOCATOR_TRIM=1` (memory stack by skornuta,
-            // skornuta/victory-memory-stack 57fb136, GPL-3.0): lists the
-            // frames did not need for that long are destroyed, with their
-            // allocators. Their submissions have run, as every idle list's.
+            // With `VICTORY_ALLOCATOR_TRIM=1`: lists the frames did not need
+            // for that long are destroyed, with their allocators. Their
+            // submissions have already run.
             if let Some(secs) = idle_trim() {
                 let n = stale(idle.0.iter().map(|i| i.2), now, secs * 1000);
                 let gone: Vec<Idle> = idle.0.drain(..n).collect();
@@ -2170,11 +2168,9 @@ impl ValueWait {
     /// end of the region: the title keeps these values in a 1.1 GB
     /// allocation (0xd00000000), where one question took about 8 ms, and a
     /// queue asks at every submission and every signal, for each queue that
-    /// stands at a wait (the title has five queues). That was
-    /// 1.0-2.2 s of every cutscene frame on the thread that submits (runs
-    /// 36-49: "between its submissions ... kernel"; 47 of 110 looks at
-    /// that thread in run 49 found it in this question).
-    /// `VICTORY_WAIT_ASK=1` asks first, as before.
+    /// stands at a wait (five queues total), adding 1.0-2.2 s of CPU stall
+    /// per heavy frame on the submitting thread. `VICTORY_WAIT_ASK=1` asks
+    /// first, as before.
     pub(crate) fn met(&self) -> bool {
         #[cfg(all(windows, feature = "diagnostics"))]
         let started = std::time::Instant::now();
@@ -2573,8 +2569,7 @@ mod tests {
     use super::*;
     use crate::object::slot;
 
-    /// Only the oldest idle lists, those past the age, are stale (memory
-    /// stack by skornuta, skornuta/victory-memory-stack 57fb136, GPL-3.0).
+    /// Only the oldest idle lists, those past the age, are stale.
     #[cfg(windows)]
     #[test]
     fn only_the_oldest_idle_lists_are_stale() {

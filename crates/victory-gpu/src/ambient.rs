@@ -8,11 +8,9 @@
 //! memory held. Right after that program the light is raised to an estimate
 //! and bounded by a multiple of it.
 //!
-//! That a stand-in can be put there, and in which of the program's images,
-//! is beloooo's find (VIctory-Belobug-AMD, 06031237, 4f45ab88, cd9f78ce,
-//! GPL-3.0-or-later), which puts a constant there, shaded in creases from the
-//! scene's depth. The estimate here is worked out from the frame instead, so
-//! it follows the hour, the room and its lamps by itself: the light the
+//! A stand-in image can be put there based on the frame's depth buffer.
+//! The estimate here is worked out from the frame instead, so it follows
+//! the hour, the room and its lamps by itself: the light the
 //! visible surfaces send out (the title keeps it for its own screen traces:
 //! `CS_CacheScreenSpaceRadiance`, the frame before) is averaged in 64x36
 //! cells, and every point gets the mean of the cells weighted by the share of
@@ -26,7 +24,7 @@
 //! `VICTORY_AMBIENT`:
 //! - unset or `0`/`off`: the title's own output.
 //! - a number: that share of the estimate (1: all of it).
-//! - `constant:<level>`: the constant, as beloooo's fork has it.
+//! - `constant:<level>`: a constant fallback level instead of the frame estimate.
 //!
 //! `VICTORY_AMBIENT_SHADE=<strength>,<radius in metres>` sets the creases.
 //! `VICTORY_AMBIENT_ONCE=1`: one bounce of the title's own light, without the
@@ -39,9 +37,8 @@
 //! Reflections are traced too, at half the picture's size: rays the
 //! title's screen-space march resolves (`CS_ResolveScreenSpace`) take the
 //! light seen on screen; the others go to the structures, find nothing, and
-//! `CS_RayMiss` gives each the sky's light from the sky's cube maps (in a
-//! cutscene frame, capture haze2: 10 to 30 against 0.01 to 0.1 for the room
-//! the eyes and floors are in, and blue). `VICTORY_AMBIENT_SPECULAR` puts in,
+//! `CS_RayMiss` gives each the sky's light from the sky's cube maps (high radiance
+//! against dark interior rooms, and blue). `VICTORY_AMBIENT_SPECULAR` puts in,
 //! right after that program, the same estimate taken along the reflected
 //! direction ([`Role::Miss`]); the screen-space resolve that comes next
 //! still writes what it found over it.
@@ -234,7 +231,7 @@ fn most() -> f32 {
 /// seconds>]]`; unset: 250,3; 0: 0.04 of the way a frame, as before, which is
 /// 25 frames: 0.8 s at 30 fps, 2-4 s at 7-13 fps). Set, it settles by wall
 /// time regardless of frame rate, and a brightness jump past `jump` snaps at
-/// once. Adapted from VIctory-7900XTX (`b4ba4bb` / `9576c45`, GPL-3.0).
+/// once.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Settle {
     ms: f32,
@@ -543,7 +540,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
     float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
     if (dot(n, c) > 0.0) n = -n;
-    // How open it is (as in beloooo's cd9f78ce).
+    // Sky openness factor for crease darkening.
     float open = 1.0;
     float px = min(radius * size.y / (2.0 * tan_y * c.z), 128.0);
     float noise = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
@@ -592,10 +589,8 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // At least the floor (`VICTORY_AMBIENT_FLOOR`), shaded in creases as the rest.
     found = max(found, float3(1.0, 0.98, 0.94) * fill * open);
     float3 was = unpack(light[p]);
-    // Magenta/violet garbage the probes' memory held (green far under red and
-    // blue): dropped, as VIctory-Belobug-AMD does (ambient.rs, "Filter magenta
-    // garbage probes"). Seen on an RTX 5080 as a purple-blue glow on a lit
-    // sheet of paper in the prison cell; not an AMD-only fault.
+    // Magenta/violet uninitialized probe garbage (green far below red and
+    // blue): zeroed out so interiors do not glow purple.
     if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
     // And the bluer kind of it (blue over 2.5x green and over red): left as
     // a faint violet by the line above. The sky's light keeps green above

@@ -84,8 +84,7 @@ renderer selection at title+0x7e9421 picks renderer 7 (the FidelityFX path)
 only when the console is a Series S (title+0x75140 tests the device type for
 6, Lockhart) and a capability bit is set; Series X takes renderer 6, the
 title's own temporal pass. So with DLSS or frame generation available, the app
-patches the image (`native_1440p::prepare_upscaler`, from DexNom's
-`prepare_fsr_4k`): renderer 7 always, and the FidelityFX path's render size
+patches the image (`native_1440p::prepare_upscaler`): renderer 7 always, and the FidelityFX path's render size
 code at title+0x28ef69a notes the FidelityFX quality mode of `VICTORY_DLSS_MODE`
 and takes its scaled branch, whose scale is the mode's. The title computes the
 render size itself there (scale times the output size, truncated); it does not
@@ -298,6 +297,3 @@ Before it, once: `victory upscaler-check --present` (below, line 1).
   Where the title leaves through the C runtime's exit with frame generation
   on, the process may fail fast at its very end as the check did without its
   shutdown (exit code 0xC0000409): no fault of the run before it.
-
-Credits: the FidelityFX description layouts and the image patch of the
-FidelityFX path are DexNom's (DexNom/VIctory, GPL-3.0-or-later).

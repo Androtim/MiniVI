@@ -1,5 +1,5 @@
-# Portable MiniVI launcher for 8 GB VRAM / 16-32 GB RAM systems (Series S / X profile),
-# rebased onto VIctory-NVIDIA (foxhound + DLSS/FG + F1 menu + F3 overlay).
+# Portable MiniVI launcher for 8 GB VRAM / 16-32 GB RAM systems (Series S / X profile,
+# DLSS/FG + F1 menu + F3 overlay).
 # Supply -Exe or set $env:VICTORY_GAME_DIR before launching.
 param(
     [string]$Exe,
@@ -18,11 +18,11 @@ param(
 )
 
 if (-not $Exe -and $env:VICTORY_GAME_DIR) {
-    $candidate = Join-Path $env:VICTORY_GAME_DIR 'game_scarlett_master.exe'
-    if (Test-Path $candidate) { $Exe = $candidate }
+    $candidate = Get-ChildItem -Path $env:VICTORY_GAME_DIR -Filter '*.exe' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($candidate) { $Exe = $candidate.FullName }
 }
 if (-not $Exe -or -not (Test-Path $Exe)) {
-    Write-Host "Pass -Exe <path\to\game_scarlett_master.exe> or set `$env:VICTORY_GAME_DIR."
+    Write-Host "Pass -Exe <path\to\title.exe> or set `$env:VICTORY_GAME_DIR."
     exit 1
 }
 
@@ -42,7 +42,7 @@ $maxDim = switch ($Preset) {
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 
 $settings = @{
-    # VIctory-NVIDIA / foxhound core switches
+    # Core submission, copy, and residency switches
     VICTORY_THIN                    = '1'
     VICTORY_JOIN_PARTS              = '8'
     VICTORY_RELAY                   = '2'

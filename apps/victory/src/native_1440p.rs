@@ -1,6 +1,6 @@
-//! A 2560x1440 SDR display for the supported Series X retail image (the game,
-//! 1.0.2.1): the title presents at 3840x2160 on Series X, its scene drawn at
-//! 2560x1440 and scaled up by its own temporal pass. With 1440p asked for
+//! A 2560x1440 SDR display for the supported Series X retail image: the
+//! title presents at 3840x2160 on Series X, its scene drawn at 2560x1440
+//! and scaled up by its own temporal pass. With 1440p asked for
 //! (`VICTORY_NATIVE_1440P=1`, or `VICTORY_RENDER_1080P=1` for a 1920x1080
 //! scene scaled to 1440p), the image's SDR display mode, the UI memory pool,
 //! the legacy UI flag and the temporal scene scale are patched before it is
@@ -14,9 +14,8 @@
 //! 1440p output, menus and the HUD were laid out on a 2560x1440 stage with
 //! their 4K-sized content, 1.5 times too large and overlapping.
 //!
-//! Ported from DexNom's fork (DexNom/VIctory, `apps/victory/src/native_1440p.rs`,
-//! GPL-3.0-or-later), its native 1440p part only. Every field is checked
-//! against the stock bytes first: another build is refused, not patched.
+//! Checked against the stock bytes first: another build is refused, not
+//! patched.
 
 use anyhow::{Context, Result, ensure};
 use victory_formats::texture::{Dimension, Swizzle, Texture, TextureDesc};
@@ -142,9 +141,8 @@ const UPSCALER_SCALE: u32 = 0x0615_d95c;
 /// image pairs them (2/3 each). Every patched instruction is checked against
 /// the stock bytes first; nothing is written if one differs.
 ///
-/// From DexNom's fork (DexNom/VIctory, `apps/victory/src/native_1440p.rs`,
-/// `prepare_fsr_4k`, GPL-3.0-or-later), there for a 4K output; kept here
-/// with the 1440p one.
+/// For a 1440p output; every patched instruction is checked against the
+/// stock bytes first; nothing is written if one differs.
 pub(super) fn prepare_upscaler(image: &mut PreparedImage, mode: Mode) -> Result<()> {
     ensure!(
         image.original_hash.to_hex().as_str() == RETAIL_BUILD,

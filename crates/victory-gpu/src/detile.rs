@@ -1,5 +1,4 @@
-//! Texture detiling on the card (`VICTORY_GPU_DETILE=1`; off by default),
-//! ported from `skornuta/victory-memory-stack` (`0003`, `0014`, `0015`) with
+//! Texture detiling on the card (`VICTORY_GPU_DETILE=1`; off by default) with
 //! 8 GiB VRAM ring sizing and idle ring trimming (`VICTORY_GPU_DETILE_TRIM`).
 //!
 //! Without it every title texture a list samples has a staging buffer of its

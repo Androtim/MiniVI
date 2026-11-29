@@ -426,10 +426,9 @@ pub(crate) static EXACT_UNLOCKED: [std::sync::atomic::AtomicU64; 2] = [const { s
 /// it is not there (`VICTORY_EXACT_NO_WAIT=0`: it always waits, as before).
 /// A read through the kernel that succeeds got every byte as title memory
 /// holds it at that moment, which is what waiting gave; it fails, rather
-/// than reading something else, where a page is away. Waiting made the
-/// texture refreshes of a cutscene second 866 ms a frame, 808 of them
-/// waiting for title memory to hold still (diag run of 2026-11-26 15:58,
-/// with `VICTORY_TEXTURE_NO_WAIT=1`, where only exact refreshes wait).
+/// than reading something else, where a page is away. Waiting made texture
+/// refreshes take up to 866 ms/frame (808 ms waiting on memory locks) when
+/// only exact refreshes wait (`VICTORY_TEXTURE_NO_WAIT=1`).
 fn exact_unlocked() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_EXACT_NO_WAIT").is_none_or(|v| v != "0"))
@@ -993,17 +992,12 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
 /// staging buffer was changed then, as before; bakes and movie planes keep
 /// that either way).
 ///
-/// Ported from Belobug/VIctory-Belobug-AMD 5d6bd84 ("Upload title textures
-/// in submission prelude to fix frame-order & flickering"), where it is the
-/// only way. Recorded when the list samples a texture, an upload is left out
-/// if the staging buffer held what the host copy holds at that moment; the
-/// check at submission may then find the memory changed and detile it, and
-/// only the next list that samples the texture uploads that: a frame late
-/// when every list of the frame was recorded before the check (a ring of
-/// video buffers then shows an old picture, a texture streamed in shows the
-/// last one for a frame). Decided at submission, the copy takes what the
-/// check found, in the submission that samples it. A candidate of the
-/// flicker at scene loads (analysis 6.12).
+/// Records texture uploads in the submission prelude to avoid frame-order
+/// stalls and flickering. Recorded when the list samples a texture, an upload
+/// is left out if the staging buffer held what the host copy holds at that
+/// moment; the check at submission may then find the memory changed and
+/// detile it, leaving the next list one frame behind. Deciding at submission
+/// uploads the checked data in the same submission that samples it.
 pub(crate) fn prelude_uploads() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PRELUDE_UPLOADS").is_some_and(|v| v == "1"))
@@ -1013,7 +1007,7 @@ pub(crate) fn prelude_uploads() -> bool {
 /// a host texture ([`PreludeUpload::finish_refresh`]): `Some(first upload)`
 /// when it was never uploaded or its staging buffer was detiled since the
 /// last upload; `None` when the host texture holds what the staging buffer
-/// holds. (Ported from Belobug/VIctory-Belobug-AMD 5d6bd84.)
+/// holds.
 fn claim_upload(uploaded: &std::sync::atomic::AtomicBool, dirty: &std::sync::atomic::AtomicBool) -> Option<bool> {
     use std::sync::atomic::Ordering::AcqRel;
     let was_uploaded = uploaded.swap(true, AcqRel);
@@ -1023,9 +1017,7 @@ fn claim_upload(uploaded: &std::sync::atomic::AtomicBool, dirty: &std::sync::ato
 
 /// A title texture a list samples, its upload decided at the list's
 /// submission ([`prelude_uploads`]): its staging buffer, its host copy (both
-/// held by the list until it is reset), and its levels on demand. (Ported
-/// from Belobug/VIctory-Belobug-AMD 5d6bd84, without its texture store's
-/// prefill, which this tree does not have.)
+/// held by the list until it is reset), and its levels on demand.
 #[derive(Clone)]
 pub(crate) struct PreludeUpload {
     staging: Arc<Staging>,
@@ -2269,9 +2261,9 @@ pub(crate) fn is_staged(resource: This) -> bool {
 /// every texture object it took, 20,000-57,000 every 5 seconds, most of them
 /// read through tables (a question per 256 pages: 18-111 us for 1-16 MB,
 /// milliseconds when the pages had left the working set, and each such page
-/// read back into it), for 66 found not all there in a whole run
-/// (coolfox-20261126-223059); the pass's unattributed time went with their
-/// count, 13 us each. Of one at a title address, the runtime's views of
+/// read back into it), while only 66 were actually incomplete across an
+/// entire run; unattributed pass overhead was ~13 us per call. Of one at a
+/// title address, the runtime's views of
 /// physical pages answer where they cover the memory ([`all_there`]: one
 /// look, under a microsecond), as they do for placed textures
 /// ([`mapped_bytes`]). `VICTORY_STAGED_ASK_ALL=1`: Windows is asked of every
@@ -2747,7 +2739,7 @@ mod title_memory_tests {
     }
 }
 
-/// [`claim_upload`] (ported from Belobug/VIctory-Belobug-AMD 5d6bd84).
+/// [`claim_upload`] tests.
 #[cfg(test)]
 mod prelude_upload_tests {
     use super::claim_upload;

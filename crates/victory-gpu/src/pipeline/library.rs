@@ -18,9 +18,8 @@
 //! Thread Safety), with one exception kept here: two loads of the same
 //! pipeline are made one after the other ([`same_name`]). Under one lock of
 //! ours for every call, the eight workers made pipelines one at a time:
-//! 87 to 96 of 110 looks at each worker found it waiting for that lock
-//! (run 49), and an earlier run's 2,300 pipelines, all in the library, were
-//! still being loaded 46 s into the opening cutscene.
+//! 87 to 96 of 110 looks at each worker found it waiting for that lock,
+//! and ~2,300 pipelines in the library were still loading tens of seconds into play.
 //! `VICTORY_LIBRARY_LOCK=1`: one call at a time, as before.
 //!
 //! The library's file is mapped, not read into memory ([`Blob`]): the host

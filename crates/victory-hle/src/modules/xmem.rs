@@ -1789,8 +1789,8 @@ fn runs_of(slices: &[Slice]) -> Vec<usize> {
 /// (`VICTORY_MAP_RUNS=1`; off by default: one view a page, as before).
 ///
 /// Each view is a system call to map and one to unmap again (unmapping is
-/// the dearest: 110 us a view in a cutscene, 330,000 of them in 4 minutes
-/// of run x1440-streamlog), so a run of n pages in one view costs 2 calls
+/// the dearest: ~110 us per view, up to 330,000 calls over 4 minutes of
+/// heavy streaming), so a run of n pages in one view costs 2 calls
 /// where it cost 2n. The streaming log's last two fields say how many of
 /// the copies' pages continue a run. What it may cost: a later change of a
 /// single page inside such a view unmaps all of it and maps the rest again
@@ -2479,9 +2479,9 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
 /// calls in 4 minutes of run x1440-streamlog, 25.7 s), and DirectStorage
 /// fills them through views of its own of the pages (by page number); the
 /// GPU side's page-mapping copies read what the pool shows from our books
-/// alone. Each such view was a map (45 us) and later an unmap (110 us, the
-/// TLB shootdown), and a cutscene's streaming thread spent 846 ms of 1.7 s
-/// in them (timeline tl.120), on the frame's critical path.
+/// Each such view was a map (45 us) and later an unmap (110 us, the
+/// TLB shootdown), and a heavy streaming thread spent 846 ms of 1.7 s
+/// in them on the frame's critical path.
 ///
 /// Page-mapping copies (`map_alias`) map as before: the GPU side reads the
 /// textures there. Mapping side by side (`VICTORY_MAP_THREADS` over 1)

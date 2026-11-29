@@ -1902,9 +1902,8 @@ thread_local! {
 ///
 /// Nearly every block a frame makes read-only is written again and faults:
 /// 321 to 1,017 blocks made read-only and 323 to 331 guard faults a frame
-/// in play (logs coolfox-20261126-155824 and -172435), each fault a change
-/// of protection on a title thread and each guarding one on ours, with the
-/// guards' lock held. A block that rests counts as written at every asking,
+/// in play, each fault a change of protection on a title thread and each guarding
+/// one on ours, with the guards' lock held. A block that rests counts as written at every asking,
 /// as for [`rest`], so nothing is missed: it is copied at each refresh that
 /// takes it while it rests, with no fault and no change of protection.
 fn hot() -> Option<std::time::Duration> {

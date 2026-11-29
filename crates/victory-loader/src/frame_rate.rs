@@ -2,7 +2,7 @@
 //! rate the game asks for is a setting of its own, and two
 //! places in its code are changed at load to read another.
 //!
-//! What the title does (game_scarlett_master.exe 1.0.2.1, image offsets):
+//! Image offsets for frame rate control:
 //!
 //! - Its graphics settings hold a frame rate (+0x210 of the settings object,
 //!   30 on Series X). Two functions that apply the settings, +0x1e0fb30 and
@@ -112,7 +112,7 @@ pub enum Kind {
     SimRate,
 }
 
-/// The three reads (game_scarlett_master.exe 1.0.2.1, image offsets).
+/// The three read sites (image offsets).
 pub const SITES: [Site; 3] = [
     // +0x1e0fb30: mov eax, [rdi+210h] ... mov [+0x98f84ac], eax
     Site {

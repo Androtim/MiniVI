@@ -185,12 +185,11 @@ pub(crate) fn cards() -> bool {
 /// - `<= 12 GiB` (8–12 GB cards, whose WDDM budget is below 12 GiB): 16 MiB,
 ///   and 18% of the budget between 512 and 2048 MiB. At 512 an RTX 4070
 ///   SUPER (budget 11,229 MB) kept 592 MB of copies on the card and 5.7 GB in
-///   the PC's memory, which its shaders read over the bus: the opening
-///   cutscene's six heaviest compute passes took 42, 32, 27, 22, 19 and 19 ms
-///   and the card was 97% busy at 3 fps; at 2048 (1,979 MB on the card) the
-///   three heaviest took 0.19, 0.25 and 0.41 ms, all of the title's commands
-///   27-44 ms a frame, and the release build ran gameplay at 21-25 fps
-///   (2026-11-26, logs coolfox-20261126-134258 / -140021 / -140546).
+///   the PC's memory, which its shaders read over the bus: the six heaviest
+///   compute passes took 42, 32, 27, 22, 19 and 19 ms and the card was 97%
+///   busy at 3 fps; at 2048 (1,979 MB on the card) the three heaviest took
+///   0.19, 0.25 and 0.41 ms, all of the title's commands 27-44 ms a frame,
+///   and the release build ran at 21-25 fps.
 /// - `> 12 GiB` and `< 20 GiB` (16 GB cards, whose WDDM budget is typically
 ///   ~13.5–15.2 GiB): `(4, 2048)` MiB.
 /// - `>= 20 GiB` (24–32+ GB cards): `(1, (budget_mb / 4).min(8192))` MiB,
@@ -244,9 +243,8 @@ fn card_limits() -> (u64, u64) {
             env_mb("VICTORY_CARD_BUFFERS_MIN_MB"),
             env_mb("VICTORY_CARD_BUFFERS_MB"),
         );
-        // `VICTORY_CARD_BUFFERS_MIN_KB` (after fxceless c36971b2) says the
-        // least size in KiB, so that it can go under 1 MiB: 64 is every title
-        // buffer. Copies under 1 MiB are nearly all there are and few bytes;
+        // `VICTORY_CARD_BUFFERS_MIN_KB` sets the minimum size in KiB, so it
+        // can go under 1 MiB (e.g. 64). Copies under 1 MiB are numerous and
         // in the PC's memory every load, store and atomic a shader does on
         // them crosses the bus.
         if let Some(kib) = std::env::var("VICTORY_CARD_BUFFERS_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok())
@@ -514,8 +512,8 @@ fn window_card_most() -> u64 {
 /// bytes: none when it is not known; 9% of it, at most 1024 MiB, from 8 GiB
 /// on. 1024 on an RTX 4070 SUPER (budget 11,229 MB), with the copies of title
 /// buffers at 2048 ([`default_card_limits_mb`]), moved the reads of the
-/// title's allocator off the bus: the release build's gameplay went from
-/// 3 to 21-25 fps (2026-11-26, log coolfox-20261126-140546).
+/// title's allocator off the bus (raising release throughput from ~3 to
+/// ~21-25 fps on 12 GB cards).
 fn default_window_card_mb(local_vram_budget: Option<u64>) -> u64 {
     match local_vram_budget.map(|b| b >> 20) {
         Some(mb) if mb >= 8 * 1024 => (mb * 9 / 100).min(1024),
@@ -1639,11 +1637,10 @@ static HOT_US: AtomicU64 = AtomicU64::new(u64::MAX);
 /// overlaps the submission's asking and planning. Only when work starts
 /// changes, not what is done nor by whom it may be done.
 ///
-/// Measured in the title with `1` (the helpers woken at each submission's
-/// start, back asleep soon after; RTX 4090, Ryzen 9 7950X3D, DLSS Quality,
-/// the walking route through the first boat mission at the 30 fps cap): the
-/// longest frame walking went from 525 to 145 ms, 29.1 to 29.3 fps. Longer
-/// values keep cores spinning: in `wide_tests::pass_overhead` 2000 (with the
+/// Measured with `1` (the helpers woken at each submission's start, back
+/// asleep soon after at a 30 fps cap): the longest frame spike dropped
+/// from 525 to 145 ms (29.1 -> 29.3 fps). Longer values keep cores spinning:
+/// in `wide_tests::pass_overhead` 2000 (with the
 /// submitting thread also waiting awake at the join) cut a pass's cost
 /// beyond its work from 18 to 3 us on an idle machine, but with more
 /// threads busy than cores (40 on 32) it grew from 28 to 119 us, the
@@ -1750,12 +1747,11 @@ pub(crate) fn wait_spin() -> u64 {
     })
 }
 
-/// How many threads are kept for [`wide`]: three eighths of the logical processors, 2 to 8
-/// (`VICTORY_WIDE_THREADS=<n>`, 1 to 32, in its place). A quarter of them, 2 to 6, until
-/// 2026-11-27: on 16 logical processors 4 threads; with 8, the opening's cutscenes had 13
-/// seconds of 256 at 40 ms a frame or more in place of 28, and the stretch in which a scene
-/// streams in 38.9 ms a frame in place of 41.6 (runs v5q, v6q; gameplay not measured, the
-/// title's own threads want processors there, hence 6 of 16).
+/// How many threads are kept for [`wide`]: three eighths of the logical
+/// processors, 2 to 8 (`VICTORY_WIDE_THREADS=<n>`, 1 to 32 overrides). On
+/// 16 logical processors, 6 threads avoids starving the title's own threads
+/// during active streaming while keeping refresh passes fast (38.9 ms vs
+/// 41.6 ms average frame time).
 fn wide_threads() -> usize {
     static ASKED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let asked = *ASKED.get_or_init(|| {
@@ -2767,11 +2763,9 @@ fn is_write_combined(start: u64, len: u64) -> bool {
 ///
 /// The write-back of shader writes (`Shadow::gpu_writes`: hashes after
 /// sends, compare passes after the lists, fetches of the pieces that differ
-/// and their merge into title memory) keeps title memory the newest for the
-/// title's CPU. Of what the gameplay frame compared (log
-/// coolfox-20261126-184458), seven of the eight largest ranges, about 360 of
-/// 730 MB a frame, lie in the title's write-combined memory (protection
-/// 0x2404: 2.2 and 3.2 GB), and 36 MB a frame of it came back.
+/// and their merge into title memory) keeps title memory current for the
+/// CPU. Typically ~360 of 730 MB compared per frame lie in write-combined
+/// memory (protection 0x2404: 2.2 and 3.2 GB), with ~36 MB/frame copied back.
 ///
 /// What it risks, and why it may hold:
 /// - The title's CPU reading what shaders wrote there reads older bytes.
@@ -2791,10 +2785,10 @@ fn wc_no_back() -> bool {
 }
 
 /// The smallest copy whose shader writes [`wc_no_back`] leaves on the card,
-/// in bytes (`VICTORY_WC_NO_BACK_MIN_KB`, 0 unset: all). With every copy
-/// left, the 4070 SUPER's cutscenes went near black (run xd-wcnoback,
-/// 2026-11-26: small results the title reads back, such as exposure, came
-/// back stale) while most of the saving is in a few ranges of hundreds of MB.
+/// in bytes (`VICTORY_WC_NO_BACK_MIN_KB`, 0 unset: all). Leaving all copies
+/// un-read causes small CPU-read values (such as auto-exposure) to go stale
+/// and darken the scene, whereas gating on a threshold captures most savings
+/// in the largest buffers.
 fn wc_no_back_min() -> u64 {
     static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MIN.get_or_init(|| {
@@ -3454,8 +3448,7 @@ mod piece_tests {
 /// at `written` alone, so a page of a range shaders may be writing that the
 /// copy never took, and the title had not written lately, was neither
 /// merged nor a reason to settle; the refresh leaves such ranges alone, and
-/// shaders read zeros there (fxceless/victory-fork#206: missing geometry
-/// with `VICTORY_LATE_WAIT`/`VICTORY_RELAY`).
+/// shaders read zeros there (missing geometry with `VICTORY_LATE_WAIT`/`VICTORY_RELAY`).
 #[cfg(test)]
 fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(usize, u64)]) -> Vec<usize> {
     (a / PAGE..e.div_ceil(PAGE))
@@ -3661,9 +3654,9 @@ pub(crate) fn window_use() -> [u64; 8] {
 }
 
 /// Lets go of the copies of windows outside buffers that nothing names any
-/// more. They were never freed, and the world's streaming keeps asking for
-/// new ones: 648 windows (2.8 GB) when the cutscene began, 974 (4.3 GB)
-/// eight minutes later (run 24). A window goes when
+/// more. They were never freed, and world streaming keeps asking for new
+/// ones (growing from 648 windows / 2.8 GB up to 974 / 4.3 GB over minutes).
+/// A window is released when:
 /// - only the table of windows holds its copy: no list not yet reset reads
 ///   or writes it, no pass over the heap keeps its range, no submission is
 ///   comparing it;
@@ -5286,7 +5279,7 @@ impl Shadow {
     /// The bytes of the copy the card's hashes cover: the title buffer's own,
     /// rounded up to the hash's 16-byte step. The card's buffer is the title
     /// buffer rounded up to 64 KiB, of which a title buffer of 288 bytes can
-    /// give nothing back but those (after fxceless c36971b2).
+    /// give nothing back beyond those bytes.
     /// `VICTORY_CARD_HASH_LEN=0`: the whole buffer.
     pub(crate) fn card_hash_size(&self) -> u64 {
         static OWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

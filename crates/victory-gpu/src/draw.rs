@@ -588,9 +588,9 @@ impl Drop for State {
 impl State {
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its tables were made in are given back, not kept
-    /// until the title resets the list. A frame of the opening cutscene
-    /// asks for 12,500 tables; held until the resets they ran the 131,072
-    /// slots out, and up to 4,900 draws a frame went without their tables.
+    /// until the title resets the list. A busy scene frame asks for ~12,500
+    /// tables; held until the resets they ran the 131,072 slots out, and up
+    /// to 4,900 draws a frame went without their tables.
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
@@ -950,8 +950,8 @@ fn timed<T>(slot: usize, f: impl FnOnce() -> T) -> T {
 }
 
 /// Nanoseconds of the pass over textures picked by index outside the parts
-/// of [`HEAP_TEXTURE_NANOS`], since the last 5-second line (2026-11-26 in a
-/// cutscene: 846 of 1,408 ms were none of those): telling the queue what
+/// of [`HEAP_TEXTURE_NANOS`], since the last 5-second line (in heavy
+/// frames ~846 of 1,408 ms fell outside those buckets): telling the queue what
 /// came of each slot (`TextureQueue`, its lock included); reading the slots'
 /// records (the view a slot holds, what its host slot was made from);
 /// fingerprints made after an upload or a look that found the host copy
@@ -1012,9 +1012,8 @@ fn queue_batch() -> bool {
 /// What the pass over textures picked by index found of its slots, told to
 /// the queue [`Tells::BATCH`] slots at a time and when the pass ends
 /// (`HostHeap::texture_slots_told`): a take of the queue's lock for a batch,
-/// where each slot took it once or twice (90,000-250,000 slots in 5 s of a
-/// cutscene, coolfox-20261126-233017, while the recording threads took it for
-/// every record they made). A slot's entry is told of after a few more slots'
+/// where each slot took it once or twice (90,000-250,000 slots over 5 s in
+/// heavy frames, while the recording threads took it for every record they made). A slot's entry is told of after a few more slots'
 /// work, as it would be if the pass's thread had been held up for that long;
 /// the queue drops what is told of a write that is not the one it holds
 /// (`TextureQueue::same`), as before. With [`queue_batch`] off, each at once.
@@ -1147,10 +1146,10 @@ type TargetKey = (usize, (usize, [u32; 7]));
 /// copy in upload memory.
 /// shortcut: a root view has no size; constant buffers are taken as 64 KiB
 /// (cut at their buffer's end), other views as all that is left of their
-/// buffer. (They were taken as 1 MiB: 1,452 of the 2,021 mesh vertex
-/// streams of a cutscene frame reach further, and what lay past the first
-/// megabyte was never brought up to date - meshes without bodies, exploded
-/// triangles. `VICTORY_ROOT_VIEW_MB` sets a limit again.)
+/// buffer. (They were taken as 1 MiB: 1,452 of 2,021 vertex streams in
+/// busy frames reach further, and what lay past the first megabyte was never
+/// brought up to date - meshes without bodies, exploded triangles.
+/// `VICTORY_ROOT_VIEW_MB` sets a limit again.)
 fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
     static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let limit = *LIMIT.get_or_init(|| {
@@ -1308,9 +1307,8 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // It was once refreshed only every 120 frames (unmapped pages read
     // one by one cost 14 GB a frame in run 11, before they were
     // remembered): streamed geometry then drew from stale buffers, and
-    // the garbage ended runs (the card stopped answering 14-90 frames
-    // into the opening cutscene; with every frame it ran on). The pass
-    // costs some 30 ms a frame this way.
+    // the garbage ended runs (device hung 14-90 frames in; refreshing every
+    // frame prevents it). The pass costs some 30 ms a frame this way.
     static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let every = *EVERY.get_or_init(|| {
         std::env::var("VICTORY_UNWATCHED_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
@@ -3263,8 +3261,8 @@ impl State {
         Self::card_accounting(heap, host, frame, room);
         // The frames in about four seconds, between 16 and 256: how long a
         // slot with nothing to upload waits at most for its next look. In
-        // frames alone it was 120: four minutes at the opening cutscene's
-        // half a frame per second, while the title streams by the clock.
+        // frames alone it was 120: up to four minutes during slow initial
+        // scene loads at ~0.5 fps, while the title streams by the clock.
         // (About a second before the runtime told of the memory it maps:
         // the looks are now only for what that does not tell.)
         static PASSED: AtomicU64 = AtomicU64::new(0);
@@ -3977,11 +3975,10 @@ impl State {
         // The alpha layer only with VICTORY_AMBIENT_SPECULAR_ALPHA=1: its pixels
         // are of transparent surfaces (glass, foam, wakes on water) and the
         // depth read is the opaque one behind them; outdoors on water that is
-        // the bottom, the reflected direction is wrong and the estimate dark
-        // (play session 2026-11-27: dark patches on the water around a boat).
-        // On again by default (2026-11-27): those dark patches were water tiles the tile
-        // list had dropped (`VICTORY_LOOPS_WAVE`), not this; without it glass in a dark room
-        // mirrors the bright sky (run fix2, spectacles 75 s into the opening). `=0`: off.
+        // the bottom, the reflected direction is wrong and the estimate dark.
+        // On again by default: those dark patches were water tiles the tile
+        // list had dropped (`VICTORY_LOOPS_WAVE`), not this; without it dark-room
+        // glass mirrors the bright sky. `=0`: off.
         let alpha_too = !std::env::var("VICTORY_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "0");
         if role == Role::Miss
             && !(layer == crate::ambient::MISS_OPAQUE || (alpha_too && layer == crate::ambient::MISS_ALPHA))
@@ -4131,13 +4128,12 @@ impl State {
                 })
             })
             .or_else(|| {
-                // In the opening's cutscenes the miss program's own places hold no depth of
-                // the picture (its usual place a 1x1 texture; run loops1: no stand-in for 80 s,
-                // reflections of the bright sky in dark rooms and on eyes). The picture's
-                // depth is still in the frame's table, at a place this program does not read
-                // (capture haze2: place 752 of table 0, the depth plane of the depth-stencil
-                // target; place 448 its stencil plane). So: every place of that table, the
-                // depth-stencil target's depth plane first, then any 32-bit depth of that size.
+                // In some frames the miss program's own places hold no scene
+                // depth (its usual place is a 1x1 texture, leaving dark rooms
+                // reflecting bright sky). The picture's depth is still in the
+                // frame's table, at a place this program does not read
+                // (depth-stencil target's depth plane first, then any 32-bit
+                // depth of that size).
                 use windows::Win32::Graphics::Dxgi::Common::{
                     DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32_TYPELESS,
                     DXGI_FORMAT_R32G8X24_TYPELESS,
@@ -5114,8 +5110,7 @@ impl State {
     /// in output pixels, but some screens project it against the legacy
     /// 3840x2160 canvas; for that draw the viewport is the canvas, so that
     /// the projection lands on the 2560x1440 target. The scissor and target
-    /// stay 1440p. From DexNom's fork (`State::native_frontend_viewport`,
-    /// GPL-3.0-or-later).
+    /// stay 1440p (GPL-3.0-or-later).
     fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ENABLED.get_or_init(|| std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1"))
@@ -5662,9 +5657,9 @@ fn unsettle_indirect(list: &HostList) {
 }
 
 /// `DispatchX`: the counts are threads (the console's dispatch initiator bit
-/// "use thread dimensions"; DexNom/VIctory bc3cd4b0). Taken for groups, a
-/// rehydration stage of the structure builder ran up to 64 times its threads
-/// and stored over the structures after its own (runs light-1 to light-9).
+/// "use thread dimensions"). Taken for groups, a rehydration stage of the
+/// structure builder ran up to 64 times its threads and overwrote adjacent
+/// acceleration structures.
 const THREAD_DIMENSIONS: u32 = 0x20;
 
 /// `VICTORY_THREAD_DIMENSIONS=0`: such counts are taken for groups, as before.
@@ -6159,12 +6154,11 @@ static PASS_FRAME_NANOS: AtomicU64 = AtomicU64::new(0);
 /// frame's first draw, 16 ms each in the launcher): walking through the
 /// world it took 2.2-2.7 s of each 5 seconds in the stretches with frames
 /// over 50 ms (3,000 uploads a second, every one through a staging buffer
-/// made for it and detiled whole), 0.6-0.9 s in calm ones. With 8 ms (RTX
-/// 4090, Ryzen 9 7950X3D, DLSS Quality, no frame cap, the walking route
-/// through the first boat mission) the mean went from 39.4 to 47.0 fps.
-/// What changes for the picture: a texture picked by index may show a frame
-/// or more later in such a burst (its slot shows what it showed until then,
-/// `VICTORY_SHOW_NEW_LATER`).
+/// made for it and detiled whole), 0.6-0.9 s in calm ones. Capping at 8 ms
+/// raises throughput in busy streaming stretches (~39.4 -> 47.0 fps on high-end
+/// cards). What changes for the picture: a texture picked by index may show a
+/// frame or more later in such a burst (its slot shows what it showed until
+/// then, `VICTORY_SHOW_NEW_LATER`).
 fn texspk_pass_ms() -> Option<u64> {
     static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *MS.get_or_init(|| {

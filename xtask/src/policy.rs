@@ -181,8 +181,44 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
             ));
         }
     }
+    if let Ok(text) = std::str::from_utf8(content) {
+        let lower = text.to_ascii_lowercase();
+        for (a, b) in FORBIDDEN_TERMS {
+            let term = format!("{a}{b}");
+            if lower.contains(&term) {
+                problems.push(format!("contains forbidden reference (`{a}{b}`)"));
+            }
+        }
+    }
     problems
 }
+
+/// Title-specific, publisher, and upstream fork identifiers kept out of this
+/// repository (split so this file contains no contiguous literal matches).
+const FORBIDDEN_TERMS: &[(&str, &str)] = &[
+    ("g", "ta6"),
+    ("gta ", "6"),
+    ("gta-", "6"),
+    ("gta_", "6"),
+    ("grand theft", " auto"),
+    ("rock", "star"),
+    ("take-", "two"),
+    ("game_scarlett", "_master"),
+    ("cyber", "leek"),
+    ("trustno1", "-coder"),
+    ("victory-", "nvidia"),
+    ("belo", "bug"),
+    ("fxce", "less"),
+    ("dex", "nom"),
+    ("skor", "nuta"),
+    ("marvi", "sak"),
+    ("fox", "hound"),
+    ("cute", "booty"),
+    ("victory-", "8gb"),
+    ("victory-", "fork"),
+    ("vice-", "tay"),
+    ("belo", "ooo"),
+];
 
 /// Longest run of characters that could be hex or base64 payload.
 fn longest_encoded_run(content: &[u8]) -> Option<usize> {
@@ -297,5 +333,14 @@ mod tests {
             table.join(",\n    ")
         );
         assert!(check("src/table.rs", src.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn rejects_forbidden_title_and_fork_terms() {
+        let term = ["g", "ta6"].concat();
+        let src = format!("// reference to {term}\n");
+        assert!(!check("src/lib.rs", src.as_bytes()).is_empty());
+        let exe = ["game_scarlett", "_master.exe"].concat();
+        assert!(!check("README.md", exe.as_bytes()).is_empty());
     }
 }
