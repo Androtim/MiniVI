@@ -237,6 +237,18 @@ fn bake_record_range(constants: &[u32]) -> Option<(u32, u32)> {
     }
 }
 
+/// Address and byte length to scan from an SRV buffer for decoration-bake
+/// candidates, narrowed by `range` when `stride > 0` fits within `len`.
+fn bake_srv_slice(address: u64, len: u64, stride: u32, range: Option<(u32, u32)>) -> (u64, u64) {
+    let stride = u64::from(stride);
+    match range {
+        Some((first, end)) if stride > 0 && u64::from(end) * stride <= len => {
+            (address + u64::from(first) * stride, u64::from(end - first) * stride)
+        }
+        _ => (address, len),
+    }
+}
+
 /// The slot numbers among `words` (each once, in the order they come: the
 /// constants' first, at most 1,024): those not 0 that `names_texture` says
 /// hold a texture view.
@@ -2684,6 +2696,7 @@ impl State {
     /// what that memory holds).
     fn bake_sources(&self, p: &HostPipeline, heap: &crate::descriptor::Heap) -> Vec<u32> {
         const MOST_BYTES: u64 = 64 << 10;
+        const ROOT_CBV_BYTES: u64 = 4096;
         let read = |address: u64, len: u64, words: &mut Vec<u32>| {
             let mut bytes = vec![0u8; (len.min(MOST_BYTES) as usize) & !3];
             if !bytes.is_empty() && crate::host::read_into(address as *const u8, &mut bytes) {
@@ -2704,12 +2717,20 @@ impl State {
             let t = stage.translated();
             // Constants first: they say which records the buffers' are.
             let mut range = None;
-            for u in t.used.iter().filter(|u| u.root == RootType::Table && u.kind == ResourceType::Cbv) {
-                let Some(View::Constant(address, size)) = entry(u.slot, u.table_offset_dwords) else {
-                    continue;
+            for u in t.used.iter().filter(|u| u.kind == ResourceType::Cbv) {
+                let (address, size) = match u.root {
+                    RootType::Table => match entry(u.slot, u.table_offset_dwords) {
+                        Some(View::Constant(address, size)) => (address, u64::from(size)),
+                        _ => continue,
+                    },
+                    RootType::Descriptor => match roots.get(usize::from(u.slot)) {
+                        Some(&Root::View(address)) => (address, ROOT_CBV_BYTES),
+                        _ => continue,
+                    },
+                    _ => continue,
                 };
                 let from = words.len();
-                read(address, u64::from(size), &mut words);
+                read(address, size, &mut words);
                 range = bake_record_range(&words[from..]).or(range);
             }
             for u in t.used.iter().filter(|u| u.root == RootType::Constants) {
@@ -2722,21 +2743,23 @@ impl State {
             if i != last {
                 continue;
             }
-            for u in t.used.iter().filter(|u| u.root == RootType::Table && u.kind == ResourceType::Srv) {
-                let Some((address, len)) = entry(u.slot, u.table_offset_dwords)
-                    .as_ref()
-                    .and_then(crate::descriptor::host::buffer_range)
-                else {
-                    continue;
+            for u in t.used.iter().filter(|u| u.kind == ResourceType::Srv) {
+                let (address, len) = match u.root {
+                    RootType::Table => match entry(u.slot, u.table_offset_dwords)
+                        .as_ref()
+                        .and_then(crate::descriptor::host::buffer_range)
+                    {
+                        Some(span) => span,
+                        None => continue,
+                    },
+                    RootType::Descriptor => match roots.get(usize::from(u.slot)) {
+                        Some(&Root::View(address)) => (address, u64::MAX),
+                        _ => continue,
+                    },
+                    _ => continue,
                 };
-                let stride = u64::from(u.stride);
-                match range {
-                    Some((first, end)) if stride > 0 && u64::from(end) * stride <= len => {
-                        let at = u64::from(first) * stride;
-                        read(address + at, u64::from(end - first) * stride, &mut words);
-                    }
-                    _ => read(address, len, &mut words),
-                }
+                let (at, slice) = bake_srv_slice(address, len, u.stride, range);
+                read(at, slice, &mut words);
             }
         }
         // (Not a null view: slot 1 and others hold views of no resource,
@@ -2819,6 +2842,9 @@ impl State {
                 if !shown {
                     sync.publish.push((index, handle, key));
                 }
+                if let Some(copy) = crate::resource::host_copy(resource) {
+                    sync.keep.push(copy);
+                }
                 continue;
             }
             if !crate::texture::title_written(texture) || crate::texture::host_wrote(resource as usize) {
@@ -2830,10 +2856,16 @@ impl State {
                     n[5] += 1;
                     sync.publish.push((index, handle, key));
                 }
+                if let Some(copy) = crate::resource::host_copy(resource) {
+                    sync.keep.push(copy);
+                }
                 continue;
             }
             if shown && crate::texture::unchanged(resource, first) {
                 n[2] += 1;
+                if let Some(copy) = crate::resource::host_copy(resource) {
+                    sync.keep.push(copy);
+                }
                 continue;
             }
             // Why it is not what the bake must read: the slot shows
@@ -2843,6 +2875,9 @@ impl State {
             // The pass recorded its upload on this list already (with
             // `BAKING`: read exactly at submission): nothing more to do.
             if crate::texture::upload_listed(list, resource, first) {
+                if let Some(copy) = crate::resource::host_copy(resource) {
+                    sync.keep.push(copy);
+                }
                 sync.publish.push((index, handle, key));
                 continue;
             }
@@ -2977,7 +3012,7 @@ impl State {
                 }
                 host.texture_views_remade();
                 host.texture_slots_flip();
-                drop(sync.keep);
+                list.keep_copies(sync.keep);
                 if run_pass && served && exact {
                     BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
                 }
@@ -6277,6 +6312,15 @@ mod tests {
         assert_eq!(got.len(), 1024);
         assert_eq!(got.first(), Some(&2999));
         assert!(bake_candidates(vec![0, 0], |_| true).is_empty());
+    }
+
+    #[test]
+    fn bake_srv_slice_respects_range_for_bounded_and_root_buffers() {
+        use super::bake_srv_slice;
+        assert_eq!(bake_srv_slice(0x1000, 4096, 304, Some((2, 5))), (0x1000 + 2 * 304, 3 * 304));
+        assert_eq!(bake_srv_slice(0x2000, u64::MAX, 304, Some((1, 4))), (0x2000 + 304, 3 * 304));
+        assert_eq!(bake_srv_slice(0x3000, 512, 304, Some((1, 4))), (0x3000, 512));
+        assert_eq!(bake_srv_slice(0x4000, u64::MAX, 304, None), (0x4000, u64::MAX));
     }
 }
 
