@@ -434,9 +434,7 @@ impl Memory {
 
     /// The directory's entry of `page`.
     fn entry(&self, page: u64) -> *mut u32 {
-        debug_assert!(page < u64::from(MEMORY_PAGES));
-        // SAFETY: inside the directory.
-        unsafe { self.directory.0.add(page as usize * 2) }
+        directory_entry(self.directory.0, page)
     }
 
     /// The place in `copies` of the copy that holds `page`, if one does.
@@ -737,18 +735,43 @@ impl Memory {
     /// The packed structure at `address` is gone: the pages it alone had are
     /// given back.
     fn gone(&mut self, address: u64) {
-        let Some(packed) = self.packed.remove(&address) else { return };
-        for page in address / PAGE..=(address + packed.len - 1) / PAGE {
-            let Some(held) = self.pages.get_mut(&page) else { continue };
-            held.owners = held.owners.saturating_sub(1);
-            if held.owners == 0 && held.theirs {
-                self.free.push((held.copy, held.at));
-                self.pages.remove(&page);
+        self.remove_packed(address, None);
+    }
+
+    /// The packed structure at `address` gave way to another one at the same
+    /// address ([`Memory::land`]): as [`Memory::gone`], except pages up to
+    /// `keep_through` stay in place for the new structure while any solo tail
+    /// pages past it are given back.
+    ///
+    /// Given back and placed again, they would go to other places in the
+    /// arenas (the free list hands them out last-in first), while the
+    /// submission that lands the new structure has asked the write watch
+    /// already: the card's directory would still name the old places when
+    /// the builder unpacks the new structure there, and its packed bytes
+    /// would go up to the new places, where nothing unpacks them again. Rays
+    /// then walk packed bytes as nodes until their iteration limit: frames
+    /// of seconds, for as long as such a structure stays in the scene (seen
+    /// when streaming in fast, where new structures often reuse the
+    /// addresses of ones streamed out).
+    fn replaced(&mut self, address: u64, keep_through: u64) {
+        self.remove_packed(address, Some(keep_through));
+    }
+
+    fn remove_packed(&mut self, address: u64, keep_through: Option<u64>) {
+        let dir = self.directory.0;
+        if release_packed_pages(
+            &mut self.packed,
+            &mut self.pages,
+            &mut self.free,
+            address,
+            keep_through,
+            |page| {
                 // SAFETY: an entry of the directory, under the mutex.
-                unsafe { self.entry(page).write_volatile(0) };
-            }
+                unsafe { directory_entry(dir, page).write_volatile(0) };
+            },
+        ) {
+            self.stats.gone += 1;
         }
-        self.stats.gone += 1;
     }
 
     /// Whether the packed structure at `address` is still in title memory.
@@ -912,6 +935,7 @@ impl Memory {
             }
             return;
         };
+        let last = (address + len - 1) / PAGE;
         if let Some(known) = self.packed.get_mut(&address) {
             let soon = known.frame + AGAIN >= self.frame;
             known.frame = self.frame;
@@ -919,10 +943,9 @@ impl Memory {
                 return;
             }
             if known.header != header {
-                self.gone(address);
+                self.replaced(address, last);
             }
         }
-        let last = (address + len - 1) / PAGE;
         if !self.packed.contains_key(&address) {
             self.packed.insert(address, Packed { frame: self.frame, len, header });
             self.packed_order.push(address);
@@ -1750,6 +1773,38 @@ mod dump {
     }
 }
 
+fn directory_entry(directory: *mut u32, page: u64) -> *mut u32 {
+    debug_assert!(page < u64::from(MEMORY_PAGES));
+    // SAFETY: inside the directory.
+    unsafe { directory.add(page as usize * 2) }
+}
+
+fn release_packed_pages(
+    packed: &mut HashMap<u64, Packed>,
+    pages: &mut HashMap<u64, Held>,
+    free: &mut Vec<(usize, usize)>,
+    address: u64,
+    keep_through: Option<u64>,
+    mut clear_entry: impl FnMut(u64),
+) -> bool {
+    let Some(old) = packed.remove(&address) else {
+        return false;
+    };
+    for page in address / PAGE..=(address + old.len - 1) / PAGE {
+        let Some(held) = pages.get_mut(&page) else {
+            continue;
+        };
+        held.owners = held.owners.saturating_sub(1);
+        let keep = keep_through.is_some_and(|last| page <= last);
+        if !keep && held.owners == 0 && held.theirs {
+            free.push((held.copy, held.at));
+            pages.remove(&page);
+            clear_entry(page);
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1838,5 +1893,88 @@ mod tests {
         assert!(!card_room_for(8 * GIB, 7 * GIB + 300 * (1 << 20)));
         assert!(card_room_for(16 * GIB, 15 * GIB));
         assert!(!card_room_for(16 * GIB, 16 * GIB - ARENA));
+    }
+
+    #[test]
+    fn replacing_packed_structure_keeps_overlapping_pages_and_frees_solo_tail() {
+        let addr = 0x10_0000_u64 * PAGE;
+        let base_page = addr / PAGE;
+        let make_held = |slot: usize, owners: u32, theirs: bool| Held {
+            at: slot * PAGE as usize,
+            copy: 1,
+            taken: 1,
+            looked: 1,
+            born: 1,
+            serial: slot as u64,
+            fault: 0,
+            owners,
+            theirs,
+        };
+        let mut packed = HashMap::new();
+        packed.insert(addr, Packed { frame: 10, len: 4 * PAGE, header: 0x1111 });
+        let mut pages = HashMap::new();
+        pages.insert(base_page, make_held(10, 1, true));
+        pages.insert(base_page + 1, make_held(11, 1, true));
+        pages.insert(base_page + 2, make_held(12, 1, true)); // solo tail: freed
+        pages.insert(base_page + 3, make_held(13, 2, true)); // shared tail: kept
+        let non_theirs_addr = (base_page + 10) * PAGE;
+        packed.insert(non_theirs_addr, Packed { frame: 10, len: 2 * PAGE, header: 0x2222 });
+        pages.insert(base_page + 10, make_held(20, 1, false));
+        pages.insert(base_page + 11, make_held(21, 1, false));
+
+        let mut free = Vec::new();
+        let mut cleared = Vec::new();
+
+        // Replace `addr` with a smaller 2-page structure (`base_page..=base_page+1`).
+        assert!(release_packed_pages(
+            &mut packed,
+            &mut pages,
+            &mut free,
+            addr,
+            Some(base_page + 1),
+            |p| cleared.push(p),
+        ));
+        assert!(!packed.contains_key(&addr));
+        // Overlapping pages keep their original (copy, at) slots and are not freed.
+        assert_eq!(pages[&base_page].at, 10 * PAGE as usize);
+        assert_eq!(pages[&base_page].owners, 0);
+        assert_eq!(pages[&(base_page + 1)].at, 11 * PAGE as usize);
+        assert_eq!(pages[&(base_page + 1)].owners, 0);
+        // Solo-owned tail page past keep_through is freed and cleared.
+        assert!(!pages.contains_key(&(base_page + 2)));
+        assert_eq!(free, vec![(1, 12 * PAGE as usize)]);
+        assert_eq!(cleared, vec![base_page + 2]);
+        // Shared tail page stays in place with decremented owner count.
+        assert_eq!(pages[&(base_page + 3)].owners, 1);
+
+        // Replacing non-theirs tail leaves it in place as well.
+        assert!(release_packed_pages(
+            &mut packed,
+            &mut pages,
+            &mut free,
+            non_theirs_addr,
+            Some(base_page + 10),
+            |p| cleared.push(p),
+        ));
+        assert_eq!(pages[&(base_page + 11)].owners, 0);
+        assert_eq!(free.len(), 1);
+        assert_eq!(cleared.len(), 1);
+
+        // Full gone (`keep_through: None`) frees remaining solo `theirs` pages.
+        packed.insert(addr, Packed { frame: 11, len: 2 * PAGE, header: 0x3333 });
+        pages.get_mut(&base_page).unwrap().owners = 1;
+        pages.get_mut(&(base_page + 1)).unwrap().owners = 1;
+        assert!(release_packed_pages(
+            &mut packed,
+            &mut pages,
+            &mut free,
+            addr,
+            None,
+            |p| cleared.push(p),
+        ));
+        assert!(!pages.contains_key(&base_page));
+        assert!(!pages.contains_key(&(base_page + 1)));
+        assert_eq!(free.len(), 3);
+        assert_eq!(cleared.len(), 3);
     }
 }
