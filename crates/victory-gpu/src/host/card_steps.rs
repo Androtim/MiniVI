@@ -853,6 +853,15 @@ mod late {
             }
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn forget(from: usize, to: usize) {
+        if let Some(pages) = PAGES.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            for page in from / PAGE..to.div_ceil(PAGE) {
+                pages.remove(&page);
+            }
+        }
+    }
 }
 
 /// Why a submission is refused for [`late`].
@@ -1279,6 +1288,14 @@ mod tests {
         plan(does, 2, true, &mut None).unwrap()
     }
 
+    struct ForgetPages(usize, usize);
+
+    impl Drop for ForgetPages {
+        fn drop(&mut self) {
+            late::forget(self.0, self.1);
+        }
+    }
+
     /// A place written between sending and landing is learned, page by page;
     /// one left alone is not.
     #[test]
@@ -1286,6 +1303,8 @@ mod tests {
         // Two pages of memory of our own, page-aligned, as title memory.
         let memory = vec![0u8; 4 * 4096];
         let page = (memory.as_ptr() as usize).next_multiple_of(4096);
+        late::forget(page, page + 2 * 4096);
+        let _forget = ForgetPages(page, page + 2 * 4096);
         let (kept, changed) = (page, page + 4096 + 64);
         // What the card read: the bytes as they were, at 0 and 256 of the
         // buffer between.
@@ -1299,7 +1318,6 @@ mod tests {
         assert!(late::written(changed, changed + 240));
         // The whole page: another constant buffer in it waits too.
         assert!(late::written(page + 4096, page + 4096 + 16));
-        drop(memory);
     }
 
     /// A fill the CPU did into upload memory, whose place the title wrote
@@ -1308,6 +1326,8 @@ mod tests {
     fn fills_done_on_the_cpu_are_learned_too() {
         let memory = vec![0u8; 4 * 4096];
         let page = (memory.as_ptr() as usize).next_multiple_of(4096);
+        late::forget(page, page + 2 * 4096);
+        let _forget = ForgetPages(page, page + 2 * 4096);
         let (kept, changed) = (page + 16, page + 4096 + 0xbd0);
         // The upload memory each was filled into: the bytes as they were.
         let upload = vec![0u8; 1024];
@@ -1318,7 +1338,6 @@ mod tests {
         late::landed_cpu(&cpu);
         assert!(!late::written(kept, kept + 32));
         assert!(late::written(changed, changed + 0x220));
-        drop((memory, upload));
     }
 
     /// Only what is asked for is taken, all of it, and a step that stands
