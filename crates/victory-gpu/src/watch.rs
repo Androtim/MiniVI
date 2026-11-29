@@ -1092,6 +1092,21 @@ static OPENING: Bits = Bits::new();
 /// opening thread holds or contends on the Windows address space lock.
 static OPEN_DONE: Bits = Bits::new();
 
+/// Direct-mapped cache of blocks recently opened by `watch` (`open_unlocked`
+/// or fault-path `g.opened`), so the `!PROTECTED` fast retry only triggers
+/// for blocks `watch` actually opened rather than genuine unguarded write
+/// access violations.
+static RECENT_OPEN: [std::sync::atomic::AtomicUsize; 64] =
+    [const { std::sync::atomic::AtomicUsize::new(usize::MAX) }; 64];
+
+fn note_recent_open(block: usize) {
+    RECENT_OPEN[block & 63].store(block, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn was_recently_opened(block: usize) -> bool {
+    RECENT_OPEN[block & 63].load(std::sync::atomic::Ordering::Relaxed) == block
+}
+
 /// Whether a write fault that waits for another's opening of its block, or
 /// finds the block guarded no more, asks Windows whether the address is
 /// writable before the write is made again (`VICTORY_FAULT_ASK=1`: as
@@ -1242,6 +1257,7 @@ fn open_unlocked(block: usize) -> bool {
     }
     if done {
         OPEN_DONE.set(block);
+        note_recent_open(block);
     }
     #[cfg(feature = "diagnostics")]
     let told = others.len();
@@ -3334,9 +3350,15 @@ pub(crate) fn install() {
         for n in 0..3 {
             // Guarded no more: opened, and settled, since this thread
             // faulted. The write is made again, once, before Windows is
-            // asked.
+            // asked — only if this block was recently opened by watch so
+            // genuine unguarded write AVs propagate on the first fault.
             if !PROTECTED.any(block, block + 1)
-                && ((n == 0 && ours.is_none() && !fault_asks() && again(at, 1)) || writable(at))
+                && ((n == 0
+                    && ours.is_none()
+                    && !fault_asks()
+                    && was_recently_opened(block)
+                    && again(at, 1))
+                    || writable(at))
             {
                 #[cfg(feature = "diagnostics")]
                 crate::faultbook::note(crate::faultbook::What::Open, block, 0, 0);
@@ -3352,6 +3374,7 @@ pub(crate) fn install() {
             let opened = open(&mut g, at, at + 1);
             if opened != 0 {
                 g.opened(block);
+                note_recent_open(block);
                 drop(g);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -5560,5 +5583,12 @@ mod many_askers_tests {
         .join()
         .expect("spawned thread completes");
         assert!(!super::again_at(addr_b, 1, t0 + Duration::from_millis(2)));
+
+        // Untouched blocks are not treated as recently opened by watch, preventing
+        // unguarded non-watch write AVs from retrying once via `again()`.
+        let fresh_block = 0x1234_56usize;
+        assert!(!super::was_recently_opened(fresh_block));
+        super::note_recent_open(fresh_block);
+        assert!(super::was_recently_opened(fresh_block));
     }
 }
