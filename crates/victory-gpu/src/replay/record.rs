@@ -1917,7 +1917,11 @@ unsafe extern "system" fn execute(this: Ptr, n: u32, lists: *const Ptr) {
         let Some(r) = recorder().filter(|_| !ours()) else {
             return go();
         };
-        let kind = hook::state::<QueueState>(this).kind;
+        // (In place, a queue the recorder was not given has no state.)
+        let Some(queue) = hook::state_of::<QueueState>(this) else {
+            return go();
+        };
+        let kind = queue.kind;
         if kind != D3D12_COMMAND_LIST_TYPE_DIRECT.0 {
             snap::other_queue(r, n);
             return go();
@@ -1933,8 +1937,9 @@ unsafe fn of(this: Ptr) -> Option<(&'static Recorder, &'static ListState)> {
     if ours() {
         return None;
     }
-    // SAFETY: a list with a shim; its state is a list's.
-    Some((r, unsafe { hook::state::<ListState>(this) }))
+    // SAFETY: a list with a shim; its state is a list's (in place, none for
+    // a list the recorder was not given).
+    Some((r, unsafe { hook::state_of::<ListState>(this) }?))
 }
 
 /// Records a command, if lists are recorded now.
