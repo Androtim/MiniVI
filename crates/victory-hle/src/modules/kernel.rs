@@ -450,28 +450,33 @@ fn priority_rules(
     }
 }
 
+/// Parses a positive finite seconds value from `VICTORY_STARTUP_PRIORITIES`.
+fn parse_startup_window(raw: &str) -> Option<std::time::Duration> {
+    raw.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .and_then(|s| std::time::Duration::try_from_secs_f64(s).ok())
+}
+
 /// `VICTORY_STARTUP_PRIORITIES`, in seconds.
-fn startup_window() -> Option<std::time::Duration> {
+fn startup_window(as_set: bool) -> Option<std::time::Duration> {
     static WINDOW: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
     *WINDOW.get_or_init(|| {
-        let window = std::env::var("VICTORY_STARTUP_PRIORITIES")
-            .ok()?
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|s| s.is_finite() && *s > 0.0)
-            .map(std::time::Duration::from_secs_f64)?;
+        let window = parse_startup_window(&std::env::var("VICTORY_STARTUP_PRIORITIES").ok()?)?;
         tracing::info!(
             seconds = window.as_secs_f64(),
             "title threads raised at startup, and held at normal at most"
         );
-        std::thread::Builder::new()
-            .name("startup-priorities".into())
-            .spawn(move || {
-                std::thread::sleep(window.saturating_sub(run_time()));
-                give_back_startup_raises();
-            })
-            .ok();
+        if as_set {
+            std::thread::Builder::new()
+                .name("startup-priorities".into())
+                .spawn(move || {
+                    std::thread::sleep(window.saturating_sub(run_time()));
+                    give_back_startup_raises();
+                })
+                .ok();
+        }
         Some(window)
     })
 }
@@ -504,10 +509,35 @@ fn run_time() -> std::time::Duration {
     std::time::Duration::from_nanos(ticks(now).saturating_sub(ticks(created)) * 100)
 }
 
-/// Title threads raised only by `VICTORY_STARTUP_PRIORITIES`, each with the
-/// priority it asked for; `None` once they were given it back.
-static STARTUP_RAISED: std::sync::Mutex<Option<Vec<(usize, i32)>>> =
+/// Title threads raised only by `VICTORY_STARTUP_PRIORITIES`, keyed by Win32
+/// thread id `(tid, handle, asked)`; `None` once they were given it back.
+static STARTUP_RAISED: std::sync::Mutex<Option<Vec<(u32, usize, i32)>>> =
     std::sync::Mutex::new(Some(Vec::new()));
+
+/// Records a startup-raised priority for `tid`, updating its `asked` level in
+/// place if already tracked or duplicating a handle on first raise.
+fn record_startup_entry(
+    entries: &mut Vec<(u32, usize, i32)>,
+    tid: u32,
+    asked: i32,
+    make_handle: impl FnOnce() -> Option<usize>,
+) -> Option<(usize, bool)> {
+    if let Some(existing) = entries.iter_mut().find(|e| e.0 == tid) {
+        existing.2 = asked;
+        return Some((existing.1, false));
+    }
+    let handle = make_handle()?;
+    entries.push((tid, handle, asked));
+    Some((handle, true))
+}
+
+/// Removes any pending startup-restore entry for `tid`, returning its handle.
+fn take_startup_entry(entries: &mut Vec<(u32, usize, i32)>, tid: u32) -> Option<usize> {
+    entries
+        .iter()
+        .position(|e| e.0 == tid)
+        .map(|idx| entries.swap_remove(idx).1)
+}
 
 /// Ends the startup raise: each thread it raised gets what it asked for.
 fn give_back_startup_raises() {
@@ -520,7 +550,7 @@ fn give_back_startup_raises() {
         return;
     };
     let threads = raised.len();
-    for (thread, asked) in raised {
+    for (_tid, thread, asked) in raised {
         // SAFETY: our own duplicate of the thread's handle, closed once.
         unsafe {
             windows_sys::Win32::System::Threading::SetThreadPriority(thread as _, asked);
@@ -536,41 +566,80 @@ fn give_back_startup_raises() {
 
 /// [`title_priority`]. Each value the title asks for is logged once.
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
-    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    use windows_sys::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetThreadId};
     static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static ASKED: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
     let as_set = *AS_SET
         .get_or_init(|| std::env::var_os("VICTORY_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
-    let startup = startup_window();
-    let (mut raise, cap) = priority_rules(as_set, startup, run_time());
-    if raise
-        && as_set
-        && title_priority(priority, true, cap) != title_priority(priority, false, cap)
-    {
-        // Raised for startup only: kept to be given back, unless that was
-        // done already.
-        let mut raised = STARTUP_RAISED.lock().unwrap_or_else(|e| e.into_inner());
-        let mut kept = std::ptr::null_mut();
-        // SAFETY: a duplicate of the title's handle (a real one also for
-        // the current thread's pseudo handle), closed when given back.
-        raise = raised.is_some()
-            && unsafe {
-                DuplicateHandle(
-                    GetCurrentProcess(),
-                    thread,
-                    GetCurrentProcess(),
-                    &mut kept,
-                    0,
-                    0,
-                    DUPLICATE_SAME_ACCESS,
-                )
-            } != 0;
-        if let Some(raised) = raised.as_mut().filter(|_| raise) {
-            raised.push((kept as usize, priority));
+    let startup = startup_window(as_set);
+    let elapsed = if startup.is_some() {
+        run_time()
+    } else {
+        std::time::Duration::ZERO
+    };
+    let (mut raise, cap) = priority_rules(as_set, startup, elapsed);
+    let (given, ok) = if startup.is_some() && as_set {
+        // SAFETY: `GetThreadId` accepts a handle or pseudo-handle; 0 means unavailable.
+        let tid = unsafe { GetThreadId(thread) };
+        let mut guard = STARTUP_RAISED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inserted_handle = false;
+        let mut displaced_handle = None;
+        if raise && title_priority(priority, true, cap) != title_priority(priority, false, cap) {
+            raise = if let Some(entries) = guard.as_mut().filter(|_| tid != 0) {
+                if let Some((_handle, inserted)) = record_startup_entry(entries, tid, priority, || {
+                    let mut kept = std::ptr::null_mut();
+                    // SAFETY: a duplicate of the title's handle (a real one also for
+                    // the current thread's pseudo handle), closed when given back.
+                    let dup = unsafe {
+                        DuplicateHandle(
+                            GetCurrentProcess(),
+                            thread,
+                            GetCurrentProcess(),
+                            &mut kept,
+                            0,
+                            0,
+                            DUPLICATE_SAME_ACCESS,
+                        )
+                    };
+                    (dup != 0).then_some(kept as usize)
+                }) {
+                    inserted_handle = inserted;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+        } else if let Some(entries) = guard.as_mut().filter(|_| tid != 0) {
+            displaced_handle = take_startup_entry(entries, tid);
         }
-    }
-    let given = title_priority(priority, raise, cap);
+        let given = title_priority(priority, raise, cap);
+        // Hold `STARTUP_RAISED` across Win32 `SetThreadPriority` so
+        // `give_back_startup_raises` cannot restore before `given` is applied.
+        // SAFETY: the title passes a thread handle.
+        let ok = unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, given) };
+        if ok == 0
+            && inserted_handle
+            && let Some(entries) = guard.as_mut()
+            && let Some(removed) = take_startup_entry(entries, tid)
+        {
+            // SAFETY: handle duplicated just above for a call that failed.
+            unsafe { CloseHandle(removed as _) };
+        }
+        drop(guard);
+        if let Some(handle) = displaced_handle {
+            // SAFETY: duplicated handle displaced by a newer non-raised priority.
+            unsafe { CloseHandle(handle as _) };
+        }
+        (given, ok)
+    } else {
+        let given = title_priority(priority, raise, cap);
+        // SAFETY: the title passes a thread handle.
+        let ok = unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, given) };
+        (given, ok)
+    };
     let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
     if !asked.contains(&priority) {
         asked.push(priority);
@@ -580,9 +649,7 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
             "a title thread asks for this priority (logged once per value)"
         );
     }
-    drop(asked);
-    // SAFETY: the title passes a thread handle.
-    unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, given) }
+    ok
 }
 
 pub(crate) fn module() -> HleModule {
@@ -879,6 +946,47 @@ mod tests {
         assert_eq!(given(true, window, 300), [-15, -2, 0, 0, 0]);
         assert_eq!(given(false, window, 10), [-1, -1, 0, 0, 0]);
         assert_eq!(given(false, window, 300), [-1, -1, 0, 0, 0]);
+    }
+
+    #[test]
+    fn parse_startup_window_handles_overflow_and_invalid_values() {
+        use std::time::Duration;
+        assert_eq!(parse_startup_window("30"), Some(Duration::from_secs(30)));
+        assert_eq!(parse_startup_window(" 1.5 "), Some(Duration::from_millis(1500)));
+        assert_eq!(parse_startup_window("0"), None);
+        assert_eq!(parse_startup_window("-1"), None);
+        assert_eq!(parse_startup_window("nan"), None);
+        assert_eq!(parse_startup_window("inf"), None);
+        assert_eq!(parse_startup_window("1e30"), None);
+        assert_eq!(parse_startup_window("abc"), None);
+    }
+
+    #[test]
+    fn startup_raised_entries_deduplicate_and_clear_on_newer_priority() {
+        let mut entries = Vec::new();
+        let mut dup_calls = 0usize;
+        // First raise allocates/duplicates a handle once.
+        assert_eq!(
+            record_startup_entry(&mut entries, 42, -15, || {
+                dup_calls += 1;
+                Some(0x100)
+            }),
+            Some((0x100, true))
+        );
+        // Repeated raise on the same tid updates `asked` without duplicating again.
+        assert_eq!(
+            record_startup_entry(&mut entries, 42, -2, || {
+                dup_calls += 1;
+                Some(0x200)
+            }),
+            Some((0x100, false))
+        );
+        assert_eq!(dup_calls, 1);
+        assert_eq!(entries, [(42, 0x100, -2)]);
+        // Setting a non-raised priority drops the pending entry and yields its handle.
+        assert_eq!(take_startup_entry(&mut entries, 42), Some(0x100));
+        assert_eq!(take_startup_entry(&mut entries, 42), None);
+        assert!(entries.is_empty());
     }
 
     #[test]
