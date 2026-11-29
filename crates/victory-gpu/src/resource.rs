@@ -2559,11 +2559,24 @@ pub(crate) fn let_go_idle() {
         }
     }
     let memory = crate::host::host().and_then(|h| h.video_memory());
+    let commit_press = crate::residency::commit_pressured();
+    let hard_press = crate::residency::pressured();
+    let critical = crate::residency::critical_commit();
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
+    static COMMIT_SWEEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let periodic_commit = commit_press && COMMIT_SWEEP.fetch_add(1, Relaxed).is_multiple_of(8);
     let (idle_ms, most) = match memory {
-        Some([budget, used, ..]) if keep => crate::host::vram_keep_below(budget, weighed(budget, used), room_line(budget)),
+        Some([budget, used, ..]) if keep => {
+            let w = weighed(budget, used);
+            let card = crate::host::vram_keep_below(budget, w, room_line(budget));
+            if hard_press || critical || periodic_commit || card.1 != u64::MAX {
+                crate::host::vram_keep_or_commit(budget, w, room_line(budget), commit_press, hard_press, critical)
+            } else {
+                card
+            }
+        }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
     // For the trail (`crate::host::trail`): how many went, their bytes,
@@ -2819,6 +2832,24 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
         std::sync::Mutex::new(std::collections::VecDeque::new());
     let now_ms = crate::host::now_ms();
     let frame = crate::frame::current();
+    static EVICTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let (on, mut need) = slot_plan(EVICTING.load(Relaxed), budget, used, high, low, cap);
+    EVICTING.store(on, Relaxed);
+    let mut slot_idle_ms = idle_ms;
+    if need == 0 && crate::residency::commit_pressured() {
+        let critical = crate::residency::critical_commit();
+        let hard = crate::residency::pressured();
+        let floor = if critical {
+            768 << 20
+        } else if hard {
+            1024 << 20
+        } else {
+            1536 << 20
+        };
+        let filled = KINDS[1].load(Relaxed);
+        need = filled.saturating_sub(floor).min(cap.max(512 << 20));
+        slot_idle_ms = slot_idle_ms.max(if critical { 8_000 } else if hard { 12_000 } else { 20_000 });
+    }
     let cutoff = {
         let mut ring = RING.lock().unwrap_or_else(|e| e.into_inner());
         // (At most a point a second: the sweep runs at every submission.)
@@ -2828,16 +2859,13 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
         while ring.len() > 120 {
             ring.pop_front();
         }
-        frame_at(&ring, now_ms.saturating_sub(idle_ms))
+        frame_at(&ring, now_ms.saturating_sub(slot_idle_ms))
     };
-    static EVICTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let (on, need) = slot_plan(EVICTING.load(Relaxed), budget, used, high, low, cap);
-    EVICTING.store(on, Relaxed);
-    SLOT_STATE[0].store(u64::from(on), Relaxed);
+    SLOT_STATE[0].store(u64::from(on || need > 0), Relaxed);
     if need == 0 {
         return;
     }
-    // Not yet a frame `idle_ms` back: nothing is known idle by its slots.
+    // Not yet a frame `slot_idle_ms` back: nothing is known idle by its slots.
     let Some(cutoff) = cutoff else {
         return;
     };
@@ -2858,7 +2886,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
             continue;
         }
         let stamp = r.host.used.load(Relaxed);
-        if stamp == 0 || !crate::host::long_ago(stamp, idle_ms, frames) {
+        if stamp == 0 || !crate::host::long_ago(stamp, slot_idle_ms, frames) {
             continue;
         }
         let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
@@ -2903,7 +2931,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
             let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, frames) && std::sync::Arc::strong_count(host) == 1
+                crate::host::long_ago(r.host.used.load(Relaxed), slot_idle_ms, frames) && std::sync::Arc::strong_count(host) == 1
             });
             if idle {
                 // As the sweep lets a copy go (`let_go_idle`).

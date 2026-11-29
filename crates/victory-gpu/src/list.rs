@@ -323,6 +323,33 @@ fn idle_most() -> usize {
     })
 }
 
+/// Trims stale or over-limit idle [`HostList`]s from [`IDLE`]. Called once a second.
+#[cfg(windows)]
+pub(crate) fn trim_idle() {
+    let now = crate::host::now_ms();
+    let max_count = idle_most();
+    let mut gone = Vec::new();
+    {
+        let Ok(mut idle) = IDLE.try_lock() else { return };
+        if let Some(secs) = idle_trim() {
+            let n = stale(idle.0.iter().map(|i| i.2), now, secs * 1000);
+            if n > 0 {
+                gone.extend(idle.0.drain(..n));
+            }
+        }
+        if idle.0.len() > max_count {
+            let extra = idle.0.len() - max_count;
+            gone.extend(idle.0.drain(..extra));
+        }
+        if !gone.is_empty() {
+            let freed: u64 = gone.iter().map(|i| i.1).sum();
+            idle.1 = idle.1.saturating_sub(freed);
+            TRIMMED_LISTS.fetch_add(gone.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    drop(gone);
+}
+
 /// Immediately drops excess idle host lists down to 64 under host RAM pressure.
 #[cfg(windows)]
 pub(crate) fn trim_on_pressure() {
@@ -346,20 +373,24 @@ pub(crate) fn trim_on_pressure() {
 pub(crate) static TRIMMED_LISTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// After how many seconds an idle list nobody took is destroyed, with its
-/// command allocators: `VICTORY_LIST_POOL_IDLE_S=<seconds>`, or with
-/// `VICTORY_ALLOCATOR_TRIM=1` its time (`crate::host::allocator_trim`);
-/// neither: never, as before. The pool is last in, first out, so the
-/// oldest entries are the surplus of a spike.
+/// command allocators: `VICTORY_LIST_POOL_IDLE_S=<seconds>`, or `45`s (`30`s
+/// under hard pressure; `0` disables).
 #[cfg(windows)]
 fn idle_trim() -> Option<u64> {
-    static S: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    *S.get_or_init(|| {
+    static EXPLICIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let explicit = *EXPLICIT.get_or_init(|| {
         std::env::var("VICTORY_LIST_POOL_IDLE_S")
             .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .filter(|&s| s > 0)
-            .or_else(crate::host::allocator_trim)
-    })
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    });
+    if let Some(secs) = explicit {
+        return (secs > 0).then_some(secs);
+    }
+    if crate::residency::pressured() {
+        Some(crate::host::allocator_trim().unwrap_or(30))
+    } else {
+        Some(crate::host::allocator_trim().map_or(45, |s| s.max(45)))
+    }
 }
 
 /// How many of the first of `pushed_at` (oldest first) are older than

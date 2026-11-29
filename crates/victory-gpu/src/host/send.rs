@@ -140,7 +140,33 @@ static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
 /// At most this much is kept (of the card's memory, with [`on_card`]).
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    if on_card() {
+        if crate::residency::pressured() {
+            64 << 20
+        } else if crate::residency::commit_pressured() {
+            128 << 20
+        } else {
+            256 << 20
+        }
+    } else if crate::residency::critical_commit() {
+        64 << 20
+    } else if crate::residency::pressured() {
+        128 << 20
+    } else if crate::residency::commit_pressured() || crate::residency::limited_host_ram() {
+        192 << 20
+    } else {
+        768 << 20
+    }
+}
+
+/// Drops spare send buffers past the active [`kept`] limit.
+pub(crate) fn trim_spare() {
+    let cap = kept();
+    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
+    while spare.iter().map(|m| m.size).sum::<u64>() > cap {
+        spare.remove(0);
+    }
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -163,9 +189,13 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
             return Some(spare.swap_remove(i));
         }
     }
-    // By doubles, so that the next of about this size finds it: what
-    // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
+    // By doubles, so that the next of about this size finds it without
+    // spawning odd-sized WC allocations.
+    let size = if crate::residency::limited_host_ram() {
+        size.max(4 << 20).next_power_of_two()
+    } else {
+        size.max(8 << 20).next_power_of_two()
+    };
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
     let (buffer, data) = match mapped {
         Some(made) => made,

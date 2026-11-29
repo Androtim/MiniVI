@@ -562,7 +562,11 @@ pub(crate) fn let_go_idle() {
     if map.is_empty() {
         return;
     }
-    let idle_ms = crate::host::ram_idle_ms(crate::residency::headroom());
+    let idle_ms = if crate::residency::commit_pressured() {
+        crate::host::ram_idle_ms(crate::residency::headroom()).min(1_000)
+    } else {
+        crate::host::ram_idle_ms(crate::residency::headroom())
+    };
     // A list that recorded an upload or a check holds the staging until it
     // is reset: one only the table holds is named by no list, recorded or
     // running.

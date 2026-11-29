@@ -6,6 +6,7 @@ use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORY
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 static PRESSURED: AtomicBool = AtomicBool::new(false);
+static COMMIT_PRESSURED: AtomicBool = AtomicBool::new(false);
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
 
 fn memory_status() -> Option<MEMORYSTATUSEX> {
@@ -103,11 +104,27 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     }
 }
 
+fn next_commit_pressure(was: bool, limited: bool, physical: u64, commit: u64) -> bool {
+    if !limited {
+        return false;
+    }
+    if was {
+        physical < 10 * GIB || commit < 11 * GIB
+    } else {
+        physical <= 8 * GIB || commit <= 9 * GIB
+    }
+}
+
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh() {
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
+    let was_commit = COMMIT_PRESSURED.load(Ordering::Relaxed);
+    let commit_press = next_commit_pressure(was_commit, limited_host_ram(), physical, commit);
+    if commit_press != was_commit {
+        COMMIT_PRESSURED.store(commit_press, Ordering::Relaxed);
+    }
     let was = pressured();
     let pressure = next_pressure(was, physical, commit);
     if pressure != was {
@@ -137,6 +154,12 @@ pub(crate) fn headroom() -> Option<u64> {
 
 pub(crate) fn pressured() -> bool {
     PRESSURED.load(Ordering::Relaxed)
+}
+
+/// True on `<= 32 GiB` hosts once free RAM/commit headroom shrinks into active
+/// paging territory, or whenever hard [`pressured`] / [`critical_commit`] holds.
+pub(crate) fn commit_pressured() -> bool {
+    pressured() || critical_commit() || COMMIT_PRESSURED.load(Ordering::Relaxed)
 }
 
 /// True when OS commit headroom is critically low (< 1.5 GiB) or an allocation
@@ -185,6 +208,17 @@ mod tests {
         assert!(next_pressure(true, 6 * GIB, 5 * GIB));
         assert!(!next_pressure(true, 5 * GIB, 6 * GIB));
         assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
+    }
+
+    #[test]
+    fn commit_pressure_activates_and_recovers_with_hysteresis_on_limited_ram() {
+        assert!(!next_commit_pressure(false, false, 2 * GIB, 2 * GIB));
+        assert!(!next_commit_pressure(false, true, 12 * GIB, 12 * GIB));
+        assert!(next_commit_pressure(false, true, 8 * GIB, 12 * GIB));
+        assert!(next_commit_pressure(false, true, 12 * GIB, 9 * GIB));
+        assert!(next_commit_pressure(true, true, 9 * GIB, 12 * GIB));
+        assert!(next_commit_pressure(true, true, 11 * GIB, 10 * GIB));
+        assert!(!next_commit_pressure(true, true, 10 * GIB, 11 * GIB));
     }
 
     #[test]

@@ -25,6 +25,13 @@ pub(crate) const SIZE: u64 = 1 << 16;
 
 /// Kept in store once the first lot is made.
 const KEPT: usize = 1024;
+const LIMITED_FIRST: usize = 512;
+const LIMITED_KEPT: usize = 256;
+
+fn kept_limit() -> usize {
+    let base = if crate::residency::limited_host_ram() { LIMITED_KEPT } else { KEPT };
+    first().min(base)
+}
 
 /// A buffer the CPU maps, and where.
 struct Shared(ID3D12Resource, usize);
@@ -48,7 +55,11 @@ static TAKEN: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 fn first() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
-        std::env::var("VICTORY_BUFFERS_AHEAD").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(4096).min(16384)
+        std::env::var("VICTORY_BUFFERS_AHEAD")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or_else(|| if crate::residency::limited_host_ram() { LIMITED_FIRST } else { 4096 })
+            .min(16384)
     })
 }
 
@@ -155,6 +166,25 @@ fn fill() {
     let mut shared_retry = RetryGate::default();
     let mut card_retry = RetryGate::default();
     loop {
+        let pressured = crate::residency::commit_pressured();
+        let critical = crate::residency::critical_commit() || crate::residency::pressured();
+        if said && pressured {
+            let cap = if critical { 0 } else { 64 };
+            {
+                let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+                if shared.len() > cap {
+                    shared.truncate(cap);
+                }
+            }
+            {
+                let mut card = CARD.lock().unwrap_or_else(|e| e.into_inner());
+                if card.len() > cap {
+                    card.truncate(cap);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            continue;
+        }
         let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner()).len();
         let card = CARD.lock().unwrap_or_else(|e| e.into_inner()).len();
         let card_wanted = CARD_WANTED.load(Ordering::Relaxed);
@@ -165,6 +195,7 @@ fn fill() {
         let (more_shared, more_card) = (shared < want, card < want && card_room);
         if !more_shared && !more_card {
             if !said && shared >= want && (card >= want || !card_room) && card_wanted {
+                let kept = kept_limit();
                 said = true;
                 tracing::info!(
                     "buffers of 64 KiB made ahead (VICTORY_BUFFERS_AHEAD={}): {} the CPU maps, {} on the card, in store {:.1} s after \
@@ -175,11 +206,11 @@ fn fill() {
                     began.elapsed().as_secs_f64(),
                     TAKEN[0].load(Ordering::Relaxed),
                     TAKEN[1].load(Ordering::Relaxed),
-                    first().min(KEPT)
+                    kept
                 );
-                want = first().min(KEPT);
+                want = kept;
             }
-            std::thread::sleep(std::time::Duration::from_millis(if said { 20 } else { 50 }));
+            std::thread::sleep(std::time::Duration::from_millis(50));
             continue;
         }
         let try_shared = shared_retry.ready(more_shared, Instant::now());

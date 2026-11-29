@@ -557,7 +557,18 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
 fn window_mapped_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
+        if let Some(mb) = std::env::var("VICTORY_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+            return mb << 20;
+        }
+        if crate::residency::limited_host_ram()
+            && std::env::var_os("VICTORY_CARD_WINDOWS_MB").is_none_or(|v| v != "0")
+            && let Some(host) = host()
+            && host.mapped_card_memory()
+        {
+            let budget = host.video_memory().map(|[budget, ..]| budget);
+            return default_window_card_mb(budget) << 20;
+        }
+        0
     })
 }
 
@@ -567,6 +578,11 @@ static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 /// A buffer for a window of `size` bytes in card memory the CPU maps, if it is
 /// to be there ([`window_mapped_most`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    // Only place >= 4 MiB windows directly on GPU_UPLOAD so smaller windows
+    // use the 16 MiB WRITE_BACK buffer pool without 32 MiB WC driver slabs.
+    if size < WINDOW {
+        return None;
+    }
     let most = window_mapped_most();
     if most == 0 {
         return None;
@@ -611,6 +627,9 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     if let Some([budget, used, ..]) = host.video_memory()
         && used + size > budget / 10 * 8
     {
+        return None;
+    }
+    if WINDOW_CARD_BYTES.load(Ordering::Relaxed) + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed) + size > most {
         return None;
     }
     if WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
@@ -2835,7 +2854,29 @@ pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
 fn wc_bar(len: u64) -> bool {
     static MODE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     let mode = MODE.get_or_init(|| std::env::var("VICTORY_WC_BAR").ok());
-    wc_bar_allowed(mode.as_deref(), wc_no_back_cutoff(), len)
+    if mode.is_some() {
+        return wc_bar_allowed(mode.as_deref(), wc_no_back_cutoff(), len);
+    }
+    wc_bar_eligible(
+        crate::residency::limited_host_ram(),
+        wc_no_back(),
+        host().is_some_and(|h| h.mapped_card_memory()),
+        wc_no_back_cutoff(),
+        len,
+    )
+}
+
+fn wc_bar_eligible(
+    limited_ram: bool,
+    wc_no_back_on: bool,
+    mapped_card: bool,
+    cutoff: Option<u64>,
+    len: u64,
+) -> bool {
+    limited_ram
+        && wc_no_back_on
+        && mapped_card
+        && cutoff.is_some_and(|min| len >= min.max(1 << 20))
 }
 
 fn wc_bar_allowed(mode: Option<&str>, cutoff: Option<u64>, len: u64) -> bool {
@@ -2848,14 +2889,16 @@ fn wc_bar_allowed(mode: Option<&str>, cutoff: Option<u64>, len: u64) -> bool {
 
 /// A buffer of `size` bytes in card memory the CPU maps, for [`wc_bar`],
 /// counted with the card sides of copies ([`card_limits`]).
+/// [`wc_mapped_for`]: a fifth of the budget is free unless [`card_room_kept_on`].
 fn wc_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let (_, most) = card_limits();
     if size >= 1 << 30 {
         return None;
     }
     let host = host()?;
+    let hundredths = if card_room_kept_on() { 97 } else { 80 };
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used + size > budget / 100 * hundredths
     {
         return None;
     }
@@ -3676,6 +3719,9 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
+    if crate::residency::pressured() || crate::residency::commit_pressured() {
+        trim_snapshot_pool();
+    }
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -6572,7 +6618,19 @@ mod snapshot_copy_tests {
 
 #[cfg(test)]
 mod write_combined_tests {
-    use super::{is_write_combined, title_memory_write_combined, wc_bar_allowed, write_combined_freed};
+    use super::{is_write_combined, title_memory_write_combined, wc_bar_allowed, wc_bar_eligible, write_combined_freed};
+
+    #[test]
+    fn wc_bar_auto_enables_for_large_wc_only_on_limited_ram() {
+        assert!(!wc_bar_eligible(false, true, true, Some(1 << 20), 4 << 20));
+        assert!(!wc_bar_eligible(true, false, true, Some(1 << 20), 4 << 20));
+        assert!(!wc_bar_eligible(true, true, false, Some(1 << 20), 4 << 20));
+        assert!(!wc_bar_eligible(true, true, true, None, 4 << 20));
+        assert!(!wc_bar_eligible(true, true, true, Some(64 << 10), 512 << 10));
+        assert!(wc_bar_eligible(true, true, true, Some(1 << 20), 1 << 20));
+        assert!(wc_bar_eligible(true, true, true, Some(4 << 20), 4 << 20));
+        assert!(!wc_bar_eligible(true, true, true, Some(4 << 20), 2 << 20));
+    }
 
     #[test]
     fn bar_obeys_write_back_policy_unless_legacy_mode_is_selected() {

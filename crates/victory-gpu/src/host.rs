@@ -178,6 +178,29 @@ pub(crate) fn vram_keep_below(budget: u64, used: u64, line: u64) -> (u64, u64) {
     }
 }
 
+/// Combines VRAM pressure ([`vram_keep_below`]) with host RAM/commit pressure
+/// on `<= 32 GiB` systems where every D3D12 `DEFAULT` heap commits 1:1 in
+/// Windows pagefile commit even while VRAM usage stays below 85%.
+pub(crate) fn vram_keep_or_commit(
+    budget: u64,
+    used: u64,
+    line: u64,
+    commit_pressure: bool,
+    hard_pressure: bool,
+    critical: bool,
+) -> (u64, u64) {
+    let (idle_ms, most) = vram_keep_below(budget, used, line);
+    if critical {
+        (idle_ms.min(5_000), most.min(256 << 20))
+    } else if hard_pressure {
+        (idle_ms.min(10_000), most.min(256 << 20))
+    } else if commit_pressure {
+        (idle_ms.min(15_000), most.min(256 << 20))
+    } else {
+        (idle_ms, most)
+    }
+}
+
 /// Effective idle timeout (in milliseconds) for VRAM-backed host textures,
 /// scaled down under VRAM pressure. Never returns less than 1,000 ms so
 /// handles not yet recorded into a list or slot remain protected.
@@ -507,11 +530,14 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
-    if crate::residency::pressured() {
+    if crate::residency::commit_pressured() {
         trim_spare_chunks();
         crate::shadow::trim_snapshot_pool();
         crate::list::trim_on_pressure();
     }
+    send::trim_spare();
+    crate::list::trim_idle();
+    buffers::trim();
     uav_pool::sweep_uav_spare();
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
@@ -1457,7 +1483,7 @@ impl Drop for HostList {
 }
 
 /// The most preludes [`PRELUDES`] keeps.
-const PRELUDES_KEPT: usize = 256;
+const PRELUDES_KEPT: usize = 64;
 
 fn prelude_pool() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -1543,6 +1569,14 @@ pub(crate) static ALLOCATOR_TRIMS: [std::sync::atomic::AtomicU64; 2] = [const { 
 /// (the new one needs no reset). To be called only where the allocator's
 /// last commands have run. Without the switch: nothing, false.
 fn allocator_refresh(allocator: &mut ID3D12CommandAllocator, made: &mut u64, count: &std::sync::atomic::AtomicU64) -> bool {
+    // Hardware probes on Windows 11 + NVIDIA WDDM show releasing and
+    // re-creating `ID3D12CommandAllocator` grows permanent 1024 MiB driver
+    // arena commit (+17 MiB across cycles) rather than freeing memory.
+    // Opt-in only via `VICTORY_ALLOCATOR_REPLACE=1`.
+    static REPLACE: OnceLock<bool> = OnceLock::new();
+    if !*REPLACE.get_or_init(|| std::env::var_os("VICTORY_ALLOCATOR_REPLACE").is_some_and(|v| v == "1")) {
+        return false;
+    }
     let Some(secs) = allocator_trim() else {
         return false;
     };
@@ -4891,6 +4925,7 @@ fn late_line(frames: f64) {
 
 pub(crate) mod aside;
 pub(crate) mod awake;
+mod buffers;
 mod card_steps;
 pub(crate) mod indirects;
 mod font;
@@ -10487,6 +10522,13 @@ impl Host {
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
+        if buffers::fits(size)
+            && let Some((b, data)) = buffers::take(&self.device, buffers::Kind::Upload, size)
+        {
+            #[cfg(feature = "diagnostics")]
+            crate::book::made(&b, || "an upload buffer".into());
+            return Some((b, data));
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_UPLOAD,
             ..Default::default()
@@ -11834,6 +11876,13 @@ impl Host {
     fn shared_buffer_with(&self, size: u64, wait_residency: bool) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
+        if buffers::fits(size)
+            && let Some((b, data)) = buffers::take(&self.device, buffers::Kind::Shared, size)
+        {
+            #[cfg(feature = "diagnostics")]
+            crate::book::made(&b, || "a shared buffer".into());
+            return Some((b, data));
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
             CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
@@ -11924,6 +11973,13 @@ impl Host {
         }
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
+        if buffers::fits(size)
+            && let Some((b, data)) = buffers::take(&self.device, buffers::Kind::GpuUpload, size)
+        {
+            #[cfg(feature = "diagnostics")]
+            crate::book::made(&b, || "a mapped card buffer".into());
+            return Some((b, data));
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
             ..Default::default()
@@ -12000,6 +12056,13 @@ impl Host {
     fn uav_buffer_with(&self, size: u64, wait_residency: bool) -> Option<ID3D12Resource> {
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
+        if buffers::fits(size)
+            && let Some((b, _)) = buffers::take(&self.device, buffers::Kind::Uav, size)
+        {
+            #[cfg(feature = "diagnostics")]
+            crate::book::made(&b, || "an unordered access buffer".into());
+            return Some(b);
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
