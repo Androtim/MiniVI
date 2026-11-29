@@ -87,6 +87,9 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_TEXTURE_CATCHUP", "0"),
     ("VICTORY_TEXTURE_STAGE_MS", "16"),
     ("VICTORY_LEVELS_ON_DEMAND", "0"),
+    ("VICTORY_READBACK_POOL", "1"),
+    ("VICTORY_READBACK_POOL_MB", "64"),
+    ("VICTORY_NAN_SCRUB", "1"),
     ("VICTORY_PRELUDE_UPLOADS", "1"),
     ("VICTORY_SHOW_NEW_LATER", "1"),
     ("VICTORY_POOL_SMALL", "0"),
@@ -274,10 +277,25 @@ fn parse_menu(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Dedicated VRAM ceiling (MiB) at or below which `victory play` applies
+/// 8 GiB VRAM headroom guards so 1440p / Series X / RT stay within budget.
+const LOW_VRAM_THRESHOLD_MB: u64 = 9216;
+
 /// The settings of a start and whether it is the Series S profile: the
 /// options, what the menu saved over them (`menu`), `--set` over both.
 /// `streamline`: the folder with NVIDIA's files, if there is one.
+#[cfg_attr(not(test), allow(dead_code))]
 fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (BTreeMap<String, String>, bool) {
+    settings_with_vram(o, menu, streamline, None)
+}
+
+/// [`settings`] with optional dedicated VRAM (MiB) used to select 8 GiB headroom guards.
+fn settings_with_vram(
+    o: &Play,
+    menu: &[(String, String)],
+    streamline: Option<&Path>,
+    vram_mb: Option<u64>,
+) -> (BTreeMap<String, String>, bool) {
     let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
     let series_s = saved("VICTORY_MENU_CONSOLE").map_or(o.series_s, |c| c == "series-s");
     let res = saved("VICTORY_MENU_RES").filter(|r| RESOLUTIONS.contains(r)).unwrap_or(&o.res);
@@ -355,8 +373,55 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             s.insert("VICTORY_TEXTURE_ROOM_PERCENT".to_owned(), if framegen { "80" } else { "86" }.to_owned());
         }
     }
+    let room_pct: u32 = s
+        .get("VICTORY_TEXTURE_ROOM_PERCENT")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(90);
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     set("VICTORY_FRAME_INTERVAL_US", &(1_000_000.0 / f64::from(fps)).round().to_string());
+    set("VICTORY_NO_WATCHDOG", "1");
+
+    // Detect if RT was requested via menu or `--set` so memory caps stay bounded.
+    let bvh_value = o
+        .more
+        .iter()
+        .rev()
+        .filter_map(|m| m.split_once('='))
+        .find(|(k, _)| k.trim() == "VICTORY_BVH_BUILDER")
+        .map(|(_, v)| v.trim())
+        .or_else(|| {
+            menu.iter()
+                .rev()
+                .find(|(k, _)| k == "VICTORY_BVH_BUILDER")
+                .map(|(_, v)| v.as_str())
+        });
+    let rt_on = bvh_value.is_some_and(|v| !v.is_empty() && v != "0");
+
+    let low_vram = vram_mb.is_some_and(|mb| mb <= LOW_VRAM_THRESHOLD_MB);
+    if room_pct <= 80 {
+        set("VICTORY_SLOT_EVICT_PERCENT", "79");
+        set("VICTORY_SLOT_EVICT_LOW_PERCENT", "75");
+    }
+
+    if low_vram {
+        if !series_s || rt_on {
+            set("VICTORY_TEXTURE_MIP_DROP", "1");
+            set("VICTORY_TEXTURE_MIP_DROP_MIN_SIZE", "1024");
+        }
+        set("VICTORY_CARD_BUFFERS_MB", if rt_on { "512" } else { "1024" });
+        set("VICTORY_CARD_WINDOWS_MB", "256");
+        set("VICTORY_CARD_ROOM_FOR_TARGETS_MB", "512");
+        set("VICTORY_DSTORAGE_STAGING_MB", "64");
+        if rt_on {
+            set("VICTORY_RT_MEMORY_MB", "768");
+            set("VICTORY_BVH_FAULTS_ALL", "8192");
+        }
+    } else if rt_on {
+        set("VICTORY_RT_MEMORY_MB", "1024");
+        set("VICTORY_BVH_FAULTS_ALL", "8192");
+        set("VICTORY_CARD_BUFFERS_MB", "512");
+    }
+
     for (k, v) in menu.iter().filter(|(k, _)| !k.starts_with("VICTORY_MENU_")) {
         if v.is_empty() {
             s.remove(k);
@@ -835,7 +900,8 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         offer_dlss();
     }
     let streamline = streamline_dir(&here);
-    let (mut s, series_s) = settings(o, &menu, streamline.as_deref());
+    let vram_mb = victory_hle::streamline::adapter_vram_mb();
+    let (mut s, series_s) = settings_with_vram(o, &menu, streamline.as_deref(), vram_mb);
     // FSR 3 made ready: AMD's files, asked for only where they would be used (FSR 3 chosen,
     // or a card without DLSS Frame Generation).
     if s.contains_key("VICTORY_FSR_FRAMEGEN") {
@@ -1119,5 +1185,75 @@ mod tests {
         for k in ["VICTORY_SLOT_EVICT", "VICTORY_ALLOCATOR_TRIM", "VICTORY_BUDGET_PACK"] {
             assert_eq!(overridden.get(k).map(String::as_str), Some("0"), "{k}");
         }
+    }
+
+    #[test]
+    fn low_vram_series_x_enables_mip_drop_and_card_guards() {
+        let (s, series_s) = settings_with_vram(&options(), &[], Some(Path::new("x")), Some(7949));
+        assert!(!series_s);
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert_eq!(get("VICTORY_NO_WATCHDOG"), Some("1"));
+        assert_eq!(get("VICTORY_LEVELS_ON_DEMAND"), Some("0"));
+        assert_eq!(get("VICTORY_TEXTURE_MIP_DROP"), Some("1"));
+        assert_eq!(get("VICTORY_TEXTURE_MIP_DROP_MIN_SIZE"), Some("1024"));
+        assert_eq!(get("VICTORY_CARD_BUFFERS_MB"), Some("1024"));
+        assert_eq!(get("VICTORY_CARD_WINDOWS_MB"), Some("256"));
+        assert_eq!(get("VICTORY_CARD_ROOM_FOR_TARGETS_MB"), Some("512"));
+        assert_eq!(get("VICTORY_DSTORAGE_STAGING_MB"), Some("64"));
+        assert_eq!(get("VICTORY_READBACK_POOL"), Some("1"));
+        assert_eq!(get("VICTORY_READBACK_POOL_MB"), Some("64"));
+        assert_eq!(get("VICTORY_NAN_SCRUB"), Some("1"));
+        assert_eq!(get("VICTORY_SLOT_EVICT_PERCENT"), None);
+        assert_eq!(get("VICTORY_RT_MEMORY_MB"), None);
+
+        let mut fg = options();
+        fg.framegen = Some(2);
+        let (fg_s, _) = settings_with_vram(&fg, &[], Some(Path::new("x")), Some(7949));
+        assert_eq!(fg_s.get("VICTORY_TEXTURE_ROOM_PERCENT").map(String::as_str), Some("80"));
+        assert_eq!(fg_s.get("VICTORY_SLOT_EVICT_PERCENT").map(String::as_str), Some("79"));
+        assert_eq!(fg_s.get("VICTORY_SLOT_EVICT_LOW_PERCENT").map(String::as_str), Some("75"));
+    }
+
+    #[test]
+    fn low_vram_series_s_keeps_native_mips_unless_rt() {
+        let mut o = options();
+        o.series_s = true;
+        let (s, series_s) = settings_with_vram(&o, &[], Some(Path::new("x")), Some(7949));
+        assert!(series_s);
+        assert_eq!(s.get("VICTORY_TEXTURE_MIP_DROP"), None);
+        assert_eq!(s.get("VICTORY_CARD_BUFFERS_MB").map(String::as_str), Some("1024"));
+        assert_eq!(s.get("VICTORY_RT_MEMORY_MB"), None);
+
+        let rt_menu = parse_menu("VICTORY_BVH_BUILDER=1\r\n");
+        let (rt, _) = settings_with_vram(&o, &rt_menu, Some(Path::new("x")), Some(7949));
+        assert_eq!(rt.get("VICTORY_TEXTURE_MIP_DROP").map(String::as_str), Some("1"));
+        assert_eq!(rt.get("VICTORY_TEXTURE_MIP_DROP_MIN_SIZE").map(String::as_str), Some("1024"));
+        assert_eq!(rt.get("VICTORY_CARD_BUFFERS_MB").map(String::as_str), Some("512"));
+        assert_eq!(rt.get("VICTORY_RT_MEMORY_MB").map(String::as_str), Some("768"));
+        assert_eq!(rt.get("VICTORY_BVH_FAULTS_ALL").map(String::as_str), Some("8192"));
+    }
+
+    #[test]
+    fn high_vram_keeps_stock_defaults() {
+        let (s, _) = settings_with_vram(&options(), &[], Some(Path::new("x")), Some(16384));
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert_eq!(get("VICTORY_LEVELS_ON_DEMAND"), Some("0"));
+        assert_eq!(get("VICTORY_READBACK_POOL"), Some("1"));
+        assert_eq!(get("VICTORY_READBACK_POOL_MB"), Some("64"));
+        assert_eq!(get("VICTORY_NAN_SCRUB"), Some("1"));
+        assert_eq!(get("VICTORY_TEXTURE_MIP_DROP"), None);
+        assert_eq!(get("VICTORY_CARD_BUFFERS_MB"), None);
+    }
+
+    #[test]
+    fn user_set_overrides_low_vram_defaults() {
+        let mut o = options();
+        o.more = vec![
+            "VICTORY_TEXTURE_MIP_DROP=0".to_owned(),
+            "VICTORY_NO_WATCHDOG=0".to_owned(),
+        ];
+        let (s, _) = settings_with_vram(&o, &[], Some(Path::new("x")), Some(7949));
+        assert_eq!(s.get("VICTORY_TEXTURE_MIP_DROP").map(String::as_str), Some("0"));
+        assert_eq!(s.get("VICTORY_NO_WATCHDOG").map(String::as_str), Some("0"));
     }
 }
