@@ -177,12 +177,27 @@ static PARKED: Mutex<Vec<Arc<Recording>>> = Mutex::new(Vec::new());
 static PARKED_N: AtomicU64 = AtomicU64::new(0);
 /// Submitted recordings not translated to their end.
 static PENDING: AtomicU64 = AtomicU64::new(0);
+/// Recordings that were a reset and a close with nothing between and skipped
+/// allocating a host list ([`empty_takes_none`]).
+static EMPTY: AtomicU64 = AtomicU64::new(0);
 /// Since the last line of the log: recordings held back, and the
 /// microseconds they were.
 static HELD_BACK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// A submitted recording is held back no longer than this, whatever the
 /// slots: the line of submissions may stand at it.
 const HELD_BACK_MOST_US: u64 = 250_000;
+
+/// Whether a recording that is only a reset and a close takes no host list
+/// (`VICTORY_EMPTY_NO_LIST=0`: allocate a host list as before).
+fn empty_takes_none() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EMPTY_NO_LIST").is_none_or(|v| v != "0"))
+}
+
+/// Whether `chunk` contains only `RESET(pipeline)` followed immediately by `CLOSE`.
+fn is_empty_recording(chunk: &[u64]) -> bool {
+    chunk.len() == 3 && chunk[0] == (RESET | (1 << 16)) && chunk[2] == CLOSE
+}
 
 /// Whether translation leaves the last dynamic descriptor slots to the lists
 /// that are sent first (on; `VICTORY_THIN_GATE=0`: every list takes what it
@@ -332,6 +347,26 @@ impl Recording {
                 let since = self.parked.swap(0, Relaxed);
                 if since != 0 {
                     HELD_BACK[1].fetch_add(crate::host::now_us().saturating_sub(since), Relaxed);
+                }
+                if inner.back == 0
+                    && inner.kept.is_empty()
+                    && inner.chunks.is_empty()
+                    && is_empty_recording(&chunk)
+                    && empty_takes_none()
+                {
+                    inner.closed = true;
+                    inner.scheduled = false;
+                    if std::mem::take(&mut inner.pending) {
+                        PENDING.fetch_sub(1, Relaxed);
+                    }
+                    EMPTY.fetch_add(1, Relaxed);
+                    self.done.store(true, Release);
+                    self.moved.notify_all();
+                    drop(inner);
+                    give_back(vec![chunk]);
+                    STATS[2].fetch_add(1, Relaxed);
+                    crate::queue::line_moved();
+                    return;
                 }
                 if inner.back == 0 {
                     inner.back = back_list(self.kind) as usize;
@@ -485,12 +520,13 @@ pub(crate) fn line(frames: f64) {
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
     tracing::info!(
-        "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}",
+        "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; empty skipped total {}",
         s[0],
         s[1] / 1000.0,
         s[2],
         CHUNKS.swap(0, Relaxed) as f64 / frames,
-        s[3]
+        s[3],
+        EMPTY.load(Relaxed)
     );
     let h: Vec<f64> = HELD_BACK.iter().map(|h| h.swap(0, Relaxed) as f64 / frames).collect();
     if h[0] > 0.0 || PARKED_N.load(Relaxed) > 0 || PENDING.load(Relaxed) > 0 {
@@ -1157,5 +1193,40 @@ mod tests {
         assert_eq!(slot[1], 99);
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
+    }
+
+    #[test]
+    fn empty_recording_detection_matches_only_reset_then_close() {
+        let reset = RESET | (1 << 16);
+        assert!(is_empty_recording(&[reset, 0, CLOSE]));
+        assert!(is_empty_recording(&[reset, 0x1234, CLOSE]));
+        assert!(!is_empty_recording(&[reset, 0, CLOSE, 0]));
+        assert!(!is_empty_recording(&[reset, 0]));
+        assert!(!is_empty_recording(&[RESET, 0, CLOSE]));
+        assert!(!is_empty_recording(&[reset, 0, Plain::TOPOLOGY as u64]));
+    }
+
+    #[test]
+    fn empty_recording_run_skips_host_list_and_completes_cleanly() {
+        let r = Arc::new(Recording::new(0));
+        r.wanted.store(true, Release);
+        {
+            let mut inner = held(&r.inner);
+            inner.chunks.push_back(vec![RESET | (1 << 16), 0, CLOSE]);
+            inner.scheduled = true;
+        }
+        let pending_before = PENDING.load(Relaxed);
+        let empty_before = EMPTY.load(Relaxed);
+        r.submit();
+        assert_eq!(PENDING.load(Relaxed), pending_before + 1);
+        r.run();
+        assert!(r.done());
+        assert!(r.back().is_null());
+        assert_eq!(PENDING.load(Relaxed), pending_before);
+        assert!(EMPTY.load(Relaxed) > empty_before);
+        let inner = held(&r.inner);
+        assert!(inner.closed);
+        assert!(!inner.scheduled);
+        assert!(!inner.pending);
     }
 }
