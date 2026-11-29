@@ -44,6 +44,9 @@ fn constrained() -> MutexGuard<'static, Vec<Registration>> {
 
 /// How long the console lets suspend routines run before it ends the title.
 const SUSPEND_DEADLINE: Duration = Duration::from_secs(1);
+/// Hard cap for post-suspend cleanup (`stop_rumble`, `save_pipeline_cache`)
+/// before forcing process termination so quit cannot hang on a wedged GPU.
+const EXIT_DEADLINE: Duration = Duration::from_secs(3);
 
 const ERROR_INVALID_PARAMETER: u32 = 87;
 
@@ -373,6 +376,10 @@ extern "system" fn window_proc(
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
+        capture_mouse(hwnd, false);
+        // Hide an unresponsive or fullscreen window immediately while shutdown runs.
+        // SAFETY: valid hooked HWND on its owning window thread.
+        unsafe { wm::ShowWindow(hwnd, wm::SW_HIDE) };
         end_title("window closed", Box::new(|| {}));
         return 0;
     }
@@ -410,28 +417,39 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         routines = suspend.len(),
         "{why}: suspending the title"
     );
-    // Whoever comes first (the routines or the deadline) runs `then`; the
-    // other waits for it, so the process never ends halfway through.
+    // Whoever claims `then` first runs it and terminates; the lock is dropped
+    // beforehand so neither worker stalls waiting for the other during cleanup.
     let then = std::sync::Arc::new(Mutex::new(Some(then)));
-    let finish = move |how: &str| {
-        let mut then = then.lock().unwrap_or_else(|e| e.into_inner());
-        tracing::info!("{how}; ending the title");
-        if let Some(then) = then.take() {
-            then();
-        }
-        end();
-    };
-    let late = finish.clone();
+    let late_then = then.clone();
     // Not on the calling thread: titles hand the suspend to their window
     // thread and wait for it inside the routine.
     std::thread::spawn(move || {
         constrain_then_suspend(&constrain, &suspend);
-        finish("title suspended");
+        finish_once(&then, "title suspended", end);
     });
     std::thread::spawn(move || {
         std::thread::sleep(SUSPEND_DEADLINE);
-        late("title did not finish suspending in time");
+        finish_once(&late_then, "title did not finish suspending in time", end);
     });
+}
+
+/// Takes the single shutdown continuation from `then`, drops the mutex guard,
+/// and invokes it followed by `on_end` at most once across racing threads.
+fn finish_once<F>(then: &Mutex<Option<Box<dyn FnOnce() + Send>>>, how: &str, on_end: F) -> bool
+where
+    F: FnOnce(),
+{
+    let run = {
+        let mut guard = then.lock().unwrap_or_else(|e| e.into_inner());
+        guard.take()
+    };
+    let Some(run) = run else {
+        return false;
+    };
+    tracing::info!("{how}; ending the title");
+    run();
+    on_end();
+    true
 }
 
 /// Runs the constrained-change routines (constrained), then the suspend
@@ -501,6 +519,13 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
+    // Bound cleanup so a wedged pipeline serialization or driver call cannot trap exit.
+    std::thread::spawn(|| {
+        std::thread::sleep(EXIT_DEADLINE);
+        tracing::warn!(seconds = EXIT_DEADLINE.as_secs(), "shutdown cleanup exceeded deadline; forcing process exit");
+        // SAFETY: hard fallback after EXIT_DEADLINE when normal cleanup stalls.
+        unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    });
     // A pad left rumbling would run on until it is switched off.
     crate::modules::gameinput::stop_rumble();
     // Compiled host pipelines kept for the next run.
@@ -758,5 +783,37 @@ mod tests {
         }
         let seen = COMMANDS.with(|c| c.borrow().clone());
         assert_eq!(seen, [wm::SC_MINIMIZE as usize]);
+    }
+
+    #[test]
+    fn finish_once_runs_only_once_and_drops_lock_before_cleanup() {
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let ended = std::sync::Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let calls_first = calls.clone();
+        let then = std::sync::Arc::new(Mutex::new(Some(Box::new(move || {
+            calls_first.fetch_add(1, Ordering::SeqCst);
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        }) as Box<dyn FnOnce() + Send>)));
+
+        let then_worker = then.clone();
+        let ended_first = ended.clone();
+        let handle = std::thread::spawn(move || {
+            finish_once(&then_worker, "first", || {
+                ended_first.fetch_add(1, Ordering::SeqCst);
+            })
+        });
+
+        entered_rx.recv().unwrap();
+        // A racing deadline thread must return immediately instead of deadlocking on `then`.
+        let second = finish_once(&then, "second", || {
+            ended.fetch_add(1, Ordering::SeqCst);
+        });
+        assert!(!second);
+        release_tx.send(()).unwrap();
+        assert!(handle.join().unwrap());
+        assert_eq!((calls.load(Ordering::SeqCst), ended.load(Ordering::SeqCst)), (1, 1));
     }
 }
