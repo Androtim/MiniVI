@@ -264,8 +264,10 @@ fn texture_address(texture: &ID3D12Resource, desc: &D3D12_RESOURCE_DESC) -> Opti
     }
     let host = crate::host::made_host()?;
     // `decode` parses AMD RDNA 2+ image descriptors; on non-AMD hosts those
-    // bytes are an unrelated vendor descriptor layout.
-    if !crate::indirect::amd(&host.device) {
+    // bytes are an unrelated vendor descriptor layout. Cache once for the
+    // process-wide host device so texture creation never repeats DXGI queries.
+    static IS_AMD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*IS_AMD.get_or_init(|| crate::indirect::amd(&host.device)) {
         return None;
     }
     let mut slot = SLOT.lock().unwrap_or_else(|e| e.into_inner());
