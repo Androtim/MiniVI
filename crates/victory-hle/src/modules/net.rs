@@ -66,8 +66,22 @@ const WSAID_WSASENDMSG: Guid = Guid(
 type Socket = usize;
 type Handle = *mut c_void;
 
-/// Logs `what` for `destination` the first time (no payload, ever).
+fn redact_destination_with(
+    destination: String,
+    env_var: impl Fn(&str) -> Option<String>,
+) -> String {
+    let own = ["COMPUTERNAME", "USERDOMAIN"]
+        .iter()
+        .filter_map(|name| env_var(name))
+        .any(|name| name.eq_ignore_ascii_case(&destination));
+    if own { "<pc>".to_owned() } else { destination }
+}
+
+/// Logs `what` for `destination` the first time (no payload, ever). The
+/// title looks up its own machine name, which is the PC's, so that one
+/// prints as `<pc>`.
 fn once(what: &'static str, destination: String) {
+    let destination = redact_destination_with(destination, |name| std::env::var(name).ok());
     static SEEN: Mutex<Vec<(&str, String)>> = Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.iter().any(|(w, d)| *w == what && *d == destination) {
@@ -1118,5 +1132,17 @@ mod tests {
             }
             assert!(present, "{dll} lacks {}", e.name);
         }
+    }
+
+    #[test]
+    fn machine_and_domain_names_are_redacted_case_insensitively() {
+        let lookup = |k: &str| match k {
+            "COMPUTERNAME" => Some("My-Rig-01".to_owned()),
+            "USERDOMAIN" => Some("WORKGROUP".to_owned()),
+            _ => None,
+        };
+        assert_eq!(redact_destination_with("my-rig-01".to_owned(), lookup), "<pc>");
+        assert_eq!(redact_destination_with("WorkGroup".to_owned(), lookup), "<pc>");
+        assert_eq!(redact_destination_with("example.invalid".to_owned(), lookup), "example.invalid");
     }
 }
