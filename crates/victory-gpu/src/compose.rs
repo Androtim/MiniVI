@@ -23,13 +23,32 @@ V vs(uint id : SV_VertexID) {
     v.at = float4(v.uv * float2(2, -2) + float2(-1, 1), 0, 1);
     return v;
 }
+// Bit-level NaN/Inf-safe saturate: plain saturate(NaN) evaluates to 0.0
+// (black specks / black sun).
+float clean1(float x) {
+#if CLEAN
+    return (asuint(x) & 0x7FFFFFFFu) > 0x7F800000u ? 1.0 : saturate(x);
+#else
+    return saturate(x);
+#endif
+}
+float3 clean(float3 x) {
+    return float3(clean1(x.r), clean1(x.g), clean1(x.b));
+}
 [RootSignature(RS)]
 float4 ps(V v) : SV_Target {
     float4 s = scene.SampleLevel(smooth_, v.uv, 0);
     float4 o = over.SampleLevel(smooth_, v.uv, 0);
-    return float4(saturate(o.rgb + s.rgb * (1 - saturate(o.a))), 1);
+    return float4(clean(o.rgb + s.rgb * (1 - clean1(o.a))), 1);
 }
 "#;
+
+/// Whether the composer's clamp keeps a NaN from coming out black
+/// (`VICTORY_COMPOSE_NAN=0`: plain `saturate`, as before).
+fn clean() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COMPOSE_NAN").is_none_or(|v| v != "0"))
+}
 
 pub(crate) struct Composer {
     root: ID3D12RootSignature,
@@ -43,13 +62,18 @@ unsafe impl Send for Composer {}
 unsafe impl Sync for Composer {}
 
 fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
+    compile_with(entry, target, clean())
+}
+
+fn compile_with(entry: PCSTR, target: PCSTR, clean_nan: bool) -> windows::core::Result<ID3DBlob> {
+    let source = format!("#define CLEAN {}\n{SOURCE}", u8::from(clean_nan));
     let mut code: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; the out pointer is
     // ours.
     unsafe {
         D3DCompile(
-            SOURCE.as_ptr().cast(),
-            SOURCE.len(),
+            source.as_ptr().cast(),
+            source.len(),
             s!("compose"),
             None,
             None,
@@ -320,6 +344,19 @@ mod tests {
                 );
             }
             eprintln!("D3D12 display-plane readback RGBA: {pixels:?}");
+        }
+    }
+
+    #[test]
+    fn root_signature_attaches_to_ps_and_compiles_for_both_clean_modes() {
+        assert!(SOURCE.contains("[RootSignature(RS)]\nfloat4 ps(V v) : SV_Target {"));
+        for clean_nan in [false, true] {
+            for (entry, target) in [(s!("vs"), s!("vs_5_1")), (s!("ps"), s!("ps_5_1"))] {
+                let blob = compile_with(entry, target, clean_nan)
+                    .unwrap_or_else(|e| panic!("D3DCompile failed (clean={clean_nan}): {e}"));
+                // SAFETY: `blob` is a live compiled shader blob from `D3DCompile`.
+                assert!(unsafe { blob.GetBufferSize() } > 0);
+            }
         }
     }
 }
