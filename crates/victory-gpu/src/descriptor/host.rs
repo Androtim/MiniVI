@@ -1992,24 +1992,47 @@ pub(crate) fn dynamic_room() -> (u32, u32) {
 /// table past them is made afresh in these slots like any other.
 pub(crate) const DYNAMIC: u32 = 1 << 18;
 
-/// [`DYNAMIC`] for a heap of `count` title slots whose null slot is `null`
-/// (0: none): up to four times as many where the host heap has the room (a
-/// host that takes more than [`PORTABLE_VIEWS`]; `VICTORY_DYNAMIC_SLOTS`
-/// sets the most). 2^18 ran out in the title's bigger places (session
-/// play-1125-0127: 27,000 to 35,000 tables a frame, up to 3,285 of them
-/// refused, with 2,639 indirect draws and dispatches).
+/// Maximum dynamic slots allowed on a host whose view heap is capped at
+/// [`PORTABLE_VIEWS`], leaving room for the title's static views below `null`.
+const PORTABLE_DYNAMIC_CAP: u32 = DYNAMIC << 1;
+
+/// Default dynamic slots for a host capped at [`PORTABLE_VIEWS`] (`393,216`,
+/// leaving `606,783` title slots) when `VICTORY_DYNAMIC_SLOTS` is unset:
+/// prevents transient table allocation exhaustion during area streaming.
+const PORTABLE_DYNAMIC_DEFAULT: u32 = DYNAMIC + (DYNAMIC >> 1);
+
+/// Selects the dynamic slot count for a view heap of `count` title slots with
+/// null slot `null` (0 when unlimited) and optional `VICTORY_DYNAMIC_SLOTS`
+/// override `requested`.
+fn dynamic_slots_for(count: u32, null: u32, requested: Option<u32>) -> u32 {
+    if null == 0 {
+        return requested
+            .unwrap_or(PORTABLE_DYNAMIC_DEFAULT)
+            .clamp(DYNAMIC, PORTABLE_DYNAMIC_CAP);
+    }
+    if null < PORTABLE_VIEWS {
+        let cap = PORTABLE_DYNAMIC_CAP.min(null);
+        return match requested {
+            Some(req) => req.clamp(DYNAMIC.min(cap), cap),
+            None => PORTABLE_DYNAMIC_DEFAULT.min(cap),
+        };
+    }
+    null.saturating_sub(count)
+        .min(requested.unwrap_or(DYNAMIC << 2))
+        .max(DYNAMIC)
+}
+
+/// [`PORTABLE_DYNAMIC_DEFAULT`] for a heap capped at [`PORTABLE_VIEWS`], or up
+/// to four times [`DYNAMIC`] where the host heap takes more (`VICTORY_DYNAMIC_SLOTS`
+/// sets the cap/override).
 fn dynamic_slots(count: u32, null: u32) -> u32 {
-    static MOST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| {
+    static REQUESTED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let requested = *REQUESTED.get_or_init(|| {
         std::env::var("VICTORY_DYNAMIC_SLOTS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(DYNAMIC << 2)
     });
-    if null < PORTABLE_VIEWS {
-        return DYNAMIC;
-    }
-    null.saturating_sub(count).min(most).max(DYNAMIC)
+    dynamic_slots_for(count, null, requested)
 }
 
 impl HostHeap {
@@ -7402,5 +7425,33 @@ mod bake_flip_tests {
         let mut srgb = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
         assert!(fits(&tex, Some(&mut srgb), true));
         assert_eq!(srgb, DXGI_FORMAT_R8G8B8A8_UNORM);
+    }
+
+    #[test]
+    fn dynamic_slots_for_capped_and_uncapped_hosts() {
+        let capped_null = PORTABLE_VIEWS - 1;
+        assert_eq!(dynamic_slots_for(1_000_000, capped_null, None), PORTABLE_DYNAMIC_DEFAULT);
+        assert_eq!(dynamic_slots_for(500_000, capped_null, Some(262_144)), 262_144);
+        assert_eq!(dynamic_slots_for(500_000, capped_null, Some(524_288)), 524_288);
+        assert_eq!(
+            dynamic_slots_for(500_000, capped_null, Some(900_000)),
+            PORTABLE_DYNAMIC_CAP,
+            "capped host override must stay within PORTABLE_DYNAMIC_CAP"
+        );
+        assert_eq!(
+            dynamic_slots_for(500_000, capped_null, Some(100)),
+            DYNAMIC,
+            "capped host override floors at DYNAMIC"
+        );
+
+        let uncapped_null = UNCAPPED_VIEWS - 1;
+        assert_eq!(
+            dynamic_slots_for(1_000_000, uncapped_null, None),
+            DYNAMIC << 2,
+        );
+        assert_eq!(
+            dynamic_slots_for(1_000_000, uncapped_null, Some(512_000)),
+            512_000,
+        );
     }
 }
