@@ -793,7 +793,7 @@ pub(crate) fn sync_line(frames: f64) {
     let quick = [0, 1].map(|i| host::SPANS_QUICK[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
     if quick[0] > 0.0 || sync_jobs().0 == SYNC_PAGES_FINE {
         tracing::info!(
-            "writes of view slots per frame (VICTORY_SPANS_QUICK=1): {:.0} leaving the placed views' spans alone, {:.0} under \
+            "writes of view slots per frame (VICTORY_SPANS_QUICK=0: off): {:.0} leaving the placed views' spans alone, {:.0} under \
              their lock; the heaps' records in jobs of {} pages (VICTORY_SYNC_FINE)",
             quick[0],
             quick[1],

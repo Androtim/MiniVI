@@ -247,23 +247,28 @@ pub(crate) struct HostHeap {
 pub(crate) static SPANS_QUICK: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Whether a slot's write of no placed texture view leaves `placed` alone
-/// when the slot is not in it ([`HostHeap::spanned`]; `VICTORY_SPANS_QUICK=1`;
-/// off by default: its lock is taken for every write, as before).
+/// when the slot is not in it ([`HostHeap::spanned`]; on by default,
+/// `VICTORY_SPANS_QUICK=0` takes its lock for every write as before).
 ///
-/// Ported from Belobug/VIctory-Belobug-AMD a284ca7 (on by default there).
+/// Ported from Belobug/VIctory-Belobug-AMD a284ca7 (on by default there;
+/// corroborated by dfmbrollins/victory-linux-nvidia 1d707b2).
 /// Every record the pass over records copied as bytes mirrors went by that
 /// one lock of the heap, from six threads, with the title's own threads and
 /// the texture passes: 4 of the 16 ms a frame the submitting thread waited
 /// for that pass were its threads waiting there (their run city4, timeline
 /// 113). What is done is the same: forgetting a slot that is not there does
 /// nothing.
+fn parse_spans_quick(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v != "0")
+}
+
 fn spans_quick() -> bool {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_SPANS_QUICK") {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SPANS_QUICK").is_some_and(|v| v != "0"))
+    *ON.get_or_init(|| parse_spans_quick(std::env::var_os("VICTORY_SPANS_QUICK").as_deref()))
 }
 
 /// The spans of every view heap made ([`HostHeap::placed`]), for the
@@ -6738,6 +6743,15 @@ mod tests {
         let spans = heap.placed.lock().unwrap();
         assert!(spans.by_slot.is_empty() && spans.by_start.is_empty() && spans.first.is_empty());
         assert!(heap.spanned.all(|_| true).is_empty());
+    }
+
+    #[test]
+    fn spans_quick_defaults_on_and_honors_zero_override() {
+        use std::ffi::OsStr;
+        assert!(parse_spans_quick(None));
+        assert!(parse_spans_quick(Some(OsStr::new("1"))));
+        assert!(parse_spans_quick(Some(OsStr::new(""))));
+        assert!(!parse_spans_quick(Some(OsStr::new("0"))));
     }
 
     #[test]
