@@ -19,12 +19,17 @@
 //! what the list's last write left; a title read in between sees the frame
 //! before, as it would before the console's GPU has run.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::object::This;
+
+/// Maximum retained capacity of a thread's tiling scratch buffer (4 MiB).
+const TILED_CAP_MOST: usize = 4 << 20;
 
 /// The kinds copied back: (width, height, format).
 fn kinds() -> &'static [(u64, u32, u32)] {
@@ -124,12 +129,66 @@ impl Target {
     pub(crate) fn owner(&self) -> usize { self.ticket.owner }
 }
 
+type FootprintKey = (u64, u32, u16, u16, i32);
+
+struct Footprints {
+    subresources: Vec<(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32)>,
+    mips: u32,
+    total: u64,
+}
+
+fn footprints_cache() -> &'static RwLock<HashMap<FootprintKey, Arc<Footprints>>> {
+    static CACHE: OnceLock<RwLock<HashMap<FootprintKey, Arc<Footprints>>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn footprints_of(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option<Arc<Footprints>> {
+    let key: FootprintKey = (desc.Width, desc.Height, desc.DepthOrArraySize, desc.MipLevels, desc.Format.0);
+    if let Some(found) = footprints_cache().read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return Some(found.clone());
+    }
+    let mips = u32::from(desc.MipLevels.max(1));
+    let subresources_count = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        mips
+    } else {
+        mips * u32::from(desc.DepthOrArraySize.max(1))
+    };
+    let n = subresources_count as usize;
+    let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); n];
+    let mut rows = vec![0u32; n];
+    let mut total = 0u64;
+    // SAFETY: out arrays of `n` entries.
+    unsafe {
+        device.GetCopyableFootprints(
+            desc,
+            0,
+            subresources_count,
+            0,
+            Some(footprints.as_mut_ptr()),
+            Some(rows.as_mut_ptr()),
+            None,
+            Some(&mut total),
+        )
+    };
+    // The last footprint's advertised extent can omit row-end padding.
+    // The tiler reads a pitched slice, so the mapped buffer must include it.
+    for (footprint, &row_count) in footprints.iter().zip(&rows) {
+        let format = footprint.Footprint;
+        let pitched = u64::from(format.RowPitch)
+            .checked_mul(u64::from(row_count))?
+            .checked_mul(u64::from(format.Depth))?;
+        total = total.max(footprint.Offset.checked_add(pitched)?);
+    }
+    let subresources = footprints.into_iter().zip(rows).collect();
+    let entry = Arc::new(Footprints { subresources, mips, total });
+    let mut cache = footprints_cache().write().unwrap_or_else(|e| e.into_inner());
+    Some(cache.entry(key).or_insert_with(|| entry).clone())
+}
+
 /// The readback resources and the allocation the pixels belong to.
 pub(crate) struct Back {
-    buffer: crate::host::TextureReadback,
-    footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
-    rows: Vec<u32>,
-    mips: u32,
+    buffer: Option<crate::host::TextureReadback>,
+    footprints: Arc<Footprints>,
     layout: victory_formats::texture::Layout,
     ticket: Arc<Ticket>,
 }
@@ -137,6 +196,28 @@ pub(crate) struct Back {
 impl Back {
     pub(crate) fn range(&self) -> (usize, usize) {
         (self.ticket.at, self.ticket.end)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_range(at: usize, end: usize) -> Self {
+        use victory_formats::texture::{Dimension, Swizzle, Texture, TextureDesc};
+        let tex = Texture::new(&TextureDesc {
+            dimension: Dimension::Tex2d,
+            width: 1,
+            height: 1,
+            depth_or_array: 1,
+            mips: 1,
+            format: 41,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        })
+        .expect("1x1 test layout");
+        Self {
+            buffer: None,
+            footprints: Arc::new(Footprints { subresources: Vec::new(), mips: 1, total: 0 }),
+            layout: tex.planes.into_iter().next().expect("single plane").layout,
+            ticket: track(0, at, end),
+        }
     }
 }
 
@@ -149,39 +230,13 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
     let texture = &target.copy.texture;
     // SAFETY: a live texture kept through the command list's state tracking.
     let desc = unsafe { texture.GetDesc() };
-    let mips = u32::from(desc.MipLevels.max(1));
-    let subresources = mips * u32::from(desc.DepthOrArraySize.max(1));
-    let n = subresources as usize;
-    let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); n];
-    let mut rows = vec![0u32; n];
-    let mut total = 0u64;
-    // SAFETY: out arrays of `n` entries.
-    unsafe {
-        host.device.GetCopyableFootprints(
-            &desc,
-            0,
-            subresources,
-            0,
-            Some(footprints.as_mut_ptr()),
-            Some(rows.as_mut_ptr()),
-            None,
-            Some(&mut total),
-        )
-    };
-    // The last footprint's advertised extent can omit row-end padding.
-    // The tiler reads a pitched slice, so the mapped buffer must include it.
-    for (footprint, &rows) in footprints.iter().zip(&rows) {
-        let format = footprint.Footprint;
-        let pitched = u64::from(format.RowPitch)
-            .checked_mul(u64::from(rows))?
-            .checked_mul(u64::from(format.Depth))?;
-        total = total.max(footprint.Offset.checked_add(pitched)?);
-    }
-    let buffer = host.texture_readback_buffer(total)?;
-    for (i, footprint) in footprints.iter().enumerate() {
+    let footprints = footprints_of(&host.device, &desc)?;
+    let buffer = host.texture_readback_buffer(footprints.total)?;
+    let raw_dst = buffer.resource().resource();
+    for (i, (footprint, _)) in footprints.subresources.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
-            pResource: unsafe { std::mem::transmute_copy(buffer.resource()) },
+            pResource: unsafe { std::mem::transmute_copy(raw_dst) },
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
         };
@@ -194,7 +249,39 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         // SAFETY: an open list; the texture is in the copy-source state.
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
-    Some(Back { buffer, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
+    Some(Back {
+        buffer: Some(buffer),
+        footprints,
+        layout: target.layout,
+        ticket: target.ticket,
+    })
+}
+
+std::thread_local! {
+    static TILED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static TITLE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+fn with_scratch<R>(
+    cell: &'static std::thread::LocalKey<RefCell<Vec<u8>>>,
+    size: usize,
+    f: impl FnOnce(&mut [u8]) -> R,
+) -> R {
+    cell.with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            if scratch.len() < size {
+                scratch.resize(size, 0);
+            }
+            let out = f(&mut scratch[..size]);
+            if scratch.capacity() > TILED_CAP_MOST {
+                *scratch = Vec::new();
+            }
+            out
+        } else {
+            let mut fallback = vec![0u8; size];
+            f(&mut fallback)
+        }
+    })
 }
 
 /// Once the list has run, tile its texels back into the same title allocation.
@@ -210,55 +297,70 @@ pub(crate) fn land(back: &Back) {
         }
         return;
     }
+    let Some(buffer) = &back.buffer else {
+        return;
+    };
     let (at, end) = back.range();
     let size = end - at;
-    let mut tiled = vec![0u8; size];
-    // Keep title bytes the subresources do not cover.
-    if !crate::host::read_into(at as *const u8, &mut tiled) {
+    let data = buffer.resource().data();
+    let capacity = buffer.capacity() as usize;
+    let check_same = same();
+    let landed: Option<(usize, usize)> = with_scratch(&TILED, size, |tiled| {
+        // Keep title bytes the subresources do not cover.
+        if !crate::host::read_into(at as *const u8, tiled) {
+            return None;
+        }
+        let tile_and_write = |tiled: &mut [u8], title: Option<&[u8]>| -> Option<(usize, usize)> {
+            for (i, (footprint, rows)) in back.footprints.subresources.iter().enumerate() {
+                let mips = back.footprints.mips;
+                let (mip, slice) = (i as u32 % mips, i as u32 / mips);
+                let f = footprint.Footprint;
+                let pitch = f.RowPitch as usize;
+                let len = pitch * (*rows as usize) * (f.Depth as usize);
+                let offset = footprint.Offset as usize;
+                if offset.saturating_add(len) > capacity {
+                    return None;
+                }
+                // SAFETY: persistently mapped `D3D12_HEAP_TYPE_READBACK` buffer of
+                // `capacity` bytes, written by the GPU list whose fence has completed.
+                let linear = unsafe { std::slice::from_raw_parts(data.add(offset), len) };
+                if let Err(e) = back.layout.tile(tiled, mip, slice, linear, pitch, pitch * (*rows as usize)) {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
+                    return None;
+                }
+            }
+            // With `same`: only from the first to the last byte that differs from
+            // title memory, and nothing when none does.
+            let (from, to) = match title {
+                Some(title) => diff_range(tiled, title),
+                None => (0, size),
+            };
+            if to > from {
+                crate::host::copy_mapped((at + from) as *mut u8, tiled[from..].as_ptr(), to - from, true);
+            }
+            Some((from, to))
+        };
+        if check_same {
+            with_scratch(&TITLE, size, |title| {
+                title.copy_from_slice(tiled);
+                tile_and_write(tiled, Some(title))
+            })
+        } else {
+            tile_and_write(tiled, None)
+        }
+    });
+    let Some((from, to)) = landed else {
         return;
-    }
-    let title = same().then(|| tiled.clone());
-    let mut data = std::ptr::null_mut();
-    // SAFETY: our read-back buffer, written by the list that has run.
-    unsafe {
-        if back.buffer.resource().Map(0, None, Some(&mut data)).is_err() || data.is_null() {
-            return;
-        }
-    }
-    for (i, (footprint, &rows)) in back.footprints.iter().zip(&back.rows).enumerate() {
-        let (mip, slice) = (i as u32 % back.mips, i as u32 / back.mips);
-        let f = footprint.Footprint;
-        let pitch = f.RowPitch as usize;
-        let len = pitch * rows as usize * f.Depth as usize;
-        // SAFETY: the subresource's part of the mapped buffer.
-        let linear = unsafe { std::slice::from_raw_parts(data.cast::<u8>().add(footprint.Offset as usize), len) };
-        if let Err(e) = back.layout.tile(&mut tiled, mip, slice, linear, pitch, pitch * rows as usize) {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
-            // SAFETY: mapped above.
-            unsafe { back.buffer.resource().Unmap(0, None) };
-            return;
-        }
-    }
-    // SAFETY: mapped above.
-    unsafe { back.buffer.resource().Unmap(0, None) };
-    // With `same`: only from the first to the last byte that differs from
-    // title memory, and nothing when none does.
-    let (from, to) = match &title {
-        Some(title) => diff_range(&tiled, title),
-        None => (0, size),
     };
-    if to > from {
-        crate::host::copy_mapped((at + from) as *mut u8, tiled[from..].as_ptr(), to - from, true);
-    }
     PUT.fetch_add((to - from) as u64, Ordering::Relaxed);
     if to == from {
         SAME.fetch_add(1, Ordering::Relaxed);
     }
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {
-        let stats = back.buffer.stats();
-        if same() {
+        let stats = buffer.stats();
+        if check_same {
             let (put, unchanged) = (PUT.load(Ordering::Relaxed), SAME.load(Ordering::Relaxed));
             tracing::info!(
                 copied,
@@ -346,19 +448,24 @@ pub(crate) fn buffer_back_for_test(buffer: crate::host::TextureReadback, dst: &m
     assert_eq!(layout.size, dst.len() as u64);
     let at = dst.as_mut_ptr() as usize;
     Back {
-        buffer,
-        footprints: vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-            Offset: 0,
-            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
-                Width: 1,
-                Height: 1,
-                Depth: 1,
-                RowPitch: 256,
-            },
-        }],
-        rows: vec![1],
-        mips: 1,
+        buffer: Some(buffer),
+        footprints: Arc::new(Footprints {
+            subresources: vec![(
+                D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+                        Width: 1,
+                        Height: 1,
+                        Depth: 1,
+                        RowPitch: 256,
+                    },
+                },
+                1,
+            )],
+            mips: 1,
+            total: 256,
+        }),
         layout,
         ticket: track(at, at, at + dst.len()),
     }
@@ -404,5 +511,34 @@ mod tests {
         ends[0] = 9;
         ends[63] = 9;
         assert_eq!(diff_range(&ends, &base), (0, 64));
+    }
+
+    #[test]
+    fn tiled_scratch_retains_normal_sizes_and_releases_oversized_buffers() {
+        with_scratch(&TILED, 512 << 10, |s| assert_eq!(s.len(), 512 << 10));
+        TILED.with(|c| assert!(c.borrow().capacity() >= 512 << 10 && c.borrow().capacity() <= TILED_CAP_MOST));
+        with_scratch(&TILED, TILED_CAP_MOST + 4096, |s| assert_eq!(s.len(), TILED_CAP_MOST + 4096));
+        TILED.with(|c| assert_eq!(c.borrow().capacity(), 0, "oversized tiling scratch must not stay pinned"));
+    }
+
+    #[test]
+    fn footprints_of_caches_by_texture_shape() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 256,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32_FLOAT,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let a = footprints_of(&host.device, &desc).expect("footprints");
+        let b = footprints_of(&host.device, &desc).expect("cached footprints");
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(a.total >= 256 * 256 * 8);
     }
 }

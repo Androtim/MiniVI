@@ -61,7 +61,7 @@ pub(crate) struct Host {
     /// omits a view or sampler heap while using directly-indexed root signatures.
     fallback_view: OnceLock<Option<ID3D12DescriptorHeap>>,
     fallback_sampler: OnceLock<Option<ID3D12DescriptorHeap>>,
-    texture_readbacks: ReadbackPool<ID3D12Resource>,
+    texture_readbacks: ReadbackPool<MappedReadback>,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -2510,9 +2510,69 @@ impl<T> ReadbackPool<T> {
         drop(freed);
         bytes
     }
+
+    fn trim_all(&self) -> u64 {
+        let (freed, bytes) = {
+            let (idle, stats) = &mut *self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let freed = idle.trim_to(0);
+            if freed.is_empty() {
+                return 0;
+            }
+            let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
+            stats.idle_bytes = idle.bytes;
+            (freed, bytes)
+        };
+        drop(freed);
+        bytes
+    }
 }
 
-pub(crate) type TextureReadback = ReadbackLease<'static, ID3D12Resource>;
+/// A `D3D12_HEAP_TYPE_READBACK` buffer kept persistently mapped for its lifetime.
+pub(crate) struct MappedReadback {
+    resource: ID3D12Resource,
+    data: *mut u8,
+}
+
+// SAFETY: `ID3D12Resource` is free-threaded COM, and `data` is the persistent
+// CPU mapping of its `D3D12_HEAP_TYPE_READBACK` memory (`WRITE_BACK` coherent
+// on x86-64). Only one `ReadbackLease` owns a `MappedReadback` at a time, and
+// CPU reads occur after the GPU submission writing into it has signalled its fence.
+unsafe impl Send for MappedReadback {}
+// SAFETY: Shared references expose read-only access after fence completion and
+// the free-threaded `ID3D12Resource`.
+unsafe impl Sync for MappedReadback {}
+
+impl MappedReadback {
+    pub(crate) fn new(resource: ID3D12Resource) -> Option<Self> {
+        let mut data = std::ptr::null_mut();
+        // SAFETY: a fresh `D3D12_HEAP_TYPE_READBACK` buffer mapped once for its lifetime.
+        if unsafe { resource.Map(0, None, Some(&mut data)) }.is_err() || data.is_null() {
+            tracing::warn!("a read-back buffer could not be mapped");
+            return None;
+        }
+        Some(Self {
+            resource,
+            data: data.cast(),
+        })
+    }
+
+    pub(crate) fn resource(&self) -> &ID3D12Resource {
+        &self.resource
+    }
+
+    pub(crate) fn data(&self) -> *const u8 {
+        self.data.cast_const()
+    }
+}
+
+impl Drop for MappedReadback {
+    fn drop(&mut self) {
+        // SAFETY: mapped once in `MappedReadback::new`, never unmapped while pooled.
+        unsafe { self.resource.Unmap(0, None) };
+    }
+}
+
+pub(crate) type TextureReadback = ReadbackLease<'static, MappedReadback>;
 
 /// An exclusive buffer owned by a list's recorded texture readback. It stays
 /// checked out while that recording exists, even after one execution lands.
@@ -2526,6 +2586,10 @@ pub(crate) struct ReadbackLease<'a, T> {
 impl<T> ReadbackLease<'_, T> {
     pub(crate) fn resource(&self) -> &T {
         self.buffer.as_ref().expect("a live readback has its buffer")
+    }
+
+    pub(crate) fn capacity(&self) -> u64 {
+        self.bytes
     }
 
     pub(crate) fn stats(&self) -> ReadbackStats {
@@ -2712,14 +2776,14 @@ mod readback_pool_tests {
         };
         let take = || -> TextureReadback {
             host.texture_readbacks
-                .take(ROW, CLASS, |bytes| host.read_back_buffer(bytes))
+                .take(ROW, CLASS, |bytes| host.mapped_read_back_buffer(bytes))
                 .expect("a pooled readback buffer")
         };
         let record = |source: &ID3D12Resource, lease: TextureReadback, dst: &mut [u8; ROW as usize]| {
             let list = host.new_list().unwrap();
             // SAFETY: a full initialized upload row, an open list, and a
             // live readback resource in COPY_DEST.
-            unsafe { list.list.CopyBufferRegion(lease.resource(), 0, source, 0, ROW) };
+            unsafe { list.list.CopyBufferRegion(lease.resource().resource(), 0, source, 0, ROW) };
             list.deferred().texture_backs.push(crate::texback::buffer_back_for_test(lease, dst));
             list.close();
             list
@@ -2734,7 +2798,7 @@ mod readback_pool_tests {
         let (source_a, data_a) = upload(0x1a);
         let mut dst_a = [0; ROW as usize];
         let lease_a = take();
-        let address_a = lease_a.resource().as_raw();
+        let address_a = lease_a.resource().resource().as_raw();
         let list_a = record(&source_a, lease_a, &mut dst_a);
         if !submit(&[Some(list_a.list.cast().unwrap())], 1) {
             // Keep potential GPU uses alive on the failure path.
@@ -2747,7 +2811,7 @@ mod readback_pool_tests {
         // The first fence did not retire the closed recording. A second
         // list must get a different destination before both run together.
         let lease_b = take();
-        assert_ne!(lease_b.resource().as_raw(), address_a);
+        assert_ne!(lease_b.resource().resource().as_raw(), address_a);
         let (source_b, _) = upload(0x2b);
         let mut dst_b = [0; ROW as usize];
         let list_b = record(&source_b, lease_b, &mut dst_b);
@@ -2766,7 +2830,7 @@ mod readback_pool_tests {
 
         list_a.reset();
         let reassigned = take();
-        assert_eq!(reassigned.resource().as_raw(), address_a);
+        assert_eq!(reassigned.resource().resource().as_raw(), address_a);
     }
 }
 
@@ -2859,7 +2923,7 @@ pub(crate) static SPARE_TRIMMED: std::sync::atomic::AtomicU64 = std::sync::atomi
 fn trim_spare_chunks() {
     uav_pool::trim_uav_spare_pressure();
     if let Some(h) = host_made() {
-        h.texture_readbacks.trim();
+        h.texture_readbacks.trim_all();
     }
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
@@ -3309,7 +3373,7 @@ struct Deferred {
     /// has run: the host buffer the list copies the texels into, the title
     /// memory they go to, the bytes of a row, the rows, the title's row
     /// pitch.
-    backs: Vec<(ID3D12Resource, usize, [usize; 3])>,
+    backs: Vec<(TextureReadback, usize, [usize; 3])>,
     /// Title textures of the kinds copied back ([`crate::texback`]) that
     /// the list's shaders write, copied when the list closes.
     back_wanted: Vec<crate::texback::Target>,
@@ -3434,6 +3498,14 @@ impl Drop for Deferred {
             let mut uavs = std::mem::take(&mut self.retired_uavs);
             uavs.append(&mut self.between_uavs);
             uav_pool::retire_uavs(uavs);
+        }
+        // Unreset/aborted lists may still have GPU copies in flight into these
+        // read-back buffers: defer returning them to the pool until fences settle.
+        if !self.backs.is_empty() {
+            retire(std::mem::take(&mut self.backs));
+        }
+        if !self.texture_backs.is_empty() {
+            retire(std::mem::take(&mut self.texture_backs));
         }
     }
 }
@@ -4237,6 +4309,7 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
         let deferred = list.deferred();
         written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
         written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row)));
+        written.extend(deferred.texture_backs.iter().map(crate::texback::Back::range));
     }
     let mut joined = Vec::new();
     join_ranges(&mut joined, written);
@@ -5042,30 +5115,31 @@ fn read_backs(list: &HostList) {
         crate::texback::land(back);
     }
     for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
-        let mut data = std::ptr::null_mut();
-        // SAFETY: a read-back buffer of ours, written by the list that has
-        // run; the title's destination holds every row (checked when the
-        // copy was recorded).
+        let stride = row.next_multiple_of(256);
+        let needed = rows.saturating_sub(1) * stride + *row;
+        if needed > buffer.capacity() as usize {
+            continue;
+        }
+        let from = buffer.resource().data();
+        // SAFETY: a persistently mapped read-back buffer of ours, written by
+        // the list that has run; the title's destination holds every row
+        // (checked when the copy was recorded).
         unsafe {
-            if buffer.Map(0, None, Some(&mut data)).is_ok() && !data.is_null() {
-                let from = data.cast::<u8>().cast_const();
-                for line in 0..*rows {
-                    std::ptr::copy_nonoverlapping(from.add(line * row.next_multiple_of(256)), (*at as *mut u8).add(line * pitch), *row);
-                }
-                // The walls trace: what the title is handed (one row of at
-                // most 24 values: its 5x1 and 1x1 float targets).
-                if walls_trace() && *rows == 1 && *row <= 96 {
-                    let mut values = [0f32; 24];
-                    std::ptr::copy_nonoverlapping(from, values.as_mut_ptr().cast::<u8>(), *row & !3);
-                    tracing::info!(
-                        frame = crate::frame::current(),
-                        to = format_args!("{:#x}", *at),
-                        bytes = *row,
-                        values = ?&values[..*row / 4],
-                        "walls trace: a read-back lands in title memory"
-                    );
-                }
-                buffer.Unmap(0, None);
+            for line in 0..*rows {
+                std::ptr::copy_nonoverlapping(from.add(line * stride), (*at as *mut u8).add(line * pitch), *row);
+            }
+            // The walls trace: what the title is handed (one row of at
+            // most 24 values: its 5x1 and 1x1 float targets).
+            if walls_trace() && *rows == 1 && *row <= 96 {
+                let mut values = [0f32; 24];
+                std::ptr::copy_nonoverlapping(from, values.as_mut_ptr().cast::<u8>(), *row & !3);
+                tracing::info!(
+                    frame = crate::frame::current(),
+                    to = format_args!("{:#x}", *at),
+                    bytes = *row,
+                    values = ?&values[..*row / 4],
+                    "walls trace: a read-back lands in title memory"
+                );
             }
         }
     }
@@ -8437,7 +8511,7 @@ impl HostList {
     /// from `buffer` (rows 256-byte pitched, see `PlacedFootprint::host_rows`)
     /// to title memory at `dst`, pitched `pitch`. The buffer lives until
     /// the list is reset.
-    pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
+    pub(crate) fn defer_read_back(&self, buffer: TextureReadback, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
         self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
     }
 
@@ -10329,12 +10403,16 @@ impl Host {
     }
 
     /// A buffer in the upload heap, mapped for writing.
+    fn mapped_read_back_buffer(&self, size: u64) -> Option<MappedReadback> {
+        self.read_back_buffer(size).and_then(MappedReadback::new)
+    }
+
     /// A buffer of `size` bytes the card writes and we read (a read back),
-    /// pooled by default (`VICTORY_READBACK_POOL=0` disables it; capped at
-    /// `VICTORY_READBACK_POOL_MB`, default `64` MiB).
+    /// pooled and persistently mapped by default (`VICTORY_READBACK_POOL=0`
+    /// disables pooling; capped at `VICTORY_READBACK_POOL_MB`, default `64` MiB).
     pub(crate) fn texture_readback_buffer(&'static self, size: u64) -> Option<TextureReadback> {
         self.texture_readbacks.take(size, texture_readback_idle_limit(), |bytes| {
-            self.read_back_buffer(bytes)
+            self.mapped_read_back_buffer(bytes)
         })
     }
 
@@ -13083,6 +13161,43 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         }
         d.clear();
         assert!(d.refreshed.is_empty() && d.refreshed.capacity() < 5000);
+    }
+
+    /// Part `N` writing a texture readback (`deferred.texture_backs`) over
+    /// `[a, b)` cannot be joined with part `N+1` reading `[a, b)` on the CPU
+    /// (`Step::Fill`), while non-overlapping ranges still join.
+    #[test]
+    fn joinable_waits_for_texture_backs_and_joins_disjoint_parts() {
+        let Some(host) = super::host() else {
+            return;
+        };
+        let ahead = host.new_list().unwrap();
+        let (a, b) = (0x20_0000usize, 0x28_0000usize);
+        ahead.deferred().texture_backs.push(crate::texback::Back::test_range(a, b));
+
+        // Overlapping `Step::Fill` (> 64 KiB so `fill_is_titles` never masks it) is blocked.
+        let next_overlap = host.new_list().unwrap();
+        next_overlap.defer_fill(0x1000 as *mut u8, (a + 0x1_0000) as *const u8, 0x2_0000);
+        assert!(!super::joinable(std::iter::once(&ahead), &[&next_overlap]));
+
+        // Single-byte overlap at the start boundary `[a - 0x2_0000 + 1, a + 1)` is also blocked.
+        let next_edge = host.new_list().unwrap();
+        next_edge.defer_fill(0x1000 as *mut u8, (a - 0x2_0000 + 1) as *const u8, 0x2_0000);
+        assert!(!super::joinable(std::iter::once(&ahead), &[&next_edge]));
+
+        // Adjacent `[a - 0x2_0000, a)` and disjoint `[b, b + 0x2_0000)` ranges still join.
+        let next_before = host.new_list().unwrap();
+        next_before.defer_fill(0x1000 as *mut u8, (a - 0x2_0000) as *const u8, 0x2_0000);
+        assert!(super::joinable(std::iter::once(&ahead), &[&next_before]));
+
+        let next_after = host.new_list().unwrap();
+        next_after.defer_fill(0x1000 as *mut u8, b as *const u8, 0x2_0000);
+        assert!(super::joinable(std::iter::once(&ahead), &[&next_after]));
+
+        for list in [&ahead, &next_overlap, &next_edge, &next_before, &next_after] {
+            list.close();
+            list.reset();
+        }
     }
 }
 
