@@ -8966,7 +8966,7 @@ static AFTER_SEND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// Whether a submission sent ahead begins the round of the heaps' records
 /// (`crate::descriptor::begin_sync_heaps`) as soon as it holds the
 /// submission lock, before the steps done on the card are planned and
-/// flights are looked at (`VICTORY_HEAP_SYNC_FIRST=1`; off by default: after
+/// flights are looked at (on by default; `VICTORY_HEAP_SYNC_FIRST=0`: after
 /// them, as before).
 ///
 /// The submitting thread waited for those rounds at the end of its
@@ -8978,9 +8978,27 @@ static AFTER_SEND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// (which the console's card could miss as well) is left to the next round;
 /// a submission that waited for flights to land begins another round after
 /// the wait, as the round began there saw what they landed.
+fn parse_heap_sync_first(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v != "0")
+}
+
 fn heap_sync_first() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_HEAP_SYNC_FIRST"))
+    *ON.get_or_init(|| parse_heap_sync_first(std::env::var_os("VICTORY_HEAP_SYNC_FIRST").as_deref()))
+}
+
+#[cfg(test)]
+mod heap_sync_first_tests {
+    use super::parse_heap_sync_first;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn heap_sync_first_defaults_on_and_honors_zero_override() {
+        assert!(parse_heap_sync_first(None));
+        assert!(parse_heap_sync_first(Some(OsStr::new("1"))));
+        assert!(parse_heap_sync_first(Some(OsStr::new(""))));
+        assert!(!parse_heap_sync_first(Some(OsStr::new("0"))));
+    }
 }
 
 /// Since the last frame line, with [`heap_sync_first`]: submissions whose
@@ -9054,7 +9072,7 @@ fn submit_split_line(frames: f64) {
     let [first, again] = [0, 1].map(|i| HEAP_SYNC_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if first + again > 0.0 {
         tracing::info!(
-            "the heaps' records begun as a submission took the lock, per frame (VICTORY_HEAP_SYNC_FIRST=1): {first:.1}, and \
+            "the heaps' records begun as a submission took the lock, per frame (VICTORY_HEAP_SYNC_FIRST=0: off): {first:.1}, and \
              {again:.1} begun again after a wait for flights"
         );
     }
