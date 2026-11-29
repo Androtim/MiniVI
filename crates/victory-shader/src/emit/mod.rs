@@ -3168,6 +3168,103 @@ mod atomic_tests {
             }
         }
     }
+
+    #[test]
+    fn array_calculate_lod_passes_undef_for_slice_coord() {
+        use crate::native::{PsInput, RootParam, StageIo, Usage};
+        let words: [u32; 11] = [
+            0xBE81_0380, // s_mov_b32 s1, 0
+            0xBE83_0380, // s_mov_b32 s3, 0
+            0xF40C_0200,
+            0xFA00_0000, // s_load_dwordx8 s[8:15], s[0:1], 0
+            0xF408_0401,
+            0xFA00_0000, // s_load_dwordx4 s[16:19], s[2:3], 0
+            0xF180_0128, // image_get_lod dim=5 (2D array), dmask=1
+            0x0082_0400, // v4, v[0:2], s[8:15], s[16:19]
+            0xF800_180F,
+            0x0404_0404, // exp mrt0 v4, v4, v4, v4 done vm
+            0xBF81_0000, // s_endpgm
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 2,
+                    slot: 1,
+                },
+            ],
+            used: vec![],
+            io: StageIo::Ps {
+                inputs: vec![PsInput {
+                    usage: Usage::Generic,
+                    row: 0,
+                    mask: 0b0111,
+                    attr: 0,
+                    flat: false,
+                    fp16: false,
+                    pack2: false,
+                    row2: 0,
+                }],
+                input_addr: 1 << 1, // PERSP_CENTER
+                db_shader_control: 0,
+                patches: vec![],
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let tex0 = super::container::SigElement {
+            name: "TEXCOORD".into(),
+            index: 0,
+            kind: 0,
+            comp: 9,
+            interp: 2,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0b0111,
+            half: false,
+        };
+        let target = super::container::SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let isg1 = super::container::signature(&[tex0], true);
+        let osg1 = super::container::signature(&[target], false);
+        let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
+        let c = Container::parse(&bytes).unwrap();
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, None).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let shader = emit(&c, &native, &p, &st, &io, &res).unwrap();
+        #[cfg(windows)]
+        if let Ok(mut v) =
+            validator::Validator::load(validator::Validator::default_path().as_deref())
+        {
+            v.validate(&mut shader.dxil.clone()).unwrap();
+        }
+    }
 }
 
 #[cfg(test)]
