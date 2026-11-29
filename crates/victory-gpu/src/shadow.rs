@@ -1902,6 +1902,73 @@ pub(crate) fn take_snapshots() {
     wide(copy_jobs(snaps));
 }
 
+/// Copies `len` bytes using AVX2 non-temporal stores (`VMOVNTDQ`).
+///
+/// # Safety
+/// `src` and `dst` must be valid for `len` bytes, must not overlap, and
+/// `len` must be at least 32 bytes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn copy_snapshot_avx2(src: *const u8, dst: *mut u8, len: usize) {
+    use std::arch::x86_64::{__m256i, _mm_sfence, _mm256_loadu_si256, _mm256_stream_si256};
+    debug_assert!(len >= 32);
+    let mut s = src;
+    let mut d = dst;
+    let mut rem = len;
+    let misalign = (d as usize) & 31;
+    if misalign != 0 {
+        let head = 32 - misalign;
+        // SAFETY: `head < 32 <= len` and ranges do not overlap.
+        unsafe { std::ptr::copy_nonoverlapping(s, d, head) };
+        // SAFETY: advancing within bounds.
+        unsafe {
+            s = s.add(head);
+            d = d.add(head);
+        }
+        rem -= head;
+    }
+    while rem >= 128 {
+        // SAFETY: `d` is 32-byte aligned and `rem >= 128`.
+        unsafe {
+            let v0 = _mm256_loadu_si256(s as *const __m256i);
+            let v1 = _mm256_loadu_si256(s.add(32) as *const __m256i);
+            let v2 = _mm256_loadu_si256(s.add(64) as *const __m256i);
+            let v3 = _mm256_loadu_si256(s.add(96) as *const __m256i);
+            _mm256_stream_si256(d as *mut __m256i, v0);
+            _mm256_stream_si256(d.add(32) as *mut __m256i, v1);
+            _mm256_stream_si256(d.add(64) as *mut __m256i, v2);
+            _mm256_stream_si256(d.add(96) as *mut __m256i, v3);
+            s = s.add(128);
+            d = d.add(128);
+        }
+        rem -= 128;
+    }
+    if rem > 0 {
+        // SAFETY: remaining tail within bounds.
+        unsafe { std::ptr::copy_nonoverlapping(s, d, rem) };
+    }
+    // SAFETY: ensure non-temporal stores are globally visible before job returns.
+    _mm_sfence();
+}
+
+/// Copies `len` bytes from `src` to `dst`, using AVX2 non-temporal stores
+/// (`VMOVNTDQ`) for large ranges (>= 64 KiB) so snapshot writes do not pollute
+/// L2/L3 cache or incur read-for-ownership DRAM traffic.
+///
+/// # Safety
+/// `src` and `dst` must be valid for `len` bytes and must not overlap.
+#[inline]
+unsafe fn copy_snapshot(src: *const u8, dst: *mut u8, len: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if len >= 64 * 1024 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support verified at runtime; caller guarantees valid non-overlapping ranges.
+        unsafe { copy_snapshot_avx2(src, dst, len) };
+        return;
+    }
+    // SAFETY: caller guarantees valid non-overlapping `src` and `dst`.
+    unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+}
+
 /// `copies` (from, to, bytes) as pieces of work of about [`WIDE_JOB`]
 /// bytes each: long ones cut, short ones together.
 fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
@@ -1915,7 +1982,7 @@ fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
                 for (src, dst, len) in group {
                     // SAFETY: the caller's ranges: a host copy's mapping and
                     // its snapshot, which do not overlap.
-                    unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+                    unsafe { copy_snapshot(src as *const u8, dst as *mut u8, len) };
                 }
             }));
         }
@@ -2469,6 +2536,11 @@ fn wc_no_back_min() -> u64 {
     })
 }
 
+/// The active cutoff for leaving a WC copy's shader writes on the card.
+fn wc_no_back_cutoff() -> Option<u64> {
+    wc_no_back().then(wc_no_back_min)
+}
+
 /// Bytes shaders were declared to write in write-combined copies and that
 /// were left on the card ([`wc_no_back`]), since the last frame-rate line.
 pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
@@ -2476,7 +2548,9 @@ pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
 /// Whether a title buffer in write-combined memory gets one copy, in card
 /// memory the CPU maps (`D3D12_HEAP_TYPE_GPU_UPLOAD`: a resizable BAR, this
 /// PC's 4070 SUPER has a 16 GiB one) instead of two sides
-/// (`VICTORY_WC_BAR=1`; off by default: an experiment).
+/// (`VICTORY_WC_BAR=1`; off by default). Honor the write-back size policy:
+/// small shader results can feed title CPU reads or refreshes of other copies.
+/// `VICTORY_WC_BAR=2` selects the original policy for comparison.
 ///
 /// Refreshes write title memory into the mapping through the bus (as they
 /// write a CPU's side now); shaders read and write the card's memory; there
@@ -2492,9 +2566,18 @@ pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
 /// fifth of the budget is free; the PC's memory of the CPU's side is saved.
 /// Copies already made, or turned down for room, keep their two sides or
 /// stay in the PC's memory.
-fn wc_bar() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WC_BAR").is_some_and(|v| v == "1"))
+fn wc_bar(len: u64) -> bool {
+    static MODE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let mode = MODE.get_or_init(|| std::env::var("VICTORY_WC_BAR").ok());
+    wc_bar_allowed(mode.as_deref(), wc_no_back_cutoff(), len)
+}
+
+fn wc_bar_allowed(mode: Option<&str>, cutoff: Option<u64>, len: u64) -> bool {
+    match mode {
+        Some("1") => cutoff.is_some_and(|min| len >= min),
+        Some("2") => true,
+        _ => false,
+    }
 }
 
 /// A buffer of `size` bytes in card memory the CPU maps, for [`wc_bar`],
@@ -3534,7 +3617,7 @@ impl Shadow {
         // (`VICTORY_WC_NO_BACK`, and always for `VICTORY_WC_BAR`'s copies,
         // which the CPU would read through the bus): what shaders write stays
         // on the card.
-        if (self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() || self.mapped && !self.window)
+        if (self.card.is_some() && wc_no_back_cutoff().is_some_and(|min| self.len >= min) || self.mapped && !self.window)
             && self.write_combined()
         {
             self.written.store(true, Ordering::Relaxed);
@@ -5612,7 +5695,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // Write-combined memory with `VICTORY_WC_BAR`: one buffer in the card's
         // memory that the CPU maps, no CPU's side, nothing sent, and what
         // shaders write stays there ([`wc_bar`]).
-        if wc_bar()
+        if wc_bar(len)
             && is_write_combined(key.0, len)
             && let Some((buffer, data)) = wc_mapped_for(size)
         {
@@ -6097,8 +6180,76 @@ pub(crate) fn exact_line(frames: f64) {
 }
 
 #[cfg(test)]
+mod snapshot_copy_tests {
+    use super::copy_snapshot;
+
+    #[test]
+    fn copy_snapshot_handles_small_large_unaligned_and_tail_ranges() {
+        const CANARY: u8 = 0xA5;
+        let lengths = [
+            0usize,
+            1,
+            31,
+            32,
+            1025,
+            65535,
+            65536,
+            65536 + 17,
+            65536 + 129,
+            65536 + 255,
+        ];
+        let offsets = [0usize, 1, 7, 15, 31];
+        for &len in &lengths {
+            let mut src_buf = vec![0u8; len + 64];
+            for (idx, b) in src_buf.iter_mut().enumerate() {
+                *b = (idx.wrapping_mul(31) ^ (idx >> 5) ^ 0x5A) as u8;
+            }
+            for &src_off in &offsets {
+                for &dst_off in &offsets {
+                    let mut dst_buf = vec![CANARY; len + 64];
+                    // SAFETY: `src_off + len` and `dst_off + len` stay inside their distinct buffers.
+                    unsafe {
+                        copy_snapshot(
+                            src_buf.as_ptr().add(src_off),
+                            dst_buf.as_mut_ptr().add(dst_off),
+                            len,
+                        );
+                    }
+                    assert_eq!(
+                        &dst_buf[dst_off..dst_off + len],
+                        &src_buf[src_off..src_off + len],
+                        "mismatch for len={len} src_off={src_off} dst_off={dst_off}"
+                    );
+                    assert!(
+                        dst_buf[..dst_off].iter().all(|&b| b == CANARY),
+                        "leading canary clobbered for len={len} src_off={src_off} dst_off={dst_off}"
+                    );
+                    assert!(
+                        dst_buf[dst_off + len..].iter().all(|&b| b == CANARY),
+                        "trailing canary clobbered for len={len} src_off={src_off} dst_off={dst_off}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod write_combined_tests {
-    use super::{is_write_combined, title_memory_write_combined, write_combined_freed};
+    use super::{is_write_combined, title_memory_write_combined, wc_bar_allowed, write_combined_freed};
+
+    #[test]
+    fn bar_obeys_write_back_policy_unless_legacy_mode_is_selected() {
+        let min = 1 << 20;
+        assert!(!wc_bar_allowed(None, Some(min), min));
+        assert!(!wc_bar_allowed(Some("0"), Some(min), min));
+        assert!(!wc_bar_allowed(Some("1"), None, min));
+        assert!(!wc_bar_allowed(Some("1"), Some(min), min - 1));
+        assert!(wc_bar_allowed(Some("1"), Some(min), min));
+        assert!(wc_bar_allowed(Some("1"), Some(0), 4));
+        assert!(wc_bar_allowed(Some("2"), None, 4));
+        assert!(wc_bar_allowed(Some("2"), Some(min), 4));
+    }
 
     /// A copy counts as write-combined only inside one such region, and not
     /// after the region is let go (part of it or the whole allocation).
