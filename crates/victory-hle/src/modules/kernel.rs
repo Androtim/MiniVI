@@ -506,7 +506,7 @@ fn run_time() -> std::time::Duration {
     if !ok {
         return std::time::Duration::ZERO;
     }
-    std::time::Duration::from_nanos(ticks(now).saturating_sub(ticks(created)) * 100)
+    std::time::Duration::from_nanos(ticks(now).saturating_sub(ticks(created)).saturating_mul(100))
 }
 
 /// Title threads raised only by `VICTORY_STARTUP_PRIORITIES`, keyed by Win32
@@ -516,19 +516,21 @@ static STARTUP_RAISED: std::sync::Mutex<Option<Vec<(u32, usize, i32)>>> =
 
 /// Records a startup-raised priority for `tid`, updating its `asked` level in
 /// place if already tracked or duplicating a handle on first raise.
+/// Returns `(handle, inserted, prev_asked)`.
 fn record_startup_entry(
     entries: &mut Vec<(u32, usize, i32)>,
     tid: u32,
     asked: i32,
     make_handle: impl FnOnce() -> Option<usize>,
-) -> Option<(usize, bool)> {
+) -> Option<(usize, bool, Option<i32>)> {
     if let Some(existing) = entries.iter_mut().find(|e| e.0 == tid) {
+        let prev = existing.2;
         existing.2 = asked;
-        return Some((existing.1, false));
+        return Some((existing.1, false, Some(prev)));
     }
     let handle = make_handle()?;
     entries.push((tid, handle, asked));
-    Some((handle, true))
+    Some((handle, true, None))
 }
 
 /// Removes any pending startup-restore entry for `tid`, returning its handle.
@@ -537,6 +539,31 @@ fn take_startup_entry(entries: &mut Vec<(u32, usize, i32)>, tid: u32) -> Option<
         .iter()
         .position(|e| e.0 == tid)
         .map(|idx| entries.swap_remove(idx).1)
+}
+
+/// Finalizes `STARTUP_RAISED` after Win32 `SetThreadPriority` returns `ok`,
+/// rolling back newly inserted/overwritten state on failure or retiring any
+/// displaced handle on success.
+fn finish_startup_entry(
+    entries: &mut Vec<(u32, usize, i32)>,
+    tid: u32,
+    ok: i32,
+    should_raise: bool,
+    inserted_handle: bool,
+    prev_asked: Option<i32>,
+) -> Option<usize> {
+    if ok == 0 {
+        if inserted_handle {
+            return take_startup_entry(entries, tid);
+        }
+        if let Some(prev) = prev_asked
+            && let Some(existing) = entries.iter_mut().find(|e| e.0 == tid)
+        {
+            existing.2 = prev;
+        }
+        return None;
+    }
+    (!should_raise).then(|| take_startup_entry(entries, tid)).flatten()
 }
 
 /// Ends the startup raise: each thread it raised gets what it asked for.
@@ -584,10 +611,11 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
         let tid = unsafe { GetThreadId(thread) };
         let mut guard = STARTUP_RAISED.lock().unwrap_or_else(|e| e.into_inner());
         let mut inserted_handle = false;
-        let mut displaced_handle = None;
-        if raise && title_priority(priority, true, cap) != title_priority(priority, false, cap) {
+        let mut prev_asked = None;
+        let should_raise = raise && title_priority(priority, true, cap) != title_priority(priority, false, cap);
+        if should_raise {
             raise = if let Some(entries) = guard.as_mut().filter(|_| tid != 0) {
-                if let Some((_handle, inserted)) = record_startup_entry(entries, tid, priority, || {
+                if let Some((_handle, inserted, prev)) = record_startup_entry(entries, tid, priority, || {
                     let mut kept = std::ptr::null_mut();
                     // SAFETY: a duplicate of the title's handle (a real one also for
                     // the current thread's pseudo handle), closed when given back.
@@ -605,6 +633,7 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
                     (dup != 0).then_some(kept as usize)
                 }) {
                     inserted_handle = inserted;
+                    prev_asked = prev;
                     true
                 } else {
                     false
@@ -612,25 +641,19 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
             } else {
                 false
             };
-        } else if let Some(entries) = guard.as_mut().filter(|_| tid != 0) {
-            displaced_handle = take_startup_entry(entries, tid);
         }
         let given = title_priority(priority, raise, cap);
         // Hold `STARTUP_RAISED` across Win32 `SetThreadPriority` so
         // `give_back_startup_raises` cannot restore before `given` is applied.
         // SAFETY: the title passes a thread handle.
         let ok = unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, given) };
-        if ok == 0
-            && inserted_handle
-            && let Some(entries) = guard.as_mut()
-            && let Some(removed) = take_startup_entry(entries, tid)
-        {
-            // SAFETY: handle duplicated just above for a call that failed.
-            unsafe { CloseHandle(removed as _) };
-        }
+        let retired_handle = guard
+            .as_mut()
+            .filter(|_| tid != 0)
+            .and_then(|entries| finish_startup_entry(entries, tid, ok, should_raise, inserted_handle, prev_asked));
         drop(guard);
-        if let Some(handle) = displaced_handle {
-            // SAFETY: duplicated handle displaced by a newer non-raised priority.
+        if let Some(handle) = retired_handle {
+            // SAFETY: duplicated handle retired after failed insert or displaced by a newer non-raised priority.
             unsafe { CloseHandle(handle as _) };
         }
         (given, ok)
@@ -965,27 +988,49 @@ mod tests {
     fn startup_raised_entries_deduplicate_and_clear_on_newer_priority() {
         let mut entries = Vec::new();
         let mut dup_calls = 0usize;
-        // First raise allocates/duplicates a handle once.
+        // First raise allocates/duplicates a handle once; failed Win32 call rolls it back.
+        assert_eq!(
+            record_startup_entry(&mut entries, 99, -15, || Some(0x999)),
+            Some((0x999, true, None))
+        );
+        assert_eq!(finish_startup_entry(&mut entries, 99, 0, true, true, None), Some(0x999));
+        assert!(entries.is_empty());
+
+        // First raise succeeds and records the handle.
         assert_eq!(
             record_startup_entry(&mut entries, 42, -15, || {
                 dup_calls += 1;
                 Some(0x100)
             }),
-            Some((0x100, true))
+            Some((0x100, true, None))
         );
-        // Repeated raise on the same tid updates `asked` without duplicating again.
+        assert_eq!(finish_startup_entry(&mut entries, 42, 1, true, true, None), None);
+        // Repeated raise that fails Win32 SetThreadPriority restores the prior asked value.
+        let (_, inserted, prev) = record_startup_entry(&mut entries, 42, -1, || Some(0x300)).unwrap();
+        assert!(!inserted);
+        assert_eq!(prev, Some(-15));
+        assert_eq!(finish_startup_entry(&mut entries, 42, 0, true, inserted, prev), None);
+        assert_eq!(entries, [(42, 0x100, -15)]);
+
+        // Repeated raise that succeeds updates `asked` in place without duplicating again.
         assert_eq!(
             record_startup_entry(&mut entries, 42, -2, || {
                 dup_calls += 1;
                 Some(0x200)
             }),
-            Some((0x100, false))
+            Some((0x100, false, Some(-15)))
         );
+        assert_eq!(finish_startup_entry(&mut entries, 42, 1, true, false, Some(-15)), None);
         assert_eq!(dup_calls, 1);
         assert_eq!(entries, [(42, 0x100, -2)]);
-        // Setting a non-raised priority drops the pending entry and yields its handle.
-        assert_eq!(take_startup_entry(&mut entries, 42), Some(0x100));
-        assert_eq!(take_startup_entry(&mut entries, 42), None);
+
+        // A failing non-raised priority keeps the pending restore entry intact.
+        assert_eq!(finish_startup_entry(&mut entries, 42, 0, false, false, None), None);
+        assert_eq!(entries, [(42, 0x100, -2)]);
+
+        // A succeeding non-raised priority drops the pending entry and yields its handle.
+        assert_eq!(finish_startup_entry(&mut entries, 42, 1, false, false, None), Some(0x100));
+        assert_eq!(finish_startup_entry(&mut entries, 42, 1, false, false, None), None);
         assert!(entries.is_empty());
     }
 
