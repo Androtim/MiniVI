@@ -456,17 +456,29 @@ pub(crate) fn sync_heaps() {
         // The records of some frames ago that no draw read through a table
         // since: a shader may pick them by index.
         let before = host.copied_before(frame);
-        let of_tables = std::sync::atomic::AtomicU64::new(0);
-        crate::land::each_view(true, before.len().div_ceil(records_a_job), &|n| {
-            for &index in before.chunks(records_a_job).nth(n).unwrap_or_default() {
+        let of_tables = if before.len() <= records_a_job {
+            let mut tabled_n = 0u64;
+            for &index in &before {
                 if host.copied_tabled(index, frame) {
-                    of_tables.fetch_add(1, Relaxed);
+                    tabled_n += 1;
                 } else {
                     host.mirror(index, start + u64::from(index) * step, false);
                 }
             }
-        });
-        let of_tables = of_tables.into_inner();
+            tabled_n
+        } else {
+            let of_tables = std::sync::atomic::AtomicU64::new(0);
+            crate::land::each_view(true, before.len().div_ceil(records_a_job), &|n| {
+                for &index in before.chunks(records_a_job).nth(n).unwrap_or_default() {
+                    if host.copied_tabled(index, frame) {
+                        of_tables.fetch_add(1, Relaxed);
+                    } else {
+                        host.mirror(index, start + u64::from(index) * step, false);
+                    }
+                }
+            });
+            of_tables.into_inner()
+        };
         tabled += of_tables;
         mirrored += before.len() as u64 - of_tables;
         kinds[4] += before.len() as u64 - of_tables;
@@ -490,13 +502,13 @@ pub(crate) fn sync_heaps() {
         let copied = host.copied_begin(step as usize);
         let samplers = heap.samplers();
         let in_place = sync_in_place() && step == 32 && crate::safecopy::on();
-        let found: Vec<std::sync::Mutex<SyncPart>> = parts.chunks(pages_a_job).map(|_| Default::default()).collect();
-        crate::land::each_view(true, found.len(), &|n| {
+        let jobs = parts.len().div_ceil(pages_a_job);
+        let process_chunk = |chunk: &[(usize, usize)]| -> SyncPart {
             let mut out = SyncPart::default();
             let mut page_bytes: Vec<u8> = Vec::new();
             let mut changed: Vec<u32> = Vec::new();
             let mut bits: Vec<u64> = Vec::new();
-            for &(from, to) in parts.chunks(pages_a_job).nth(n).unwrap_or_default() {
+            for &(from, to) in chunk {
                 let slots = changed_slots(from, to, start as usize, step, mirrored_count);
                 // A record that straddles the range's ends is left
                 // to the range that holds its first byte.
@@ -588,33 +600,58 @@ pub(crate) fn sync_heaps() {
                     }] += 1;
                 }
             }
-            *found[n].lock().unwrap_or_else(|e| e.into_inner()) = out;
-        });
+            out
+        };
+        let merged = if jobs <= 1 {
+            process_chunk(&parts)
+        } else {
+            let shared = std::sync::Mutex::new(SyncPart::default());
+            crate::land::each_view(true, jobs, &|n| {
+                let mut out = process_chunk(parts.chunks(pages_a_job).nth(n).unwrap_or_default());
+                let mut acc = shared.lock().unwrap_or_else(|e| e.into_inner());
+                acc.pages += out.pages;
+                acc.views += out.views;
+                acc.bytes += out.bytes;
+                acc.looked += out.looked;
+                acc.short += out.short;
+                acc.tabled += out.tabled;
+                acc.nothing += out.nothing;
+                acc.wait.append(&mut out.wait);
+                acc.make.append(&mut out.make);
+                for (kind, count) in acc.kinds.iter_mut().zip(out.kinds) {
+                    *kind += count;
+                }
+            });
+            shared.into_inner().unwrap_or_else(|e| e.into_inner())
+        };
         drop(copied);
-        for part in found {
-            let mut part = part.into_inner().unwrap_or_else(|e| e.into_inner());
-            pages += part.pages;
-            views += part.views;
-            bytes += part.bytes;
-            looked += part.looked;
-            short += part.short;
-            tabled += part.tabled;
-            kinds[0] += part.nothing;
-            later += part.wait.len() as u64;
-            mirrored += part.make.len() as u64;
-            wait.append(&mut part.wait);
-            make.append(&mut part.make);
-            for (kind, n) in kinds.iter_mut().zip(part.kinds) {
-                *kind += n;
-            }
+        pages += merged.pages;
+        views += merged.views;
+        bytes += merged.bytes;
+        looked += merged.looked;
+        short += merged.short;
+        tabled += merged.tabled;
+        kinds[0] += merged.nothing;
+        later += merged.wait.len() as u64;
+        mirrored += merged.make.len() as u64;
+        wait.extend(merged.wait);
+        make.extend(merged.make);
+        for (kind, n) in kinds.iter_mut().zip(merged.kinds) {
+            *kind += n;
         }
         spent[1] += since(began);
         let began = std::time::Instant::now();
-        crate::land::each_view(true, make.len().div_ceil(records_a_job), &|n| {
-            for &index in make.chunks(records_a_job).nth(n).unwrap_or_default() {
+        if make.len() <= records_a_job {
+            for &index in &make {
                 host.mirror(index, start + u64::from(index) * step, false);
             }
-        });
+        } else {
+            crate::land::each_view(true, make.len().div_ceil(records_a_job), &|n| {
+                for &index in make.chunks(records_a_job).nth(n).unwrap_or_default() {
+                    host.mirror(index, start + u64::from(index) * step, false);
+                }
+            });
+        }
         spent[2] += since(began);
         if !wait.is_empty() {
             host.copied_wait(frame, std::mem::take(&mut wait));
