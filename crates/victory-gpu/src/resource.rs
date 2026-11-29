@@ -2683,15 +2683,20 @@ fn frame_at(ring: &std::collections::VecDeque<(u64, u64)>, at_ms: u64) -> Option
     ring.iter().rev().find(|&&(_, ms)| ms <= at_ms).map(|&(frame, _)| frame)
 }
 
-/// The addresses of the oldest of `copies` (address, last use, bytes),
-/// sorted, whose bytes first cover `need`.
+/// The addresses of `copies` (`(at, last_used, bytes, block_used)`), sorted,
+/// preferring idle copies in sparse pool blocks (`block_used < sparse_limit`,
+/// least-populated block first then oldest) before dense/non-pooled LRU copies,
+/// whose bytes first cover `need`.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn oldest_covering(mut copies: Vec<(usize, u64, u64)>, need: u64) -> Vec<usize> {
-    copies.sort_by_key(|&(_, used, _)| used);
+fn evict_covering(mut copies: Vec<(usize, u64, u64, u64)>, need: u64, sparse_limit: u64) -> Vec<usize> {
+    copies.sort_by_key(|&(_, used, _, block_used)| {
+        let sparse = block_used < sparse_limit;
+        (!sparse, if sparse { block_used } else { u64::MAX }, used)
+    });
     let mut sum = 0u64;
     let mut out: Vec<usize> = copies
         .into_iter()
-        .take_while(|&(_, _, bytes)| {
+        .take_while(|&(_, _, bytes, _)| {
             let more = sum < need;
             sum += bytes;
             more
@@ -2700,6 +2705,14 @@ fn oldest_covering(mut copies: Vec<(usize, u64, u64)>, need: u64) -> Vec<usize> 
         .collect();
     out.sort_unstable();
     out
+}
+
+/// The addresses of the oldest of `copies` (address, last use, bytes),
+/// sorted, whose bytes first cover `need`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn oldest_covering(copies: Vec<(usize, u64, u64)>, need: u64) -> Vec<usize> {
+    let wrapped = copies.into_iter().map(|(at, used, bytes)| (at, used, bytes, u64::MAX)).collect();
+    evict_covering(wrapped, need, 0)
 }
 
 /// With [`slot_evict_settings`], under pressure: lets go of idle host
@@ -2764,6 +2777,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
     let all = textures();
     let mut copies = Vec::new();
     let mut raws = std::collections::HashMap::new();
+    let mut at_raw = std::collections::HashMap::new();
     for &at in all.iter() {
         // SAFETY: as in `let_go_idle`.
         let r = unsafe { &*(at as *const Resource) };
@@ -2782,8 +2796,10 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
         if let Some((host, _)) = made.as_ref()
             && std::sync::Arc::strong_count(host) == 1
         {
+            let raw = windows::core::Interface::as_raw(&host.texture) as usize;
             copies.push((at, stamp & 0xffff_ffff, host.card_bytes()));
-            raws.insert(windows::core::Interface::as_raw(&host.texture) as usize, at);
+            raws.insert(raw, at);
+            at_raw.insert(at, raw);
         }
     }
     if copies.is_empty() {
@@ -2793,9 +2809,24 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
     SLOT_STATE[3].store(raws.len() as u64, Relaxed);
     SLOT_STATE[2].store(blocked, Relaxed);
     SLOT_STATE[1].store(kept, Relaxed);
-    copies.retain(|&(at, ..)| slots.contains_key(&at));
+    let raw_list: Vec<usize> = slots
+        .keys()
+        .filter_map(|at| at_raw.get(at).copied())
+        .collect();
+    let block_used = crate::pool::block_used_bytes(&raw_list);
+    let prioritized: Vec<(usize, u64, u64, u64)> = copies
+        .into_iter()
+        .filter(|(at, ..)| slots.contains_key(at))
+        .map(|(at, used, bytes)| {
+            let bu = at_raw
+                .get(&at)
+                .and_then(|raw| block_used.get(raw).copied())
+                .unwrap_or(crate::pool::BLOCK_BYTES);
+            (at, used, bytes, bu)
+        })
+        .collect();
     let (mut n, mut bytes) = (0u64, 0u64);
-    for at in oldest_covering(copies, need) {
+    for at in evict_covering(prioritized, need, crate::pool::BLOCK_BYTES / 2) {
         // SAFETY: as above (the table is held).
         let r = unsafe { &*(at as *const Resource) };
         let reset = crate::descriptor::evict_slots(at, &slots[&at]);
@@ -4105,6 +4136,24 @@ mod tests {
         assert_eq!(oldest_covering(copies.clone(), 10), vec![0x100]);
         assert_eq!(oldest_covering(copies.clone(), 0), Vec::<usize>::new());
         assert_eq!(oldest_covering(copies, 1000), vec![0x100, 0x200, 0x300, 0x400]);
+    }
+
+    #[test]
+    fn evict_covering_drains_sparse_blocks_before_dense_lru() {
+        let limit = 32;
+        // (at, last_used, bytes, block_used):
+        // 0x100 is oldest (used=5) in a dense block (block_used=60),
+        // while 0x200 (used=50, block_used=8) and 0x300 (used=40, block_used=16) are in sparse blocks.
+        let copies = vec![
+            (0x100, 5, 10, 60),
+            (0x200, 50, 10, 8),
+            (0x300, 40, 10, 16),
+            (0x400, 20, 10, 48),
+        ];
+        // Sparsest block (block_used=8) goes first, then next sparse (16), before dense LRU.
+        assert_eq!(evict_covering(copies.clone(), 15, limit), vec![0x200, 0x300]);
+        // Once sparse blocks are exhausted, dense entries fall back to oldest first (used=5).
+        assert_eq!(evict_covering(copies, 25, limit), vec![0x100, 0x200, 0x300]);
     }
 
     #[test]
