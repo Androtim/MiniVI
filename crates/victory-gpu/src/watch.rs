@@ -2933,6 +2933,57 @@ pub fn title_memory_freed(at: usize, len: usize) {
     open(&mut g, at, end * BLOCK);
 }
 
+/// The title decommitted or released memory at `[at, at + len)` (called after
+/// `VirtualFree` succeeds). Windows sets no write-watch bit when zero-filling
+/// decommitted/re-committed pages, so mark the affected pages written in the
+/// journal so host copies see the zeros on refresh.
+pub fn title_memory_decommitted(at: usize, len: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if len == 0 {
+        return;
+    }
+    let end = at.saturating_add(len);
+    let (first, last) = (at / PAGE, end.div_ceil(PAGE));
+    // For very large region releases, only mark pages covered by live shadow spans.
+    const MOST: usize = 1 << 18;
+    let ranges: Vec<(usize, usize)> = if last - first <= MOST {
+        vec![(first, last)]
+    } else {
+        crate::shadow::spans()
+            .into_iter()
+            .map(|(start, bytes, _)| (start as usize, (start + bytes) as usize))
+            .filter(|&(a, b)| a < end && at < b)
+            .map(|(a, b)| (a.max(at) / PAGE, b.min(end).div_ceil(PAGE)))
+            .collect()
+    };
+    let mut noted = 0u64;
+    {
+        let mut j = journal_mut();
+        let now = next_asking();
+        j.ahead_asked = j.ahead_asked.max(now);
+        for (a, b) in ranges {
+            for page in a..b {
+                j.note(page, WHOLE, now);
+                noted += 1;
+            }
+        }
+    }
+    let calls = DECOMMITTED[0].fetch_add(1, Relaxed) + 1;
+    let pages = DECOMMITTED[1].fetch_add(noted, Relaxed) + noted;
+    if calls <= 16 || calls.is_power_of_two() {
+        tracing::info!(
+            calls,
+            pages,
+            at = format_args!("{at:#x}"),
+            len,
+            "title memory decommitted or released: pages noted written"
+        );
+    }
+}
+
+static DECOMMITTED: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// The end of the allocation at `at`, if `inside` lies in it; else `at`.
 fn allocation_end(at: usize, inside: usize) -> usize {
     use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
@@ -4904,6 +4955,31 @@ mod many_askers_tests {
                 });
             }
         });
+        // SAFETY: the reservation made above.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn title_memory_decommitted_marks_pages_written_in_journal() {
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        // SAFETY: a write-watched reservation of our own, freed at the end.
+        let at = unsafe {
+            VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert!(at != 0 && at.is_multiple_of(PAGE));
+        let page0 = at / PAGE;
+        // SAFETY: committed page inside our allocation.
+        unsafe { (at as *mut u32).write_volatile(0x1234_5678) };
+        let (ask1, w1) = writes(at, at + PAGE, false).expect("write-watched");
+        let stamp1 = w1.iter().find(|w| w.0 == page0).map_or(0, |w| w.1);
+        assert!(stamp1 > 0);
+        let (ask2, w2) = writes(at, at + PAGE, false).expect("write-watched");
+        let stamp2 = w2.iter().find(|w| w.0 == page0).map_or(0, |w| w.1);
+        assert!(stamp2 <= ask1, "no new write before decommit");
+        super::title_memory_decommitted(at, PAGE);
+        let (_, w3) = writes(at, at + PAGE, false).expect("write-watched");
+        let stamp3 = w3.iter().find(|w| w.0 == page0).map_or(0, |w| w.1);
+        assert!(stamp3 > ask2, "decommit must advance journal stamp above {ask2}, got {stamp3}");
         // SAFETY: the reservation made above.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }

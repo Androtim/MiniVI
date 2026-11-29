@@ -33,6 +33,64 @@ use windows_sys::core::BOOL;
 use crate::{HleModule, hle_export};
 
 const MIB: usize = 1 << 20;
+/// Host pages: what a commit or decommit covers is rounded out to them.
+const HOST_PAGE: usize = 4096;
+
+/// The host pages holding `[at, at + size)`.
+fn host_pages(at: usize, size: usize) -> (usize, usize) {
+    let start = at & !(HOST_PAGE - 1);
+    let end = at.saturating_add(size).saturating_add(HOST_PAGE - 1) & !(HOST_PAGE - 1);
+    (start, end.max(start))
+}
+
+/// The `[base, end)` span of the host `VirtualAlloc` reservation holding
+/// `address`, queried region by region; `None` if `address` is free/unmapped.
+fn allocation_span(address: usize) -> Option<(usize, usize)> {
+    use windows_sys::Win32::System::Memory::{MEM_FREE, VirtualQuery};
+    let size = size_of::<MEMORY_BASIC_INFORMATION>();
+    // SAFETY: plain data; zero is valid.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: sized structure; the host validates `address`.
+    if unsafe { VirtualQuery(address as *const c_void, &mut info, size) } == 0 || info.State == MEM_FREE {
+        return None;
+    }
+    let base = info.AllocationBase as usize;
+    let mut end = info.BaseAddress as usize + info.RegionSize;
+    loop {
+        // SAFETY: as above.
+        if unsafe { VirtualQuery(end as *const c_void, &mut info, size) } == 0
+            || info.State == MEM_FREE
+            || info.AllocationBase as usize != base
+        {
+            return Some((base, end));
+        }
+        end = info.BaseAddress as usize + info.RegionSize;
+    }
+}
+
+/// The byte span `[start, end)` that `VirtualFree(address, size, kind)`
+/// decommits or releases, or `None` for placeholder split/coalesce or invalid flags.
+fn freed_span(address: usize, size: usize, kind: u32) -> Option<(usize, usize)> {
+    const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
+    use windows_sys::Win32::System::Memory::MEM_DECOMMIT;
+    if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) != 0
+        || kind & (MEM_DECOMMIT | MEM_RELEASE) == 0
+    {
+        return None;
+    }
+    if size != 0 {
+        return Some(host_pages(address, size));
+    }
+    let (base, end) = allocation_span(address)?;
+    Some((
+        if kind & MEM_RELEASE != 0 {
+            base
+        } else {
+            address.max(base) & !(HOST_PAGE - 1)
+        },
+        end,
+    ))
+}
 
 /// Whether we run under Wine (its ntdll exports `wine_get_version`).
 pub(crate) fn on_wine() -> bool {
@@ -376,7 +434,16 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
-            VirtualFree(address, 0, MEM_RELEASE);
+            // Notify the GPU side before and after release so host copies
+            // pick up fresh zeros if the address range is reallocated.
+            let span = freed_span(address as usize, 0, MEM_RELEASE);
+            victory_gpu::title_memory_freed(address as usize, 0);
+            let ok = VirtualFree(address, 0, MEM_RELEASE);
+            if ok != 0
+                && let Some((start, end)) = span
+            {
+                victory_gpu::title_memory_decommitted(start, end - start);
+            }
             return;
         }
         let user = address.cast::<u8>();
@@ -2859,8 +2926,17 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         victory_gpu::title_memory_freed(address as usize, size);
     }
+    // Windows sets no write-watch bit when decommitting or releasing memory, so
+    // record the affected span before freeing and notify the GPU journal on success.
+    let span = freed_span(address as usize, size, kind);
     // SAFETY: the title's own arguments.
-    unsafe { VirtualFree(address, size, kind) }
+    let ok = unsafe { VirtualFree(address, size, kind) };
+    if ok != 0
+        && let Some((start, end)) = span
+    {
+        victory_gpu::title_memory_decommitted(start, end - start);
+    }
+    ok
 }
 
 /// The title's own `VirtualQuery`, while views are kept in the books alone
@@ -3009,6 +3085,34 @@ mod tests {
         assert_eq!(size_of::<WorkingSet>(), 0x50);
         assert_eq!(size_of::<BasicInformation>(), 0x40);
         assert_eq!(std::mem::offset_of!(WorkingSet, gpu_optimal_limit), 0x28);
+    }
+
+    #[test]
+    fn freed_span_covers_decommits_and_releases_without_placeholders() {
+        use windows_sys::Win32::System::Memory::MEM_DECOMMIT;
+        assert_eq!(host_pages(0x1234, 1), (0x1000, 0x2000));
+        assert_eq!(host_pages(0x1000, 0x1000), (0x1000, 0x2000));
+        assert_eq!(host_pages(0x1fff, 2), (0x1000, 0x3000));
+        // SAFETY: a fresh reservation of our own.
+        let p = unsafe { VirtualAlloc(std::ptr::null(), MIB, MEM_RESERVE, PAGE_READWRITE) };
+        assert!(!p.is_null());
+        let at = p as usize;
+        // SAFETY: inside our reservation.
+        assert!(!unsafe { VirtualAlloc(p, 384 << 10, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        assert_eq!(
+            freed_span(at + (64 << 10), 64 << 10, MEM_DECOMMIT),
+            Some((at + (64 << 10), at + (128 << 10)))
+        );
+        assert_eq!(
+            freed_span(at + (300 << 10), 0, MEM_DECOMMIT),
+            Some((at + (300 << 10), at + MIB))
+        );
+        assert_eq!(freed_span(at + 5, 0, MEM_RELEASE), Some((at, at + MIB)));
+        assert_eq!(freed_span(at, 4096, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER), None);
+        assert_eq!(freed_span(at, 4096, 0), None);
+        // SAFETY: releasing the whole reservation made above.
+        assert_ne!(unsafe { VirtualFree(p, 0, MEM_RELEASE) }, 0);
+        assert_eq!(allocation_span(at), None);
     }
 
     #[test]
