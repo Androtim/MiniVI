@@ -1956,9 +1956,57 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // (`crate::shadow::card_room_kept`) and for the render targets a
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
-        Some([budget, used, ..]) => weighed(budget, used) < room_line(budget),
+        Some([budget, used, ..]) => {
+            let credited = weighed(budget, used) < room_line(budget);
+            // Guard against fragmented free space in texture blocks letting
+            // `used - free` stay below `line` even when process VRAM usage is
+            // within 256 MiB of `budget` (or over it), where new heap
+            // allocations push card memory into system RAM (`VICTORY_ROOM_REAL`,
+            // on by default; `=0` disables).
+            if real_budget_blocks(credited, budget, used) {
+                let n = ROOM_REAL[0].fetch_add(1, Relaxed) + 1;
+                let on = crate::toggled!("VICTORY_ROOM_REAL");
+                if n == 1 || n.is_multiple_of(20_000) {
+                    tracing::info!(
+                        times = n,
+                        in_use_mb = used >> 20,
+                        budget_mb = budget >> 20,
+                        free_in_blocks_mb = crate::pool::texture_room() >> 20,
+                        refused = on,
+                        "room for textures by free space in texture blocks alone: card memory in use is at budget (VICTORY_ROOM_REAL, on unless =0)"
+                    );
+                }
+                return room_allowed(credited, budget, used, on);
+            }
+            credited
+        }
         None => filled < WITHOUT_BUDGET,
     }
+}
+
+/// How near its budget the card's memory in use may come before
+/// `VICTORY_ROOM_REAL` says there is no room ([`room`]).
+#[cfg(any(windows, test))]
+const REAL_MARGIN: u64 = 256 << 20;
+
+/// Since the start: askings of [`room`] that found room by the free space in
+/// texture blocks alone, with the card's memory in use at its budget.
+#[cfg(windows)]
+static ROOM_REAL: [std::sync::atomic::AtomicU64; 1] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 1];
+
+/// Whether `credited` found room only by subtracting fragmented free space in
+/// texture blocks while process VRAM usage is within [`REAL_MARGIN`] of
+/// `budget` (inclusive) or over it.
+#[cfg(any(windows, test))]
+fn real_budget_blocks(credited: bool, budget: u64, used: u64) -> bool {
+    credited && used >= budget.saturating_sub(REAL_MARGIN)
+}
+
+/// Applies the `VICTORY_ROOM_REAL` guard decision when `guard_on` is enabled.
+#[cfg(any(windows, test))]
+fn room_allowed(credited: bool, budget: u64, used: u64, guard_on: bool) -> bool {
+    credited && !(guard_on && real_budget_blocks(credited, budget, used))
 }
 
 /// What [`room`] and the sweep ([`let_go_idle`]) weigh against the line, in
@@ -5680,5 +5728,31 @@ float4 lit() : SV_Target { return 1.0; }
             "the last reference frees it"
         );
         resource_release(view);
+    }
+
+    #[test]
+    fn real_budget_blocks_near_or_over_vram_budget() {
+        const MIB: u64 = 1 << 20;
+        let budget = 11_013 * MIB;
+        let just_under = budget - super::REAL_MARGIN - 1;
+        let at_margin = budget - super::REAL_MARGIN;
+        // Normal headroom (> 256 MiB below budget): allowed whether guard is on or off.
+        assert!(!super::real_budget_blocks(true, budget, just_under));
+        assert!(!super::real_budget_blocks(true, budget, 9_500 * MIB));
+        assert!(super::room_allowed(true, budget, just_under, true));
+        assert!(super::room_allowed(true, budget, just_under, false));
+        // Inclusive 256 MiB boundary and over-budget: blocked when enabled, allowed with =0.
+        assert!(super::real_budget_blocks(true, budget, at_margin));
+        assert!(!super::room_allowed(true, budget, at_margin, true));
+        assert!(super::room_allowed(true, budget, at_margin, false));
+        assert!(super::real_budget_blocks(true, budget, 11_350 * MIB));
+        assert!(!super::room_allowed(true, budget, 11_350 * MIB, true));
+        assert!(super::room_allowed(true, budget, 11_350 * MIB, false));
+        // Already refused by `credited == false`: refused regardless of `VICTORY_ROOM_REAL`.
+        assert!(!super::real_budget_blocks(false, budget, 11_350 * MIB));
+        assert!(!super::room_allowed(false, budget, 11_350 * MIB, false));
+        // Extreme u64::MAX and 0 boundaries must not overflow or underflow.
+        assert!(super::real_budget_blocks(true, u64::MAX, u64::MAX - 1));
+        assert!(super::real_budget_blocks(true, 0, 0));
     }
 }
