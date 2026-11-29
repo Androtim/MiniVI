@@ -165,13 +165,13 @@ if ($PlayParity) {
     if (-not $LevelsOnDemand) {
         $envVars.VICTORY_LEVELS_ON_DEMAND = '0'
     }
-    if ($FrameGen -and $DlssMode -ne 'off' -and (Test-Path $slDir)) {
-        $envVars.VICTORY_FRAMEGEN = '1'
-        $envVars.VICTORY_FRAMEGEN_X = '2'
-        $envVars.VICTORY_TEXTURE_ROOM_PERCENT = '86'
-        $envVars.VICTORY_SLOT_EVICT_PERCENT = '84'
-        $envVars.VICTORY_SLOT_EVICT_LOW_PERCENT = '78'
-    }
+}
+if ($FrameGen -and $DlssMode -ne 'off' -and (Test-Path $slDir)) {
+    $envVars.VICTORY_FRAMEGEN = '1'
+    $envVars.VICTORY_FRAMEGEN_X = '2'
+    $envVars.VICTORY_TEXTURE_ROOM_PERCENT = '86'
+    $envVars.VICTORY_SLOT_EVICT_PERCENT = '84'
+    $envVars.VICTORY_SLOT_EVICT_LOW_PERCENT = '78'
 }
 if ($LowVram -or $PlayParity) {
     $envVars.VICTORY_CARD_BUFFERS_MB = if ($RayTracing) { '512' } else { '1024' }

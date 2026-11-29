@@ -800,7 +800,8 @@ def analyze_run(
                 b_room_false = float(b_vram["room_false_ratio"])
                 no_room_ok &= vram["room_false_ratio"] <= b_room_false + 0.10
                 details.append(f"room_false={vram['room_false_ratio']:.1%} vs {b_room_false:.1%}")
-            add_check("A/B No-room starvation non-regression", no_room_ok, "; ".join(details))
+            if details:
+                add_check("A/B No-room starvation non-regression", no_room_ok, "; ".join(details))
 
         b_bakes = baseline.get("bakes", {})
         if b_bakes and int(b_bakes.get("bakes", 0)) > 0 and bakes_latest["bakes"] > 0:
