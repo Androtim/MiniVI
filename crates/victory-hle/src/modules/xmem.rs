@@ -133,6 +133,119 @@ const MEM_WRITE_WATCH: u32 = 0x20_0000;
 /// title memory there, and its ray-tracing structures must be (
 /// the title's BVH builder refuses one above; the title asks for its GPU heap
 /// with no field). Decision 0001.
+/// Address space kept free for the title in `[4 GiB, 2^40)` from startup
+/// (`VICTORY_TITLE_SPARE_MB`, 8,192 by default, `0`: disabled). On some
+/// systems other allocations fill the window before the title requests its
+/// large heap reservation (`os error 8`); releasing this spare allows a retry
+/// to succeed.
+static TITLE_SPARE: Mutex<usize> = Mutex::new(0);
+
+/// Reserves [`TITLE_SPARE`] (address space only); call at process startup.
+pub fn reserve_title_spare() {
+    const MEM_TOP_DOWN: u32 = 0x10_0000;
+    let mb = std::env::var("VICTORY_TITLE_SPARE_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(8192);
+    if mb == 0 {
+        return;
+    }
+    reserve_title_spare_mb(mb, MEM_TOP_DOWN);
+}
+
+fn reserve_title_spare_mb(mb: usize, flags_top_down: u32) {
+    let (lowest, highest) = address_range(0);
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: lowest as *mut c_void,
+        HighestEndingAddress: highest as *mut c_void,
+        Alignment: 0,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    // SAFETY: a fresh reservation; `parameter` points at `requirements`, which outlives the call.
+    let at = unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            std::ptr::null(),
+            mb << 20,
+            MEM_RESERVE | flags_top_down,
+            PAGE_NOACCESS,
+            &mut parameter,
+            1,
+        )
+    };
+    if at.is_null() {
+        tracing::warn!(mb, error = %std::io::Error::last_os_error(), "title spare not reserved");
+        return;
+    }
+    *TITLE_SPARE.lock().unwrap_or_else(|e| e.into_inner()) = at as usize;
+    tracing::info!(
+        mb,
+        at = format_args!("{at:p}"),
+        "address space kept for the title (VICTORY_TITLE_SPARE_MB)"
+    );
+}
+
+/// Releases [`TITLE_SPARE`], returning whether a reservation was held.
+fn release_title_spare() -> bool {
+    let mut spare = TITLE_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    if *spare == 0 {
+        return false;
+    }
+    // SAFETY: our own reservation, nothing committed or mapped inside it.
+    let freed = unsafe { VirtualFree(*spare as *mut c_void, 0, MEM_RELEASE) } != 0;
+    *spare = 0;
+    freed
+}
+
+/// Returns `(largest_free_bytes, free_region_count)` in `[lowest, highest)`.
+fn largest_free_gap(lowest: usize, highest: usize) -> (usize, usize) {
+    const MEM_FREE: u32 = 0x1_0000;
+    let (mut at, mut best, mut runs) = (lowest, 0usize, 0usize);
+    while at < highest {
+        // SAFETY: plain data, filled by `VirtualQueryEx`.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is a valid out-parameter of exact size.
+        let n = unsafe {
+            VirtualQueryEx(
+                GetCurrentProcess(),
+                at as *const c_void,
+                &mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if n == 0 || info.RegionSize == 0 {
+            break;
+        }
+        let end = (info.BaseAddress as usize).saturating_add(info.RegionSize).min(highest);
+        if info.State == MEM_FREE {
+            runs += 1;
+            best = best.max(end - at);
+        }
+        at = end;
+    }
+    (best, runs)
+}
+
+/// Test hook: `VICTORY_TEST_REFUSE_MB=<n>` simulates Windows refusing the
+/// first constrained reservation matching `n` MiB.
+fn refuse_for_test(size: usize) -> bool {
+    static AT_LEAST: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(at_least) = *AT_LEAST.get_or_init(|| {
+        std::env::var("VICTORY_TEST_REFUSE_MB")
+            .ok()?
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .map(|mb| mb << 20)
+    }) else {
+        return false;
+    };
+    size >> 20 == at_least >> 20 && !DONE.swap(true, Ordering::Relaxed)
+}
+
 fn address_range(flags: u64) -> (usize, usize) {
     let bits = match (flags & ADDRESS_32BIT, flags >> 12 & 7) {
         (0, 0) => 40,
@@ -199,23 +312,49 @@ pub extern "system" fn XMemVirtualAlloc(
             kind |= MEM_WRITE_WATCH;
         }
     }
-    // SAFETY: the title's own arguments, cleaned of console bits; the
-    // parameter points at `requirements`, which outlives the call.
-    let at = unsafe {
-        VirtualAlloc2(
-            GetCurrentProcess(),
-            base,
-            size,
-            kind,
-            protect,
-            if constrained {
-                &mut parameter
-            } else {
-                std::ptr::null_mut()
-            },
-            constrained.into(),
-        )
+    let mut allocate = |kind: u32| {
+        // SAFETY: the title's own arguments, cleaned of console bits; the
+        // parameter points at `requirements`, which outlives the call.
+        unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                base,
+                size,
+                kind,
+                protect,
+                if constrained {
+                    &mut parameter
+                } else {
+                    std::ptr::null_mut()
+                },
+                constrained.into(),
+            )
+        }
     };
+    let mut at = if constrained && refuse_for_test(size) {
+        std::ptr::null_mut()
+    } else {
+        allocate(kind)
+    };
+    if at.is_null() && constrained {
+        let error = std::io::Error::last_os_error();
+        let (gap, runs) = largest_free_gap(lowest, highest);
+        let spare = release_title_spare();
+        if spare {
+            at = allocate(kind);
+        }
+        tracing::warn!(
+            size,
+            kind = format_args!("{kind:#x}"),
+            flags = format_args!("{flags:#x}"),
+            %error,
+            largest_free_mb = gap >> 20,
+            free_runs = runs,
+            spare_given_back = spare,
+            at = format_args!("{at:p}"),
+            "XMemVirtualAlloc: no room at first in the title's window"
+        );
+    }
     if at.is_null() {
         let error = std::io::Error::last_os_error();
         if kind & MEM_COMMIT != 0 {
@@ -4134,5 +4273,18 @@ mod tests {
         assert!(page_window(&[a[0], b[0]], 0, PAGE).is_some());
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    #[test]
+    fn title_spare_reserves_and_releases_within_title_window() {
+        const MEM_TOP_DOWN: u32 = 0x10_0000;
+        let (lowest, highest) = address_range(0);
+        let (gap, runs) = largest_free_gap(lowest, highest);
+        assert!(gap > 0 && runs > 0);
+        // Reserve a small test spare window and verify release frees it cleanly.
+        assert!(!release_title_spare());
+        reserve_title_spare_mb(16, MEM_TOP_DOWN);
+        assert!(release_title_spare());
+        assert!(!release_title_spare());
     }
 }
