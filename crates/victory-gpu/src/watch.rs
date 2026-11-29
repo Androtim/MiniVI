@@ -2056,7 +2056,6 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             came.push((block, is_view(block * BLOCK, (block + 1) * BLOCK)));
         }
     }
-    let soft = soft_runs(first * BLOCK, (last - first) * BLOCK);
     let rest = rest();
     let mut g = guards_timed();
     #[cfg(feature = "diagnostics")]
@@ -2074,6 +2073,13 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         let known = (g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word)) & !OPENING.word(word) & !TOLD.word(word);
         written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
     }
+    // Query soft-view ranges while holding `g` and refresh after each lock
+    // yield below so concurrent view realizations are never missed.
+    let mut soft = if written.is_empty() {
+        Vec::new()
+    } else {
+        soft_runs(first * BLOCK, (last - first) * BLOCK)
+    };
     let mut run: Option<(usize, usize)> = None;
     for &block in &written {
         if let Some((from, to)) = run
@@ -2085,6 +2091,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             // its own, and looked at anew below.
             drop(g);
             g = guards_timed();
+            soft = soft_runs(block * BLOCK, (last - block) * BLOCK);
         }
         // Opened by a fault that took no lock, or another view of such a
         // block's page, and not settled yet: told as written, and left as it

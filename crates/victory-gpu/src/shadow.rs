@@ -1902,10 +1902,16 @@ pub(crate) fn take_snapshots() {
     wide(copy_jobs(snaps));
 }
 
+/// Copies `len` bytes using AVX2 non-temporal stores (`VMOVNTDQ`).
+///
+/// # Safety
+/// `src` and `dst` must be valid for `len` bytes, must not overlap, and
+/// `len` must be at least 32 bytes.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn copy_snapshot_avx2(src: *const u8, dst: *mut u8, len: usize) {
     use std::arch::x86_64::{__m256i, _mm_sfence, _mm256_loadu_si256, _mm256_stream_si256};
+    debug_assert!(len >= 32);
     let mut s = src;
     let mut d = dst;
     let mut rem = len;
@@ -6171,6 +6177,61 @@ pub(crate) fn exact_line(frames: f64) {
         asked as f64 / frames,
         made as f64 / frames
     );
+}
+
+#[cfg(test)]
+mod snapshot_copy_tests {
+    use super::copy_snapshot;
+
+    #[test]
+    fn copy_snapshot_handles_small_large_unaligned_and_tail_ranges() {
+        const CANARY: u8 = 0xA5;
+        let lengths = [
+            0usize,
+            1,
+            31,
+            32,
+            1025,
+            65535,
+            65536,
+            65536 + 17,
+            65536 + 129,
+            65536 + 255,
+        ];
+        let offsets = [0usize, 1, 7, 15, 31];
+        for &len in &lengths {
+            let mut src_buf = vec![0u8; len + 64];
+            for (idx, b) in src_buf.iter_mut().enumerate() {
+                *b = (idx.wrapping_mul(31) ^ (idx >> 5) ^ 0x5A) as u8;
+            }
+            for &src_off in &offsets {
+                for &dst_off in &offsets {
+                    let mut dst_buf = vec![CANARY; len + 64];
+                    // SAFETY: `src_off + len` and `dst_off + len` stay inside their distinct buffers.
+                    unsafe {
+                        copy_snapshot(
+                            src_buf.as_ptr().add(src_off),
+                            dst_buf.as_mut_ptr().add(dst_off),
+                            len,
+                        );
+                    }
+                    assert_eq!(
+                        &dst_buf[dst_off..dst_off + len],
+                        &src_buf[src_off..src_off + len],
+                        "mismatch for len={len} src_off={src_off} dst_off={dst_off}"
+                    );
+                    assert!(
+                        dst_buf[..dst_off].iter().all(|&b| b == CANARY),
+                        "leading canary clobbered for len={len} src_off={src_off} dst_off={dst_off}"
+                    );
+                    assert!(
+                        dst_buf[dst_off + len..].iter().all(|&b| b == CANARY),
+                        "trailing canary clobbered for len={len} src_off={src_off} dst_off={dst_off}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
