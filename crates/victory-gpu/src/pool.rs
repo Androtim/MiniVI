@@ -28,6 +28,7 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// Bytes of a block; pieces of more than half of one are not pooled (with
 /// blocks made ahead, [`ahead`]: of more than one).
 const BLOCK: u64 = 64 << 20;
+pub(crate) const BLOCK_BYTES: u64 = BLOCK;
 /// Blocks with nothing in them that are kept.
 const SPARE: usize = 2;
 /// The same while the card has room ([`room`]): 4 GiB of them.
@@ -39,11 +40,11 @@ const STAGING_KEPT: usize = 8;
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
 /// Sets how many empty blocks stay, by the card's memory (budget and use):
-/// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
-/// Asked once a second.
+/// `0` when pressured or at `>= 90%` of budget, [`SPARE_KEPT`] below 85%
+/// ([`crate::host::keep_freed`]), else [`SPARE`]. Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
-    let limit = spares(memory, crate::host::keep_freed() && !pressure);
+    let limit = spares(memory, crate::host::keep_freed() && !pressure, pressure);
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
@@ -69,8 +70,12 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     }
 }
 
-fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
+fn spares(memory: Option<[u64; 4]>, keep: bool, pressure: bool) -> usize {
+    if pressure {
+        return 0;
+    }
     match memory {
+        Some([budget, used, ..]) if u128::from(used) * 100 >= u128::from(budget) * 90 => 0,
         Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
         _ => SPARE,
     }
@@ -742,6 +747,46 @@ struct Reclaim {
     piece: Piece,
     /// What [`counted`] was told of it.
     small: u64,
+    /// Raw texture pointer recorded in [`LIVE_BLOCKS`] while alive.
+    raw: usize,
+}
+
+static LIVE_BLOCKS: std::sync::LazyLock<Mutex<std::collections::HashMap<usize, usize>>> =
+    std::sync::LazyLock::new(Default::default);
+
+const RECLAIM_KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
+
+/// Whether `texture` was placed inside a pool block (so D3D12 aliasing
+/// barriers are legal on it; committed fallback textures must not receive
+/// aliasing barriers).
+pub(crate) fn is_pooled(texture: &ID3D12Resource) -> bool {
+    if !on() {
+        return false;
+    }
+    let mut size = 0u32;
+    // SAFETY: querying presence with `None` writes only `size` and does not AddRef.
+    unsafe { texture.GetPrivateData(&RECLAIM_KEY, &mut size, None).is_ok() }
+}
+
+/// Returns occupied+resting bytes (`BLOCK - block.room`) in each texture's pool
+/// block for callers that prioritize draining sparse blocks during eviction.
+pub(crate) fn block_used_bytes(raws: &[usize]) -> std::collections::HashMap<usize, u64> {
+    if raws.is_empty() {
+        return std::collections::HashMap::new();
+    }
+    // Never hold `LIVE_BLOCKS` while locking `TEXTURES`.
+    let pairs: Vec<(usize, usize)> = {
+        let live = lock(&LIVE_BLOCKS);
+        raws.iter().filter_map(|&raw| live.get(&raw).map(|&b| (raw, b))).collect()
+    };
+    let pool = lock(&TEXTURES);
+    pairs
+        .into_iter()
+        .filter_map(|(raw, idx)| {
+            let block = pool.blocks.get(idx).and_then(Option::as_ref)?;
+            Some((raw, BLOCK.saturating_sub(block.room)))
+        })
+        .collect()
 }
 
 struct Methods([*const (); 3]);
@@ -780,6 +825,7 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
             HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
             counted(gone.piece, gone.small, false);
+            lock(&LIVE_BLOCKS).remove(&gone.raw);
             lock(&TEXTURES).give(gone.piece, now());
         }
         left
@@ -950,16 +996,24 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
 
 /// Makes `texture` give `piece` back when the last reference to it goes.
 fn give_back_with(texture: &ID3D12Resource, piece: Piece, small: u64) {
-    const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
-    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, small }));
+    let raw = texture.as_raw() as usize;
+    let made = Box::into_raw(Box::new(Reclaim {
+        methods: &RECLAIM.0,
+        references: AtomicU32::new(1),
+        piece,
+        small,
+        raw,
+    }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
     unsafe {
         let object = IUnknown::from_raw(made.cast());
-        if texture.SetPrivateDataInterface(&KEY, &object).is_err() {
+        if texture.SetPrivateDataInterface(&RECLAIM_KEY, &object).is_err() {
             // Never given back: the piece stays taken, nothing is reused
             // under a texture that may be alive.
             std::mem::forget(object);
+        } else {
+            lock(&LIVE_BLOCKS).insert(raw, piece.block);
         }
     }
 }
@@ -1139,10 +1193,14 @@ mod tests {
 
     #[test]
     fn empty_blocks_stay_while_the_card_has_room() {
-        assert_eq!(spares(Some([100, 84, 0, 0]), true), SPARE_KEPT);
-        assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
-        assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
-        assert_eq!(spares(None, true), SPARE);
+        assert_eq!(spares(Some([100, 84, 0, 0]), true, false), SPARE_KEPT);
+        assert_eq!(spares(Some([100, 85, 0, 0]), true, false), SPARE);
+        assert_eq!(spares(Some([100, 89, 0, 0]), true, false), SPARE);
+        assert_eq!(spares(Some([100, 90, 0, 0]), true, false), 0);
+        assert_eq!(spares(Some([100, 10, 0, 0]), false, false), SPARE);
+        assert_eq!(spares(Some([100, 10, 0, 0]), true, true), 0);
+        assert_eq!(spares(None, true, false), SPARE);
+        assert_eq!(spares(None, true, true), 0);
     }
 
     #[test]
