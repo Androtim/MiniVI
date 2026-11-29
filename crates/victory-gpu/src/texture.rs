@@ -160,17 +160,32 @@ impl Last {
         same
     }
 
-    /// Commits `sample()` as the digest of a filled/submitted linear plane upload.
-    /// Four consecutive changing commits enter a 30-frame video trust window.
-    fn commit_plane_uploaded(&mut self, frame: u64, sample: impl FnOnce() -> Digest) {
+    /// Returns whether commits on `frame` should hash a snapshot for
+    /// subsequent skip checks (false while inside a video trust window).
+    fn wants_plane_digest(&self, frame: u64) -> bool {
+        frame >= self.plane_trust_until
+    }
+
+    /// Commits `sample` as the digest of a filled/submitted linear plane upload.
+    /// Four consecutive changing commits enter a 30-frame video trust window and
+    /// clear the stored digest so expiry cannot match pre-window contents.
+    fn commit_plane_uploaded(&mut self, frame: u64, sample: Option<Digest>) {
         const VIDEO: u32 = 4;
         const TRUST: u64 = 30;
         if frame < self.plane_trust_until {
+            self.plane = None;
+            self.plane_frame = frame;
+            self.plane_same = false;
             return;
         }
-        let now = sample();
+        let Some(now) = sample else {
+            self.plane = None;
+            self.plane_frame = frame;
+            self.plane_same = false;
+            self.plane_changes = 0;
+            return;
+        };
         let changed = self.plane.is_some_and(|prev| prev != now);
-        self.plane = Some(now);
         self.plane_frame = frame;
         self.plane_same = false;
         if changed {
@@ -178,10 +193,13 @@ impl Last {
             if self.plane_changes >= VIDEO {
                 self.plane_changes = 0;
                 self.plane_trust_until = frame + TRUST;
+                self.plane = None;
+                return;
             }
         } else {
             self.plane_changes = 0;
         }
+        self.plane = Some(now);
     }
 }
 
@@ -960,9 +978,10 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         PLANES[0].fetch_add(1, Relaxed);
         let plane = staging.clone();
         let Some(source) = list.plane_upload(bytes as u64, (at, len), move |dst| {
-            fill_plane(&plane.layout, at, len, dst, bytes, pitch);
+            let want = plane_same() && plane.wants_plane_digest();
+            let snap = fill_plane(&plane.layout, at, len, dst, bytes, pitch, want);
             if plane_same() {
-                plane.commit_plane_uploaded();
+                plane.commit_plane_uploaded(snap);
             }
         }) else {
             once!("no upload buffer for a CPU-written movie plane");
@@ -1315,19 +1334,43 @@ fn fill_plane(
     dst: usize,
     bytes: usize,
     pitch: usize,
-) {
+    want_digest: bool,
+) -> Option<Digest> {
     // SAFETY: the list owns this full upload allocation until its GPU work completes.
     let out = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, bytes) };
     let mip = &layout.mips[0];
     let straight = mip.offset == 0
         && mip.pitch as usize * layout.desc.element_bytes as usize == pitch
         && bytes <= len;
+    let write_from = |src: &[u8], out: &mut [u8]| {
+        if straight {
+            out.copy_from_slice(&src[..out.len()]);
+            Ok(())
+        } else {
+            layout.detile(src, 0, 0, out, pitch, out.len())
+        }
+    };
+    let lockless = !crate::asked_for!("VICTORY_PLANE_PIN");
+    if want_digest {
+        return with_read(len, |read| {
+            if !lockless || !crate::host::read_into(at as *const _, read) {
+                let _pin = crate::watch::title_memory_reading();
+                crate::host::copy_mapped(read.as_mut_ptr(), at as *const u8, len, false);
+            }
+            if let Err(error) = write_from(read, out) {
+                out.fill(0);
+                once!("could not copy the linear plane into the list's upload buffer: {error:?}");
+                return None;
+            }
+            Some(digest(read))
+        });
+    }
     // First without the runtime's lock on its mappings: a read that has every
     // page reads the plane's bytes safely, and one that misses a page fails and
     // retries below with the mapping lock held, avoiding submitting-thread waits
     // behind XMemMapPhysicalPages.
     // `VICTORY_PLANE_PIN=1`: always take the lock first, as before.
-    if !crate::asked_for!("VICTORY_PLANE_PIN") {
+    if lockless {
         let read = if straight {
             crate::host::read_into(at as *const _, out)
         } else {
@@ -1337,20 +1380,21 @@ fn fill_plane(
             })
         };
         if read {
-            return;
+            return None;
         }
     }
     let _pin = crate::watch::title_memory_reading();
     if straight && crate::host::read_into(at as *const _, out) {
-        return;
+        return None;
     }
     with_read(len, |read| {
         crate::host::copy_mapped(read.as_mut_ptr(), at as *const u8, len, false);
-        if let Err(error) = layout.detile(read, 0, 0, out, pitch, bytes) {
+        if let Err(error) = write_from(read, out) {
             out.fill(0);
             once!("could not copy the linear plane into the list's upload buffer: {error:?}");
         }
     });
+    None
 }
 
 /// Levels on demand: the levels a list claimed for its zeros
@@ -1665,15 +1709,21 @@ impl Staging {
         })
     }
 
-    /// Commits the linear plane's current memory digest once its upload fill
-    /// runs for submission.
-    fn commit_plane_uploaded(&self) {
+    /// Whether commits on the current frame should capture a snapshot digest.
+    fn wants_plane_digest(&self) -> bool {
+        let frame = crate::frame::current();
+        self.last
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .wants_plane_digest(frame)
+    }
+
+    /// Commits a linear plane upload's snapshot digest once its fill runs for
+    /// submission.
+    fn commit_plane_uploaded(&self, sample: Option<Digest>) {
         let frame = crate::frame::current();
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-        last.commit_plane_uploaded(frame, || {
-            let (at, len) = self.memory();
-            with_title(at as *const u8, len, digest)
-        });
+        last.commit_plane_uploaded(frame, sample);
     }
 
     /// Returns the bytes of title memory read.
@@ -3242,15 +3292,16 @@ mod plane_same_tests {
                 d(val)
             })
         };
-        let commit = |last: &mut super::Last, frame: u64, val: u8| {
-            last.commit_plane_uploaded(frame, || {
+        let commit = |last: &mut super::Last, frame: u64, val: Option<u8>| {
+            let snap = (val.is_some() && last.wants_plane_digest(frame)).then(|| {
                 samples.set(samples.get() + 1);
-                d(val)
+                d(val.unwrap())
             });
+            last.commit_plane_uploaded(frame, snap);
         };
 
         // First upload commits baseline directly; no redundant second upload needed.
-        commit(&mut last, 1, 10);
+        commit(&mut last, 1, Some(10));
         assert_eq!(samples.get(), 1);
         assert!(unchanged(&mut last, 2, 10));
         assert!(unchanged(&mut last, 2, 10));
@@ -3267,27 +3318,34 @@ mod plane_same_tests {
         assert_eq!(samples.get(), 5);
 
         // Committing the change records change 1; subsequent static frames skip again.
-        commit(&mut last, 3, 99);
+        commit(&mut last, 3, Some(99));
         assert_eq!(samples.get(), 6);
         assert!(unchanged(&mut last, 4, 99));
         assert_eq!(samples.get(), 7);
 
         // Four consecutive changing commits reach VIDEO (4) and enter the 30-frame trust window.
-        commit(&mut last, 5, 11); // change 1 (after static frame 4 reset)
-        commit(&mut last, 6, 12); // change 2
-        commit(&mut last, 7, 13); // change 3
-        commit(&mut last, 8, 14); // change 4 -> trust_until = 38
+        commit(&mut last, 5, Some(11)); // change 1 (after static frame 4 reset)
+        commit(&mut last, 6, Some(12)); // change 2
+        commit(&mut last, 7, Some(13)); // change 3
+        commit(&mut last, 8, Some(14)); // change 4 -> trust_until = 38, clears pre-window digest
         assert_eq!(samples.get(), 11);
 
         // Inside the trust window [9..37], returns false without hashing.
+        assert!(!last.wants_plane_digest(9));
         assert!(!unchanged(&mut last, 9, 14));
         assert!(!unchanged(&mut last, 37, 14));
-        commit(&mut last, 20, 14);
+        // Different video frame uploaded during the trust window leaves no stale digest behind.
+        commit(&mut last, 20, Some(99));
         assert_eq!(samples.get(), 11);
 
-        // At frame 38, trust expires and hashing resumes.
-        assert!(unchanged(&mut last, 38, 14));
+        // At frame 38, trust expires; returning to pre-window value 14 must NOT falsely skip.
+        assert!(last.wants_plane_digest(38));
+        assert!(!unchanged(&mut last, 38, 14));
         assert_eq!(samples.get(), 12);
+        // Committing value 14 at frame 38 re-establishes the baseline so frame 39 skips.
+        commit(&mut last, 38, Some(14));
+        assert!(unchanged(&mut last, 39, 14));
+        assert_eq!(samples.get(), 14);
     }
 }
 
