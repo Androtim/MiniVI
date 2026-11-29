@@ -81,9 +81,15 @@ fn allocate_in_window(len: usize, kind: u32) -> Result<usize, u32> {
     use windows_sys::Win32::System::Memory::{
         MEM_ADDRESS_REQUIREMENTS, MEM_EXTENDED_PARAMETER, MemExtendedParameterAddressRequirements, PAGE_READWRITE, VirtualAlloc2,
     };
+    // The directory of memory by address (`MEMORY_PAGES`, 64 KiB a page below
+    // 2^37) never fills its last entry: addresses past it read that one, so
+    // it stays empty (`crate::memory`, the shaders' clamp). Memory there is
+    // read as zeros by every shader that reads it by address. Stop top-down
+    // allocations one 64 KiB page below 2^37 so nothing reaches that page.
+    const TOP: usize = (1usize << 37) - (64 << 10);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: (1usize << 32) as *mut _,
-        HighestEndingAddress: ((1usize << 37) - 1) as *mut _,
+        HighestEndingAddress: (TOP - 1) as *mut _,
         Alignment: 0,
     };
     let mut parameter = MEM_EXTENDED_PARAMETER::default();
@@ -182,6 +188,10 @@ pub fn reserve_space() {
     use windows_sys::Win32::System::Memory::MEM_RESERVE;
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
+        // `VICTORY_UPLOAD_SPACE=0`: skip pooling; reserve each arena on demand.
+        if std::env::var_os("VICTORY_UPLOAD_SPACE").is_some_and(|v| v == "0") {
+            return;
+        }
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         for _ in 0..POOL_PIECES {
             let Ok(at) = allocate_in_window(EARLY_PIECE, MEM_RESERVE | MEM_WRITE_WATCH | MEM_TOP_DOWN) else {
@@ -406,13 +416,18 @@ mod tests {
     #[test]
     fn the_pool_is_reserved_in_the_window_and_handed_out_once() {
         reserve_space();
+        const SENTINEL_START: usize = (1usize << 37) - (64 << 10);
+        assert!(
+            POOL.lock().unwrap().iter().all(|&(start, _)| start + EARLY_PIECE <= SENTINEL_START),
+            "pool pieces stay below the last 64 KiB sentinel page"
+        );
         assert!(!POOL.lock().unwrap().is_empty(), "the pool is reserved");
         let a = reserve(100).unwrap();
         let b = reserve(BLOCK).unwrap();
         // Larger than a piece: from the window.
         let c = reserve(EARLY_PIECE + BLOCK).unwrap();
         for at in [a, b, c] {
-            assert!(at >= 1 << 32 && at + BLOCK <= 1 << 37 && at.is_multiple_of(BLOCK));
+            assert!(at >= 1 << 32 && at + BLOCK <= SENTINEL_START && at.is_multiple_of(BLOCK));
         }
         assert!(a != b);
         // SAFETY: committed, at least a block each.
