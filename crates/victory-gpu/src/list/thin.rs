@@ -520,7 +520,7 @@ pub(crate) fn line(frames: f64) {
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
     tracing::info!(
-        "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; empty skipped {}",
+        "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; empty skipped total {}",
         s[0],
         s[1] / 1000.0,
         s[2],
@@ -1204,5 +1204,29 @@ mod tests {
         assert!(!is_empty_recording(&[reset, 0]));
         assert!(!is_empty_recording(&[RESET, 0, CLOSE]));
         assert!(!is_empty_recording(&[reset, 0, Plain::TOPOLOGY as u64]));
+    }
+
+    #[test]
+    fn empty_recording_run_skips_host_list_and_completes_cleanly() {
+        let r = Arc::new(Recording::new(0));
+        r.wanted.store(true, Release);
+        {
+            let mut inner = held(&r.inner);
+            inner.chunks.push_back(vec![RESET | (1 << 16), 0, CLOSE]);
+            inner.scheduled = true;
+        }
+        let pending_before = PENDING.load(Relaxed);
+        let empty_before = EMPTY.load(Relaxed);
+        r.submit();
+        assert_eq!(PENDING.load(Relaxed), pending_before + 1);
+        r.run();
+        assert!(r.done());
+        assert!(r.back().is_null());
+        assert_eq!(PENDING.load(Relaxed), pending_before);
+        assert!(EMPTY.load(Relaxed) > empty_before);
+        let inner = held(&r.inner);
+        assert!(inner.closed);
+        assert!(!inner.scheduled);
+        assert!(!inner.pending);
     }
 }
