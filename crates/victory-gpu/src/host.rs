@@ -3288,6 +3288,9 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// Host texture copies kept alive until this list resets (e.g. bindless
+    /// bake sources pinned between recording and GPU execution).
+    kept_copies: Vec<std::sync::Arc<crate::resource::HostTexture>>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
@@ -3394,6 +3397,7 @@ impl Deferred {
         clamp_vec(&mut self.copies, 4096, 1024);
         clamp_vec(&mut self.prelude_uploads, 1024, 256);
         clamp_vec(&mut self.kept, 4096, 1024);
+        clamp_vec(&mut self.kept_copies, 1024, 256);
         clamp_set(&mut self.bound, 1024, 256);
         clamp_set(&mut self.refreshed, 4096, 1024);
         clamp_set(&mut self.gpu_written, 1024, 256);
@@ -8288,6 +8292,7 @@ impl HostList {
                 && deferred.uploads.is_empty()
                 && deferred.list_uploads.is_empty()
                 && deferred.kept.is_empty()
+                && deferred.kept_copies.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
@@ -8758,6 +8763,12 @@ impl HostList {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
         }
+    }
+
+    /// Keeps host texture copies alive until the list is reset so idle sweeps
+    /// or slot eviction cannot reclaim them before the GPU work finishes.
+    pub(crate) fn keep_copies(&self, copies: impl IntoIterator<Item = std::sync::Arc<crate::resource::HostTexture>>) {
+        self.deferred().kept_copies.extend(copies);
     }
 
     /// Whether this is the first time since the reset that the list asks
