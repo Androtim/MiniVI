@@ -296,7 +296,7 @@ impl Layout {
                     && d.dimension == Dimension::Tex2d
                     && d.mips == 1
                     && d.swizzle != Swizzle::LINEAR))
-            && (d.dimension != Dimension::Tex1d || d.height == 1)
+            && (d.dimension != Dimension::Tex1d || (d.height == 1 && d.block == 1))
             && (d.dimension != Dimension::Tex3d
                 || matches!(d.swizzle.0, 0 | 5 | 9 | 17 | 21 | 24..=27));
         if !valid {
@@ -315,7 +315,7 @@ impl Layout {
         let bpe = u64::from(d.element_bytes);
         let align = 256 / d.element_bytes;
         let three_d = d.dimension == Dimension::Tex3d;
-        let mut mips = vec![];
+        let mut mips = Vec::with_capacity(d.mips as usize);
         let mut offset = 0;
         for i in (0..d.mips).rev() {
             let h = padded_dim(d.height, i, d.block);
@@ -423,7 +423,7 @@ impl Layout {
                 fixed[0] /= b[0] / BLOCK_256_2D[2][0];
                 fixed[1] /= b[1] / BLOCK_256_2D[2][1];
             }
-            let mut sizes = vec![];
+            let mut sizes = [0u64; MAX_MIPS as usize];
             for i in 0..d.mips {
                 let (w, h) = padded(i);
                 if w <= fixed[0] && h <= fixed[1] && d.mips - i <= max_in_tail {
@@ -436,7 +436,7 @@ impl Layout {
                 let depth = mip_depth(i).next_multiple_of(block[2]);
                 let one = u64::from(pitch) * u64::from(rows) * bpe;
                 slice_size += one;
-                sizes.push(one * u64::from(block[2]));
+                sizes[i as usize] = one * u64::from(block[2]);
                 mips.push(Mip {
                     width: width(i),
                     height: height(i),
@@ -1141,6 +1141,57 @@ mod tests {
         }
     }
 
+    #[test]
+    fn linear_mips_keep_smallest_first_offsets() {
+        let l = Layout::new(&desc(257, 3, 5, 4, Swizzle::LINEAR)).unwrap();
+        let footprints: Vec<_> = l.mips.iter().map(|m| (m.pitch, m.rows, m.offset)).collect();
+        assert_eq!(
+            footprints,
+            [
+                (320, 3, 2560),
+                (192, 2, 1024),
+                (128, 1, 512),
+                (64, 1, 256),
+                (64, 1, 0)
+            ]
+        );
+        assert_eq!((l.first_tail_mip, l.size, l.alignment), (5, 6400, 256));
+    }
+
+    #[test]
+    fn tiled_standard_mips_fill_the_validated_limit() {
+        // Microtiles have no mip tail, so all sixteen scratch slots are used.
+        let d = desc(MAX_EXTENT, 1, MAX_MIPS, 4, Swizzle::SW_256B_S);
+        let l = Layout::new(&d).unwrap();
+        let offsets: Vec<_> = l.mips.iter().map(|m| m.offset).collect();
+        assert_eq!(
+            offsets,
+            [
+                525_056, 262_912, 131_840, 66_304, 33_536, 17_152, 8_960, 4_864, 2_816, 1_792,
+                1_280, 1_024, 768, 512, 256, 0,
+            ]
+        );
+        assert_eq!(
+            (l.first_tail_mip, l.size, l.alignment),
+            (MAX_MIPS, 1_049_344, 256)
+        );
+        for mips in [0, MAX_MIPS + 1] {
+            assert_eq!(Layout::new(&Desc { mips, ..d }), Err(Error::Invalid));
+        }
+    }
+
+    #[test]
+    fn tiled_tail_only_mips_keep_their_offsets() {
+        let l = Layout::new(&desc(4, 4, 2, 4, Swizzle::SW_64KB_S)).unwrap();
+        let offsets: Vec<_> = l
+            .mips
+            .iter()
+            .map(|m| (m.offset, m.tail.unwrap().offset))
+            .collect();
+        assert_eq!(offsets, [(0, 32768), (0, 16384)]);
+        assert_eq!((l.first_tail_mip, l.size, l.alignment), (0, 65536, 65536));
+    }
+
     const RGBA8_TEXTURE: TextureDesc = TextureDesc {
         dimension: Dimension::Tex2d,
         width: 4,
@@ -1151,6 +1202,95 @@ mod tests {
         samples: 1,
         swizzle: Swizzle::SW_4KB_S,
     };
+
+    const RGBA8_1D_TEXTURE: TextureDesc = TextureDesc {
+        dimension: Dimension::Tex1d,
+        height: 1,
+        swizzle: Swizzle::LINEAR,
+        ..RGBA8_TEXTURE
+    };
+
+    #[test]
+    fn bc_1d_formats_are_rejected() {
+        for format in (70..=84).chain(94..=99) {
+            let desc = TextureDesc {
+                format,
+                ..RGBA8_1D_TEXTURE
+            };
+            assert_eq!(Texture::new(&desc), Err(Error::Invalid), "DXGI {format}");
+        }
+    }
+
+    #[test]
+    fn bc_1d_layouts_are_rejected() {
+        for (format_name, block_bytes) in [("BC1", 8), ("BC7", 16)] {
+            let layout_desc = Desc {
+                dimension: Dimension::Tex1d,
+                block: 4,
+                ..desc(4, 1, 1, block_bytes, Swizzle::LINEAR)
+            };
+            assert_eq!(
+                Layout::new(&layout_desc),
+                Err(Error::Invalid),
+                "{format_name}"
+            );
+        }
+    }
+
+    #[test]
+    fn bc_1d_validation_preserves_uncompressed_layouts() {
+        for (format, width, slices, expected_size) in [(28, 4, 1, 256), (61, 257, 2, 1024)] {
+            let texture = Texture::new(&TextureDesc {
+                format,
+                width,
+                depth_or_array: slices,
+                ..RGBA8_1D_TEXTURE
+            })
+            .unwrap();
+            assert_eq!((texture.size, texture.alignment), (expected_size, 256));
+        }
+    }
+
+    #[test]
+    fn bc_1d_validation_preserves_2d_and_3d_bc_layouts() {
+        for format in [71, 98] {
+            let two_d = Texture::new(&TextureDesc {
+                format,
+                ..RGBA8_TEXTURE
+            })
+            .unwrap();
+            let three_d = Texture::new(&TextureDesc {
+                format,
+                dimension: Dimension::Tex3d,
+                depth_or_array: 2,
+                swizzle: Swizzle::LINEAR,
+                ..RGBA8_TEXTURE
+            })
+            .unwrap();
+            assert_eq!((two_d.size, two_d.alignment), (4096, 4096), "DXGI {format}");
+            assert_eq!(
+                (three_d.size, three_d.alignment),
+                (512, 256),
+                "DXGI {format}"
+            );
+        }
+    }
+
+    #[test]
+    fn bc_1d_validation_preserves_height_restrictions() {
+        for (format, height) in [(28, 0), (28, 2), (71, 2)] {
+            let desc = TextureDesc {
+                format,
+                height,
+                ..RGBA8_1D_TEXTURE
+            };
+            assert_eq!(
+                Texture::new(&desc),
+                Err(Error::Invalid),
+                "DXGI {format}, height {height}"
+            );
+        }
+    }
 
     #[test]
     fn bc_formats_accept_single_sample_layouts() {
