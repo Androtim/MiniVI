@@ -322,9 +322,73 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
-        wait(p, crate::frame::current());
+        let frame = crate::frame::current();
+        wait(p, frame);
+        if p.made.get().is_none() {
+            dropped(p, frame);
+        }
     }
     p.made.get()?.as_ref()
+}
+
+/// The pipelines a frame's draws were dropped for, logged when the next
+/// frame drops one (at most 4 lines a second, `VICTORY_PIPELINE_DROP_LOG=0`:
+/// none). A scene can drop hundreds of draws a frame for many frames in a
+/// row; these say which pipelines they waited on.
+#[derive(Default)]
+struct Dropped {
+    frame: u64,
+    draws: u64,
+    pipelines: std::collections::HashSet<usize>,
+    keys: Vec<String>,
+    logged_at: Option<Instant>,
+    lines: u32,
+    skipped: u64,
+}
+
+impl Dropped {
+    fn record(&mut self, p: &Arc<Pending>, frame: u64, now: Instant) {
+        if self.frame != frame {
+            if self.draws > 0 {
+                if self.logged_at.is_none_or(|at| now - at >= Duration::from_secs(1)) {
+                    self.logged_at = Some(now);
+                    self.lines = 0;
+                }
+                if self.lines < 4 {
+                    self.lines += 1;
+                    tracing::info!(
+                        frame = self.frame,
+                        draws = self.draws,
+                        pipelines = self.pipelines.len(),
+                        frames_not_logged = self.skipped,
+                        keys = %self.keys.join(" "),
+                        "draws dropped for pipelines not made yet"
+                    );
+                    self.skipped = 0;
+                } else {
+                    self.skipped += 1;
+                }
+            }
+            self.frame = frame;
+            self.draws = 0;
+            self.pipelines.clear();
+            self.keys.clear();
+        }
+        self.draws += 1;
+        if self.pipelines.insert(Arc::as_ptr(p) as usize) && self.keys.len() < 16 {
+            self.keys.push(p.key.clone());
+        }
+    }
+}
+
+fn dropped(p: &Arc<Pending>, frame: u64) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_DROP_LOG").is_none_or(|v| v != "0")) {
+        return;
+    }
+    static DROPPED: Mutex<Option<Dropped>> = Mutex::new(None);
+    let mut d = DROPPED.lock().unwrap_or_else(|e| e.into_inner());
+    d.get_or_insert_with(Dropped::default).record(p, frame, Instant::now());
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
@@ -834,5 +898,42 @@ mod tests {
 
         wait_within(&screen, 900_003, true, Duration::from_millis(10), true);
         assert!(!screen.missed_wait.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn dropped_log_deduplicates_keys_and_rate_limits() {
+        let mut tracker = Dropped::default();
+        let now = Instant::now();
+        let make_pending = |key: &str| {
+            let mut p = Pending::new(Vec::new(), None);
+            p.key = key.to_owned();
+            Arc::new(p)
+        };
+        let p0 = make_pending("k0");
+        // Duplicate draws for the same pending pipeline count draws once per pipeline/key.
+        tracker.record(&p0, 1, now);
+        tracker.record(&p0, 1, now);
+        assert_eq!(tracker.draws, 2);
+        assert_eq!(tracker.keys, vec!["k0"]);
+
+        // Cap recorded keys at 16 per frame (hold Pending allocations alive so
+        // Arc pointer identities stay distinct, as in the live pipeline map).
+        let rest: Vec<Arc<Pending>> = (1..20).map(|i| make_pending(&format!("k{i}"))).collect();
+        for p in &rest {
+            tracker.record(p, 1, now);
+        }
+        assert_eq!(tracker.keys.len(), 16);
+        assert_eq!(tracker.pipelines.len(), 20);
+
+        // Emit up to 4 frames per 1s window (frames 1..=4), then skip frames 5 and 6 until 1s elapses.
+        for frame in 2..=7 {
+            tracker.record(&p0, frame, now);
+        }
+        assert_eq!(tracker.lines, 4);
+        assert_eq!(tracker.skipped, 2);
+
+        tracker.record(&p0, 8, now + Duration::from_secs(1));
+        assert_eq!(tracker.lines, 1);
+        assert_eq!(tracker.skipped, 0);
     }
 }
