@@ -380,10 +380,21 @@ fn settings_with_vram(
             s.insert("VICTORY_TEXTURE_ROOM_PERCENT".to_owned(), if framegen { "80" } else { "86" }.to_owned());
         }
     }
+    let low_vram = vram_mb.is_some_and(|mb| mb <= LOW_VRAM_THRESHOLD_MB);
+    if low_vram && s.contains_key("VICTORY_TEXTURE_ROOM_PERCENT") {
+        // On 8 GiB cards, 80% sits below the active FG + render-target working set
+        // (~85.5%), starving new texture uploads; raise the ceiling and pair it with
+        // earlier slot eviction.
+        s.insert(
+            "VICTORY_TEXTURE_ROOM_PERCENT".to_owned(),
+            if framegen { "86" } else { "88" }.to_owned(),
+        );
+    }
     let room_pct: u32 = s
         .get("VICTORY_TEXTURE_ROOM_PERCENT")
         .and_then(|v| v.parse().ok())
         .unwrap_or(90);
+
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     set("VICTORY_FRAME_INTERVAL_US", &(1_000_000.0 / f64::from(fps)).round().to_string());
     set("VICTORY_NO_WATCHDOG", "1");
@@ -404,17 +415,9 @@ fn settings_with_vram(
         });
     let rt_on = bvh_value.is_some_and(|v| !v.is_empty() && v != "0");
 
-    let low_vram = vram_mb.is_some_and(|mb| mb <= LOW_VRAM_THRESHOLD_MB);
-    if room_pct <= 80 {
-        set("VICTORY_SLOT_EVICT_PERCENT", "79");
-        set("VICTORY_SLOT_EVICT_LOW_PERCENT", "75");
-    }
-
     if low_vram {
-        if !series_s || rt_on {
-            set("VICTORY_TEXTURE_MIP_DROP", "1");
-            set("VICTORY_TEXTURE_MIP_DROP_MIN_SIZE", "1024");
-        }
+        set("VICTORY_SLOT_EVICT_PERCENT", if framegen { "84" } else { "86" });
+        set("VICTORY_SLOT_EVICT_LOW_PERCENT", if framegen { "78" } else { "80" });
         set("VICTORY_CARD_BUFFERS_MB", if rt_on { "512" } else { "1024" });
         set("VICTORY_CARD_WINDOWS_MB", "256");
         set("VICTORY_CARD_ROOM_FOR_TARGETS_MB", "512");
@@ -423,10 +426,16 @@ fn settings_with_vram(
             set("VICTORY_RT_MEMORY_MB", "768");
             set("VICTORY_BVH_FAULTS_ALL", "8192");
         }
-    } else if rt_on {
-        set("VICTORY_RT_MEMORY_MB", "1024");
-        set("VICTORY_BVH_FAULTS_ALL", "8192");
-        set("VICTORY_CARD_BUFFERS_MB", "512");
+    } else {
+        if room_pct <= 80 {
+            set("VICTORY_SLOT_EVICT_PERCENT", "79");
+            set("VICTORY_SLOT_EVICT_LOW_PERCENT", "75");
+        }
+        if rt_on {
+            set("VICTORY_RT_MEMORY_MB", "1024");
+            set("VICTORY_BVH_FAULTS_ALL", "8192");
+            set("VICTORY_CARD_BUFFERS_MB", "512");
+        }
     }
 
     for (k, v) in menu.iter().filter(|(k, _)| !k.starts_with("VICTORY_MENU_")) {
@@ -1225,14 +1234,13 @@ mod tests {
     }
 
     #[test]
-    fn low_vram_series_x_enables_mip_drop_and_card_guards() {
+    fn low_vram_series_x_sets_headroom_and_eviction_guards() {
         let (s, series_s) = settings_with_vram(&options(), &[], Some(Path::new("x")), Some(7949));
         assert!(!series_s);
         let get = |k: &str| s.get(k).map(String::as_str);
         assert_eq!(get("VICTORY_NO_WATCHDOG"), Some("1"));
         assert_eq!(get("VICTORY_LEVELS_ON_DEMAND"), Some("0"));
-        assert_eq!(get("VICTORY_TEXTURE_MIP_DROP"), Some("1"));
-        assert_eq!(get("VICTORY_TEXTURE_MIP_DROP_MIN_SIZE"), Some("1024"));
+        assert_eq!(get("VICTORY_TEXTURE_MIP_DROP"), None);
         assert_eq!(get("VICTORY_CARD_BUFFERS_MB"), Some("1024"));
         assert_eq!(get("VICTORY_CARD_WINDOWS_MB"), Some("256"));
         assert_eq!(get("VICTORY_CARD_ROOM_FOR_TARGETS_MB"), Some("512"));
@@ -1240,19 +1248,20 @@ mod tests {
         assert_eq!(get("VICTORY_READBACK_POOL"), Some("1"));
         assert_eq!(get("VICTORY_READBACK_POOL_MB"), Some("64"));
         assert_eq!(get("VICTORY_NAN_SCRUB"), Some("1"));
-        assert_eq!(get("VICTORY_SLOT_EVICT_PERCENT"), None);
+        assert_eq!(get("VICTORY_SLOT_EVICT_PERCENT"), Some("86"));
+        assert_eq!(get("VICTORY_SLOT_EVICT_LOW_PERCENT"), Some("80"));
         assert_eq!(get("VICTORY_RT_MEMORY_MB"), None);
 
         let mut fg = options();
         fg.framegen = Some(2);
         let (fg_s, _) = settings_with_vram(&fg, &[], Some(Path::new("x")), Some(7949));
-        assert_eq!(fg_s.get("VICTORY_TEXTURE_ROOM_PERCENT").map(String::as_str), Some("80"));
-        assert_eq!(fg_s.get("VICTORY_SLOT_EVICT_PERCENT").map(String::as_str), Some("79"));
-        assert_eq!(fg_s.get("VICTORY_SLOT_EVICT_LOW_PERCENT").map(String::as_str), Some("75"));
+        assert_eq!(fg_s.get("VICTORY_TEXTURE_ROOM_PERCENT").map(String::as_str), Some("86"));
+        assert_eq!(fg_s.get("VICTORY_SLOT_EVICT_PERCENT").map(String::as_str), Some("84"));
+        assert_eq!(fg_s.get("VICTORY_SLOT_EVICT_LOW_PERCENT").map(String::as_str), Some("78"));
     }
 
     #[test]
-    fn low_vram_series_s_keeps_native_mips_unless_rt() {
+    fn low_vram_series_s_keeps_native_mips_and_bounds_rt_caps() {
         let mut o = options();
         o.series_s = true;
         let (s, series_s) = settings_with_vram(&o, &[], Some(Path::new("x")), Some(7949));
@@ -1263,8 +1272,7 @@ mod tests {
 
         let rt_menu = parse_menu("VICTORY_BVH_BUILDER=1\r\n");
         let (rt, _) = settings_with_vram(&o, &rt_menu, Some(Path::new("x")), Some(7949));
-        assert_eq!(rt.get("VICTORY_TEXTURE_MIP_DROP").map(String::as_str), Some("1"));
-        assert_eq!(rt.get("VICTORY_TEXTURE_MIP_DROP_MIN_SIZE").map(String::as_str), Some("1024"));
+        assert_eq!(rt.get("VICTORY_TEXTURE_MIP_DROP"), None);
         assert_eq!(rt.get("VICTORY_CARD_BUFFERS_MB").map(String::as_str), Some("512"));
         assert_eq!(rt.get("VICTORY_RT_MEMORY_MB").map(String::as_str), Some("768"));
         assert_eq!(rt.get("VICTORY_BVH_FAULTS_ALL").map(String::as_str), Some("8192"));
@@ -1286,10 +1294,12 @@ mod tests {
     fn user_set_overrides_low_vram_defaults() {
         let mut o = options();
         o.more = vec![
+            "VICTORY_CARD_BUFFERS_MB=2048".to_owned(),
             "VICTORY_TEXTURE_MIP_DROP=0".to_owned(),
             "VICTORY_NO_WATCHDOG=0".to_owned(),
         ];
         let (s, _) = settings_with_vram(&o, &[], Some(Path::new("x")), Some(7949));
+        assert_eq!(s.get("VICTORY_CARD_BUFFERS_MB").map(String::as_str), Some("2048"));
         assert_eq!(s.get("VICTORY_TEXTURE_MIP_DROP").map(String::as_str), Some("0"));
         assert_eq!(s.get("VICTORY_NO_WATCHDOG").map(String::as_str), Some("0"));
     }

@@ -880,6 +880,16 @@ fn reupload_when_full() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_REUPLOAD_WHEN_FULL").is_none_or(|v| v != "0"))
 }
 
+/// Whether new textures that fit into free pieces of already-allocated pool
+/// blocks may still be placed while `room` is false, taking zero new card
+/// memory (`VICTORY_REUSE_POOL_WHEN_FULL=0`: refuse all new textures when full).
+fn reuse_pool_when_full() -> bool {
+    crate::toggled!("VICTORY_REUSE_POOL_WHEN_FULL")
+}
+
+/// Count of new textures placed into existing pool holes while `room` was false.
+pub(crate) static HEAP_TEXTURES_REUSED_POOL: AtomicU64 = AtomicU64::new(0);
+
 /// Whether textures picked by index are looked at again after their upload
 /// (`VICTORY_HEAP_RECHECK=0`: no).
 fn heap_recheck() -> bool {
@@ -3443,7 +3453,36 @@ impl State {
             if !room {
                 let has_its_texture = reupload_when_full()
                     && rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
-                if !has_its_texture {
+                let mut reused_pool = false;
+                if !has_its_texture
+                    && reuse_pool_when_full()
+                    && crate::pool::on()
+                    && crate::pool::texture_room() > 0
+                    && !crate::residency::pressured()
+                    && !baking
+                    && sync.is_none()
+                    && !required
+                {
+                    let wanted = held.as_ref().and_then(crate::descriptor::host::placed_texture).or_else(|| held.clone());
+                    if let Some(View::Shader(wanted, _)) = wanted
+                        && crate::resource::title_fills(wanted as This)
+                    {
+                        let (made, waited) =
+                            crate::pool::existing_only(|| crate::resource::host_resource(wanted as This));
+                        if made.is_some() && !waited {
+                            reused_pool = true;
+                            let n = HEAP_TEXTURES_REUSED_POOL.fetch_add(1, Ordering::Relaxed) + 1;
+                            if n == 1 || n.is_multiple_of(1000) {
+                                tracing::info!(
+                                    so_far = n,
+                                    free_in_blocks_mb = crate::pool::texture_room() >> 20,
+                                    "new texture placed into already-allocated pool hole while card room is full (VICTORY_REUSE_POOL_WHEN_FULL=0: off)"
+                                );
+                            }
+                        }
+                    }
+                }
+                if !has_its_texture && !reused_pool {
                     refused += 1;
                     outcome(slot_outcome::HELD);
                     if full_card_pass() {
@@ -3459,13 +3498,15 @@ impl State {
                     }
                     continue;
                 }
-                let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
-                if n == 1 || n.is_multiple_of(500) {
-                    tracing::info!(
-                        so_far = n,
-                        slot = index,
-                        "a texture already on the card is brought up to date although the card has no room for new ones"
-                    );
+                if has_its_texture {
+                    let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n == 1 || n.is_multiple_of(500) {
+                        tracing::info!(
+                            so_far = n,
+                            slot = index,
+                            "a texture already on the card is brought up to date although the card has no room for new ones"
+                        );
+                    }
                 }
             }
             // Gate new host texture creation / staging on commit reserve after
