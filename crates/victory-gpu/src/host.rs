@@ -7328,6 +7328,7 @@ impl Host {
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
             crate::watch::ask_once(&batch.ranges);
+            crate::watch::guard_ahead(&guarded_refreshes(runs));
             split.part(0);
             stage.next("submit: title bytes under flights' writes");
             // Behind flights: the title wrote memory that a flight's shaders
@@ -9597,6 +9598,22 @@ mod heap_sync_first_tests {
 /// round of the heaps' records was begun first, and those that began
 /// another after a wait for flights.
 static HEAP_SYNC_FIRST: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Collects `(start, end)` address ranges for guarded view-memory refreshes in
+/// `runs` so [`crate::watch::guard_ahead`] can guard them in one batch.
+fn guarded_refreshes(runs: &[&HostList]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for list in runs {
+        for step in &list.deferred().copies {
+            if let Step::Refresh(shadow, at, len) = step
+                && shadow.guarded_copy()
+            {
+                out.push((*at, *at + *len));
+            }
+        }
+    }
+    out
+}
 
 /// Counts into [`SPLIT`].
 struct Split(std::cell::Cell<std::time::Instant>);
