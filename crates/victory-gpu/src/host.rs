@@ -9790,9 +9790,13 @@ struct Batch {
     placed: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, Vec<u8>)>,
     /// Fills not done yet (destination, source, bytes): [`wide_fills`].
     fills: Vec<(usize, usize, usize)>,
-    /// Copies (by address) brought up to date ahead of the steps, and the
-    /// range (from, to) ([`Batch::refresh_ahead`]).
-    ahead: ByCopy<(usize, usize)>,
+    /// Copies (by address) brought up to date ahead of the steps, and their
+    /// touching ranges (`Batch::refresh_front` / `Batch::refresh_ahead`).
+    ahead: ByCopy<AheadRanges>,
+    /// Per pending spilled copy (parallel to `refreshes`), unmerged refresh ranges.
+    runs: Vec<Vec<(usize, usize)>>,
+    /// Scratch buffer for `copy_spans` entries that spill beyond [`span_gap`].
+    spans_extra: Vec<(usize, usize, usize)>,
     /// Reusable snapshot of `watch`'s `ahead` ranges across flushes (zero alloc).
     ahead_snap: Vec<(usize, usize)>,
     /// `ahead` holds everything the submission refreshes
@@ -9847,6 +9851,130 @@ fn refresh_front() -> bool {
     ahead_of_writes() && (joins_asked().0 > 1 || *ON.get_or_init(|| crate::switch::on("VICTORY_REFRESH_FRONT")))
 }
 
+fn parse_span_envelope(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_some_and(|v| v == "1")
+}
+
+/// Whether a copy's refreshes coalesce into one single `[min, max)` envelope
+/// (`VICTORY_SPAN_ENVELOPE=1`) instead of gap-bounded disjoint runs.
+fn span_envelope() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_span_envelope(std::env::var_os("VICTORY_SPAN_ENVELOPE").as_deref()))
+}
+
+fn parse_span_gap(val: Option<&str>) -> usize {
+    val.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(64).saturating_mul(1024)
+}
+
+/// Gap in bytes below which adjacent refreshed runs of a copy merge into one
+/// (`VICTORY_SPAN_GAP_KB`, default `64` -> 64 KiB).
+fn span_gap() -> usize {
+    static GAP: OnceLock<usize> = OnceLock::new();
+    *GAP.get_or_init(|| parse_span_gap(std::env::var("VICTORY_SPAN_GAP_KB").ok().as_deref()))
+}
+
+fn join_runs_with(runs: &mut Vec<(usize, usize)>, gap: usize) {
+    runs.retain(|r| r.0 < r.1);
+    runs.sort_unstable();
+    let mut out = 0;
+    for i in 0..runs.len() {
+        let (from, to) = runs[i];
+        if out > 0 && from <= runs[out - 1].1.saturating_add(gap) {
+            runs[out - 1].1 = runs[out - 1].1.max(to);
+        } else {
+            runs[out] = (from, to);
+            out += 1;
+        }
+    }
+    runs.truncate(out);
+}
+
+fn join_runs(runs: &mut Vec<(usize, usize)>) {
+    join_runs_with(runs, span_gap());
+}
+
+fn touching_runs(runs: &mut Vec<(usize, usize)>) {
+    join_runs_with(runs, 0);
+}
+
+fn runs_hold(runs: &[(usize, usize)], from: usize, to: usize) -> bool {
+    let i = runs.partition_point(|r| r.0 <= from);
+    i > 0 && runs[i - 1].1 >= to
+}
+
+enum AheadRanges {
+    One(usize, usize),
+    Many(Vec<(usize, usize)>),
+}
+
+impl AheadRanges {
+    fn add(&mut self, from: usize, to: usize, gap: usize) {
+        if from >= to {
+            return;
+        }
+        match self {
+            AheadRanges::One(a, b) => {
+                if from <= b.saturating_add(gap) && *a <= to.saturating_add(gap) {
+                    *a = (*a).min(from);
+                    *b = (*b).max(to);
+                } else {
+                    let first = (*a, *b);
+                    *self = AheadRanges::Many(vec![first, (from, to)]);
+                }
+            }
+            AheadRanges::Many(v) => {
+                if v.last() != Some(&(from, to)) {
+                    v.push((from, to));
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self, gap: usize) {
+        if let AheadRanges::Many(v) = self {
+            join_runs_with(v, gap);
+            if v.len() == 1 {
+                *self = AheadRanges::One(v[0].0, v[0].1);
+            }
+        }
+    }
+
+    fn holds(&self, from: usize, to: usize) -> bool {
+        match self {
+            AheadRanges::One(a, b) => *a <= from && to <= *b,
+            AheadRanges::Many(v) => runs_hold(v, from, to),
+        }
+    }
+}
+
+/// Coalesces `(index, from, to)` spilled entries grouped by sorted `index`,
+/// invoking `emit(index, a, b, is_first)` for each merged disjoint run.
+fn flush_spilled_runs(
+    extra: &mut Vec<(usize, usize, usize)>,
+    gap: usize,
+    mut emit: impl FnMut(usize, usize, usize, bool),
+) {
+    if extra.is_empty() {
+        return;
+    }
+    extra.sort_unstable();
+    let mut group: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0;
+    while pos < extra.len() {
+        let idx = extra[pos].0;
+        group.clear();
+        while pos < extra.len() && extra[pos].0 == idx {
+            group.push((extra[pos].1, extra[pos].2));
+            pos += 1;
+        }
+        join_runs_with(&mut group, gap);
+        for (k, &(a, b)) in group.iter().enumerate() {
+            emit(idx, a, b, k == 0);
+        }
+    }
+    extra.clear();
+}
+
 /// Per copy what is refreshed in front of a submission's steps, as
 /// [`written_spans`]'s but of all copies, up to the copy's first write by
 /// shaders in each part of the submission (`Touch::Part`: another begins).
@@ -9854,16 +9982,21 @@ fn refresh_front() -> bool {
 /// stands: around what they write. What a later part refreshes is the
 /// title's bytes of before either.
 fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)> {
+    front_spans_with(steps, span_envelope(), span_gap())
+}
+
+fn front_spans_with(steps: impl Iterator<Item = Touch>, envelope: bool, gap: usize) -> Vec<(usize, usize, usize)> {
     let mut at: ByCopy<usize> = ByCopy::default();
-    // (Copy, from, to), in the order they come, and the part that gave it to
-    // shaders last.
     let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+    let mut extra: Vec<(usize, usize, usize)> = Vec::new();
     let mut given: Vec<u32> = Vec::new();
     let (mut part, mut last) = (1, usize::MAX);
     for step in steps {
         match step {
             Touch::Refresh(copy, from, to) => {
-                // (Most come several times on end.)
+                if from >= to {
+                    continue;
+                }
                 let i = if spans.get(last).is_some_and(|s| s.0 == copy) {
                     last
                 } else {
@@ -9876,7 +10009,19 @@ fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)>
                 last = i;
                 if given[i] != part {
                     let span = &mut spans[i];
-                    (span.1, span.2) = (span.1.min(from), span.2.max(to));
+                    if span.1 == usize::MAX && span.2 == 0 {
+                        (span.1, span.2) = (from, to);
+                    } else if span.1 == usize::MAX {
+                        if extra.last() != Some(&(i, from, to)) {
+                            extra.push((i, from, to));
+                        }
+                    } else if envelope || (from <= span.2.saturating_add(gap) && span.1 <= to.saturating_add(gap)) {
+                        (span.1, span.2) = (span.1.min(from), span.2.max(to));
+                    } else {
+                        extra.push((i, span.1, span.2));
+                        extra.push((i, from, to));
+                        (span.1, span.2) = (usize::MAX, usize::MAX);
+                    }
                 }
             }
             Touch::Write(copy) => {
@@ -9890,6 +10035,17 @@ fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)>
             Touch::Part => part += 1,
             Touch::Title | Touch::Nothing => {}
         }
+    }
+    if !extra.is_empty() {
+        let mut spilled = Vec::new();
+        flush_spilled_runs(&mut extra, gap, |i, a, b, first| {
+            if first {
+                (spans[i].1, spans[i].2) = (a, b);
+            } else {
+                spilled.push((spans[i].0, a, b));
+            }
+        });
+        spans.extend(spilled);
     }
     spans.retain(|s| s.1 < s.2);
     spans
@@ -9911,27 +10067,77 @@ enum Touch {
 /// Of `steps`, up to the first that writes title memory: the copies given to
 /// shaders, each with the range its refreshes before that cover.
 fn written_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)> {
-    // (From, to, given to shaders.)
-    let mut spans: ByCopy<(usize, usize, bool)> = ByCopy::default();
+    written_spans_with(steps, span_envelope(), span_gap())
+}
+
+fn written_spans_with(steps: impl Iterator<Item = Touch>, envelope: bool, gap: usize) -> Vec<(usize, usize, usize)> {
+    if envelope {
+        // (From, to, given to shaders.)
+        let mut spans: ByCopy<(usize, usize, bool)> = ByCopy::default();
+        for step in steps {
+            match step {
+                Touch::Refresh(copy, from, to) => {
+                    let span = spans.entry(copy).or_insert((from, to, false));
+                    if !span.2 {
+                        (span.0, span.1) = (span.0.min(from), span.1.max(to));
+                    }
+                }
+                // (Not refreshed before: nothing of it is due.)
+                Touch::Write(copy) => {
+                    if let Some(span) = spans.get_mut(&copy) {
+                        span.2 = true;
+                    }
+                }
+                Touch::Title => break,
+                Touch::Nothing | Touch::Part => {}
+            }
+        }
+        return spans.into_iter().filter(|(_, s)| s.2).map(|(copy, (from, to, _))| (copy, from, to)).collect();
+    }
+    let mut spans: ByCopy<(AheadRanges, bool)> = ByCopy::default();
     for step in steps {
         match step {
             Touch::Refresh(copy, from, to) => {
-                let span = spans.entry(copy).or_insert((from, to, false));
-                if !span.2 {
-                    (span.0, span.1) = (span.0.min(from), span.1.max(to));
+                if from >= to {
+                    continue;
+                }
+                match spans.entry(copy) {
+                    std::collections::hash_map::Entry::Vacant(place) => {
+                        place.insert((AheadRanges::One(from, to), false));
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut place) => {
+                        let entry = place.get_mut();
+                        if !entry.1 {
+                            entry.0.add(from, to, gap);
+                        }
+                    }
                 }
             }
-            // (Not refreshed before: nothing of it is due.)
             Touch::Write(copy) => {
-                if let Some(span) = spans.get_mut(&copy) {
-                    span.2 = true;
+                if let Some(entry) = spans.get_mut(&copy) {
+                    entry.1 = true;
                 }
             }
             Touch::Title => break,
             Touch::Nothing | Touch::Part => {}
         }
     }
-    spans.into_iter().filter(|(_, s)| s.2).map(|(copy, (from, to, _))| (copy, from, to)).collect()
+    let mut out = Vec::new();
+    for (copy, (mut runs, written)) in spans {
+        if !written {
+            continue;
+        }
+        runs.finish(gap);
+        match runs {
+            AheadRanges::One(from, to) => out.push((copy, from, to)),
+            AheadRanges::Many(v) => {
+                for (from, to) in v {
+                    out.push((copy, from, to));
+                }
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -10001,6 +10207,117 @@ mod written_spans_tests {
         found.sort_unstable();
         assert_eq!(found, [(1, 10, 40), (4, 7, 9)]);
     }
+
+    #[test]
+    fn join_runs_merges_within_gap_and_splits_across_large_gaps() {
+        let mut runs = vec![
+            (500, 500),
+            (200_000, 200_200),
+            (100, 200),
+            (200 + 64 * 1024, 300 + 64 * 1024),
+        ];
+        super::join_runs_with(&mut runs, 64 << 10);
+        assert_eq!(runs, vec![(100, 300 + 64 * 1024), (200_000, 200_200)]);
+
+        let mut split_runs = vec![(100, 200), (250 + 64 * 1024 + 1, 300 + 64 * 1024), (150, 250)];
+        super::join_runs_with(&mut split_runs, 64 << 10);
+        assert_eq!(split_runs, vec![(100, 250), (250 + 64 * 1024 + 1, 300 + 64 * 1024)]);
+
+        let mut touching = vec![(20, 30), (10, 20), (35, 40)];
+        super::touching_runs(&mut touching);
+        assert_eq!(touching, vec![(10, 30), (35, 40)]);
+    }
+
+    #[test]
+    fn runs_hold_checks_containment_in_sorted_disjoint_runs() {
+        let runs = [(10, 20), (100, 150)];
+        assert!(super::runs_hold(&runs, 10, 20));
+        assert!(super::runs_hold(&runs, 12, 18));
+        assert!(super::runs_hold(&runs, 100, 150));
+        assert!(!super::runs_hold(&runs, 9, 20));
+        assert!(!super::runs_hold(&runs, 10, 21));
+        assert!(!super::runs_hold(&runs, 20, 100));
+        assert!(!super::runs_hold(&[], 0, 1));
+    }
+
+    #[test]
+    fn front_spans_preserves_disjoint_runs_beyond_span_gap() {
+        use Touch::{Refresh, Write};
+        let mut got = super::front_spans_with(
+            [
+                Refresh(1, 0, 64),
+                Refresh(1, 1024 * 1024, 1024 * 1024 + 64),
+                Refresh(2, 100, 200),
+                Write(1),
+                Refresh(1, 5000, 6000),
+            ]
+            .into_iter(),
+            false,
+            64 << 10,
+        );
+        got.sort_unstable();
+        assert_eq!(got, vec![(1, 0, 64), (1, 1024 * 1024, 1024 * 1024 + 64), (2, 100, 200)]);
+        assert_eq!(
+            super::front_spans_with(
+                [
+                    Refresh(1, 0, 64),
+                    Refresh(1, 1024 * 1024, 1024 * 1024 + 64),
+                    Refresh(2, 100, 200),
+                    Write(1),
+                    Refresh(1, 5000, 6000),
+                ]
+                .into_iter(),
+                true,
+                64 << 10
+            ),
+            vec![(1, 0, 1024 * 1024 + 64), (2, 100, 200)]
+        );
+        assert!(!super::parse_span_envelope(None));
+        assert!(super::parse_span_envelope(Some(std::ffi::OsStr::new("1"))));
+        assert_eq!(super::parse_span_gap(None), 64 << 10);
+        assert_eq!(super::parse_span_gap(Some(" 128 ")), 128 << 10);
+    }
+
+    #[test]
+    fn lazy_spill_merges_bridge_spans_and_ahead_ranges_holds_disjoint_runs() {
+        use Touch::Refresh;
+        // (0, 64) and (200_000, 200_064) spill under gap=64 KiB, then (100_000, 100_064)
+        // arrives out of order and bridges them when gap=128 KiB, staying 3 runs under 64 KiB.
+        assert_eq!(
+            super::front_spans_with(
+                [
+                    Refresh(1, 0, 64),
+                    Refresh(1, 200_000, 200_064),
+                    Refresh(1, 100_000, 100_064),
+                ]
+                .into_iter(),
+                false,
+                64 << 10
+            ),
+            vec![(1, 0, 64), (1, 100_000, 100_064), (1, 200_000, 200_064)]
+        );
+        assert_eq!(
+            super::front_spans_with(
+                [
+                    Refresh(1, 0, 64),
+                    Refresh(1, 200_000, 200_064),
+                    Refresh(1, 100_000, 100_064),
+                ]
+                .into_iter(),
+                false,
+                128 << 10
+            ),
+            vec![(1, 0, 200_064)]
+        );
+
+        let mut ahead = super::AheadRanges::One(100, 200);
+        ahead.add(150, 250, 0);
+        assert!(ahead.holds(100, 250));
+        ahead.add(500, 600, 0);
+        ahead.add(250, 500, 0);
+        ahead.finish(0);
+        assert!(ahead.holds(100, 600));
+    }
 }
 
 /// Whether the fills of a submission's upload memory are done together on
@@ -10050,6 +10367,8 @@ impl Batch {
         self.placed.clear();
         self.fills.clear();
         self.ahead.clear();
+        self.runs.clear();
+        self.spans_extra.clear();
         self.front = false;
         self.spans.clear();
         self.spans_at.clear();
@@ -10067,6 +10386,9 @@ impl Batch {
     fn copy_spans(&mut self, runs: &[&HostList]) {
         self.spans.clear();
         self.spans_at.clear();
+        self.spans_extra.clear();
+        let envelope = span_envelope();
+        let gap = span_gap();
         // (Most come several times on end.)
         let mut last = (0, 0);
         for list in runs {
@@ -10074,6 +10396,9 @@ impl Batch {
                 let Step::Refresh(shadow, address, len) = step else {
                     continue;
                 };
+                if *len == 0 {
+                    continue;
+                }
                 let (from, to) = (*address, *address + *len);
                 let key = std::sync::Arc::as_ptr(shadow) as usize;
                 let at = if last.0 == key && key != 0 {
@@ -10082,16 +10407,40 @@ impl Batch {
                     match self.spans_at.entry(key) {
                         std::collections::hash_map::Entry::Occupied(at) => *at.get(),
                         std::collections::hash_map::Entry::Vacant(place) => {
-                            place.insert(self.spans.len());
+                            let at = self.spans.len();
+                            place.insert(at);
                             self.spans.push((shadow.clone(), from, to));
-                            self.spans.len() - 1
+                            last = (key, at);
+                            continue;
                         }
                     }
                 };
                 last = (key, at);
                 let span = &mut self.spans[at];
-                (span.1, span.2) = (span.1.min(from), span.2.max(to));
+                if span.1 == usize::MAX {
+                    if self.spans_extra.last() != Some(&(at, from, to)) {
+                        self.spans_extra.push((at, from, to));
+                    }
+                } else if envelope || (from <= span.2.saturating_add(gap) && span.1 <= to.saturating_add(gap)) {
+                    (span.1, span.2) = (span.1.min(from), span.2.max(to));
+                } else {
+                    self.spans_extra.push((at, span.1, span.2));
+                    self.spans_extra.push((at, from, to));
+                    span.1 = usize::MAX;
+                }
             }
+        }
+        if !self.spans_extra.is_empty() {
+            let mut spilled = Vec::new();
+            let spans = &mut self.spans;
+            flush_spilled_runs(&mut self.spans_extra, gap, |at, a, b, first| {
+                if first {
+                    (spans[at].1, spans[at].2) = (a, b);
+                } else {
+                    spilled.push((spans[at].0.clone(), a, b));
+                }
+            });
+            self.spans.extend(spilled);
         }
     }
 
@@ -10103,15 +10452,31 @@ impl Batch {
     }
 
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
+        if self.ahead.get(&key).is_some_and(|runs| runs.holds(address, end)) {
             return;
         }
         match self.index.get(&key) {
             Some(&at) => {
                 let r = &mut self.refreshes[at];
-                (r.1, r.2) = (r.1.min(address), r.2.max(end));
+                if r.1 == usize::MAX {
+                    if self.runs[at].last() != Some(&(address, end)) {
+                        self.runs[at].push((address, end));
+                    }
+                } else if span_envelope() || (address <= r.2.saturating_add(span_gap()) && r.1 <= end.saturating_add(span_gap())) {
+                    (r.1, r.2) = (r.1.min(address), r.2.max(end));
+                } else {
+                    if self.runs.len() <= at {
+                        self.runs.resize_with(at + 1, Vec::new);
+                    }
+                    self.runs[at].push((r.1, r.2));
+                    self.runs[at].push((address, end));
+                    r.1 = usize::MAX;
+                }
             }
             None => {
                 self.index.insert(key, self.refreshes.len());
@@ -10131,14 +10496,27 @@ impl Batch {
         let Some(at) = self.index.remove(&(std::sync::Arc::as_ptr(shadow) as usize)) else {
             return;
         };
+        if !self.runs.is_empty() && self.runs.len() < self.refreshes.len() {
+            self.runs.resize_with(self.refreshes.len(), Vec::new);
+        }
         let (shadow, from, to) = self.refreshes.swap_remove(at);
+        let mut runs = if self.runs.is_empty() { Vec::new() } else { self.runs.swap_remove(at) };
         // The last entry took its place.
         if let Some(moved) = self.refreshes.get(at) {
             self.index.insert(std::sync::Arc::as_ptr(&moved.0) as usize, at);
         }
         let started = std::time::Instant::now();
-        if !(crate::watch::light() && shadow.nothing_new(from, to - from)) {
-            Self::update(&shadow, from, to);
+        if from != usize::MAX {
+            if !(crate::watch::light() && shadow.nothing_new(from, to - from)) {
+                Self::update(&shadow, from, to);
+            }
+        } else {
+            join_runs(&mut runs);
+            for (from, to) in runs {
+                if !(crate::watch::light() && shadow.nothing_new(from, to - from)) {
+                    Self::update(&shadow, from, to);
+                }
+            }
         }
         let ns = started.elapsed().as_nanos() as u64;
         SPLIT[6].fetch_add(ns, Ordering::Relaxed);
@@ -10208,7 +10586,17 @@ impl Batch {
             .collect();
         self.front = true;
         for (shadow, from, to) in &spans {
-            self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
+            match self.ahead.entry(std::sync::Arc::as_ptr(shadow) as usize) {
+                std::collections::hash_map::Entry::Vacant(place) => {
+                    place.insert(AheadRanges::One(*from, *to));
+                }
+                std::collections::hash_map::Entry::Occupied(mut place) => {
+                    place.get_mut().add(*from, *to, 0);
+                }
+            }
+        }
+        for runs in self.ahead.values_mut() {
+            runs.finish(0);
         }
         FLUSHES[0].fetch_add(1, Ordering::Relaxed);
         FLUSHES[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
@@ -10303,7 +10691,17 @@ impl Batch {
             .filter_map(|(key, from, to)| Some((copies.get(&key)?.clone(), from, to)))
             .collect();
         for (shadow, from, to) in &due {
-            self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
+            match self.ahead.entry(std::sync::Arc::as_ptr(shadow) as usize) {
+                std::collections::hash_map::Entry::Vacant(place) => {
+                    place.insert(AheadRanges::One(*from, *to));
+                }
+                std::collections::hash_map::Entry::Occupied(mut place) => {
+                    place.get_mut().add(*from, *to, 0);
+                }
+            }
+        }
+        for runs in self.ahead.values_mut() {
+            runs.finish(0);
         }
         let started = std::time::Instant::now();
         let before = PREPARING[0].load(Ordering::Relaxed);
@@ -10374,7 +10772,26 @@ impl Batch {
         self.refresh_textures();
         self.index.clear();
         if self.refreshes.is_empty() {
+            self.runs.clear();
             return;
+        }
+        if !self.runs.is_empty() {
+            let mut extra = Vec::new();
+            let n = self.refreshes.len().min(self.runs.len());
+            for (r, runs) in self.refreshes[..n].iter_mut().zip(&mut self.runs[..n]) {
+                if r.1 != usize::MAX {
+                    continue;
+                }
+                join_runs(runs);
+                if let Some(&(first_from, first_to)) = runs.first() {
+                    (r.1, r.2) = (first_from, first_to);
+                    for &(from, to) in &runs[1..] {
+                        extra.push((r.0.clone(), from, to));
+                    }
+                }
+            }
+            self.refreshes.extend(extra);
+            self.runs.clear();
         }
         let (began, all) = (std::time::Instant::now(), self.refreshes.len());
         let _flush = crate::timeline::span("refreshes of copies");
