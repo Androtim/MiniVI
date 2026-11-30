@@ -1977,6 +1977,50 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
     }
 }
 
+/// Explicit hard byte limit from `VICTORY_TEXTURE_BUDGET_MB`, if set.
+#[cfg(windows)]
+fn texture_budget_limit() -> Option<u64> {
+    static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
+        mb.trim().parse::<u64>().ok().map(|mb| mb << 20)
+    })
+}
+
+/// Minimum card budget headroom kept free of host texture copies
+/// (`VICTORY_TEXTURE_KEEP_FREE_MB`, default 512 MiB; `0` disables).
+#[cfg(windows)]
+fn keep_free_bytes() -> u64 {
+    static KEEP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *KEEP.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_KEEP_FREE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(512 << 20, |mb| mb.min(8192) << 20)
+    })
+}
+
+/// Pure calculation of the host-texture byte cap that preserves `keep` bytes of
+/// `budget` after non-texture card allocations (`used - host_textures`).
+#[cfg(any(windows, test))]
+fn dynamic_texture_cap_for(budget: u64, used: u64, host_textures: u64, keep: u64) -> Option<u64> {
+    if keep == 0 {
+        return None;
+    }
+    let others = used.saturating_sub(host_textures);
+    Some(budget.saturating_sub(keep).saturating_sub(others))
+}
+
+/// Dynamic host-texture byte cap keeping `VICTORY_TEXTURE_KEEP_FREE_MB` free
+/// of DXGI budget after render targets, buffers, and scratch allocations.
+#[cfg(windows)]
+fn dynamic_texture_cap(memory: Option<[u64; 4]>) -> Option<u64> {
+    let keep = keep_free_bytes();
+    let [budget, used, ..] = memory?;
+    let total = HOST_TEXTURES[1].load(std::sync::atomic::Ordering::Relaxed);
+    dynamic_texture_cap_for(budget, used, total, keep)
+}
+
 /// Whether more host copies of textures the title fills may be made for
 /// shaders that pick textures by index (`draw.rs` `heap_textures`): always
 /// up to [`texture_floor_bytes`] bytes of them, beyond that while the card's
@@ -1988,16 +2032,17 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
 pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     const WITHOUT_BUDGET: u64 = 4 << 30;
-    static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    let limit = *LIMIT.get_or_init(|| {
-        let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
-        mb.trim().parse::<u64>().ok().map(|mb| mb << 20)
-    });
     // (With the tiles of the copies made level by level, whose own bytes
     // count as none: `crate::tiles`.)
     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
-    if let Some(limit) = limit {
+    if let Some(limit) = texture_budget_limit() {
         return filled < limit;
+    }
+    if let Some(cap) = dynamic_texture_cap(memory) {
+        let total = HOST_TEXTURES[1].load(Relaxed);
+        if total >= cap {
+            return false;
+        }
     }
     let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
     if filled < floor {
@@ -2035,6 +2080,55 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
             credited
         }
         None => filled < WITHOUT_BUDGET,
+    }
+}
+
+/// The card's memory in use as counted by [`room`] and [`slot_evict`]:
+/// `used` less free space in texture blocks, plus bytes reserved for card
+/// copies of title buffers and render targets.
+#[cfg(windows)]
+fn queue_use(memory: Option<[u64; 4]>, used: u64) -> u64 {
+    let budget = memory.map(|[b, ..]| b);
+    counted_use(
+        used,
+        crate::pool::texture_room(),
+        crate::shadow::card_room_kept() + targets_room_kept(budget),
+    )
+}
+
+/// Pure helper computing queue-counted VRAM usage from its parts.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn counted_use(used: u64, free_in_blocks: u64, kept: u64) -> u64 {
+    used.saturating_sub(free_in_blocks) + kept
+}
+
+/// Soft texture budget from `VICTORY_TEXTURE_SOFT_MB` (in bytes), if set and > 0.
+#[cfg(windows)]
+fn soft_budget() -> Option<u64> {
+    static SOFT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *SOFT.get_or_init(|| {
+        let mb = std::env::var("VICTORY_TEXTURE_SOFT_MB").ok()?.trim().parse::<u64>().ok()?;
+        (mb > 0).then_some(mb << 20)
+    })
+}
+
+/// Idle time in milliseconds required before soft-budget sweep reclaims a copy.
+#[cfg(any(windows, test))]
+const SOFT_IDLE_MS: u64 = 5_000;
+
+/// Tightens sweep `(idle_ms, most)` when `filled` exceeds `soft` so idle host
+/// copies are drained toward the soft or dynamic cap.
+#[cfg(any(windows, test))]
+fn soft_keep(filled: u64, soft: u64, kept: (u64, u64)) -> (u64, u64) {
+    let (idle_ms, most) = kept;
+    if filled <= soft {
+        return kept;
+    }
+    let over = filled - soft;
+    if idle_ms > SOFT_IDLE_MS {
+        (SOFT_IDLE_MS, over)
+    } else {
+        (idle_ms, most.max(over))
     }
 }
 
@@ -2720,6 +2814,10 @@ pub(crate) fn let_go_idle() {
         Some([budget, used, ..]) if keep => crate::host::vram_keep_below(budget, weighed(budget, used), room_line(budget)),
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
+    let (idle_ms, most) = match soft_budget().or_else(|| dynamic_texture_cap(memory)) {
+        Some(soft) => soft_keep(HOST_TEXTURES[1].load(Relaxed), soft, (idle_ms, most)),
+        None => (idle_ms, most),
+    };
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
@@ -2887,27 +2985,46 @@ fn slot_evict_settings() -> Option<(u64, u64, u64)> {
     })
 }
 
-/// How many bytes over `percent` of `budget` the card's `used` is.
+/// What a [`slot_evict`] pass does, with the card's `used` bytes against
+/// byte thresholds `high` and `low`: whether eviction is on from here
+/// (`evicting`: it was on after the last pass) and how many bytes to let go
+/// now. Starts once `used > high`, then lets go of `used - low` at most
+/// `cap` per pass until `used <= low`.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn excess(budget: u64, used: u64, percent: u64) -> u64 {
-    used.saturating_sub(budget / 100 * percent)
-}
-
-/// What a [`slot_evict`] pass does, with the card's `used` bytes of
-/// `budget`: whether eviction is on from here (`evicting`: it was on after
-/// the last pass) and how many bytes to let go now. It starts once the card
-/// is over `high` percent, then lets go of the excess over `low` percent,
-/// at most `cap` a pass, until it is under `low`, and stops: the card does
-/// not sit on one line, freeing and making copies again every second.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn slot_plan(evicting: bool, budget: u64, used: u64, high: u64, low: u64, cap: u64) -> (bool, u64) {
-    if !evicting && used <= budget / 100 * high {
+fn slot_plan(evicting: bool, used: u64, high: u64, low: u64, cap: u64) -> (bool, u64) {
+    if !evicting && used <= high {
         return (false, 0);
     }
-    match excess(budget, used, low) {
+    match used.saturating_sub(low) {
         0 => (false, 0),
         need => (true, need.min(cap)),
     }
+}
+
+/// Bounds slot eviction by the texture queue's exact `line` (keeping a 6%
+/// stop gap below `high` when `align` is active so eviction engages right at
+/// the queue refusal line instead of leaving textures starved).
+#[cfg(any(windows, test))]
+fn slot_plan_for_queue(
+    evicting: bool,
+    budget: u64,
+    counted: u64,
+    (high, low, cap): (u64, u64, u64),
+    line: u64,
+    align: bool,
+) -> (bool, u64) {
+    let percent = budget / 100;
+    let (high, low) = if align && line > 0 {
+        let high = (percent * high).min(line - 1);
+        let low = (percent * low).min(high.saturating_sub(percent * 6));
+        (high, low)
+    } else {
+        let line_pct = (line * 100 / budget.max(1)).clamp(50, 97);
+        let high = high.min(line_pct);
+        let low = low.min(high.saturating_sub(6).max(40));
+        (percent * high, percent * low)
+    };
+    slot_plan(evicting, counted, high, low, cap)
 }
 
 /// The latest frame of `ring` (frame, milliseconds, oldest first) at or
@@ -2996,7 +3113,28 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
         frame_at(&ring, now_ms.saturating_sub(idle_ms))
     };
     static EVICTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let (on, need) = slot_plan(EVICTING.load(Relaxed), budget, used, high, low, cap);
+    let room_eff = room_line(budget);
+    // Count kept reserves for buffer copies and render targets just as `room()`
+    // does so slot eviction engages at the same threshold where `room()` stops
+    // admitting new textures (`VICTORY_SLOT_EVICT_KEPT=0` restores raw count).
+    let count_kept = crate::toggled!("VICTORY_SLOT_EVICT_KEPT");
+    let counted = if count_kept {
+        queue_use(video, used)
+    } else {
+        used.saturating_sub(crate::pool::texture_room())
+    };
+    let cap = if used > budget { cap.max(768 << 20) } else { cap };
+    let align = count_kept
+        && texture_budget_limit().is_none()
+        && KINDS[1].load(Relaxed) + crate::tiles::given_total() >= texture_floor_bytes(Some(budget));
+    let (on, need) = slot_plan_for_queue(
+        EVICTING.load(Relaxed),
+        budget,
+        counted,
+        (high, low, cap),
+        room_eff,
+        align,
+    );
     EVICTING.store(on, Relaxed);
     SLOT_STATE[0].store(u64::from(on), Relaxed);
     if need == 0 {
@@ -4370,19 +4508,79 @@ mod tests {
     /// the card is under the low one.
     #[test]
     fn slot_eviction_starts_high_and_stops_low() {
-        let (budget, high, low, cap) = (1000, 85, 75, 50);
+        let (high, low, cap) = (850, 750, 50);
         // Idle between the lines: nothing.
-        assert_eq!(slot_plan(false, budget, 800, high, low, cap), (false, 0));
-        assert_eq!(slot_plan(false, budget, 850, high, low, cap), (false, 0));
+        assert_eq!(slot_plan(false, 800, high, low, cap), (false, 0));
+        assert_eq!(slot_plan(false, 850, high, low, cap), (false, 0));
         // Over the high line: on, down toward the low one, capped.
-        assert_eq!(slot_plan(false, budget, 900, high, low, cap), (true, 50));
-        assert_eq!(slot_plan(false, budget, 860, high, low, cap), (true, 50));
+        assert_eq!(slot_plan(false, 900, high, low, cap), (true, 50));
+        assert_eq!(slot_plan(false, 860, high, low, cap), (true, 50));
         // On, between the lines: it goes on (the line it stops at is the low one).
-        assert_eq!(slot_plan(true, budget, 800, high, low, cap), (true, 50));
-        assert_eq!(slot_plan(true, budget, 770, high, low, cap), (true, 20));
+        assert_eq!(slot_plan(true, 800, high, low, cap), (true, 50));
+        assert_eq!(slot_plan(true, 770, high, low, cap), (true, 20));
         // Under the low line: off, and it stays off until the high one again.
-        assert_eq!(slot_plan(true, budget, 750, high, low, cap), (false, 0));
-        assert_eq!(slot_plan(false, budget, 840, high, low, cap), (false, 0));
+        assert_eq!(slot_plan(true, 750, high, low, cap), (false, 0));
+        assert_eq!(slot_plan(false, 840, high, low, cap), (false, 0));
+    }
+
+    #[test]
+    fn slot_eviction_starts_where_the_queue_says_no_room() {
+        let mb = |v: u64| v << 20;
+        let (budget, used, free, kept) = (mb(6910), mb(5494), mb(873), mb(115 + 629));
+        let line = mb(5272);
+        let settings = (85, 75, mb(256));
+        let queue = counted_use(used, free, kept);
+        assert_eq!(queue, mb(5365));
+        assert!(queue >= line);
+        let (on, _) = slot_plan_for_queue(false, budget, counted_use(used, free, 0), settings, line, false);
+        assert!(!on);
+        let (on, need) = slot_plan_for_queue(false, budget, queue, settings, line, true);
+        assert!(on);
+        assert_eq!(need, mb(256));
+    }
+
+    #[test]
+    fn slot_eviction_can_open_room_at_the_exact_byte_line() {
+        let mb = |n: u64| n << 20;
+        let budget = mb(6910);
+        let line = budget / 100 * 80;
+        let settings = (86, 80, mb(256));
+        assert_eq!(
+            slot_plan_for_queue(false, budget, line - 1, settings, line, true),
+            (false, 0),
+        );
+        assert_eq!(
+            slot_plan_for_queue(false, budget, line, settings, line, true),
+            (true, mb(256)),
+        );
+        let stop = line - 1 - budget / 100 * 6;
+        assert_eq!(
+            slot_plan_for_queue(true, budget, stop + mb(32), settings, line, true),
+            (true, mb(32)),
+        );
+        assert_eq!(
+            slot_plan_for_queue(true, budget, stop, settings, line, true),
+            (false, 0),
+        );
+    }
+
+    #[test]
+    fn dynamic_texture_cap_and_soft_keep_preserve_headroom() {
+        let mb = |n: u64| n << 20;
+        assert_eq!(dynamic_texture_cap_for(mb(6800), mb(5000), mb(2500), 0), None);
+        // others = 5000 - 2500 = 2500 MiB -> cap = 6800 - 512 - 2500 = 3788 MiB
+        assert_eq!(
+            dynamic_texture_cap_for(mb(6800), mb(5000), mb(2500), mb(512)),
+            Some(mb(3788)),
+        );
+        // Saturates cleanly when other card usage exceeds budget - keep.
+        assert_eq!(
+            dynamic_texture_cap_for(mb(6800), mb(6700), mb(100), mb(512)),
+            Some(0),
+        );
+        assert_eq!(soft_keep(mb(3000), mb(3000), (60_000, u64::MAX)), (60_000, u64::MAX));
+        assert_eq!(soft_keep(mb(3500), mb(3000), (60_000, mb(128))), (SOFT_IDLE_MS, mb(500)));
+        assert_eq!(soft_keep(mb(3500), mb(3000), (2_000, mb(128))), (2_000, mb(500)));
     }
 
     #[test]
