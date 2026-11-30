@@ -1657,6 +1657,7 @@ pub fn title_memory_allocated(at: usize, len: usize) {
     let blocks: Vec<usize> = g.held.range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).collect();
     for block in blocks {
         g.held.remove(block);
+        g.told.insert(block);
         PUBLISHED.clear(block);
     }
 }
@@ -1943,6 +1944,10 @@ struct Guards {
     absent: Blocks,
     /// Of those, the ones in placeholders ([`known_holes`]).
     held: Blocks,
+    /// Absent blocks the runtime told of memory in ([`title_memory_allocated`]):
+    /// asked about at every asking, not taken for placeholders again until a
+    /// mapping or a free there tells of them.
+    told: Blocks,
     /// Blocks that were absent and turned out to be other memory than views
     /// when something was there again: never guarded, copied every time.
     foreign: BTreeSet<usize>,
@@ -2017,6 +2022,7 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     clean: Blocks::new(),
     absent: Blocks::new(),
     held: Blocks::new(),
+    told: Blocks::new(),
     foreign: BTreeSet::new(),
     kernel: Vec::new(),
     changing: Vec::new(),
@@ -2272,11 +2278,19 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect()
     };
     let mut came: Vec<(usize, bool)> = Vec::new();
+    // Holes still there that are placeholders after all: known from now on.
+    // A block is noted absent and not a placeholder when its view went (or
+    // came) between the two questions of `protect`: unmapped after the
+    // runtime told of it, nothing tells of it again, and the block is asked
+    // about at every asking and never answered by its bits.
+    let mut placeholders: Vec<usize> = Vec::new();
     let mut uncommitted_until = first;
+    let mut in_placeholder = false;
     for block in unsure {
-        // One question for the blocks of a region.
+        // One question for the blocks of a region (two for a hole).
         if block >= uncommitted_until {
             uncommitted_until = uncommitted_end(block);
+            in_placeholder = block < uncommitted_until && known_holes() && placeholder(block);
             #[cfg(feature = "diagnostics")]
             tally(9, 1);
         }
@@ -2284,6 +2298,8 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             // The hole may have been given up, and its address be the
             // title's heap's, or code's, now: not ours to guard.
             came.push((block, is_view(block * BLOCK, (block + 1) * BLOCK)));
+        } else if in_placeholder {
+            placeholders.push(block);
         }
     }
     let rest = rest();
@@ -2291,8 +2307,22 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     #[cfg(feature = "diagnostics")]
     tally(4, 1);
     for &(block, view) in &came {
+        g.told.remove(block);
         if g.absent.remove(block) && !view {
             g.foreign.insert(block);
+        }
+    }
+    // Promote absent placeholder holes back to known so future queries can
+    // answer via the published bit unless `title_memory_allocated` marked them told.
+    for &block in &placeholders {
+        if g.absent.contains(block) && !g.told.contains(block) {
+            g.held.insert(block);
+            if light() && !unsettled(block, block + 1) {
+                PUBLISHED.set(block);
+                if BESIDE.any(block, block + 1) || unsettled(block, block + 1) {
+                    PUBLISHED.clear(block);
+                }
+            }
         }
     }
     // The range's blocks that are neither clean nor known to be holes. A
@@ -2732,6 +2762,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
             let absent: Vec<usize> = g.absent.range(first..last).collect();
             for block in absent {
                 g.absent.remove(block);
+                g.told.remove(block);
                 if g.held.remove(block) {
                     PUBLISHED.clear(block);
                 }
@@ -3150,6 +3181,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
     let absent: Vec<usize> = g.absent.range(first..end).collect();
     for block in absent {
         g.absent.remove(block);
+        g.told.remove(block);
         if g.held.remove(block) {
             PUBLISHED.clear(block);
         }
@@ -3253,6 +3285,7 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGuard<'static,
     let absent: Vec<usize> = g.absent.range(range.clone()).collect();
     for block in absent {
         g.absent.remove(block);
+        g.told.remove(block);
         if g.held.remove(block) {
             PUBLISHED.clear(block);
         }
@@ -5566,6 +5599,65 @@ mod many_askers_tests {
         super::look_at_holes();
         assert!(!super::published(at, end), "block 0 stays asked about");
         assert!(super::published(at + PAGE, end), "the others are as they were");
+        super::title_memory_unmapping(at, BLOCKS * PAGE);
+    }
+
+    #[test]
+    fn a_hole_noted_absent_in_a_race_is_known_at_the_next_asking() {
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        const BLOCKS: usize = 4;
+        // SAFETY (all): a placeholder and a section of our own, which stay.
+        let (at, section) = unsafe {
+            let at = VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                BLOCKS * PAGE,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            ) as usize;
+            let section =
+                CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, (BLOCKS * PAGE) as u32, std::ptr::null());
+            (at, section)
+        };
+        unsafe {
+            VirtualFree((at + PAGE) as *mut _, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+            let view = MapViewOfFile3(
+                section,
+                GetCurrentProcess(),
+                (at + PAGE) as *const _,
+                PAGE as u64,
+                PAGE,
+                MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            );
+            assert_eq!(view.Value as usize, at + PAGE);
+            super::title_memory_remapped(at + PAGE, PAGE);
+        }
+        let end = at + BLOCKS * PAGE;
+        let (hole, told) = (at / PAGE + 3, at / PAGE + 2);
+        writes(at, end, true).expect("a view");
+        assert!(super::published(at, end), "its holes known at the first asking");
+        {
+            let mut g = super::guards();
+            for block in [hole, told] {
+                assert!(g.absent.contains(block) && g.held.remove(block));
+                super::PUBLISHED.clear(block);
+            }
+            g.told.insert(told);
+        }
+        assert!(!super::published(at, end));
+        writes(at, end, true).expect("a view");
+        {
+            let g = super::guards();
+            assert!(g.held.contains(hole), "taken for a placeholder");
+            assert!(!g.held.contains(told), "told of memory: asked about as before");
+        }
+        assert!(super::published(at + 3 * PAGE, end), "the hole is answered by its bit");
+        assert!(!super::published(at + 2 * PAGE, at + 3 * PAGE), "the told block is not");
         super::title_memory_unmapping(at, BLOCKS * PAGE);
     }
 
