@@ -5782,6 +5782,52 @@ impl<'a> Lower<'a> {
         )
     }
 
+    /// The value an image store at `inst` writes to all four channels from
+    /// VGPRs `reg..reg + 4`, when all channels copy one word assembled from
+    /// bit-field instructions.
+    fn packed_word(&self, inst: &Inst, reg: u8) -> Option<Value> {
+        let writer = |v: Value| {
+            self.x
+                .p
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .find(|i| i.writes.iter().any(|w| w.1 == v))
+        };
+        let source = |mut v: Value| {
+            for _ in 0..8 {
+                let Some(w) = writer(v) else { return v };
+                let Fields::Valu(f) = &w.fields else { return v };
+                match (w.name(), f.src.first()) {
+                    ("v_mov_b32", Some(&Operand::Vector { reg, .. })) => {
+                        match w.read(Reg::V(reg)) {
+                            Some(from) => v = from,
+                            None => return v,
+                        }
+                    }
+                    _ => return v,
+                }
+            }
+            v
+        };
+        let first = source(inst.read(Reg::V(reg))?);
+        for k in 1..4u8 {
+            if source(inst.read(Reg::V(reg + k))?) != first {
+                return None;
+            }
+        }
+        const ASSEMBLY: [&str; 7] = [
+            "v_or_b32",
+            "v_or3_b32",
+            "v_lshl_or_b32",
+            "v_and_or_b32",
+            "v_bfi_b32",
+            "v_perm_b32",
+            "v_alignbit_b32",
+        ];
+        ASSEMBLY.contains(&writer(first)?.name()).then_some(first)
+    }
+
     /// The float value of a register value.
     fn float_of(&mut self, v: Value) -> Result<V, Why> {
         if let Some(&f) = self.floats.get(&v) {
@@ -12074,7 +12120,10 @@ impl<'a> Lower<'a> {
             let Operand::Vector { reg, .. } = *data else {
                 return Err("image store data");
             };
-            if counter {
+            // Integer image stores: either a 1-channel counter view or a single
+            // bit-assembled word broadcast to all four channels (preserving NaN
+            // bit patterns that a float store can flush to zero).
+            let int_store = if counter {
                 let v = inst.read(Reg::V(reg)).ok_or("image store data")?;
                 let x = self.i32_of(v)?;
                 // A 16-bit integer, extended by the view's sign: the same
@@ -12082,10 +12131,19 @@ impl<'a> Lower<'a> {
                 if *d16 && !self.s.m.int_k(x).is_some_and(|(_, k)| k < 0x8000) {
                     return Err("a 16-bit image store of one channel");
                 }
-                let h = self.handle(site, src, false, (kind | 0x1000 | rov, 0x105))?;
+                Some((x, 0x105))
+            } else if !*d16
+                && let Some(word) = self.packed_word(inst, reg)
+            {
+                Some((self.i32_of(word)?, 0x405))
+            } else {
+                None
+            };
+            if let Some((x, fmt)) = int_store {
+                let h = self.handle(site, src, false, (kind | 0x1000 | rov, fmt))?;
                 let at = self.begin_guarded(guard);
                 // All four channels are written (the validator wants them
-                // all): the view has the first alone.
+                // all); integer views take the element bits verbatim.
                 let mut args = vec![h];
                 args.extend(cs);
                 args.extend([x; 4]);
