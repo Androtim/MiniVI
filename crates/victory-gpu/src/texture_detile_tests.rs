@@ -144,6 +144,7 @@ fn staging(device: &ID3D12Device, title: &[u8], layout: &Layout, cpu: bool) -> S
         judged: [const { AtomicU64::new(0) }; 2],
         waiting: AtomicU64::new(0),
         exact: AtomicBool::new(false),
+        written_mips: AtomicU32::new(0),
     }
 }
 
