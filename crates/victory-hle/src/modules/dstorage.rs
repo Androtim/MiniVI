@@ -1964,6 +1964,18 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     result
 }
 
+/// Parses `VICTORY_DSTORAGE_STAGE` (defaults to enabled unless set to `"0"`).
+fn parse_stage_enabled(raw: Option<&std::ffi::OsStr>) -> bool {
+    raw.is_none_or(|v| v != "0")
+}
+
+/// Whether DirectStorage stages decodes into scratch before copying into live
+/// title memory (`VICTORY_DSTORAGE_STAGE=0` restores direct writes).
+fn stage_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_stage_enabled(std::env::var_os("VICTORY_DSTORAGE_STAGE").as_deref()))
+}
+
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
 /// many it produced. GPU-visible destinations are host memory like the
 /// rest (GPU address = CPU address), so an address is written in place;
@@ -1974,16 +1986,30 @@ fn into_destination(
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
+    let stage = stage_enabled() && request.options & (ZLIB | BCPACK) != 0;
     if request.options & PAGE_DESTINATION == 0 {
-        // Raw reads land through the kernel, which does not fault into the
-        // GPU side's guard on title buffers; open them first, and until the
-        // bytes are there.
-        let writing = victory_gpu::kernel_writing(request.destination as usize, len);
-        // SAFETY: the title's destination holds `destination_size` bytes, at
-        // least `len`, and nothing else writes it until completion.
-        let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-        let filled = fill(out).map(drop);
-        drop(writing);
+        let filled = if stage {
+            let mut scratch = Scratch::for_overwrite(len);
+            let written = fill(&mut scratch)?.min(len);
+            let writing = victory_gpu::kernel_writing(request.destination as usize, len);
+            // SAFETY: the title's destination holds `destination_size` bytes, at
+            // least `len`, and nothing else writes it until completion.
+            let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), written) };
+            out.copy_from_slice(&scratch[..written]);
+            drop(writing);
+            Ok(())
+        } else {
+            // Raw reads land through the kernel, which does not fault into the
+            // GPU side's guard on title buffers; open them first, and until the
+            // bytes are there.
+            let writing = victory_gpu::kernel_writing(request.destination as usize, len);
+            // SAFETY: the title's destination holds `destination_size` bytes, at
+            // least `len`, and nothing else writes it until completion.
+            let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
+            let filled = fill(out).map(drop);
+            drop(writing);
+            filled
+        };
         // Again now that the bytes are there: a texture looked at in between
         // was uploaded without them (`xmem::pages_written`).
         if super::xmem::stream_notice() {
@@ -2001,7 +2027,7 @@ fn into_destination(
     // (Said aloud: by the title's protocol a submitted request's list stays
     // as it is.)
     for _ in 0..3 {
-        into_pages(&pages, offset, len, &mut fill)?;
+        into_pages(&pages, offset, len, stage, &mut fill)?;
         let now = read_list(list, offset, len);
         if now == pages || !super::xmem::pages_known(&now, offset, len) {
             break;
@@ -2024,11 +2050,19 @@ fn into_pages(
     pages: &[usize],
     offset: usize,
     len: usize,
+    stage: bool,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
     if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
+        if stage {
+            let mut scratch = Scratch::for_overwrite(len);
+            let written = fill(&mut scratch)?.min(len);
+            window.bytes()[..written].copy_from_slice(&scratch[..written]);
+            super::xmem::pages_written(pages, offset, len);
+            return Ok(());
+        }
         let filled = fill(window.bytes()).map(drop);
         super::xmem::pages_written(pages, offset, len);
         return filled;
@@ -3147,5 +3181,33 @@ mod tests {
         .join()
         .expect("the worker");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage_enabled_defaults_on_and_honors_zero_override() {
+        use std::ffi::OsStr;
+        assert!(parse_stage_enabled(None));
+        assert!(parse_stage_enabled(Some(OsStr::new("1"))));
+        assert!(parse_stage_enabled(Some(OsStr::new(""))));
+        assert!(!parse_stage_enabled(Some(OsStr::new("0"))));
+    }
+
+    #[test]
+    fn staged_into_destination_leaves_target_untouched_on_error_and_copies_on_ok() {
+        let mut dst = vec![0xCCu8; 4096];
+        let r = request(ZLIB, dst.as_mut_ptr().cast(), dst.len(), std::ptr::null(), 0, dst.len());
+        let failed = into_destination(&r, dst.len(), |out| {
+            out[..64].fill(0x11);
+            Err(E_INVALIDARG)
+        });
+        assert_eq!(failed, Err(E_INVALIDARG));
+        assert!(dst.iter().all(|&b| b == 0xCC));
+
+        let ok = into_destination(&r, dst.len(), |out| {
+            out.fill(0x5A);
+            Ok(out.len())
+        });
+        assert_eq!(ok, Ok(()));
+        assert!(dst.iter().all(|&b| b == 0x5A));
     }
 }
