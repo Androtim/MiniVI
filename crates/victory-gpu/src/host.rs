@@ -1542,11 +1542,12 @@ fn lazy_prelude() -> bool {
 /// before it records again: the only moments its allocator holds nothing
 /// that runs) takes a new allocator when the one it has is
 /// `VICTORY_ALLOCATOR_TRIM_S` seconds old (30, 5 to 3600), and the old one
-/// goes behind the submissions still running ([`retire`]). Idle pooled
-/// lists not taken for that long go too (`crate::list`), and every ten
-/// seconds the spare scratch chunks nobody took all that while
-/// ([`Spare::trim`]). A title list executed again without a reset keeps
-/// its allocator: only resets swap.
+/// goes behind the submissions still running ([`retire`]) when
+/// `VICTORY_ALLOCATOR_REPLACE=1` is set (off by default to avoid 1024 MiB WDDM
+/// driver arena commit growth). Idle pooled lists not taken for that long go
+/// too (`crate::list`), and every ten seconds the spare scratch chunks nobody
+/// took all that while ([`Spare::trim`]). A title list executed again without a
+/// reset keeps its allocator: only resets swap.
 pub(crate) fn allocator_trim() -> Option<u64> {
     static S: OnceLock<Option<u64>> = OnceLock::new();
     *S.get_or_init(|| {
@@ -10523,7 +10524,7 @@ impl Host {
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
         if buffers::fits(size)
-            && let Some((b, data)) = buffers::take(&self.device, buffers::Kind::Upload, size)
+            && let Some((b, data)) = buffers::take(&self.device, buffers::Kind::Upload, size, false)
         {
             #[cfg(feature = "diagnostics")]
             crate::book::made(&b, || "an upload buffer".into());
@@ -11877,7 +11878,7 @@ impl Host {
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
         if buffers::fits(size)
-            && let Some((b, data)) = buffers::take(&self.device, buffers::Kind::Shared, size)
+            && let Some((b, data)) = buffers::take(&self.device, buffers::Kind::Shared, size, true)
         {
             #[cfg(feature = "diagnostics")]
             crate::book::made(&b, || "a shared buffer".into());
@@ -11974,7 +11975,7 @@ impl Host {
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         if buffers::fits(size)
-            && let Some((b, data)) = buffers::take(&self.device, buffers::Kind::GpuUpload, size)
+            && let Some((b, data)) = buffers::take(&self.device, buffers::Kind::GpuUpload, size, true)
         {
             #[cfg(feature = "diagnostics")]
             crate::book::made(&b, || "a mapped card buffer".into());
@@ -12057,7 +12058,7 @@ impl Host {
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         if buffers::fits(size)
-            && let Some((b, _)) = buffers::take(&self.device, buffers::Kind::Uav, size)
+            && let Some((b, _)) = buffers::take(&self.device, buffers::Kind::Uav, size, wait_residency)
         {
             #[cfg(feature = "diagnostics")]
             crate::book::made(&b, || "an unordered access buffer".into());
