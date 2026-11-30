@@ -62,6 +62,7 @@ pub(crate) struct Lowered {
     pub root_cbvs: Vec<u8>,
     pub root_srvs: Vec<u8>,
     pub root_uavs: Vec<u8>,
+    pub code_table: Vec<u32>,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
@@ -425,6 +426,8 @@ struct Lower<'a> {
     /// The program's constant table (the code from the first byte read
     /// through `s_getpc_b64` on): global, first byte, dwords.
     code_table: Option<(V, u32, u32)>,
+    /// The table's dwords when read from [`super::shader::SLOT_CODE_TABLE`].
+    pub(super) code_words: Vec<u32>,
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
@@ -2204,6 +2207,7 @@ impl<'a> Lower<'a> {
             sections: HashMap::new(),
             section_out: HashSet::new(),
             code_table: None,
+            code_words: Vec::new(),
             counters: HashMap::new(),
             abort: None,
         }
@@ -2852,6 +2856,7 @@ impl<'a> Lower<'a> {
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
+        let code_table = std::mem::take(&mut self.code_words);
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
         Ok(Lowered {
@@ -2860,6 +2865,7 @@ impl<'a> Lower<'a> {
             root_cbvs,
             root_srvs,
             root_uavs,
+            code_table,
             #[cfg(test)]
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
@@ -7754,6 +7760,18 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
+        }
+        // AMD's DXIL compiler can crash when a raw buffer size query and the
+        // following indexed load share a block. Keep the load in a new block.
+        if props.0 & 0xff == 11
+            && use_at.is_some()
+            && inst
+                .write(Reg::S(code + first + 2))
+                .is_some_and(|v| self.read_as_number(v))
+        {
+            let next = self.s.m.new_block();
+            self.s.m.terminate(self.cur, super::bitcode::Term::Br(next));
+            self.cur = next;
         }
         Ok(())
     }
