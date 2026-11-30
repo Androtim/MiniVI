@@ -777,7 +777,10 @@ extern "system" fn enumerate_blobs(
     let prefix = text(prefix).unwrap_or_default();
     let blobs = {
         let _saves = saves_lock();
-        let version = current_named(&c.dir, &c.name).ok().flatten();
+        let version = match current_named(&c.dir, &c.name) {
+            Ok(version) => version,
+            Err(e) => return io_error(&c.dir, &e),
+        };
         version.map(|v| v.sizes()).unwrap_or_default()
     };
     for (name, size) in blobs.into_iter().filter(|(n, _)| n.starts_with(&prefix)) {
@@ -1485,6 +1488,13 @@ mod tests {
         std::fs::write(slot.join("v1").join(MANIFEST), [1, 2, 3]).unwrap();
         let c = Provider { root: root.into() }.container("Slot");
         assert_eq!(read(&c, None).err(), Some(NO_ACCESS));
+        extern "system" fn no_blobs(_: *const BlobInfo, _: *mut c_void) -> bool {
+            panic!("a broken save produced a blob");
+        }
+        assert_eq!(
+            enumerate_blobs(std::ptr::null(), &c, std::ptr::null(), std::ptr::null_mut(), Some(no_blobs)),
+            NO_ACCESS
+        );
         assert_eq!(update(root, "two", &[("a", Some("new a"))]), NO_ACCESS);
         assert!(slot.join("v1").join("0").is_file());
         assert!(!slot.join("v2").exists());
