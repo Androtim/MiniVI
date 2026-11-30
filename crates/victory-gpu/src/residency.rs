@@ -7,12 +7,30 @@ const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 static PRESSURED: AtomicBool = AtomicBool::new(false);
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
+#[cfg(test)]
+pub(crate) static FREE_RAM_SAID: AtomicU64 = AtomicU64::new(0);
 
 fn memory_status() -> Option<MEMORYSTATUSEX> {
     // SAFETY: the API initializes the fields of a correctly sized structure.
     let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status)
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) } != 0;
+    #[cfg(test)]
+    if let Some(said) = FREE_RAM_SAID.load(Ordering::Relaxed).checked_sub(1) {
+        status.ullAvailPhys = said;
+    }
+    ok.then_some(status)
+}
+
+/// Available physical host RAM in bytes (`0` if the OS query fails).
+pub(crate) fn physical_free() -> u64 {
+    memory_status().map_or(0, |s| s.ullAvailPhys)
+}
+
+/// Whether total installed physical RAM is under `24 GiB`.
+pub(crate) fn small_host_ram() -> bool {
+    static SMALL: OnceLock<bool> = OnceLock::new();
+    *SMALL.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys < 24 * GIB))
 }
 
 // The texture sweep may run for seconds inside a single submitted frame.
@@ -197,5 +215,12 @@ mod tests {
         assert_eq!(prefetch_limit(512 << 20, true, false, false, 0), 64 << 20);
         assert_eq!(prefetch_limit(512 << 20, true, true, false, 0), 16 << 20);
         assert_eq!(prefetch_limit(192 << 20, false, false, false, 0), 192 << 20);
+    }
+
+    #[test]
+    fn physical_free_honors_test_override() {
+        let prev = FREE_RAM_SAID.swap(2 * GIB + 1, Ordering::Relaxed);
+        assert_eq!(physical_free(), 2 * GIB);
+        FREE_RAM_SAID.store(prev, Ordering::Relaxed);
     }
 }
