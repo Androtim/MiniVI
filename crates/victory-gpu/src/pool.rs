@@ -53,13 +53,12 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         pool.reclaim(tick, limit, true);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
-        let staging_limit = if crate::residency::critical_commit() {
-            0
-        } else if pressure {
-            1
-        } else {
-            limit
-        };
+        let staging_limit = staging_spares(
+            limit,
+            crate::residency::critical_commit(),
+            pressure,
+            crate::residency::limited_host_ram(),
+        );
         pool.reclaim(tick, staging_limit, true);
     }
     if stats_on() {
@@ -78,6 +77,18 @@ fn spares(memory: Option<[u64; 4]>, keep: bool, pressure: bool) -> usize {
         Some([budget, used, ..]) if u128::from(used) * 100 >= u128::from(budget) * 90 => 0,
         Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
         _ => SPARE,
+    }
+}
+
+fn staging_spares(limit: usize, critical: bool, pressure: bool, limited_ram: bool) -> usize {
+    if critical {
+        0
+    } else if pressure {
+        1
+    } else if limited_ram {
+        2
+    } else {
+        STAGING_KEPT.min(limit)
     }
 }
 
@@ -1506,5 +1517,16 @@ mod tests {
         // Oversized request for remaining free hole fails cleanly without growing.
         assert!(pool.take_ripe(BLOCK / 2, 65536, 0, no_grow, make).is_none());
         assert_eq!(creates.get(), 1);
+    }
+
+    #[test]
+    fn staging_spares_respects_commit_pressure_and_ram_caps() {
+        assert_eq!(staging_spares(SPARE_KEPT, true, false, false), 0);
+        assert_eq!(staging_spares(SPARE_KEPT, true, true, true), 0);
+        assert_eq!(staging_spares(SPARE_KEPT, false, true, false), 1);
+        assert_eq!(staging_spares(SPARE_KEPT, false, true, true), 1);
+        assert_eq!(staging_spares(SPARE_KEPT, false, false, true), 2);
+        assert_eq!(staging_spares(SPARE_KEPT, false, false, false), STAGING_KEPT);
+        assert_eq!(staging_spares(2, false, false, false), 2);
     }
 }
