@@ -53,6 +53,8 @@ def spread(values):
 
 def book(path, freq):
     rs = records(path)
+    # Threads sample the counter before taking the book lock to append.
+    rs.sort(key=lambda record: record[0])
     print("== %s: %d records" % (path, len(rs)))
     if not rs:
         return
