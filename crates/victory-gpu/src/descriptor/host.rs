@@ -174,6 +174,9 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    /// Raw COM pointer hint per slot (`0`: none), updated under the slot's
+    /// mutex so unchanged slots skip locking and COM refcount churn in [`HostHeap::keep_ref`].
+    kept_raw: Box<[std::sync::atomic::AtomicUsize]>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -2237,6 +2240,7 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
+            kept_raw: (0..count + extra).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -3805,7 +3809,7 @@ impl HostHeap {
             }
             self.write_stride(index, made.stride_word);
             self.write_address(index, made.address);
-            self.keep(index, made.kept.clone());
+            self.keep_ref(index, made.kept.as_ref());
             Some(made.listed)
         })
     }
@@ -3865,17 +3869,39 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+        use windows::core::Interface;
+        let raw = resource.as_ref().map_or(0, |r| Interface::as_raw(r) as usize);
+        self.keep_inner(index, raw, || resource);
+    }
+
+    /// Borrowed equivalent of [`HostHeap::keep`] that avoids cloning when the
+    /// slot already holds the same resource.
+    fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
+        use windows::core::Interface;
+        let raw = resource.map_or(0, |r| Interface::as_raw(r) as usize);
+        self.keep_inner(index, raw, || resource.cloned());
+    }
+
+    fn keep_inner(&self, index: u32, raw: usize, make: impl FnOnce() -> Option<ID3D12Resource>) {
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        use windows::core::Interface;
+        let Some(hint) = self.kept_raw.get(index as usize) else {
+            return;
+        };
+        if hint.load(Acquire) == raw {
+            return;
+        }
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
         let old = {
-            use windows::core::Interface;
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-            // The same again: nothing to retire.
-            if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
+            if slot.as_ref().map_or(0, |r| Interface::as_raw(r) as usize) == raw {
+                hint.store(raw, Release);
                 return;
             }
-            std::mem::replace(&mut *slot, resource)
+            hint.store(raw, Release);
+            std::mem::replace(&mut *slot, make())
         };
         // A running submission may still read the old resource through
         // this slot.
@@ -3922,7 +3948,7 @@ impl HostHeap {
         self.clear_twin(index);
         self.write_stride(index, 1);
         self.write_address(index, 0);
-        self.keep(index, Some(buffer.clone()));
+        self.keep_ref(index, Some(buffer));
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
@@ -3972,7 +3998,7 @@ impl HostHeap {
         self.clear_twin(index);
         self.write_stride(index, 1);
         self.write_address(index, 0);
-        self.keep(index, Some(buffer.clone()));
+        self.keep_ref(index, Some(buffer));
     }
 
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
@@ -4064,7 +4090,7 @@ impl HostHeap {
         self.write_address(index, 0);
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
-        self.keep(index, holds.then(|| buffer.clone()));
+        self.keep_ref(index, holds.then_some(buffer));
     }
 
     /// Where a descriptor for slot `index` is made, then [`HostHeap::put`]:
@@ -7684,5 +7710,52 @@ mod bake_flip_tests {
             dynamic_slots_for(1_000_000, uncapped_null, Some(512_000)),
             512_000,
         );
+    }
+
+    #[test]
+    fn kept_raw_skips_unchanged_resources_for_keep_and_keep_ref() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows::core::Interface;
+        let Some(h) = crate::host::host() else {
+            return;
+        };
+        let Some(heap) = HostHeap::new(true, 4) else {
+            return;
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 256,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let props = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let mut res: Option<ID3D12Resource> = None;
+        // SAFETY: plain test buffer on live device.
+        unsafe {
+            h.device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut res)
+        }
+        .expect("test buffer");
+        let res = res.unwrap();
+        let raw = res.as_raw() as usize;
+
+        assert_eq!(heap.kept_raw[0].load(Relaxed), 0);
+        heap.keep_ref(0, Some(&res));
+        assert_eq!(heap.kept_raw[0].load(Relaxed), raw);
+        assert_eq!(heap.kept_in(0).map(|r| r.as_raw() as usize), Some(raw));
+
+        heap.keep_ref(0, Some(&res));
+        heap.keep(0, Some(res));
+        assert_eq!(heap.kept_raw[0].load(Relaxed), raw);
+
+        heap.keep_ref(0, None);
+        assert_eq!(heap.kept_raw[0].load(Relaxed), 0);
+        assert!(heap.kept_in(0).is_none());
     }
 }
