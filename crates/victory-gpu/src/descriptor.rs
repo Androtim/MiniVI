@@ -204,6 +204,12 @@ fn mirror(handle: u64) {
     let Some(index) = heap.index(handle) else {
         return;
     };
+    if let Some(host) = heap.host.get() {
+        if let Some(host) = host {
+            host.mirror(index, handle, false);
+        }
+        return;
+    }
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
         None => pending.push(index),
@@ -213,6 +219,65 @@ fn mirror(handle: u64) {
                 host.mirror(index, handle, false);
             }
         }
+    }
+}
+
+/// Mirrors a contiguous range of `count` descriptors starting at `dst` under
+/// one `SHADER_HEAPS` read lock, skipping non-shader-visible CPU heaps in O(1).
+#[cfg(windows)]
+fn mirror_range(dst: u64, count: u32, step: u64) {
+    if count == 0 {
+        return;
+    }
+    if count == 1 {
+        mirror(dst);
+        return;
+    }
+    let Some(end_addr) = u64::from(count).checked_mul(step).and_then(|n| dst.checked_add(n)) else {
+        for i in 0..u64::from(count) {
+            mirror(dst.wrapping_add(i.wrapping_mul(step)));
+        }
+        return;
+    };
+    {
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(&(_, end, at)) = heaps.iter().find(|&&(start, end, _)| (start..end).contains(&dst)) {
+            // SAFETY: registered heaps stay alive until `Heap::drop`, which takes
+            // the `SHADER_HEAPS` lock we hold here.
+            let heap = unsafe { &*(at as *const Heap) };
+            if end_addr <= end
+                && let Some(first) = heap.index(dst)
+                && first.checked_add(count).is_some_and(|last| last <= heap.desc.count)
+            {
+                let mirror_all = |host: &host::HostHeap| {
+                    for i in 0..count {
+                        host.mirror(first + i, dst + u64::from(i) * step, false);
+                    }
+                };
+                if let Some(host) = heap.host.get() {
+                    if let Some(host) = host {
+                        mirror_all(host);
+                    }
+                    return;
+                }
+                let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
+                match heap.host.get() {
+                    None => pending.extend(first..first + count),
+                    Some(host) => {
+                        drop(pending);
+                        if let Some(host) = host {
+                            mirror_all(host);
+                        }
+                    }
+                }
+                return;
+            }
+        } else if !heaps.iter().any(|&(start, end, _)| dst < end && start < end_addr) {
+            return;
+        }
+    }
+    for i in 0..u64::from(count) {
+        mirror(dst + i * step);
     }
 }
 
@@ -1181,6 +1246,18 @@ struct ViewShapes {
     shape_index: FastMap<Shape, u32>,
 }
 
+/// Per-thread read-through cache for the append-only `VIEW_SHAPES` table.
+#[derive(Default)]
+struct LocalShapes {
+    by_shape: FastMap<Shape, u32>,
+    by_id: Vec<Shape>,
+}
+
+thread_local! {
+    static LOCAL_SHAPES: std::cell::RefCell<LocalShapes> =
+        std::cell::RefCell::new(LocalShapes::default());
+}
+
 /// Read far more often than written: every slot a draw reads through a
 /// table is looked up here, on several recording threads at once in the
 /// world. Readers share it; only a view not seen before (a new table entry)
@@ -1371,18 +1448,57 @@ impl ViewShapes {
         self.shape_index.insert(shape, at);
         Some(at)
     }
+}
 
-    /// The view of placed memory [`placed_words`] named.
-    fn placed_of(&self, i: u32, generation: u32) -> Option<View> {
-        let payload = payload(i, generation);
-        let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
-        let &(unordered, resource, rest) = self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
-        let mut desc = [0u32; 16];
-        desc[..10].copy_from_slice(&rest[..10]);
-        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
-        desc[12..].copy_from_slice(&rest[10..]);
-        Some(View::Placed(unordered, resource, desc))
+/// Reconstructs a `View::Placed` from an encoded shape and base address.
+fn build_placed_view((unordered, resource, rest): Shape, address: u64) -> View {
+    let mut desc = [0u32; 16];
+    desc[..10].copy_from_slice(&rest[..10]);
+    (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+    desc[12..].copy_from_slice(&rest[10..]);
+    View::Placed(unordered, resource, desc)
+}
+
+/// Resolves the shape ID of `shape`, consulting the thread-local cache before
+/// falling back to `VIEW_SHAPES`.
+fn shape_number(shape: Shape) -> Option<u32> {
+    if let Some(at) = LOCAL_SHAPES.with(|c| c.borrow().by_shape.get(&shape).copied()) {
+        return Some(at);
     }
+    let known = shapes_read().shape_index.get(&shape).copied();
+    let at = known.or_else(|| shapes_write().shape(shape))?;
+    LOCAL_SHAPES.with(|c| {
+        let mut local = c.borrow_mut();
+        local.by_shape.insert(shape, at);
+        if local.by_id.len() == at as usize {
+            local.by_id.push(shape);
+        }
+    });
+    Some(at)
+}
+
+/// Decodes a placed-view record, refreshing `LOCAL_SHAPES` from `VIEW_SHAPES`
+/// only when the shape ID has not been cached on this thread yet.
+fn placed_view(i: u32, generation: u32) -> Option<View> {
+    let payload = payload(i, generation);
+    let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+    let id = (payload >> PLACED_ADDRESS_BITS) as usize;
+    if let Some(shape) = LOCAL_SHAPES.with(|c| c.borrow().by_id.get(id).copied()) {
+        return Some(build_placed_view(shape, address));
+    }
+    LOCAL_SHAPES.with(|c| {
+        let mut local = c.borrow_mut();
+        let global = shapes_read();
+        let start = local.by_id.len();
+        if start < global.shapes.len() {
+            for (offset, &shape) in global.shapes[start..].iter().enumerate() {
+                local.by_shape.insert(shape, (start + offset) as u32);
+                local.by_id.push(shape);
+            }
+        }
+        local.by_id.get(id).copied()
+    })
+    .map(|shape| build_placed_view(shape, address))
 }
 
 impl Views {
@@ -1469,9 +1585,7 @@ fn words_for(view: View) -> [u32; 2] {
                 let (shape, address) = shape_of(*unordered, resource, desc);
                 if address >> PLACED_ADDRESS_BITS == 0 {
                     // Nearly every placed view has a shape seen before.
-                    let known = shapes_read().shape_index.get(&shape).copied();
-                    let shape = known.or_else(|| shapes_write().shape(shape));
-                    if let Some(shape) = shape {
+                    if let Some(shape) = shape_number(shape) {
                         NAMED_WHOLE[1].fetch_add(1, Relaxed);
                         return placed_words(shape, address);
                     }
@@ -1828,7 +1942,7 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
             (*current == generation).then(|| view.clone())
         }
         CONSTANT => Some(constant_of(i, generation)),
-        PLACED => shapes_read().placed_of(i, generation),
+        PLACED => placed_view(i, generation),
         _ => None,
     }
 }
@@ -2050,9 +2164,7 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
             std::ptr::copy(src as *const u8, dst as *mut u8, len as usize)
         };
         #[cfg(windows)]
-        for i in 0..u64::from(count) {
-            mirror(dst + i * step);
-        }
+        mirror_range(dst, count, step);
     }
 }
 
@@ -2763,5 +2875,58 @@ mod tests {
         assert!(parse_default_on(Some(OsStr::new("1"))));
         assert!(parse_default_on(Some(OsStr::new(""))));
         assert!(!parse_default_on(Some(OsStr::new("0"))));
+    }
+
+    #[test]
+    fn local_shapes_cache_resolves_and_deduplicates_across_threads() {
+        let mut resource = [0u32; 14];
+        resource[0] = 0x5EED_0001;
+        let mut desc1 = [0u32; 16];
+        desc1[0] = 42;
+        desc1[10] = 0x1000;
+        let view1 = View::Placed(false, resource, desc1);
+        let words1 = words_for(view1.clone());
+        assert_eq!(words_for(view1.clone()), words1);
+        assert_eq!(view_at(words1[0], words1[1]), Some(view1.clone()));
+
+        let base_count = shapes_read().shapes.len();
+        let spawned_view2 = std::thread::spawn(move || {
+            assert_eq!(view_at(words1[0], words1[1]), Some(view1.clone()));
+            assert_eq!(words_for(view1), words1);
+
+            let mut desc2 = [0u32; 16];
+            desc2[0] = 99;
+            desc2[10] = 0x2000;
+            let view2 = View::Placed(true, resource, desc2);
+            let words2 = words_for(view2.clone());
+            (words2, view2)
+        })
+        .join()
+        .unwrap();
+
+        let (words2, view2) = spawned_view2;
+        assert_eq!(shapes_read().shapes.len(), base_count + 1);
+        assert_eq!(view_at(words2[0], words2[1]), Some(view2.clone()));
+        assert_eq!(words_for(view2), words2);
+    }
+
+    #[test]
+    fn copy_simple_copies_multiple_cpu_descriptors_cleanly() {
+        let null = std::ptr::null();
+        let src = [0u64; 8 * 4];
+        let mut dst = [0u64; 8 * 4];
+        let src_base = src.as_ptr() as u64;
+        let dst_base = dst.as_mut_ptr() as u64;
+        for i in 0..8u64 {
+            let desc = [0x1000 + (i as u32) * 0x100, 0, 256, 0];
+            create_cbv(null, &desc, src_base + i * 32);
+        }
+        copy_simple(null, 8, dst_base, src_base, 0);
+        for i in 0..8u64 {
+            assert_eq!(
+                view(dst_base + i * 32),
+                Some(View::Constant(0x1000 + i * 0x100, 256))
+            );
+        }
     }
 }
