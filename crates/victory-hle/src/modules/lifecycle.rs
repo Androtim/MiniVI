@@ -343,6 +343,7 @@ fn hook(hwnd: HWND) {
     if hwnd.is_null() {
         return;
     }
+    keep_awake();
     // SAFETY: a window this thread just created. The title's procedure is
     // stored before ours can run.
     unsafe {
@@ -354,6 +355,28 @@ fn hook(hwnd: HWND) {
             english_input();
             capture_mouse(hwnd, true);
         }
+    }
+}
+
+fn keep_awake_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v != "0")
+}
+
+/// A console does not sleep while a title runs; Windows does, and gamepad
+/// input alone does not reset its idle timer, so pad-only sessions can sleep
+/// mid-game. Request that the system and display stay awake on the title's
+/// window thread (`VICTORY_KEEP_AWAKE=0` disables this).
+fn keep_awake() {
+    use windows_sys::Win32::System::Power::{
+        ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+    };
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| keep_awake_enabled(std::env::var_os("VICTORY_KEEP_AWAKE").as_deref())) {
+        return;
+    }
+    // SAFETY: plain power execution-state request on the calling thread.
+    unsafe {
+        SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
     }
 }
 
@@ -824,5 +847,13 @@ mod tests {
         release_tx.send(()).unwrap();
         assert!(handle.join().unwrap());
         assert_eq!((calls.load(Ordering::SeqCst), ended.load(Ordering::SeqCst)), (1, 1));
+    }
+
+    #[test]
+    fn keep_awake_flag_defaults_on_and_honors_zero() {
+        use std::ffi::OsStr;
+        assert!(keep_awake_enabled(None));
+        assert!(keep_awake_enabled(Some(OsStr::new("1"))));
+        assert!(!keep_awake_enabled(Some(OsStr::new("0"))));
     }
 }
