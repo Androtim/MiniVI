@@ -2154,6 +2154,7 @@ pub(crate) struct ValueWait {
     address: u64,
     comparison: u32,
     reference: u64,
+    mask: u64,
     wide: bool,
 }
 
@@ -2213,13 +2214,13 @@ impl ValueWait {
         (self.address as usize, if self.wide { 8 } else { 4 })
     }
 
-    /// Whether the wait is met with `value` at its address (its low half
+    /// Whether the wait is met with `value` at its address (`value & self.mask`
     /// for a 32-bit wait).
     pub(crate) fn holds_for(&self, value: u64) -> bool {
         let (value, reference) = if self.wide {
             (value, self.reference)
         } else {
-            (value & 0xFFFF_FFFF, self.reference & 0xFFFF_FFFF)
+            (value & self.mask, self.reference)
         };
         match self.comparison {
             1 => false,
@@ -2278,19 +2279,15 @@ pub(crate) fn waits_by_list(lists: &[This]) -> Vec<Vec<ValueWait>> {
     by
 }
 
-fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {
-    let wait = ValueWait {
-        address,
-        comparison,
-        reference,
-        wide,
-    };
+fn wait_for(this: This, wait: ValueWait) {
+    let ValueWait { address, comparison, reference, mask, wide } = wait;
     static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
         tracing::info!(
             address = format_args!("{address:#x}"),
             comparison,
             reference,
+            mask,
             wide,
             met = wait.met(),
             "a list waits for a memory value"
@@ -2300,7 +2297,7 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
     if let Some(host) = host_list(this) {
         crate::capture::op(std::ptr::from_ref(host) as usize, || {
             format!(
-                "WAIT VALUE at {address:#x} comparison {comparison} reference {reference:#x} wide {wide} met {}",
+                "WAIT VALUE at {address:#x} comparison {comparison} reference {reference:#x} mask {mask:#x} wide {wide} met {}",
                 wait.met()
             )
         });
@@ -2316,11 +2313,29 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
         .unwrap_or_else(|e| e.into_inner())
         .push((this as usize, wait));
 }
-extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {
-    wait_for(this, address, comparison, reference, false);
+extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u32, mask: u32, _flags: u32) {
+    wait_for(
+        this,
+        ValueWait {
+            address,
+            comparison,
+            reference: u64::from(reference),
+            mask: u64::from(mask),
+            wide: false,
+        },
+    );
 }
 extern "system" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64) {
-    wait_for(this, address, comparison, reference, true);
+    wait_for(
+        this,
+        ValueWait {
+            address,
+            comparison,
+            reference,
+            mask: u64::MAX,
+            wide: true,
+        },
+    );
 }
 
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
@@ -2678,6 +2693,32 @@ mod tests {
         let method = execute_indirect as *const ();
         assert_eq!(list_table(false)[59], method);
         assert_eq!(list_table(true)[61], method);
+    }
+
+    #[test]
+    fn waits_compare_only_the_masked_observed_value() {
+        let mut wait = ValueWait {
+            address: 0,
+            comparison: 3,
+            reference: 0x12,
+            mask: 0xff,
+            wide: false,
+        };
+        assert!(wait.holds_for(0x1234_5612));
+        assert!(!wait.holds_for(0x1234_5613));
+        wait.reference = 0x112;
+        assert!(!wait.holds_for(0x112));
+        wait.mask = 0;
+        assert!(!wait.holds_for(0));
+        wait.reference = 0;
+        assert!(wait.holds_for(u64::MAX));
+        wait.mask = u64::from(u32::MAX);
+        wait.reference = u64::from(u32::MAX);
+        assert!(wait.holds_for(u64::MAX));
+        wait.wide = true;
+        assert!(!wait.holds_for(u64::MAX));
+        wait.reference = u64::MAX;
+        assert!(wait.holds_for(u64::MAX));
     }
 
     /// An offset near `u64::MAX` must not overflow and write outside the
