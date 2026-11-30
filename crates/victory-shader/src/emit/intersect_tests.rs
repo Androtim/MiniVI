@@ -15,7 +15,9 @@
 //! through the directory, which is only checked to lower and validate.
 
 use super::host::{Dispatch, Host, Root, Stride, View};
-use super::lower::intersect::TEST_MEMORY;
+use super::lower::intersect::{
+    OCCLUSION, TEST_MEMORY, TEST_MISS, TEST_NO_HIT, occlusion_program,
+};
 use super::{HostShader, lower, validator};
 use crate::bvh::{self, Ray, tests as nodes};
 use crate::native::{
@@ -700,6 +702,58 @@ fn a_structure_that_returns_triangle_ids_is_refused_by_name() {
         }
         other => panic!("{:?}", other.map(|_| ())),
     }
+}
+
+#[test]
+fn shadow_ray_programs_are_told_by_name() {
+    assert!(occlusion_program(b"..CS_RaytraceShadows_Mixed_0873f80dd84a3c5c.."));
+    assert!(occlusion_program(b"CS_RaytraceShadows"));
+    assert!(!occlusion_program(b"..CS_RayMiss_de6b91a6_Wrapped.."));
+    assert!(!occlusion_program(b"..CS_ScreenProbes_TemporalResolve.."));
+    assert!(!occlusion_program(b""));
+}
+
+#[test]
+fn bvh_miss_and_no_hit_skip_memory_and_occlude_shadow_rays() {
+    struct FlagsGuard {
+        miss: bool,
+        no_hit: bool,
+        occlusion: bool,
+    }
+    impl Drop for FlagsGuard {
+        fn drop(&mut self) {
+            TEST_MISS.set(self.miss);
+            TEST_NO_HIT.set(self.no_hit);
+            OCCLUSION.set(self.occlusion);
+        }
+    }
+    let _guard = FlagsGuard {
+        miss: TEST_MISS.get(),
+        no_hit: TEST_NO_HIT.get(),
+        occlusion: OCCLUSION.get(),
+    };
+
+    TEST_MISS.set(true);
+    TEST_NO_HIT.set(false);
+    OCCLUSION.set(false);
+    let (miss_shader, _) = build(true, WHOLE).expect("bvh_miss lowers");
+    assert!(!miss_shader.root_srvs.contains(&super::SLOT_MEMORY));
+    assert!(!miss_shader.root_uavs.contains(&super::SLOT_FAULTS));
+
+    TEST_MISS.set(false);
+    TEST_NO_HIT.set(true);
+    OCCLUSION.set(false);
+    let (no_hit_shader, _) = build(true, WHOLE).expect("no_hit lowers");
+    assert!(!no_hit_shader.root_srvs.contains(&super::SLOT_MEMORY));
+    assert!(!no_hit_shader.root_uavs.contains(&super::SLOT_FAULTS));
+
+    TEST_MISS.set(true);
+    TEST_NO_HIT.set(false);
+    OCCLUSION.set(true);
+    let (occlude_shader, _) = build(true, WHOLE).expect("occluded bvh_miss lowers");
+    assert!(!occlude_shader.root_srvs.contains(&super::SLOT_MEMORY));
+    assert!(!occlude_shader.root_uavs.contains(&super::SLOT_FAULTS));
+    assert_ne!(miss_shader.dxil, occlude_shader.dxil);
 }
 
 #[test]
