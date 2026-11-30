@@ -4096,6 +4096,13 @@ struct Sent {
     handoff: Option<Box<Handoff>>,
 }
 
+/// Whether deferred descriptor slots filled by card-side steps are written on
+/// the background `sender` thread rather than the submitting thread
+/// (opt-in with `VICTORY_OFF_LINE=1`; requires `VICTORY_SUBMIT_SPLIT=1`).
+fn off_line() -> bool {
+    crate::asked_for!("VICTORY_OFF_LINE") && split_send()
+}
+
 /// Whether submission preparation and command-list sending run on separate
 /// threads (`VICTORY_SUBMIT_SPLIT=1`, opt-in; requires stage-2 relay with copy
 /// queue fetches and `send::own()`).
@@ -4128,6 +4135,7 @@ struct Handoff {
     take: Option<CardTake>,
     flown: bool,
     heaps: crate::descriptor::SyncedHeaps,
+    slots: Option<card_steps::Slots>,
 }
 
 // SAFETY: D3D12 command lists/heaps are free-threaded and each handoff is
@@ -7372,6 +7380,10 @@ impl Host {
             crate::heap_marks::heaps_waited(heaps_began.elapsed().as_nanos() as u64);
         }
         crate::descriptor::make_waiting();
+        if let Some(slots) = h.slots.take() {
+            stage.next("sending: the slots steps on the card fill");
+            slots.write();
+        }
         split.part(15);
         stage.next("sending: the lists");
         #[cfg(feature = "diagnostics")]
@@ -7494,7 +7506,7 @@ impl Host {
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
         // Or the reads are done on the card, behind the flights.
-        let own = if late { self.card_steps(runs) } else { None };
+        let mut own = if late { self.card_steps(runs, publish && off_line()) } else { None };
         ahead.part(12);
         stage.next("submit: waiting for flights it reads from");
         let mut waited_for_flights = false;
@@ -7734,6 +7746,7 @@ impl Host {
                 take,
                 flown,
                 heaps: heaps_synced,
+                slots: own.as_mut().and_then(card_steps::Taken::slots),
             };
             let sent = Sent {
                 number: this_submission,

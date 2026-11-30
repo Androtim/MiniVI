@@ -736,6 +736,44 @@ pub(super) struct Taken {
     /// The fills of the submission done on the CPU: upload memory, place,
     /// length ([`late`]).
     cpu: Vec<(usize, usize, usize)>,
+    /// Deferred descriptor slots filled on the background `sender` thread (`VICTORY_OFF_LINE`).
+    slots: Option<Slots>,
+}
+
+/// Descriptor slots filled by a submission's card-side steps: each entry
+/// binds a constant-buffer view in `between` `(heap, index, gpu_va, len)`.
+pub(super) struct Slots {
+    ops: Vec<(usize, u32, u64, u32)>,
+    between: ID3D12Resource,
+    parts: usize,
+}
+
+// SAFETY: D3D12 resources are free-threaded and `Slots` is consumed once on `sender`.
+unsafe impl Send for Slots {}
+
+impl Slots {
+    /// Writes deferred constant-buffer slots on the `victory-records` pool
+    /// (already idle after heap sync) so the submitting thread avoids slot-write
+    /// contention while preparing the next submission.
+    pub(super) fn write(self) {
+        let Slots { ops, between, parts } = self;
+        if ops.is_empty() {
+            return;
+        }
+        crate::land::each_view(true, parts, &|part| {
+            for &(heap, index, gpu, len) in &ops {
+                if slot_part(index, parts) == part {
+                    // (A heap that is gone: nothing can read the slot.)
+                    crate::descriptor::constant_slot(heap, index, &between, gpu, len);
+                }
+            }
+        });
+    }
+}
+
+#[inline]
+fn slot_part(index: u32, parts: usize) -> usize {
+    index as usize / 4 % parts
 }
 
 /// Places the title writes after the submission that reads them was sent.
@@ -872,6 +910,11 @@ impl Taken {
         &self.own.list
     }
 
+    /// Takes deferred descriptor slots to be written by `sender` before queue submission.
+    pub(super) fn slots(&mut self) -> Option<Slots> {
+        self.slots.take()
+    }
+
     /// Whether step `i` of `list` is done by this.
     pub(super) fn takes(&self, list: &HostList, i: usize) -> bool {
         self.steps.contains(&(std::ptr::from_ref(list) as usize, i))
@@ -903,8 +946,9 @@ impl Host {
     /// With flights in the air: if what keeps `runs` from being prepared
     /// now is reads of title memory that can all be done on the card
     /// ([`stage`]), the list that does them. `None` if nothing is in the
-    /// way or the old wait is due. Under the submission lock.
-    pub(super) fn card_steps(&self, runs: &[&HostList]) -> Option<Taken> {
+    /// way or the old wait is due. Under the submission lock. With `later`,
+    /// descriptor slot writes are deferred into [`Taken::slots`] for `sender`.
+    pub(super) fn card_steps(&self, runs: &[&HostList], later: bool) -> Option<Taken> {
         if stage() == 0 || !relay_exact() {
             return None;
         }
@@ -919,7 +963,7 @@ impl Host {
         let taken = if copied_read(&copies, runs) {
             Err("a copy done on the card is read through another host copy")
         } else {
-            self.take_steps(&written, runs)
+            self.take_steps(&written, runs, later)
         };
         match taken {
             Ok(taken) => taken,
@@ -934,7 +978,7 @@ impl Host {
         }
     }
 
-    fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
+    fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList], later: bool) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let (mut does, steps) = does_of(written, runs);
         let by_source = placed_reads() && read_behind_placed(&mut does, written) > 0;
@@ -1113,16 +1157,32 @@ impl Host {
         // several threads, a slot always on the same one, in the steps'
         // order.)
         let parts = if ops.len() < 256 { 1 } else { 8 };
-        crate::land::each_under(parts, &|part| {
-            for op in &ops {
-                if let To::Slot(heap, index) = &op.to
-                    && *index as usize / 4 % parts == part
-                {
-                    // (A heap that is gone: nothing can read the slot.)
-                    crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
+        let slots = if later {
+            let slot_ops: Vec<(usize, u32, u64, u32)> = ops
+                .iter()
+                .filter_map(|op| match op.to {
+                    To::Slot(heap, index) => Some((heap, index, gpu + op.at, op.len as u32)),
+                    _ => None,
+                })
+                .collect();
+            (!slot_ops.is_empty()).then(|| Slots {
+                ops: slot_ops,
+                between: own.between.clone(),
+                parts,
+            })
+        } else {
+            crate::land::each_under(parts, &|part| {
+                for op in &ops {
+                    if let To::Slot(heap, index) = &op.to
+                        && slot_part(*index, parts) == part
+                    {
+                        // (A heap that is gone: nothing can read the slot.)
+                        crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
+                    }
                 }
-            }
-        });
+            });
+            None
+        };
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
@@ -1153,6 +1213,7 @@ impl Host {
             copied,
             sent,
             cpu,
+            slots,
         }))
     }
 
@@ -1298,6 +1359,18 @@ mod tests {
 
     /// A place written between sending and landing is learned, page by page;
     /// one left alone is not.
+    #[test]
+    fn slot_part_partitions_four_slot_groups_deterministically() {
+        for index in 0..128u32 {
+            assert_eq!(slot_part(index, 1), 0);
+            let part = slot_part(index, 8);
+            assert!(part < 8);
+            assert_eq!(slot_part(index, 8), slot_part((index / 4) * 4, 8));
+            assert_eq!(slot_part(index, 8), part);
+        }
+        assert_ne!(slot_part(0, 8), slot_part(4, 8));
+    }
+
     #[test]
     fn places_written_after_sending_are_learned() {
         // Two pages of memory of our own, page-aligned, as title memory.
