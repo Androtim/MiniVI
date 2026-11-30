@@ -96,6 +96,19 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
                 crate::hooks::NO_WATCHDOG_ENV
             );
         }
+        if crate::hooks::assert_exit_enabled(
+            std::env::var_os(crate::hooks::NOP_ASSERT_EXIT_ENV).as_deref(),
+        ) {
+            let size = loaded.info().size_of_image as usize;
+            // SAFETY: just mapped, and no title code has run.
+            let applied =
+                unsafe { crate::hooks::nop_assert_exit(loaded.base(), size, &prepared.original_hash) };
+            tracing::info!(
+                applied,
+                "title assert-exit hook ({})",
+                crate::hooks::NOP_ASSERT_EXIT_ENV
+            );
+        }
     }
     tracing::info!(
         base = format_args!("{:#x}", loaded.base()),
