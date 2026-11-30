@@ -2,9 +2,8 @@
 //! of cores. `cpu_sets` and `keep_on_fast_cores` are fxceless/victory-fork's
 //! (`framelog.rs`, commit 0b0074e0, GPL-3.0-or-later, as this).
 
-/// The system's processor sets of group 0: each one's id and its efficiency
-/// class (higher is faster).
-fn cpu_sets() -> Vec<(u32, u8)> {
+/// Enumerates all group-0 CPU set records via `GetSystemCpuSetInformation`.
+fn group0_cpu_sets<T>(mut map: impl FnMut(&windows_sys::Win32::System::SystemInformation::SYSTEM_CPU_SET_INFORMATION_0_0) -> T) -> Vec<T> {
     use windows_sys::Win32::System::SystemInformation::{GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut bytes = 0u32;
@@ -24,11 +23,17 @@ fn cpu_sets() -> Vec<(u32, u8)> {
         // SAFETY: the record's type is CpuSet (the only one there is).
         let set = unsafe { &info.Anonymous.CpuSet };
         if set.Group == 0 {
-            sets.push((set.Id, set.EfficiencyClass));
+            sets.push(map(set));
         }
         at += info.Size as usize;
     }
     sets
+}
+
+/// The system's processor sets of group 0: each one's id and its efficiency
+/// class (higher is faster).
+fn cpu_sets() -> Vec<(u32, u8)> {
+    group0_cpu_sets(|set| (set.Id, set.EfficiencyClass))
 }
 
 /// The sets of the fastest class, if there are slower ones too.
@@ -89,6 +94,14 @@ fn ask(what: &str, from: u32) {
         // SAFETY: this thread's own priority.
         let set = unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0;
         tracing::debug!(what, priority, set, "the thread's priority (VICTORY_HELPER_PRIORITY)");
+    }
+    if let Some(own) = own_cpus() {
+        // SAFETY: our own thread and a list of the system's own set ids.
+        let ok = unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), own.as_ptr(), own.len() as u32) };
+        if ok == 0 {
+            tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept on VICTORY_OWN_CPUS");
+        }
+        return;
     }
     if stage() < from {
         return;
@@ -153,15 +166,73 @@ impl Priority {
             return;
         }
         let priority = if on { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
-        // SAFETY: our own thread.
+        // SAFETY: the host has checked that `self.applied != Some(on)` and `priority` is valid.
         unsafe { SetThreadPriority(GetCurrentThread(), priority) };
         self.applied = Some(on);
     }
 }
 
+/// The processors our own threads keep to (`VICTORY_OWN_CPUS=<first>-<last>`
+/// by logical processor number, or `auto`: every processor whose last-level
+/// cache differs from processor 0's, e.g., the second cache domain on dual-CCD
+/// CPUs); `None` when unset or invalid. Keeping emulator threads off the
+/// title's primary cache domain avoids contending with the title's own busiest
+/// workers on symmetric-efficiency dual-CCD processors where `VICTORY_FAST_CORES`
+/// sees one efficiency class. Once chosen, this also sets the process default
+/// CPU set for threads that never opt in explicitly, while leaving title
+/// threads with explicit affinities untouched.
+fn own_cpus() -> Option<&'static Vec<u32>> {
+    static OWN: std::sync::OnceLock<Option<Vec<u32>>> = std::sync::OnceLock::new();
+    OWN.get_or_init(|| {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessDefaultCpuSets};
+        let asked = std::env::var("VICTORY_OWN_CPUS").ok()?;
+        let asked = asked.trim();
+        let all = cpu_logical();
+        let chosen = chosen_of(asked, &all)?;
+        if chosen.is_empty() || chosen.len() >= all.len() {
+            tracing::warn!(asked, of = all.len(), "VICTORY_OWN_CPUS: no matching processors, or matches all of them: ignored");
+            return None;
+        }
+        // SAFETY: our own process and a list of the system's own set ids.
+        let ok = unsafe { SetProcessDefaultCpuSets(GetCurrentProcess(), chosen.as_ptr(), chosen.len() as u32) };
+        tracing::info!(asked, processors = chosen.len(), of = all.len(), default = ok != 0, "our own threads are kept on these processors (VICTORY_OWN_CPUS)");
+        Some(chosen)
+    })
+    .as_ref()
+}
+
+/// The CPU set IDs selected by `VICTORY_OWN_CPUS` among `all`
+/// (`(set_id, logical_processor, last_level_cache)`).
+fn chosen_of(asked: &str, all: &[(u32, u8, u8)]) -> Option<Vec<u32>> {
+    if asked.eq_ignore_ascii_case("auto") {
+        let first = all.iter().find(|c| c.1 == 0)?.2;
+        return Some(all.iter().filter(|c| c.2 != first).map(|c| c.0).collect());
+    }
+    let (from, to) = asked.split_once('-')?;
+    let (from, to) = (from.trim().parse::<u8>().ok()?, to.trim().parse::<u8>().ok()?);
+    if from > to {
+        return None;
+    }
+    Some(all.iter().filter(|c| (from..=to).contains(&c.1)).map(|c| c.0).collect())
+}
+
+/// The system's group-0 processor sets: `(id, logical_processor, last_level_cache)`.
+fn cpu_logical() -> Vec<(u32, u8, u8)> {
+    group0_cpu_sets(|set| (set.Id, set.LogicalProcessorIndex, set.LastLevelCacheIndex))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn own_cpus_auto_is_the_other_cache_and_a_range_is_by_number() {
+        let all = [(256, 0, 0), (257, 1, 0), (258, 2, 2), (259, 3, 2)];
+        assert_eq!(chosen_of("auto", &all).unwrap(), [258, 259]);
+        assert_eq!(chosen_of("1-2", &all).unwrap(), [257, 258]);
+        assert!(chosen_of("3-1", &all).is_none());
+        assert!(chosen_of("x", &all).is_none());
+    }
 
     #[test]
     fn the_fast_cores_are_those_of_the_best_class_if_there_is_a_worse_one() {
