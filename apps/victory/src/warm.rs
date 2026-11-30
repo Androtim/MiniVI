@@ -46,7 +46,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     };
     let done_file = dir.join("warm-done.txt");
     let bad_file = dir.join("warm-bad.txt");
-    let keys = known::keys(&dir);
+    let keys = known::keys(&dir)?;
     let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
     let mut done: HashSet<&str> = HashSet::new();
     for line in listed.lines() {
@@ -151,7 +151,7 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
     let dir = folder()?;
     let cfg = victory_core::Config::load()?;
     known::use_library(cfg.cache_subdir("shaders")?);
-    let keys = known::keys(&dir);
+    let keys = known::keys(&dir)?;
     let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap_or_default();
     let (bad, early, slow) = (read("warm-bad.txt"), read("early-pipelines.txt"), read("slow-pipelines.txt"));
     let bad: HashSet<&str> = bad.lines().filter_map(|l| l.split(' ').next()).collect();
@@ -222,9 +222,12 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
     let hung = AtomicBool::new(false);
     let mut made = 0;
     std::thread::scope(|s| {
-        s.spawn(|| {
-            while !over.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(500));
+        let watchdog = s.spawn(|| {
+            loop {
+                std::thread::park_timeout(Duration::from_millis(500));
+                if over.load(Ordering::Acquire) {
+                    return;
+                }
                 if lock(&heard).elapsed() > LONGEST {
                     hung.store(true, Ordering::Relaxed);
                     let _ = lock(&process).kill();
@@ -243,7 +246,8 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
                 each(n, ms, there == "1");
             }
         }
-        over.store(true, Ordering::Relaxed);
+        over.store(true, Ordering::Release);
+        watchdog.thread().unpark();
     });
     let status = lock(&process).wait();
     let well = status.as_ref().is_ok_and(|s| s.success());

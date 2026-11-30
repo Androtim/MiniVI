@@ -20,10 +20,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use anyhow::{Context, Result};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::PCSTR;
@@ -48,6 +49,7 @@ struct Book {
     /// The files are read on the book's own thread; until they are, what the
     /// title creates waits in `waiting`.
     loaded: bool,
+    disabled: bool,
     waiting: Vec<Noted>,
     keys: HashSet<[u8; 16]>,
     shaders: HashSet<[u8; 32]>,
@@ -67,6 +69,7 @@ impl Book {
         Book {
             dir,
             loaded: false,
+            disabled: false,
             waiting: Vec::new(),
             keys: HashSet::new(),
             shaders: HashSet::new(),
@@ -75,7 +78,15 @@ impl Book {
         }
     }
 
+    fn disable(&mut self) {
+        self.disabled = true;
+        self.waiting.clear();
+    }
+
     fn note(&mut self, id: [u8; 16], shaders: &[Arc<Shader>], state: Option<&[u8]>) {
+        if self.disabled {
+            return;
+        }
         if !self.loaded {
             self.waiting.push(Noted { id, shaders: shaders.to_vec(), state: state.map(<[u8]>::to_vec) });
             return;
@@ -128,7 +139,14 @@ fn book() -> Option<&'static Mutex<Book>> {
         let dir = super::library::folder().filter(|_| on())?;
         let book: &'static Mutex<Book> = Box::leak(Box::new(Mutex::new(Book::new(dir.clone()))));
         let spawned = std::thread::Builder::new().name("victory-known".into()).spawn(move || {
-            let (keys, shaders) = read(&dir);
+            let (keys, shaders) = match read(&dir) {
+                Ok(loaded) => loaded,
+                Err(error) => {
+                    tracing::warn!(error = %format_args!("{error:#}"), "could not initialize the pipeline journal");
+                    book.lock().unwrap_or_else(|e| e.into_inner()).disable();
+                    return;
+                }
+            };
             tracing::info!(pipelines = keys.len(), shaders = shaders.len(), "title pipelines known from earlier runs");
             book.lock().unwrap_or_else(|e| e.into_inner()).read(keys, shaders);
             loop {
@@ -142,17 +160,18 @@ fn book() -> Option<&'static Mutex<Book>> {
 
 /// The keys and shaders in the files in `dir`, each file cut back to its
 /// last whole entry so that what is added after it can be read.
-fn read(dir: &Path) -> (HashSet<[u8; 16]>, HashSet<[u8; 32]>) {
+fn read(dir: &Path) -> Result<(HashSet<[u8; 16]>, HashSet<[u8; 32]>)> {
     let _ = std::fs::create_dir_all(dir);
     let mut keys = HashSet::new();
     let mut shaders = HashSet::new();
+    let pipeline_end = walk_pipelines(dir, |_, bytes| {
+        keys.extend(bytes.first_chunk::<16>().copied());
+    })?;
     let ends = [
         walk_shaders(dir, |_, hash, _, _| {
             shaders.insert(hash);
         }),
-        walk_pipelines(dir, |_, bytes| {
-            keys.extend(bytes.first_chunk::<16>().copied());
-        }),
+        pipeline_end,
     ];
     for (file, end) in [SHADERS, PIPELINES].iter().zip(ends) {
         let path = dir.join(file);
@@ -162,7 +181,7 @@ fn read(dir: &Path) -> (HashSet<[u8; 16]>, HashSet<[u8; 32]>) {
             let _ = f.set_len(end);
         }
     }
-    (keys, shaders)
+    Ok((keys, shaders))
 }
 
 /// The title created a pipeline. The book is read on its own thread, so the
@@ -224,8 +243,15 @@ fn walk_shaders(dir: &Path, mut f: impl FnMut(u8, [u8; 32], u64, u32)) -> u64 {
 
 /// Calls `f` with each pipeline's number and entry; where the last whole one
 /// ends.
-fn walk_pipelines(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> u64 {
-    let bytes = std::fs::read(dir.join(PIPELINES)).unwrap_or_default();
+fn walk_pipelines(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> Result<u64> {
+    let path = dir.join(PIPELINES);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(error) => {
+            return Err(error).with_context(|| format!("reading pipeline journal {}", path.display()));
+        }
+    };
     let (mut at, mut n) = (0, 0);
     while let Some(head) = bytes.get(at..at + 4) {
         let size = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
@@ -233,23 +259,23 @@ fn walk_pipelines(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> u64 {
         f(n, entry);
         (at, n) = (at + 4 + size, n + 1);
     }
-    at as u64
+    Ok(at as u64)
 }
 
-/// How many pipelines are known in `dir`.
+/// How many pipelines are known in `dir`, or zero if the journal cannot be read.
 pub fn count(dir: &Path) -> usize {
     let mut n = 0;
-    walk_pipelines(dir, |_, _| n += 1);
+    let _ = walk_pipelines(dir, |_, _| n += 1);
     n
 }
 
 /// The key of each pipeline known in `dir`, as the early list has it.
-pub fn keys(dir: &Path) -> Vec<String> {
+pub fn keys(dir: &Path) -> Result<Vec<String>> {
     let mut all = Vec::new();
     walk_pipelines(dir, |_, e| {
         all.push(e.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect());
-    });
-    all
+    })?;
+    Ok(all)
 }
 
 /// What a driver's cached pipelines depend on besides the title's: the
@@ -295,11 +321,14 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
     let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
     let wanted: HashSet<usize> = which.iter().copied().collect();
     let mut entries = HashMap::new();
-    walk_pipelines(dir, |n, bytes| {
+    if let Err(error) = walk_pipelines(dir, |n, bytes| {
         if wanted.contains(&n) {
             entries.insert(n, bytes.to_vec());
         }
-    });
+    }) {
+        tracing::warn!(error = %format_args!("{error:#}"), "could not warm known pipelines");
+        return;
+    }
     let mut read = |hash: &[u8; 32]| {
         let &(_, at, len) = places.get(hash)?;
         let mut bytes = vec![0; len as usize];
@@ -524,6 +553,23 @@ mod tests {
     }
 
     #[test]
+    fn keys_are_empty_when_the_journal_is_missing() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(keys(temp.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn keys_report_an_unreadable_journal() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(PIPELINES);
+        std::fs::create_dir(&path).unwrap();
+        let error = keys(temp.path()).unwrap_err();
+        assert!(error.to_string().contains(&path.display().to_string()));
+        let cause = error.downcast_ref::<std::io::Error>().unwrap();
+        assert_eq!(cause.kind(), std::fs::read(&path).unwrap_err().kind());
+    }
+
+    #[test]
     fn a_torn_end_is_not_read() {
         let dir = std::env::temp_dir().join(format!("victory-known-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -534,8 +580,8 @@ mod tests {
         }
         std::fs::write(dir.join(PIPELINES), &bytes[..bytes.len() - 5]).unwrap();
         assert_eq!(count(&dir), 2);
-        assert_eq!(keys(&dir)[1], "01".repeat(16));
-        assert_eq!(walk_pipelines(&dir, |_, _| ()), 48);
+        assert_eq!(keys(&dir).unwrap()[1], "01".repeat(16));
+        assert_eq!(walk_pipelines(&dir, |_, _| ()).unwrap(), 48);
         let mut shader = vec![5u8];
         shader.extend([9; 32]);
         shader.extend(4u32.to_le_bytes());
@@ -576,7 +622,7 @@ mod tests {
         entry.extend([1; 16]);
         entry.push(0);
         std::fs::write(dir.join(PIPELINES), &entry).unwrap();
-        let (keys, shaders) = read(&dir);
+        let (keys, shaders) = read(&dir).unwrap();
         book.read(keys, shaders);
         assert!(book.waiting.is_empty());
         let (_, new, added) = book.take().expect("one new pipeline");
@@ -600,11 +646,11 @@ mod tests {
         let c = super::super::shader("pixel", b"known test c");
         let mut book = Book::new(dir.clone());
         book.note([9; 16], &[c], None);
-        let (known, shaders) = read(&dir);
+        let (known, shaders) = read(&dir).unwrap();
         book.read(known, shaders);
         flush(&Mutex::new(book));
         assert_eq!(count(&dir), 2);
-        assert_eq!(keys(&dir)[1], "09".repeat(16));
+        assert_eq!(keys(&dir).unwrap()[1], "09".repeat(16));
         assert_eq!(walk_shaders(&dir, |_, _, _, _| ()), 37 + 12);
         let _ = std::fs::remove_dir_all(&dir);
     }
