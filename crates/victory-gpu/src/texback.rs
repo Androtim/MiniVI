@@ -197,6 +197,43 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
     Some(Back { buffer, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
 }
 
+const SCRATCH_CAP: usize = 4 << 20;
+
+struct Scratch {
+    tiled: Vec<u8>,
+    title: Vec<u8>,
+}
+
+thread_local! {
+    static SCRATCH: std::cell::RefCell<Scratch> =
+        const { std::cell::RefCell::new(Scratch { tiled: Vec::new(), title: Vec::new() }) };
+}
+
+/// Runs `f` with reusable thread-local scratch slices sized to `size`,
+/// releasing backing allocations above [`SCRATCH_CAP`] once `f` returns.
+fn with_scratch<R>(
+    size: usize,
+    need_title: bool,
+    f: impl FnOnce(&mut [u8], Option<&mut [u8]>) -> R,
+) -> R {
+    SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        scratch.tiled.resize(size, 0);
+        if need_title {
+            scratch.title.resize(size, 0);
+        }
+        let Scratch { tiled, title } = &mut *scratch;
+        let out = f(&mut tiled[..size], need_title.then(|| &mut title[..size]));
+        if tiled.capacity() > SCRATCH_CAP {
+            *tiled = Vec::new();
+        }
+        if title.capacity() > SCRATCH_CAP {
+            *title = Vec::new();
+        }
+        out
+    })
+}
+
 /// Once the list has run, tile its texels back into the same title allocation.
 pub(crate) fn land(back: &Back) {
     static COPIED: AtomicU64 = AtomicU64::new(0);
@@ -212,45 +249,51 @@ pub(crate) fn land(back: &Back) {
     }
     let (at, end) = back.range();
     let size = end - at;
-    let mut tiled = vec![0u8; size];
-    // Keep title bytes the subresources do not cover.
-    if !crate::host::read_into(at as *const u8, &mut tiled) {
+    let Some((from, to)) = with_scratch(size, same(), |tiled, mut title| {
+        // Keep title bytes the subresources do not cover.
+        if !crate::host::read_into(at as *const u8, tiled) {
+            return None;
+        }
+        if let Some(title) = title.as_deref_mut() {
+            title.copy_from_slice(tiled);
+        }
+        let mut data = std::ptr::null_mut();
+        // SAFETY: our read-back buffer, written by the list that has run.
+        unsafe {
+            if back.buffer.resource().Map(0, None, Some(&mut data)).is_err() || data.is_null() {
+                return None;
+            }
+        }
+        for (i, (footprint, &rows)) in back.footprints.iter().zip(&back.rows).enumerate() {
+            let (mip, slice) = (i as u32 % back.mips, i as u32 / back.mips);
+            let f = footprint.Footprint;
+            let pitch = f.RowPitch as usize;
+            let len = pitch * rows as usize * f.Depth as usize;
+            // SAFETY: the subresource's part of the mapped buffer.
+            let linear = unsafe { std::slice::from_raw_parts(data.cast::<u8>().add(footprint.Offset as usize), len) };
+            if let Err(e) = back.layout.tile(tiled, mip, slice, linear, pitch, pitch * rows as usize) {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
+                // SAFETY: mapped above.
+                unsafe { back.buffer.resource().Unmap(0, None) };
+                return None;
+            }
+        }
+        // SAFETY: mapped above.
+        unsafe { back.buffer.resource().Unmap(0, None) };
+        // With `same`: only from the first to the last byte that differs from
+        // title memory, and nothing when none does.
+        let (from, to) = match title.as_deref() {
+            Some(title) => diff_range(tiled, title),
+            None => (0, size),
+        };
+        if to > from {
+            crate::host::copy_mapped((at + from) as *mut u8, tiled[from..].as_ptr(), to - from, true);
+        }
+        Some((from, to))
+    }) else {
         return;
-    }
-    let title = same().then(|| tiled.clone());
-    let mut data = std::ptr::null_mut();
-    // SAFETY: our read-back buffer, written by the list that has run.
-    unsafe {
-        if back.buffer.resource().Map(0, None, Some(&mut data)).is_err() || data.is_null() {
-            return;
-        }
-    }
-    for (i, (footprint, &rows)) in back.footprints.iter().zip(&back.rows).enumerate() {
-        let (mip, slice) = (i as u32 % back.mips, i as u32 / back.mips);
-        let f = footprint.Footprint;
-        let pitch = f.RowPitch as usize;
-        let len = pitch * rows as usize * f.Depth as usize;
-        // SAFETY: the subresource's part of the mapped buffer.
-        let linear = unsafe { std::slice::from_raw_parts(data.cast::<u8>().add(footprint.Offset as usize), len) };
-        if let Err(e) = back.layout.tile(&mut tiled, mip, slice, linear, pitch, pitch * rows as usize) {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
-            // SAFETY: mapped above.
-            unsafe { back.buffer.resource().Unmap(0, None) };
-            return;
-        }
-    }
-    // SAFETY: mapped above.
-    unsafe { back.buffer.resource().Unmap(0, None) };
-    // With `same`: only from the first to the last byte that differs from
-    // title memory, and nothing when none does.
-    let (from, to) = match &title {
-        Some(title) => diff_range(&tiled, title),
-        None => (0, size),
     };
-    if to > from {
-        crate::host::copy_mapped((at + from) as *mut u8, tiled[from..].as_ptr(), to - from, true);
-    }
     PUT.fetch_add((to - from) as u64, Ordering::Relaxed);
     if to == from {
         SAME.fetch_add(1, Ordering::Relaxed);
@@ -404,5 +447,40 @@ mod tests {
         ends[0] = 9;
         ends[63] = 9;
         assert_eq!(diff_range(&ends, &base), (0, 64));
+    }
+
+    #[test]
+    fn scratch_reuses_capacity_and_releases_oversized_buffers() {
+        let normal = 64 << 10;
+        let first_ptr = with_scratch(normal, true, |tiled, title| {
+            let title = title.expect("title scratch requested");
+            assert_eq!(tiled.len(), normal);
+            assert_eq!(title.len(), normal);
+            tiled.as_ptr() as usize
+        });
+        let (cap_tiled, cap_title) = SCRATCH.with(|cell| {
+            let s = cell.borrow();
+            (s.tiled.capacity(), s.title.capacity())
+        });
+        assert!(cap_tiled >= normal);
+        assert!(cap_title >= normal);
+
+        let second_ptr = with_scratch(normal / 2, true, |tiled, title| {
+            assert_eq!(tiled.len(), normal / 2);
+            assert_eq!(title.unwrap().len(), normal / 2);
+            tiled.as_ptr() as usize
+        });
+        assert_eq!(second_ptr, first_ptr, "scratch buffer should be reused without reallocating");
+
+        with_scratch(SCRATCH_CAP + 4096, true, |tiled, title| {
+            assert_eq!(tiled.len(), SCRATCH_CAP + 4096);
+            assert_eq!(title.unwrap().len(), SCRATCH_CAP + 4096);
+        });
+        let (trimmed_tiled, trimmed_title) = SCRATCH.with(|cell| {
+            let s = cell.borrow();
+            (s.tiled.capacity(), s.title.capacity())
+        });
+        assert_eq!(trimmed_tiled, 0);
+        assert_eq!(trimmed_title, 0);
     }
 }
