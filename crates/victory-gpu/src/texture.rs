@@ -1242,14 +1242,13 @@ impl PreludeUpload {
             .staging
             .on_demand
             .then(|| self.staging.detiled.load(std::sync::atomic::Ordering::Relaxed));
+        let backed = self.on_demand.as_ref().and_then(|od| od.tiled()).map(crate::tiles::Tiled::backed_mask);
         // The staging buffer lives as long as `self.staging`, which the
         // list's steps hold until it is reset.
         for (i, footprint) in self.staging.footprints.iter().enumerate() {
-            if let Some(held) = held {
-                let mip = self.staging.part(i).0;
-                if mip < 32 && held & (1 << mip) == 0 {
-                    continue;
-                }
+            let mip = self.staging.part(i).0;
+            if !should_copy_subresource(held, backed, mip) {
+                continue;
             }
             let to = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: a borrowed pointer the location never releases.
@@ -1274,6 +1273,23 @@ impl PreludeUpload {
             unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
         }
     }
+}
+
+fn should_copy_subresource(held: Option<u32>, backed: Option<u32>, mip: u32) -> bool {
+    if mip >= 32 {
+        return true;
+    }
+    if let Some(held) = held
+        && held & (1 << mip) == 0
+    {
+        return false;
+    }
+    if let Some(backed) = backed
+        && backed & (1 << mip) == 0
+    {
+        return false;
+    }
+    true
 }
 
 /// Emits an aliasing barrier before the first upload into a pooled block texture.
@@ -3530,7 +3546,7 @@ mod on_demand_staging_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_hash_every;
+    use super::{parse_hash_every, should_copy_subresource};
 
     #[test]
     fn hash_every_defaults_to_8_and_rejects_zero_or_invalid() {
@@ -3540,5 +3556,14 @@ mod tests {
         assert_eq!(parse_hash_every(Some("abc")), 8);
         assert_eq!(parse_hash_every(Some(" 32 ")), 32);
         assert_eq!(parse_hash_every(Some("1")), 1);
+    }
+
+    #[test]
+    fn should_copy_subresource_skips_unheld_or_unbacked_mips() {
+        assert!(should_copy_subresource(None, None, 0));
+        assert!(should_copy_subresource(Some(0b0101), Some(0b0111), 2));
+        assert!(!should_copy_subresource(Some(0b0101), Some(0b0001), 2));
+        assert!(!should_copy_subresource(Some(0b0001), Some(0b0101), 2));
+        assert!(should_copy_subresource(Some(0), Some(0), 32));
     }
 }
