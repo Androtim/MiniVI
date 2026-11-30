@@ -268,6 +268,18 @@ pub(crate) fn pc_format(format: u32) -> u32 {
 /// shortcut: copies between such a target and a texture the title fills
 /// itself in the 16-bit format are skipped ([`stands_in`]); convert them
 /// if a pass turns out to need one.
+#[cfg(windows)]
+fn supports_colour_target(
+    support: &windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_DATA_FORMAT_SUPPORT,
+) -> bool {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let views = D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0
+        | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0;
+    // A typed UAV descriptor may be supported without shader stores.
+    support.Support1.0 & views == views
+        && support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0 != 0
+}
+
 pub(crate) fn target_format(format: u32) -> u32 {
     const STAND_INS: [(u32, u32); 3] = [(86, 28), (115, 28), (67, 10)];
     let Some(i) = STAND_INS.iter().position(|&(f, _)| f == format) else {
@@ -294,9 +306,7 @@ pub(crate) fn target_format(format: u32) -> u32 {
                         size_of_val(&support) as u32,
                     )
                 };
-                let both = D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0
-                    | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0;
-                let refused = asked.is_err() || support.Support1.0 & both != both;
+                let refused = asked.is_err() || !supports_colour_target(&support);
                 if refused {
                     tracing::info!(format = f, stand_in = to, "the host does not render to this format: a stand-in is used");
                 }
@@ -4165,6 +4175,28 @@ pub(crate) fn test_buffer(width: u64) -> This {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_typed_uav_view_without_shader_stores_is_not_a_writable_target() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+            Support1: D3D12_FORMAT_SUPPORT1_RENDER_TARGET
+                | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW,
+            Support2: D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD,
+            ..Default::default()
+        };
+        assert!(!supports_colour_target(&support));
+        support.Support2 = D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE;
+        assert!(supports_colour_target(&support));
+        for view in [
+            D3D12_FORMAT_SUPPORT1_RENDER_TARGET,
+            D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW,
+        ] {
+            support.Support1 = view;
+            assert!(!supports_colour_target(&support));
+        }
+    }
 
     // Slot eviction's tests: memory stack by skornuta (skornuta/victory-memory-stack 57fb136,
     // GPL-3.0).
