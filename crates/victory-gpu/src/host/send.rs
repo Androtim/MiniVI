@@ -27,6 +27,68 @@ pub(super) fn own() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_OWN").is_none_or(|v| v != "0"))
 }
 
+/// Whether only copies with regions recently written by title buffer copies
+/// (`defer_copy`) are snapshotted into own upload memory, while other copies
+/// stream long runs straight out of their CPU-side staging buffers
+/// (`VICTORY_SEND_OWN_COPIED=1`, opt-in). Short word-sized scatters still go
+/// through own memory so one compute dispatch handles all of them.
+pub(crate) fn own_copied() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| own() && std::env::var_os("VICTORY_SEND_OWN_COPIED").is_some_and(|v| v == "1"))
+}
+
+/// Number of frames a 64 KiB block written by a title buffer copy stays marked
+/// for own-memory snapshotting (`>=` in-flight submissions).
+const COPIED_FRAMES: u64 = 8;
+
+/// 64 KiB blocks of title memory recently written by title buffer copies and
+/// the frame number when each was last touched.
+static COPIED: std::sync::Mutex<Option<std::collections::HashMap<usize, u64>>> = std::sync::Mutex::new(None);
+
+fn note_copied_at(map: &mut Option<std::collections::HashMap<usize, u64>>, at: usize, len: usize, frame: u64) {
+    if len == 0 {
+        return;
+    }
+    let all = map.get_or_insert_with(Default::default);
+    for block in (at >> 16)..=(at.saturating_add(len - 1) >> 16) {
+        all.insert(block, frame);
+    }
+    if all.len() > 4096 {
+        all.retain(|_, f| frame.saturating_sub(*f) <= COPIED_FRAMES);
+    }
+}
+
+fn copied_lately_at(map: Option<&std::collections::HashMap<usize, u64>>, at: usize, len: usize, frame: u64) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let Some(all) = map else {
+        return false;
+    };
+    ((at >> 16)..=(at.saturating_add(len - 1) >> 16))
+        .any(|block| all.get(&block).is_some_and(|f| frame.saturating_sub(*f) <= COPIED_FRAMES))
+}
+
+/// Records that a title buffer copy wrote `[at, at + len)`.
+pub(crate) fn note_copied(at: usize, len: usize) {
+    if !own_copied() || len == 0 {
+        return;
+    }
+    let frame = crate::frame::current();
+    let mut guard = COPIED.lock().unwrap_or_else(|e| e.into_inner());
+    note_copied_at(&mut guard, at, len, frame);
+}
+
+/// Returns whether a title buffer copy wrote any 64 KiB block overlapping `[at, at + len)` recently.
+pub(crate) fn copied_lately(at: usize, len: usize) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let frame = crate::frame::current();
+    let guard = COPIED.lock().unwrap_or_else(|e| e.into_inner());
+    copied_lately_at(guard.as_ref(), at, len, frame)
+}
+
 /// Runs up to this many bytes go as pairs.
 const SHORT: usize = 256;
 
@@ -198,6 +260,9 @@ pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync:
 struct Copy {
     runs: Vec<(usize, u64, usize)>,
     pairs: (u64, u32),
+    /// When set, long runs copy directly from this staging buffer rather than
+    /// the submission's `own` memory (`runs` store offsets within `direct`).
+    direct: Option<ID3D12Resource>,
 }
 
 /// Where a submission's bytes are taken to.
@@ -210,7 +275,13 @@ pub(super) struct Own {
 const RUNS_AT_A_TIME: usize = 4096;
 
 /// Takes what `dirty` sends up out of the CPU sides.
-pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, std::sync::Arc<Vec<(usize, usize)>>)]) -> Option<Own> {
+/// Entries at `dirty_idx >= direct_from` stream their long runs directly out of
+/// their staging buffers while still packing short runs as scatters in `Own`.
+pub(super) fn take(
+    host: &Host,
+    dirty: &[(std::sync::Arc<Shadow>, std::sync::Arc<Vec<(usize, usize)>>)],
+    direct_from: usize,
+) -> Option<Own> {
     const INLINE_WORDS: usize = 2048;
     let began = std::time::Instant::now();
     pass(host)?;
@@ -222,7 +293,12 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, std::sync::Arc
     let mut total_moves = 0usize;
     let mut total_words = 0usize;
     let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
-    for (_, ranges) in dirty {
+    for (dirty_idx, (shadow, ranges)) in dirty.iter().enumerate() {
+        let direct = if dirty_idx >= direct_from {
+            shadow.card_sides().map(|(staging, _, _)| staging.clone())
+        } else {
+            None
+        };
         let mut long_count = 0usize;
         let mut words = 0usize;
         for &r in ranges.iter() {
@@ -236,13 +312,19 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, std::sync::Arc
         if long_count > 0 {
             for &r @ (a, b) in ranges.iter() {
                 if !is_short(&r) {
-                    runs.push((a, at, b - a));
-                    at += ((b - a) as u64).next_multiple_of(16);
+                    if direct.is_some() {
+                        runs.push((a, a as u64, b - a));
+                    } else {
+                        runs.push((a, at, b - a));
+                        at += ((b - a) as u64).next_multiple_of(16);
+                    }
                 }
             }
-            total_moves += long_count;
+            if direct.is_none() {
+                total_moves += long_count;
+            }
         }
-        copies.push(Copy { runs, pairs: (at, words as u32) });
+        copies.push(Copy { runs, pairs: (at, words as u32), direct });
         total_words += words;
         at += (words as u64 * 8).next_multiple_of(16);
     }
@@ -253,8 +335,10 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, std::sync::Arc
     let mut moves: Vec<(usize, usize, usize)> = if total_moves > 0 { Vec::with_capacity(total_moves) } else { Vec::new() };
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
         let from = shadow.card_data() as usize;
-        for &(a, to, n) in &copy.runs {
-            moves.push((from + a, memory.data + to as usize, n));
+        if copy.direct.is_none() {
+            for &(a, to, n) in &copy.runs {
+                moves.push((from + a, memory.data + to as usize, n));
+            }
         }
         if copy.pairs.1 > 0 {
             // (80,000 runs of some words a frame: in pieces of work.)
@@ -326,9 +410,10 @@ impl Own {
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
         let (mut first, mut last) = (Vec::new(), Vec::new());
         for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
+            let source = copy.direct.as_ref().unwrap_or(&self.memory.buffer);
             for &(a, from, n) in &copy.runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.
-                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, &self.memory.buffer, from, n as u64) };
+                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) };
             }
             let mut state = (looked(shadow) || !copy.runs.is_empty()).then_some(dest);
             if copy.pairs.1 > 0 {
@@ -379,5 +464,22 @@ impl Own {
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
         self.memory
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{COPIED_FRAMES, copied_lately_at, note_copied_at};
+
+    #[test]
+    fn copied_blocks_track_ranges_and_expire_after_window() {
+        let mut map = None;
+        // Straddles blocks 1 and 2 (`0x1_ff00..0x2_0200`).
+        note_copied_at(&mut map, 0x1_ff00, 0x300, 10);
+        assert!(copied_lately_at(map.as_ref(), 0x1_0000, 64, 10));
+        assert!(copied_lately_at(map.as_ref(), 0x2_0000, 64, 10 + COPIED_FRAMES));
+        assert!(!copied_lately_at(map.as_ref(), 0x2_0000, 64, 10 + COPIED_FRAMES + 1));
+        assert!(!copied_lately_at(map.as_ref(), 0x3_0000, 64, 10));
+        assert!(!copied_lately_at(map.as_ref(), 0x1_ff00, 0, 10));
     }
 }

@@ -5534,7 +5534,22 @@ impl Host {
         let mut looks = None;
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
-        let own = if send::own() { send::take(self, &dirty) } else { None };
+        let direct_from = if send::own_copied() {
+            dirty.sort_by_key(|(shadow, ranges)| {
+                let start = shadow.span().0 as usize;
+                !ranges.iter().any(|&(a, b)| send::copied_lately(start + a, b - a))
+            });
+            dirty
+                .iter()
+                .take_while(|(shadow, ranges)| {
+                    let start = shadow.span().0 as usize;
+                    ranges.iter().any(|&(a, b)| send::copied_lately(start + a, b - a))
+                })
+                .count()
+        } else {
+            usize::MAX
+        };
+        let own = if send::own() { send::take(self, &dirty, direct_from) } else { None };
         taking.end();
         if !dirty.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
@@ -8395,12 +8410,14 @@ impl HostList {
             COPIES_JOINED[1].fetch_add(1, Ordering::Relaxed);
             if join_copies() {
                 *n += len;
+                send::note_copied(dst as usize, len);
                 return;
             }
         }
         deferred
             .copies
             .push(Step::Copy(dst as usize, src as usize, len));
+        send::note_copied(dst as usize, len);
         deferred.title_written();
         self.changed_something();
     }
