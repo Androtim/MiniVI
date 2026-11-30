@@ -252,6 +252,22 @@ fn most() -> f32 {
     *SET.get_or_init(|| parse_most(&std::env::var("VICTORY_AMBIENT_MOST").unwrap_or_default()))
 }
 
+/// Garbage probe filter level (`VICTORY_AMBIENT_FILTER=<level>`, `2.0` when unset):
+/// `0` disables filtering, `1` filters magenta and neon green garbage probes,
+/// `2` also filters bluer violet probes.
+fn parse_filter(raw: &str) -> f32 {
+    raw.trim()
+        .parse()
+        .ok()
+        .filter(|v: &f32| v.is_finite() && *v >= 0.0)
+        .unwrap_or(2.0)
+}
+
+fn filter() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| parse_filter(&std::env::var("VICTORY_AMBIENT_FILTER").unwrap_or_default()))
+}
+
 /// How the slow mean of the light around follows the frames
 /// (`VICTORY_AMBIENT_SETTLE=<time constant in ms>[,<jump factor>[,<fresh
 /// seconds>]]`; unset: 250,3; 0: 0.04 of the way a frame, as before, which is
@@ -350,7 +366,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=17, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -361,6 +377,7 @@ cbuffer Set : register(b0) {
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float once;
     float jump; float fresh; float dt; float fill;
+    float filter;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -615,15 +632,15 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // At least the floor (`VICTORY_AMBIENT_FLOOR`), shaded in creases as the rest.
     found = max(found, float3(1.0, 0.98, 0.94) * fill * open);
     float3 was = unpack(light[p]);
-    // Magenta/violet garbage the probes' memory held (green far under red and
-    // blue): dropped, as VIctory-Belobug-AMD does (ambient.rs, "Filter magenta
-    // garbage probes"). Seen on an RTX 5080 as a purple-blue glow on a lit
-    // sheet of paper in the prison cell; not an AMD-only fault.
-    if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    // Magenta/violet and neon green garbage the probes' memory held: dropped when
+    // `filter > 0.5`. Seen as a purple-blue glow on a lit sheet of paper in the
+    // prison cell; not an AMD-only fault.
+    if (filter > 0.5 && was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    if (filter > 0.5 && was.g > 2.5 * max(was.r, was.b) && was.g > 0.02) was = 0.0;
     // And the bluer kind of it (blue over 2.5x green and over red): left as
     // a faint violet by the line above. The sky's light keeps green above
     // 0.4x blue, sunsets keep blue low, so neither is touched.
-    if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
+    if (filter > 1.5 && was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
     // For `fresh` seconds after the light around jumped (a new room) the
@@ -873,7 +890,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.points);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 16];
+    let mut words = [0u32; 17];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -889,6 +906,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role == Role::Resolve {
         words[15] = floor().to_bits();
     }
+    words[16] = filter().to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -896,7 +914,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, 17, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
@@ -954,6 +972,17 @@ mod tests {
         assert_eq!(parse_most("nan"), 4.0);
         assert_eq!(parse_most("inf"), 4.0);
         assert_eq!(parse_most(" 2.5 "), 2.5);
+    }
+
+    #[test]
+    fn ambient_filter_parser_defaults_to_two_and_rejects_negative_or_nan() {
+        assert_eq!(parse_filter(""), 2.0);
+        assert_eq!(parse_filter("-1"), 2.0);
+        assert_eq!(parse_filter("nan"), 2.0);
+        assert_eq!(parse_filter("inf"), 2.0);
+        assert_eq!(parse_filter("0"), 0.0);
+        assert_eq!(parse_filter(" 1 "), 1.0);
+        assert_eq!(parse_filter("2"), 2.0);
     }
 
     #[test]
