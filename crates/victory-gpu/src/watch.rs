@@ -1199,6 +1199,23 @@ impl Bits {
 /// it tells of that ([`title_memory_remapped`]) before the title is.
 static PUBLISHED: Bits = Bits::new();
 
+/// The guards' `clean` and `held` sets, mirrored bit for bit (`Blocks::mirrored`),
+/// for read-only looks that avoid taking the guards' lock (`guards_lockfree`).
+static CLEAN_BITS: Bits = Bits::new();
+static HELD_BITS: Bits = Bits::new();
+
+fn parse_guards_lockfree(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_none_or(|v| v != "0")
+}
+
+/// Whether read-only guard and publish checks inspect [`CLEAN_BITS`] and
+/// [`HELD_BITS`] without taking the guards' lock (`VICTORY_GUARDS_LOCKFREE=0`
+/// opts out to the locked path).
+fn guards_lockfree() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_guards_lockfree(std::env::var_os("VICTORY_GUARDS_LOCKFREE").as_deref()))
+}
+
 /// The blocks read-only by our hand, or about to be: set under the guards'
 /// lock ahead of the protection, cleared under it when the block is open
 /// again. Who finds none set has no guard to open and need not wait for the
@@ -1575,6 +1592,21 @@ pub(crate) fn opened_for_writing(at: usize) {
 
 /// An asking made blocks of `pages` clean and noted them in the journal.
 fn publish(pages: &[usize]) {
+    if guards_lockfree() {
+        let kept = |page: usize| CLEAN_BITS.any(page, page + 1) || HELD_BITS.any(page, page + 1);
+        for &page in pages {
+            if !unsettled(page, page + 1) && kept(page) {
+                PUBLISHED.set(page);
+                // Re-check after setting `PUBLISHED`: a concurrent taker clears the
+                // mirror before clearing `PUBLISHED`, and a concurrent fault sets
+                // `OPENING` or `BESIDE` before opening the block.
+                if unsettled(page, page + 1) || !kept(page) || BESIDE.any(page, page + 1) {
+                    PUBLISHED.clear(page);
+                }
+            }
+        }
+        return;
+    }
     let g = guards();
     for &page in pages {
         if (g.clean.contains(page) || g.held.contains(page)) && !unsettled(page, page + 1) {
@@ -1750,7 +1782,9 @@ fn guards_timed() -> std::sync::MutexGuard<'static, Guards> {
 /// A set of blocks, a bit each: a fault, or a look at a range of thousands of
 /// blocks, is a few words of it and no walk through a tree of every guarded
 /// block there is.
-struct Blocks(BTreeMap<usize, Box<[u64; Blocks::WORDS]>>);
+/// With an optional lock-free mirror of its bits, kept by `insert` and `remove`
+/// under the guards' lock ([`guards_lockfree`]).
+struct Blocks(BTreeMap<usize, Box<[u64; Blocks::WORDS]>>, Option<&'static Bits>);
 
 impl Blocks {
     /// The words of 4 GiB.
@@ -1758,7 +1792,13 @@ impl Blocks {
     const IN_PIECE: usize = Blocks::WORDS * 64;
 
     const fn new() -> Blocks {
-        Blocks(BTreeMap::new())
+        Blocks(BTreeMap::new(), None)
+    }
+
+    /// A set whose bits `bits` mirrors: set after a block goes in, cleared
+    /// as it goes out (before whoever takes it out clears [`PUBLISHED`]).
+    const fn mirrored(bits: &'static Bits) -> Blocks {
+        Blocks(BTreeMap::new(), Some(bits))
     }
 
     fn word(&self, word: usize) -> u64 {
@@ -1775,7 +1815,11 @@ impl Blocks {
         let word = &mut piece[block % Blocks::IN_PIECE / 64];
         let was = *word;
         *word |= 1 << (block % 64);
-        was != *word
+        let new = was != *word;
+        if new && let Some(bits) = self.1 {
+            bits.set(block);
+        }
+        new
     }
 
     /// Whether it was there.
@@ -1786,7 +1830,11 @@ impl Blocks {
         let word = &mut piece[block % Blocks::IN_PIECE / 64];
         let was = *word;
         *word &= !(1 << (block % 64));
-        was != *word
+        let there = was != *word;
+        if there && let Some(bits) = self.1 {
+            bits.clear(block);
+        }
+        there
     }
 
     fn insert_all(&mut self, blocks: std::ops::Range<usize>) {
@@ -2014,9 +2062,9 @@ impl Guards {
 
 static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     protected: Blocks::new(),
-    clean: Blocks::new(),
+    clean: Blocks::mirrored(&CLEAN_BITS),
     absent: Blocks::new(),
-    held: Blocks::new(),
+    held: Blocks::mirrored(&HELD_BITS),
     foreign: BTreeSet::new(),
     kernel: Vec::new(),
     changing: Vec::new(),
@@ -2257,6 +2305,14 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         return None;
     }
     install();
+    // Fast lock-free check: an unsettled fault is cleared from `clean` (and
+    // its mirror) before `OPENING` is cleared, and unlocked faults set `BESIDE`
+    // before making the block writable.
+    if guards_lockfree() && !unsettled(first, last) && CLEAN_BITS.all(first, last) && !BESIDE.any(first, last) {
+        #[cfg(feature = "diagnostics")]
+        tally(3, 1);
+        return Some(Vec::new());
+    }
     // The holes that an ordinary commit may have filled, with no word of the
     // runtime's. Windows is asked with the lock not held (the range is, no
     // other thread asks about it: `ASKING`); what the runtime tells meanwhile
@@ -2459,6 +2515,7 @@ fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
         if !covered {
             all = false;
             g.clean.remove(block);
+            PUBLISHED.clear(block);
         }
     }
     all
@@ -5780,5 +5837,38 @@ mod many_askers_tests {
         assert!(!super::was_recently_opened(fresh_block));
         super::note_recent_open(fresh_block);
         assert!(super::was_recently_opened(fresh_block));
+    }
+
+    #[test]
+    fn guards_lockfree_defaults_on_and_honors_zero_opt_out() {
+        use std::ffi::OsStr;
+        assert!(super::parse_guards_lockfree(None));
+        assert!(super::parse_guards_lockfree(Some(OsStr::new("1"))));
+        assert!(super::parse_guards_lockfree(Some(OsStr::new(""))));
+        assert!(!super::parse_guards_lockfree(Some(OsStr::new("0"))));
+    }
+
+    #[test]
+    fn mirrored_blocks_stay_in_sync_across_insert_remove_and_ranges() {
+        static MIRROR: super::Bits = super::Bits::new();
+        let mut blocks = super::Blocks::mirrored(&MIRROR);
+        assert!(!MIRROR.any(0, 200));
+
+        assert!(blocks.insert(5));
+        assert!(!blocks.insert(5));
+        assert!(MIRROR.all(5, 6));
+
+        blocks.insert_all(62..68);
+        assert!(MIRROR.all(62, 68));
+        assert!(!MIRROR.any(68, 75));
+
+        assert!(blocks.remove(64));
+        assert!(!blocks.remove(64));
+        assert!(MIRROR.all(62, 64));
+        assert!(!MIRROR.any(64, 65));
+        assert!(MIRROR.all(65, 68));
+
+        let remaining: Vec<usize> = blocks.range(0..100).collect();
+        assert_eq!(remaining, vec![5, 62, 63, 65, 66, 67]);
     }
 }
