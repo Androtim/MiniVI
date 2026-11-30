@@ -56,6 +56,30 @@ pub(super) fn on() -> bool {
     std::env::var_os("VICTORY_WATER_TILE_SLOTS").is_none_or(|v| v != "0")
 }
 
+/// Whether tiles with local lights are routed to the plain list
+/// (`VICTORY_WATER_LOCAL_PLAIN=0`: keep separate local-light list).
+///
+/// Changes the class test `v_cmpx_eq_u32 exec, 0, v10` at `0x6a0` into
+/// `v_cmpx_eq_u32 exec, v10, v10` so every active tile lane enters the plain
+/// list instead of a wave32-stalling local-lights dispatch.
+pub(super) fn local_plain() -> bool {
+    std::env::var_os("VICTORY_WATER_LOCAL_PLAIN").is_none_or(|v| v != "0")
+}
+
+pub(super) fn local_to_plain(native: &mut NativeProgram) -> bool {
+    const CLASS_TEST: usize = 0x6a0;
+    const CLASS_WAS: u32 = 0x7DA4_1480;
+    const CLASS_NOW: u32 = 0x7DA4_150A;
+    if native.stage != HwStage::Cs || !native.wave64 || native.code.len() != BYTES {
+        return false;
+    }
+    if u32::from_le_bytes(native.code[CLASS_TEST..CLASS_TEST + 4].try_into().unwrap()) != CLASS_WAS {
+        return false;
+    }
+    native.code[CLASS_TEST..CLASS_TEST + 4].copy_from_slice(&CLASS_NOW.to_le_bytes());
+    true
+}
+
 fn fnv(bytes: &[u8]) -> u64 {
     bytes
         .iter()
@@ -160,5 +184,24 @@ mod tests {
         assert_eq!(&code[..0x6a8], &before[..0x6a8]);
         assert_eq!(&code[0x704..0x70c], &before[0x704..0x70c]);
         assert_eq!(&code[0x774..], &before[0x774..]);
+    }
+
+    #[test]
+    fn local_to_plain_patches_only_matching_class_test() {
+        let mut code = stand_in();
+        code[0x6a0..0x6a4].copy_from_slice(&0x7DA4_1480u32.to_le_bytes());
+        let mut native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 32,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: crate::native::StageIo::Cs(crate::native::ComputeIo { rsrc2: 0, threads: [8, 8, 1] }),
+            code,
+        };
+        assert!(local_to_plain(&mut native));
+        assert_eq!(&native.code[0x6a0..0x6a4], &0x7DA4_150Au32.to_le_bytes());
+        // Already patched or unexpected instruction must not patch again.
+        assert!(!local_to_plain(&mut native));
     }
 }

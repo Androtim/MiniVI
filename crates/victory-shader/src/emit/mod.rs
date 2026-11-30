@@ -116,6 +116,7 @@ mod waterfall_tests;
 #[cfg(all(test, windows))]
 mod wave64_tests;
 mod wave;
+mod water_light_writers;
 mod water_tile_slots;
 
 use crate::dxbc::{Container, FourCC};
@@ -513,14 +514,29 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 }
 
 /// Brings a console program into the form this host translates, where one differs from the
-/// program as the title has it: on a host of 32-lane waves the water light's tile lists take
-/// a slot a lane ([`water_tile_slots`]). [`translate`] does this itself; a caller that parses
-/// the container and calls [`emit`] calls this first. Returns whether the program changed.
+/// program as the title has it: on a host of 32-lane waves, the water light's tile lists take
+/// a slot a lane ([`water_tile_slots`]), local-light water tiles route to the plain list, and
+/// tiled volumetric water-lighting stores apply across active slab lanes ([`water_light_writers`]).
+/// [`translate`] does this itself; a caller that parses the container and calls [`emit`] calls
+/// this first. Returns whether the program changed.
 pub fn host_form(c: &Container, native: &mut NativeProgram) -> bool {
-    lower::host_max_wave() == 32
-        && c.digest == water_tile_slots::CONTAINER
-        && water_tile_slots::on()
-        && water_tile_slots::rewrite(native)
+    if lower::host_max_wave() != 32 {
+        return false;
+    }
+    let mut changed = false;
+    if c.digest == water_tile_slots::CONTAINER {
+        // Run `rewrite` before `local_to_plain` so `known()` hashes the untouched body.
+        if water_tile_slots::on() {
+            changed |= water_tile_slots::rewrite(native);
+        }
+        if water_tile_slots::local_plain() {
+            changed |= water_tile_slots::local_to_plain(native);
+        }
+    }
+    if water_light_writers::on() {
+        changed |= water_light_writers::rewrite(&c.digest, native);
+    }
+    changed
 }
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
