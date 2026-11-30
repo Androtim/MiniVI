@@ -3850,10 +3850,18 @@ pub(crate) fn title_texture(this: This) -> Option<(victory_formats::texture::Lay
         return None;
     }
     let t = texture_layout(&r.desc)?;
-    let [plane] = &t.planes[..] else {
-        return None;
-    };
-    Some((plane.layout.clone(), r.data() as usize, t.size as usize))
+    let [mut plane]: [_; 1] = t.planes.try_into().ok()?;
+    let at = r.data() as usize;
+    const R32_FLOAT: u32 = 41;
+    if r.desc.format == R32_FLOAT && at.is_multiple_of(65536) {
+        use victory_formats::texture::RenderPipeConfig;
+        let pipes = match crate::console::current() {
+            crate::console::Console::SeriesS => RenderPipeConfig::Pipes8Packers4,
+            crate::console::Console::SeriesX => RenderPipeConfig::Pipes32Packers8,
+        };
+        plane.layout.configure_render_xor(pipes);
+    }
+    Some((plane.layout, at, t.size as usize))
 }
 
 /// The bytes of title memory a texture with the resource description
@@ -5825,6 +5833,50 @@ float4 lit() : SV_Target { return 1.0; }
         // Extreme u64::MAX and 0 boundaries must not overflow or underflow.
         assert!(super::real_budget_blocks(true, free, u64::MAX, u64::MAX - 1));
         assert!(super::real_budget_blocks(true, free, 0, 0));
-        assert_eq!(super::weighed_bytes(u64::MAX, u64::MAX, free, kept, u64::MAX, true), u64::MAX);
+        assert_eq!(
+            super::weighed_bytes(u64::MAX, u64::MAX, free, kept, u64::MAX, true),
+            u64::MAX
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn ocean_height_map_layout_is_addressed_at_64kib_boundary() {
+        for (swizzle, bias, addressable) in [
+            (0x105, 0, true),
+            (0x11b, 0, true),
+            (0x11b, 256, false),
+            (0x119, 0, false),
+        ] {
+            let desc = ResourceDesc {
+                layout: swizzle,
+                flags: 4,
+                ..texture(256, 256, 41, 1)
+            };
+            let bytes = footprint(&desc).unwrap().size as usize;
+            let memory = vec![0u8; bytes + 65536 + bias];
+            let at = (memory.as_ptr() as usize).next_multiple_of(65536) + bias;
+            let mut r = std::ptr::null();
+            assert_eq!(
+                create_at_address(
+                    std::ptr::null(),
+                    at as u64,
+                    &desc,
+                    0,
+                    std::ptr::null(),
+                    &PAGEABLE_IIDS[0],
+                    &mut r
+                ),
+                object::S_OK
+            );
+            let destination =
+                title_texture(r).map(|(layout, base, extent)| (layout.addressable(), base, extent));
+            assert_eq!(
+                destination,
+                Some((addressable, at, bytes)),
+                "layout {swizzle:#x}, {bias} bytes off"
+            );
+            assert_eq!(slot::<Release>(r, 0x10)(r), 0);
+        }
     }
 }
