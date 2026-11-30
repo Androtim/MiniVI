@@ -1738,6 +1738,7 @@ pub(crate) fn asks() -> [u64; 13] {
 }
 
 /// The guards' lock, the wait for it counted.
+#[cfg_attr(feature = "diagnostics", track_caller)]
 fn guards_timed() -> std::sync::MutexGuard<'static, Guards> {
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
@@ -2026,15 +2027,75 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
 
 /// The guards' lock, with what faults opened without it settled first
 /// ([`settle`]).
+#[cfg_attr(feature = "diagnostics", track_caller)]
 fn guards() -> std::sync::MutexGuard<'static, Guards> {
+    #[cfg(feature = "diagnostics")]
+    let caller = std::panic::Location::caller();
     let mut g = match GUARDS.try_lock() {
         Ok(g) => g,
         // (Held by this, whoever panicked with it: not to be asked for again.)
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => waited(3, || GUARDS.lock().unwrap_or_else(|e| e.into_inner())),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            #[cfg(feature = "diagnostics")]
+            let (holder, began) = (HOLDER.load(std::sync::atomic::Ordering::Relaxed), std::time::Instant::now());
+            let g = waited(3, || GUARDS.lock().unwrap_or_else(|e| e.into_inner()));
+            #[cfg(feature = "diagnostics")]
+            waited_on(holder, caller, began.elapsed());
+            g
+        }
     };
+    #[cfg(feature = "diagnostics")]
+    HOLDER.store(std::ptr::from_ref(caller).cast_mut(), std::sync::atomic::Ordering::Relaxed);
     settle(&mut g);
     g
+}
+
+/// Where the guards' lock was last taken (diagnostics): a thread that has to
+/// wait for it charges its wait to that place ([`waited_on`]).
+#[cfg(feature = "diagnostics")]
+static HOLDER: std::sync::atomic::AtomicPtr<std::panic::Location<'static>> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// Waits for the guards' lock since the last line, by the place that held it
+/// when the wait began and by the place that waited: (waits, nanoseconds).
+#[cfg(feature = "diagnostics")]
+static WAITED_ON: Mutex<BTreeMap<(String, String), (u64, u64)>> = Mutex::new(BTreeMap::new());
+
+#[cfg(feature = "diagnostics")]
+fn waited_on(
+    holder: *mut std::panic::Location<'static>,
+    waiter: &'static std::panic::Location<'static>,
+    took: std::time::Duration,
+) {
+    let place = |l: &std::panic::Location<'_>| format!("{}:{}", l.file().rsplit(['/', '\\']).next().unwrap_or(""), l.line());
+    // SAFETY: only ever a `&'static Location` stored by `guards`.
+    let held = unsafe { holder.as_ref() }.map_or_else(|| "?".to_owned(), place);
+    let mut w = WAITED_ON.lock().unwrap_or_else(|e| e.into_inner());
+    let e = w.entry((held, place(waiter))).or_default();
+    e.0 += 1;
+    e.1 += took.as_nanos() as u64;
+}
+
+/// [`WAITED_ON`], taken, for the log: the largest per frame.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn lock_holders(frames: f64) -> String {
+    let taken = std::mem::take(&mut *WAITED_ON.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut by_holder: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    for ((held, _), (n, ns)) in &taken {
+        let e = by_holder.entry(held.clone()).or_default();
+        e.0 += n;
+        e.1 += ns;
+    }
+    let top = |mut m: Vec<(String, (u64, u64))>| {
+        m.sort_by_key(|e| std::cmp::Reverse(e.1.1));
+        m.iter()
+            .take(8)
+            .map(|(k, (n, ns))| format!("{k} {:.2} ms in {:.0}", *ns as f64 / 1e6 / frames, *n as f64 / frames))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let pairs = taken.into_iter().map(|((h, w), v)| (format!("{h} <- {w}"), v)).collect();
+    format!("by the place holding it: {}; by holder <- waiter: {}", top(by_holder.into_iter().collect()), top(pairs))
 }
 
 /// The 4 KiB pages of title memory that what shaders wrote was put into,
@@ -5780,5 +5841,24 @@ mod many_askers_tests {
         assert!(!super::was_recently_opened(fresh_block));
         super::note_recent_open(fresh_block);
         assert!(super::was_recently_opened(fresh_block));
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn lock_holders_attributes_contended_guards_waits() {
+        let _ = super::lock_holders(1.0);
+        let held = super::guards();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            tx.send(()).expect("signal before waiting");
+            let _g = super::guards();
+        });
+        rx.recv().expect("waiter started");
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        drop(held);
+        waiter.join().expect("waiter finishes");
+        let report = super::lock_holders(1.0);
+        assert!(report.contains("watch.rs:"), "unexpected report: {report}");
+        assert!(report.contains("<-"), "expected holder <- waiter pair: {report}");
     }
 }
