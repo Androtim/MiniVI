@@ -155,6 +155,18 @@ fn on_card() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_BAR").is_some_and(|v| v == "1"))
 }
 
+/// The size a submission's upload buffer is created at for `size` bytes
+/// when `kept` bytes are retained as spares. Sizes that may be kept round up
+/// to powers of two from 8 MiB so neighboring sends reuse them across frames.
+/// Submissions past `kept` are never kept as spares, so rounding them to exact
+/// 64 KiB placement steps avoids doubling a 2+ GiB world-load buffer to 4 GiB
+/// (where single D3D12 upload allocations fail with `E_OUTOFMEMORY`) and avoids
+/// up to 2x wasted commit charge.
+fn made_size(size: u64, kept: u64) -> u64 {
+    let size = size.max(8 << 20);
+    if size.next_power_of_two() > kept { size.next_multiple_of(64 << 10) } else { size.next_power_of_two() }
+}
+
 fn memory(host: &Host, size: u64) -> Option<Memory> {
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
@@ -163,9 +175,7 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
             return Some(spare.swap_remove(i));
         }
     }
-    // By doubles, so that the next of about this size finds it: what
-    // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
+    let size = made_size(size, kept());
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
     let (buffer, data) = match mapped {
         Some(made) => made,
@@ -379,5 +389,26 @@ impl Own {
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
         self.memory
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::made_size;
+
+    #[test]
+    fn a_send_past_what_is_kept_is_made_at_its_own_size() {
+        const MB: u64 = 1 << 20;
+        let kept = 768 * MB;
+        // Doubles while they may be kept, from 8 MiB.
+        assert_eq!(made_size(1, kept), 8 * MB);
+        assert_eq!(made_size(100 * MB, kept), 128 * MB);
+        assert_eq!(made_size(512 * MB, kept), 512 * MB);
+        // Past that, exact 64 KiB steps instead of doubling to 4 GiB.
+        assert_eq!(made_size(600 * MB + 1, kept), 600 * MB + (64 << 10));
+        assert_eq!(made_size(2150 * MB, kept), 2150 * MB);
+        assert!(made_size((2 << 30) + 1, kept) < (4 << 30));
+        // Smaller kept budgets cap doubling sooner.
+        assert_eq!(made_size(200 * MB, 128 * MB), 200 * MB);
     }
 }
