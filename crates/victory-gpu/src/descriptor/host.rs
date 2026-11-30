@@ -4617,6 +4617,84 @@ fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw:
 /// these that could not be moved there (null).
 pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// Whether `at` is a slot of this thread's own heaps the card does not see,
+/// where a descriptor is plain memory that [`move_raw`] may read and change:
+/// its staged twin slot ([`staged`]) or a slot of its list views
+/// ([`ListViews`], whose twins are copied into the heap after). Leaving list
+/// dynamic twins null drops culling/batch views on some drivers.
+fn beside(at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
+    staged(false, 1).is_some_and(|s| s.ptr == at.ptr)
+        || LIST_VIEW_SLOTS.with(|range| {
+            let (start, end) = range.get();
+            (start..end).contains(&at.ptr)
+        })
+}
+
+/// [`beside`], gating list view twins by dword alignment
+/// (`VICTORY_LIST_TWINS_ODD=1`: allow unaligned byte offsets too) because raw
+/// views whose address is off dwords can fault hardware buffer loads; the staged
+/// slot keeps every move.
+///
+/// `VICTORY_LIST_TWINS`: `all` (default), `uav`, `srv`, or `none`/`0`.
+fn beside_for(at: D3D12_CPU_DESCRIPTOR_HANDLE, by: u32, uav: bool) -> bool {
+    static ODD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static WHICH: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    let odd = *ODD.get_or_init(|| std::env::var_os("VICTORY_LIST_TWINS_ODD").is_some_and(|v| v == "1"));
+    let (srvs, uavs) = *WHICH.get_or_init(|| {
+        let which = std::env::var("VICTORY_LIST_TWINS").unwrap_or_default().to_ascii_lowercase();
+        let which = match which.trim() {
+            "uav" => (false, true),
+            "srv" => (true, false),
+            "none" | "0" => (false, false),
+            _ => (true, true),
+        };
+        tracing::info!(srvs = which.0, uavs = which.1, "VICTORY_LIST_TWINS: list views' unaligned twins moved");
+        which
+    });
+    if staged(false, 1).is_some_and(|s| s.ptr == at.ptr) {
+        return true;
+    }
+    (if uav { uavs } else { srvs }) && (odd || by.is_multiple_of(4)) && beside(at)
+}
+
+/// `VICTORY_LIST_TWINS_SRV`: filter which SRV twin kinds [`beside_for`] moves:
+/// `raw`, `structured`, `typed`, `all`, and `4`/`8`/`12` byte offsets.
+/// Default is `typed` only; raw and structured list SRV twins stay gated off by
+/// default so character skinning buffers are unaffected while tree culling gets
+/// its typed views.
+fn srv_twin_kind(structured: bool, raw: bool, by: u32) -> bool {
+    static WHICH: std::sync::OnceLock<([bool; 3], [bool; 3])> = std::sync::OnceLock::new();
+    let (kinds, bys) = *WHICH.get_or_init(|| {
+        let text = std::env::var("VICTORY_LIST_TWINS_SRV").unwrap_or_default().to_ascii_lowercase();
+        let has = |w: &str| text.split([',', ' ', ';']).any(|t| t.trim() == w);
+        let any_kind = ["raw", "structured", "typed"].iter().any(|k| has(k));
+        let any_by = ["4", "8", "12"].iter().any(|k| has(k));
+        let all = has("all");
+        let kinds = if any_kind {
+            [has("raw"), has("structured"), has("typed")]
+        } else {
+            [all, all, true]
+        };
+        let bys = [!any_by || has("4"), !any_by || has("8"), !any_by || has("12")];
+        tracing::info!(?kinds, ?bys, "VICTORY_LIST_TWINS_SRV: raw, structured, typed; moved by 4, 8, 12");
+        (kinds, bys)
+    });
+    let kind = if structured {
+        1
+    } else if raw {
+        0
+    } else {
+        2
+    };
+    let by_ok = match by {
+        4 => bys[0],
+        8 => bys[1],
+        12 => bys[2],
+        _ => true,
+    };
+    kinds[kind] && by_ok
+}
+
 /// Moves the raw view at `at`, a slot of our heaps the card does not see,
 /// which shows `bytes` from `start` on (GPU address), `by` bytes on: for a
 /// twin whose view begins between two multiples of 16, where the host makes
@@ -4711,6 +4789,8 @@ fn buffer_srv(
             Flags: D3D12_BUFFER_SRV_FLAG_RAW,
         };
     }
+    // What the view was before it was made a raw one ([`beside_for`]).
+    let was_structured = window.is_some();
     let element = element_size(&desc);
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { &mut desc.Anonymous.Buffer };
@@ -4767,7 +4847,11 @@ fn buffer_srv(
                     .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
                 shadow.buffer.GetGPUVirtualAddress() + first * 4
             };
-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
+            if by > 0
+                && !(beside_for(twin, by, false)
+                    && (staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) || srv_twin_kind(was_structured, raw, by))
+                    && move_raw(twin, start, count.saturating_mul(4), by))
+            {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 null_buffer_view(twin);
             }
@@ -4891,7 +4975,7 @@ fn buffer_uav(
                     .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), twin);
                 shadow.buffer.GetGPUVirtualAddress() + first * 4
             };
-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
+            if by > 0 && !(beside_for(twin, by, true) && move_raw(twin, start, count.saturating_mul(4), by)) {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 null_buffer_view(twin);
             }
@@ -7271,6 +7355,7 @@ impl ListViews {
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            LIST_VIEW_SLOTS.with(|range| range.set((start, start + Self::SLOTS as usize * step)));
             Some(ListViews { recording: 0, heap, step, start, made: Default::default() })
         }
     }
@@ -7283,6 +7368,9 @@ impl ListViews {
 
 thread_local! {
     static LIST_VIEWS: std::cell::RefCell<Option<ListViews>> = const { std::cell::RefCell::new(None) };
+    /// The CPU addresses of this thread's [`ListViews`] slots ([`beside`]),
+    /// kept apart so they can be queried while `LIST_VIEWS` is borrowed.
+    static LIST_VIEW_SLOTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 /// The view the record `words` names, as this thread made it for `recording`.
@@ -7453,5 +7541,28 @@ mod bake_flip_tests {
             dynamic_slots_for(1_000_000, uncapped_null, Some(512_000)),
             512_000,
         );
+    }
+
+    #[test]
+    fn list_view_slots_and_srv_twin_defaults_gate_correctly() {
+        let prev = LIST_VIEW_SLOTS.with(|range| {
+            let old = range.get();
+            range.set((0x4000_0000, 0x4000_1000));
+            old
+        });
+        let inside = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0x4000_0200 };
+        let outside = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0x4000_1000 };
+        assert!(beside(inside));
+        assert!(beside_for(inside, 4, true));
+        assert!(beside_for(inside, 4, false));
+        assert!(!beside_for(inside, 2, false), "sub-dword offset stays gated off by default");
+        assert!(!beside_for(outside, 4, true));
+        LIST_VIEW_SLOTS.with(|range| range.set(prev));
+
+        if std::env::var_os("VICTORY_LIST_TWINS_SRV").is_none() {
+            assert!(!srv_twin_kind(true, false, 4), "structured SRVs default off");
+            assert!(!srv_twin_kind(false, true, 4), "raw SRVs default off");
+            assert!(srv_twin_kind(false, false, 4), "typed SRVs default on");
+        }
     }
 }
