@@ -467,12 +467,29 @@ fn read_direct(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Re
     })
 }
 
+type FileRef = *const Instance<File>;
+
+extern "system" fn file_close(this: FileRef) {
+    release(this.cast_mut());
+}
+
+extern "system" fn file_get_handle(this: FileRef, out: *mut *mut c_void) {
+    use std::os::windows::io::AsRawHandle;
+    if out.is_null() {
+        return;
+    }
+    // SAFETY: the title holds a reference to this instance.
+    let handle = unsafe { &*this }.state.files.first.as_raw_handle();
+    // SAFETY: caller provided a non-null output pointer.
+    unsafe { out.write(handle) };
+}
+
 static FILE_VTABLE: Methods<8> = Methods([
     missing::<0> as *const (),
     add_ref_instance::<File> as *const (),
     release::<File> as *const (),
-    missing::<3> as *const (),
-    missing::<4> as *const (),
+    file_close as *const (),      // 0x18
+    file_get_handle as *const (), // 0x20
     missing::<5> as *const (),
     missing::<6> as *const (),
     missing::<7> as *const (),
@@ -2203,6 +2220,49 @@ fn page_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
     pages
 }
 
+#[repr(C)]
+struct QueueInfo {
+    source_type: u64,
+    capacity: u16,
+    priority: i8,
+    _pad: [u8; 5],
+    name: *const c_char,
+    empty_slots: u16,
+    auto_submit: u16,
+}
+
+extern "system" fn query(this: QueueRef, info: *mut QueueInfo) {
+    if info.is_null() {
+        return;
+    }
+    // SAFETY: the title holds a reference to this instance.
+    let id = unsafe { &*this }.state.id;
+    let (capacity, entries) = scheduler()
+        .map(|s| {
+            let lanes = s.lock();
+            lanes
+                .lanes
+                .get(&id)
+                .map_or((0, 0), |l| (l.capacity, l.entries()))
+        })
+        .unwrap_or((0, 0));
+    let empty = capacity.saturating_sub(entries).saturating_sub(1);
+    let half = capacity / 2;
+    let until = half.saturating_sub(entries.min(half));
+    // SAFETY: caller provided a non-null output pointer.
+    unsafe {
+        info.write(QueueInfo {
+            source_type: 0,
+            capacity: capacity as u16,
+            priority: 0,
+            _pad: [0; 5],
+            name: std::ptr::null(),
+            empty_slots: empty as u16,
+            auto_submit: until as u16,
+        });
+    }
+}
+
 /// Slots by the 2020 order, which the argument shapes at
 /// the title's call sites match (0x18, 0x20, 0x30 and 0x40 are called).
 static QUEUE_VTABLE: Methods<12> = Methods([
@@ -2217,7 +2277,7 @@ static QUEUE_VTABLE: Methods<12> = Methods([
     close as *const (),           // 0x40
     error_event as *const (),     // 0x48 (2020: error event)
     error_record as *const (),    // 0x50 (2020: error record)
-    missing::<11> as *const (),   // 0x58 (2020: queue info)
+    query as *const (),           // 0x58
 ]);
 
 pub(crate) fn module() -> HleModule {
@@ -2239,6 +2299,41 @@ mod tests {
     fn call<F: Copy>(object: *mut c_void, slot: usize) -> F {
         // SAFETY: every object here starts with the runtime header.
         method(unsafe { &*object.cast::<Object>() }, slot)
+    }
+
+    #[test]
+    fn file_handle_and_queue_query_slots_respond_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.bin");
+        std::fs::write(&path, b"hello").unwrap();
+        let file = open(&path);
+
+        let get_handle: extern "system" fn(*mut c_void, *mut *mut c_void) = call(file, 0x20);
+        get_handle(file, std::ptr::null_mut());
+        let mut raw_handle = std::ptr::null_mut();
+        get_handle(file, &mut raw_handle);
+        assert!(!raw_handle.is_null());
+        let file_close_fn: extern "system" fn(*mut c_void) = call(file, 0x18);
+        file_close_fn(file);
+
+        let queue = new_queue(0);
+        let query_fn: extern "system" fn(*mut c_void, *mut QueueInfo) = call(queue, 0x58);
+        query_fn(queue, std::ptr::null_mut());
+        let mut info = QueueInfo {
+            source_type: u64::MAX,
+            capacity: 0,
+            priority: -1,
+            _pad: [0xff; 5],
+            name: std::ptr::dangling(),
+            empty_slots: 0,
+            auto_submit: 0,
+        };
+        query_fn(queue, &mut info);
+        assert!(info.capacity > 0);
+        assert_eq!(info.empty_slots, info.capacity - 1);
+        assert_eq!(info.auto_submit, info.capacity / 2);
+        let close_fn: extern "system" fn(*mut c_void) = call(queue, 0x40);
+        close_fn(queue);
     }
 
     fn factory() -> *mut c_void {
