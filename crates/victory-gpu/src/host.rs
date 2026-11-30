@@ -247,6 +247,18 @@ fn wait_resident_buffers() -> bool {
     *ON.get_or_init(|| wait_resident_buffers_value(std::env::var_os("VICTORY_WAIT_RESIDENT").as_deref()))
 }
 
+fn parse_tell_first(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_some_and(|v| v == "1")
+}
+
+/// Whether `Host::relay_land` releases dynamic descriptor tables and wakes
+/// waiters only after delivering completed `Late::Write` and `Late::Signal`
+/// notifications (`VICTORY_TELL_FIRST=1`, opt-in).
+fn tell_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_tell_first(std::env::var_os("VICTORY_TELL_FIRST").as_deref()))
+}
+
 /// The flag memory is made with that [`resident`] waits for.
 pub(crate) fn not_resident() -> D3D12_HEAP_FLAGS {
     if wait_resident() { D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT } else { D3D12_HEAP_FLAG_NONE }
@@ -1461,6 +1473,15 @@ mod tests {
         use windows::Win32::Graphics::Dxgi::{DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING};
         assert_eq!(super::chain_flags(false), DXGI_SWAP_CHAIN_FLAG(0));
         assert_eq!(super::chain_flags(true), DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
+    }
+
+    #[test]
+    fn tell_first_parser_defaults_off_and_accepts_one() {
+        use std::ffi::OsStr;
+        assert!(!super::parse_tell_first(None));
+        assert!(!super::parse_tell_first(Some(OsStr::new("0"))));
+        assert!(!super::parse_tell_first(Some(OsStr::new("true"))));
+        assert!(super::parse_tell_first(Some(OsStr::new("1"))));
     }
 
     /// A list of ours is found by its name, with the debug layer's note or not.
@@ -6473,25 +6494,29 @@ impl Host {
     /// bottom-of-pipe writes and the fence signals behind it. Title memory
     /// is complete before the title is told anything.
     fn relay_land(&self, mut items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
+        let tell_first = tell_first();
         let landing = std::time::Instant::now();
         // The card has run every flight given here (`relay_worker` takes only
         // those the host's fence says are done), so nothing reads the dynamic
         // descriptor slots of their lists' tables any more: they are given
         // back now, not after the copies back below (15 to 30 ms of a frame at
-        // 9,000 draws, 54 to 143 ms while a place loads).
-        let mut gave = false;
-        for item in &mut items {
-            if let Late::Run(flight) = item {
-                for detached in &mut flight.lists {
-                    detached.release_tables();
+        // 9,000 draws, 54 to 143 ms while a place loads). With `VICTORY_TELL_FIRST=1`
+        // this release is deferred until after `Late::Write` / `Late::Signal`.
+        if !tell_first {
+            let mut gave = false;
+            for item in &mut items {
+                if let Late::Run(flight) = item {
+                    for detached in &mut flight.lists {
+                        detached.release_tables();
+                    }
+                    gave |= !flight.lists.is_empty();
                 }
-                gave |= !flight.lists.is_empty();
             }
-        }
-        if gave {
-            // (A draw waiting for slots looks again: `wait_for_slots`.)
-            LINE_LANDED.notify_all();
-            crate::list::thin::moved();
+            if gave {
+                // (A draw waiting for slots looks again: `wait_for_slots`.)
+                LINE_LANDED.notify_all();
+                crate::list::thin::moved();
+            }
         }
         let mut stage = crate::timeline::span("landing: what is to be looked through");
         {
@@ -6568,8 +6593,10 @@ impl Host {
                     if let Some(own) = flight.own {
                         own.landed();
                     }
-                    for detached in &mut flight.lists {
-                        detached.release_tables();
+                    if !tell_first {
+                        for detached in &mut flight.lists {
+                            detached.release_tables();
+                        }
                     }
                     landed.push((flight.lists, flight.order));
                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
@@ -6583,6 +6610,20 @@ impl Host {
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
             };
+        }
+        if tell_first {
+            let _giving = crate::timeline::span("landing: descriptor slots given back, after telling");
+            let mut gave = false;
+            for (lists, _) in &mut landed {
+                for detached in lists.iter_mut() {
+                    detached.release_tables();
+                }
+                gave |= !lists.is_empty();
+            }
+            if gave {
+                LINE_LANDED.notify_all();
+                crate::list::thin::moved();
+            }
         }
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
