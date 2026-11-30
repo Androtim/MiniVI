@@ -301,6 +301,10 @@ enum Command {
     Preload {
         /// The title's folder (default: the configured game folder).
         paths: Vec<PathBuf>,
+        /// Positive worker count for translation and pipeline warming
+        /// (defaults to every logical core for shaders, two thirds for warming).
+        #[arg(long)]
+        jobs: Option<NonZeroUsize>,
     },
     /// Play: the title with this fork's settings, as a start with no
     /// command at all does (a double click on the program beside the
@@ -481,11 +485,12 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
         #[cfg(windows)]
-        Command::Preload { paths } => {
+        Command::Preload { paths, jobs } => {
+            let jobs = jobs.map(NonZeroUsize::get);
             play::explain_preload();
-            translate::precompile(paths, None)?;
-            warm::run(None, None, false, false, None)?;
-            warm::into_library(None)
+            translate::precompile(paths, jobs)?;
+            warm::run(jobs, None, false, false, None)?;
+            warm::into_library(jobs)
         }
         #[cfg(windows)]
         Command::Play(_) => unreachable!("handled above"),
@@ -592,6 +597,10 @@ mod tests {
         &["translate", "synthetic-input"],
         &["translate", "synthetic-input", "--warm", "synthetic-hashes"],
         &["shaders", "synthetic-input"],
+        #[cfg(windows)]
+        &["preload", "synthetic-input"],
+        #[cfg(windows)]
+        &["preload"],
     ];
 
     fn parse_shader_jobs(args: &[&str], job_args: &[&str]) -> Result<Option<usize>, clap::Error> {
@@ -604,6 +613,8 @@ mod tests {
             Command::Translate { jobs, .. } | Command::Shaders { jobs, .. } => {
                 Ok(jobs.map(usize::from))
             }
+            #[cfg(windows)]
+            Command::Preload { jobs, .. } => Ok(jobs.map(usize::from)),
             _ => unreachable!("expected a shader command"),
         }
     }
