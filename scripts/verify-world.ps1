@@ -82,7 +82,6 @@ $envVars = @{
     VICTORY_CARD_REHASH_RUNS        = '1'
     VICTORY_JOIN_COPIES             = '1'
     VICTORY_CARD_STEPS              = '2'
-    VICTORY_CARD_AWAKE              = '1'
     VICTORY_CARD_BUFFERS_MIN_KB     = '64'
     VICTORY_INDIRECT_WINDOW         = '1'
     VICTORY_INDIRECT_BATCH          = '2'
@@ -98,8 +97,8 @@ $envVars = @{
     VICTORY_TEXTURE_POOL            = '1'
     VICTORY_RIPE_BLOCKS             = '0'
     VICTORY_TEXTURE_NO_WAIT         = '1'
-    VICTORY_TEXTURE_CATCHUP         = '0'
-    VICTORY_TEXTURE_STAGE_MS        = '16'
+    VICTORY_TEXTURE_CATCHUP         = '1'
+    VICTORY_TEXTURE_STAGE_MS        = '24'
     VICTORY_LEVELS_ON_DEMAND        = '0'
     VICTORY_READBACK_POOL           = '1'
     VICTORY_READBACK_POOL_MB        = '64'
@@ -116,7 +115,6 @@ $envVars = @{
     VICTORY_HEAP_SYNC_AT_SUBMIT     = '1'
     VICTORY_AMBIENT                 = '0.8'
     VICTORY_AMBIENT_AIR             = '1.5'
-    VICTORY_AMBIENT_SPECULAR        = '1'
     VICTORY_EARLY_DEPTH             = '1'
     VICTORY_LEAVE_OUT               = '02384a60fda6f2d0,731a39171b568298'
     VICTORY_PIPELINE_BOOK           = '1'
@@ -174,6 +172,10 @@ if ($FrameGen -and $DlssMode -ne 'off' -and (Test-Path $slDir)) {
     $envVars.VICTORY_SLOT_EVICT_LOW_PERCENT = '78'
 }
 if ($LowVram -or $PlayParity) {
+    if ($LowVram -and $Console -eq 'series-x') {
+        $envVars.VICTORY_TEXTURE_CATCHUP = '0'
+        $envVars.VICTORY_TEXTURE_STAGE_MS = '16'
+    }
     $envVars.VICTORY_CARD_BUFFERS_MB = if ($RayTracing) { '512' } else { '1024' }
     $envVars.VICTORY_CARD_WINDOWS_MB = '256'
     $envVars.VICTORY_CARD_ROOM_FOR_TARGETS_MB = '512'
