@@ -571,6 +571,56 @@ fn bury_lag() -> u64 {
     })
 }
 
+/// Parses `VICTORY_BURY_BESIDE` (default enabled; `"0"` disables offloading).
+fn parse_bury_beside(raw: Option<&str>) -> bool {
+    raw.is_none_or(|v| v.trim() != "0")
+}
+
+/// Whether retired objects are dropped on a dedicated low-priority background
+/// thread (`VICTORY_BURY_BESIDE=0` restores inline drops in [`bury`]). Offloading
+/// `ID3D12Resource::Release` keeps relay landings from burning tens of
+/// milliseconds per frame contending with command-list translation threads.
+fn bury_beside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_bury_beside(std::env::var("VICTORY_BURY_BESIDE").ok().as_deref()))
+}
+
+/// Sends `done` to the dedicated `victory-graveyard` drop thread, or drops it
+/// inline if the background thread could not be created or exited.
+fn graveyard(done: Vec<(u64, Retired)>) {
+    type Grave = std::sync::mpsc::Sender<Vec<(u64, Retired)>>;
+    static GRAVE: OnceLock<Option<Mutex<Grave>>> = OnceLock::new();
+    let grave = GRAVE.get_or_init(|| {
+        let (send, receive) = std::sync::mpsc::channel::<Vec<(u64, Retired)>>();
+        let made = std::thread::Builder::new().name("victory-graveyard".into()).spawn(move || {
+            #[cfg(windows)]
+            // SAFETY: sets this worker thread's own scheduling priority below normal.
+            unsafe {
+                use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
+            while let Ok(done) = receive.recv() {
+                drop(done);
+            }
+        });
+        match made {
+            Ok(_) => {
+                tracing::info!("retired GPU objects drop on background graveyard thread (VICTORY_BURY_BESIDE=0: inline)");
+                Some(Mutex::new(send))
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "could not start graveyard thread; dropping retired objects inline");
+                None
+            }
+        }
+    });
+    if let Some(send) = grave
+        && let Err(err) = send.lock().unwrap_or_else(|e| e.into_inner()).send(done)
+    {
+        drop(err.0);
+    }
+}
+
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
 /// numbers come in order, but for threads that overtake each other: one of
 /// those is dropped a little later than it could be.
@@ -585,7 +635,41 @@ fn bury(finished: u64) {
         }
         retired.drain(..n).collect()
     };
-    drop(done);
+    if !done.is_empty() && bury_beside() {
+        graveyard(done);
+    } else {
+        drop(done);
+    }
+}
+
+#[cfg(test)]
+mod graveyard_tests {
+    use super::{Retired, graveyard, parse_bury_beside};
+
+    #[test]
+    fn bury_beside_defaults_on_and_honors_zero_opt_out() {
+        assert!(parse_bury_beside(None));
+        assert!(parse_bury_beside(Some("1")));
+        assert!(!parse_bury_beside(Some("0")));
+        assert!(!parse_bury_beside(Some(" 0 ")));
+    }
+
+    #[test]
+    fn graveyard_drops_retired_objects_on_worker_thread() {
+        struct Notify(std::sync::mpsc::Sender<std::thread::ThreadId>);
+        impl Drop for Notify {
+            fn drop(&mut self) {
+                let _ = self.0.send(std::thread::current().id());
+            }
+        }
+        let caller = std::thread::current().id();
+        let (tx, rx) = std::sync::mpsc::channel();
+        graveyard(vec![(0, Retired::Any(Box::new(Notify(tx))))]);
+        let dropped_on = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("graveyard worker must drop retired objects promptly");
+        assert_ne!(dropped_on, caller);
+    }
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
