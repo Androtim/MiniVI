@@ -48,9 +48,31 @@ fn main() -> Result<()> {
     }
 }
 
-fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
+fn workspace_root_from(runtime_manifest: Option<&Path>, compile_manifest: &Path) -> PathBuf {
+    runtime_manifest
+        .filter(|p| !p.as_os_str().is_empty())
+        .and_then(Path::parent)
+        .or_else(|| compile_manifest.parent())
         .expect("xtask lives in the workspace")
         .into()
+}
+
+fn workspace_root() -> PathBuf {
+    let runtime = std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from);
+    workspace_root_from(runtime.as_deref(), Path::new(env!("CARGO_MANIFEST_DIR")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::workspace_root_from;
+    use std::path::Path;
+
+    #[test]
+    fn workspace_root_prefers_runtime_manifest_dir_over_compile_time() {
+        let compile = Path::new("/repo-a/xtask");
+        let worktree = Path::new("/repo-b/xtask");
+        assert_eq!(workspace_root_from(Some(worktree), compile), Path::new("/repo-b"));
+        assert_eq!(workspace_root_from(Some(Path::new("")), compile), Path::new("/repo-a"));
+        assert_eq!(workspace_root_from(None, compile), Path::new("/repo-a"));
+    }
 }
