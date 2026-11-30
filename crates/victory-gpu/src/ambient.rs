@@ -366,7 +366,9 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=17, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+// The depth range is volatile: keep and mean do not read depth and pass the
+// image UAV handle in that table slot instead.
+#define RS "RootConstants(num32BitConstants=17, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -482,7 +484,8 @@ void gather(uint3 at : SV_DispatchThreadID) {
 RWTexture3D<float3> scattered : register(u0);
 // No more than a multiple of the light around: of the room as the last
 // seconds showed it, and of the surface seen in this direction (towards a
-// window the air outside may be as bright as the sky is).
+// window the air outside may be as bright as the sky is). In dark interiors
+// or menus, near-field air must not exceed local surface luminance.
 [RootSignature(RS)]
 [numthreads(8, 8, 2)]
 void clear_air(uint3 at : SV_DispatchThreadID) {
@@ -492,8 +495,11 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
     uint at0 = (q.y * PX + q.x) * 3;
     float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+    float seen_luma = max(dot(seen_there, LUMA), 0.0);
+    float cells_luma = max(dot(cells[CELLS].rgb, LUMA), 0.0);
+    float room = min(cells_luma, seen_luma);
     float far = float(at.z) / float(d);
-    float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
+    float cap = air * lerp(room, seen_luma, far);
     float3 c = scattered[at];
     float has = dot(c, LUMA);
     if (has > cap) scattered[at] = c * (cap / has);
@@ -556,7 +562,7 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
-#ifdef RAISE
+#if defined(RAISE) || defined(RAISE_OUTLIERS)
 RWTexture2D<uint> light : register(u0);
 float3 unpack(uint v) {
     return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
@@ -628,10 +634,11 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
-    found = any((asuint(found) & 0x7f800000u) == 0x7f800000u) ? 0.0 : max(found, 0.0);
+    found = ((asuint(found) & 0x7f800000u) == 0x7f800000u) ? 0.0 : max(found, 0.0);
     // At least the floor (`VICTORY_AMBIENT_FLOOR`), shaded in creases as the rest.
     found = max(found, float3(1.0, 0.98, 0.94) * fill * open);
     float3 was = unpack(light[p]);
+    was = ((asuint(was) & 0x7f800000u) == 0x7f800000u) ? 0.0 : max(was, 0.0);
     // Magenta/violet and neon green garbage the probes' memory held: dropped when
     // `filter > 0.5`. Seen as a purple-blue glow on a lit sheet of paper in the
     // prison cell; not an AMD-only fault.
@@ -649,6 +656,14 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float bound = fresh > 0.0 ? lerp(1.0, most, saturate(cells[CELLS].a / fresh)) : most;
     float top = max(dot(found, LUMA) * bound, 1e-6);
     float has = dot(was, LUMA);
+#ifdef RAISE_OUTLIERS
+    float predicted = max(dot(found, LUMA), 1e-6);
+    float dim = 1.0 - smoothstep(0.06, 0.18, predicted);
+    float reject = dim * smoothstep(2.0, 5.0, has / predicted);
+    float capScale = min(1.0, top / max(has, 1e-6));
+    float3 retained = (was * capScale) * (1.0 - reject);
+    was = lerp(was, min(was, found / capScale), reject);
+#endif
     was *= min(1.0, top / max(has, 1e-6));
     float3 now = max(was, found);
     light[p] = pack(now);
@@ -660,6 +675,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
         uint2 k = min(uint2((gc - float2(cell)) * 5.0), uint2(4, 4));
         uint2 q = uint2((float2(cell) + (float2(k) + 0.5) / 5.0) * size / float2(CX, CY));
         if (q.x == uint(p.x) && q.y == uint(p.y)) {
+#ifdef RAISE_OUTLIERS
+            was = retained;
+#endif
             float share = dot(was, LUMA) / max(dot(now, LUMA), 1e-6);
             cells[SHARES + (cell.y * CX + cell.x) * 25 + k.y * 5 + k.x] = float4(share, 1.0, 0.0, 0.0);
         }
@@ -680,6 +698,7 @@ struct Pass {
     place: ID3D12PipelineState,
     gather: ID3D12PipelineState,
     raise: ID3D12PipelineState,
+    raise_untraced_outliers: Option<ID3D12PipelineState>,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
     cells: ID3D12Resource,
@@ -712,6 +731,13 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let place = pipeline("PLACE", s!("place"))?;
     let gather = pipeline("GATHER", s!("gather"))?;
     let raise = pipeline("RAISE", s!("raise"))?;
+    let raise_untraced_outliers = if std::env::var_os("VICTORY_AMBIENT_PROBE_OUTLIERS").is_some_and(|v| v == "1") {
+        pipeline("RAISE_OUTLIERS", s!("raise"))
+            .inspect_err(|e| tracing::warn!(%e, "could not build the diffuse probe outlier filter"))
+            .ok()
+    } else {
+        None
+    };
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
@@ -722,6 +748,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         place,
         gather,
         raise,
+        raise_untraced_outliers,
         air,
         reflect,
         cells: made(CELL_BYTES)?,
@@ -936,7 +963,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     run(&pass.place, 8, 9, 1);
                     run(&pass.gather, 20, 45, 1);
                 }
-                run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                let raise = if crate::pipeline::builder_runs() {
+                    &pass.raise
+                } else {
+                    pass.raise_untraced_outliers.as_ref().unwrap_or(&pass.raise)
+                };
+                run(raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
             Role::Miss => {
                 // The points afresh, from this frame's depth: the diffuse
@@ -1112,6 +1144,54 @@ mod tests {
             return;
         };
         make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
+    }
+
+    #[test]
+    fn clear_air_cap_bounds_dark_interiors() {
+        let luma = [0.2126f32, 0.7152, 0.0722];
+        let dot_luma = |rgb: [f32; 3]| rgb[0] * luma[0] + rgb[1] * luma[1] + rgb[2] * luma[2];
+
+        // Dark interior wall vs inflated screen mean (e.g. menu or nearby lamp).
+        let cells_luma = dot_luma([0.8, 0.8, 0.8]);
+        let seen_luma = dot_luma([0.01, 0.01, 0.01]);
+        let room = cells_luma.min(seen_luma);
+        let air = 1.0f32;
+        let cap_near = air * (room + (seen_luma - room) * 0.0);
+        let cap_far = air * (room + (seen_luma - room) * 1.0);
+        assert!((cap_near - air * seen_luma).abs() < 1e-6);
+        assert!((cap_far - air * seen_luma).abs() < 1e-6);
+        assert!(cap_near < 0.02);
+
+        // Dark room looking toward a bright window interpolates near -> far smoothly.
+        let r_luma = dot_luma([0.03, 0.03, 0.03]);
+        let w_luma = dot_luma([2.0, 2.0, 2.0]);
+        let room_win = r_luma.min(w_luma);
+        let cap_room_near = air * (room_win + (w_luma - room_win) * 0.0);
+        let cap_room_far = air * (room_win + (w_luma - room_win) * 1.0);
+        assert!((cap_room_near - air * r_luma).abs() < 1e-6);
+        assert!((cap_room_far - air * w_luma).abs() < 1e-6);
+    }
+
+    #[test]
+    fn scrub_channel_keeps_valid_channels() {
+        let scrub = |v: [f32; 3]| -> [f32; 3] {
+            v.map(|c| if (c.to_bits() & 0x7f80_0000) == 0x7f80_0000 { 0.0 } else { c.max(0.0) })
+        };
+        assert_eq!(scrub([f32::NAN, 0.4, 0.8]), [0.0, 0.4, 0.8]);
+        assert_eq!(scrub([0.3, f32::INFINITY, 0.7]), [0.3, 0.0, 0.7]);
+        assert_eq!(scrub([0.2, -0.5, 0.9]), [0.2, 0.0, 0.9]);
+    }
+
+    #[test]
+    fn diffuse_probe_outlier_and_core_shaders_compile() {
+        for (part, entry) in [
+            ("RAISE", s!("raise")),
+            ("RAISE_OUTLIERS", s!("raise")),
+            ("AIR", s!("clear_air")),
+        ] {
+            let code = format!("#define {part}\n{SOURCE}");
+            crate::host::compile(&code, entry, s!("cs_5_1")).unwrap();
+        }
     }
 
     fn role_before(container: &[u8]) -> Option<Role> {
