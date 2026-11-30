@@ -1258,6 +1258,8 @@ fn translated_compute_matches_pc() {
                 && (slot == super::SLOT_STRIDES || slot == super::SLOT_TABLE_STRIDES)
             {
                 view_strides.clone()
+            } else if srv && slot == super::SLOT_CODE_TABLE {
+                cs_c.code_table.clone()
             } else {
                 assert_eq!(slot, 4 + u8::from(srv), "{name}: root view");
                 if srv {

@@ -36,6 +36,12 @@ pub const SLOT_TABLE_STRIDES: u8 = 252;
 /// (8 bytes each, little-endian `(lo, hi)`), entry `i` the title base address
 /// of the view at heap slot `i` (`0` for non-buffers / null).
 pub const SLOT_VIEW_ADDRESSES: u8 = 251;
+/// The program's constant table ([`super::HostShader::code_table`]): a raw
+/// root SRV the host fills once per shader. Kept inside the shader as an
+/// internal constant array, a large table becomes a per-thread array on the
+/// host (SPIR-V `Private`), reserving large amounts of scratch memory for
+/// every wave on the card. `VICTORY_CODE_TABLE_PRIVATE=1` keeps the old form.
+pub const SLOT_CODE_TABLE: u8 = 250;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format

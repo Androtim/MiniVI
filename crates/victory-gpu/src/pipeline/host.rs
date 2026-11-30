@@ -366,6 +366,64 @@ pub(crate) struct Stage {
     /// Root UAVs: one-view tables like the SRVs (or root descriptors with
     /// `VICTORY_ROOT_SRV_DIRECT=1`).
     pub(crate) root_uavs: Vec<(u8, u32)>,
+    /// GPU address of the host copy of its constant table
+    /// (`victory_shader::emit::SLOT_CODE_TABLE`), 0 when it reads none.
+    pub(crate) code_table: u64,
+}
+
+/// Host copies of translated shaders' constant tables
+/// (`victory_shader::emit::SLOT_CODE_TABLE`): upload buffers the tables are
+/// written into once, each table once whatever pipelines share it, kept for
+/// the life of the process like the shaders. Returns the table's GPU address.
+fn code_table_address(host: &crate::host::Host, words: &[u32]) -> Option<u64> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    const CHUNK: u64 = 4 << 20;
+    struct Pool {
+        /// Buffers made, kept alive.
+        chunks: Vec<ID3D12Resource>,
+        /// The current chunk's mapping and GPU address at its free part, and
+        /// the bytes left there.
+        at: *mut u8,
+        gpu: u64,
+        left: u64,
+        by: HashMap<Vec<u32>, u64>,
+    }
+    // SAFETY: the mapping is only written under the lock.
+    unsafe impl Send for Pool {}
+    static POOL: Mutex<Option<Pool>> = Mutex::new(None);
+    let mut guard = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let pool = guard.get_or_insert_with(|| Pool {
+        chunks: Vec::new(),
+        at: std::ptr::null_mut(),
+        gpu: 0,
+        left: 0,
+        by: HashMap::new(),
+    });
+    if let Some(&gpu) = pool.by.get(words) {
+        return Some(gpu);
+    }
+    let bytes = (words.len() as u64 * 4).next_multiple_of(256);
+    if bytes > pool.left {
+        let size = bytes.max(CHUNK);
+        let (buffer, at) = host.upload_buffer(size)?;
+        // SAFETY: a buffer just made.
+        pool.gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        pool.at = at;
+        pool.left = size;
+        pool.chunks.push(buffer);
+        tracing::debug!(chunks = pool.chunks.len(), "constant-table buffer made");
+    }
+    // SAFETY: `left` bytes are mapped at `at`, and `bytes` of them are taken.
+    unsafe {
+        std::ptr::copy_nonoverlapping(words.as_ptr(), pool.at.cast::<u32>(), words.len());
+        pool.at = pool.at.add(bytes as usize);
+    }
+    let gpu = pool.gpu;
+    pool.gpu += bytes;
+    pool.left -= bytes;
+    pool.by.insert(words.to_vec(), gpu);
+    Some(gpu)
 }
 
 impl Stage {
@@ -471,7 +529,11 @@ impl HostPipeline {
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
+                code_table: 0,
             };
+            if !t.code_table.is_empty() {
+                stage.code_table = code_table_address(host, &t.code_table)?;
+            }
             let dwords = t.user_data_dwords();
             if dwords > 0 {
                 stage.user_data = Some((params.len() as u32, dwords));
@@ -516,6 +578,7 @@ impl HostPipeline {
                             || slot == victory_shader::emit::SLOT_TABLE_STRIDES
                             || slot == victory_shader::emit::SLOT_VIEW_ADDRESSES
                             || slot == victory_shader::emit::SLOT_MEMORY
+                            || slot == victory_shader::emit::SLOT_CODE_TABLE
                     };
                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
                         // A one-view table: the view's size bounds the
