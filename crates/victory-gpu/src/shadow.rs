@@ -782,7 +782,7 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
 pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
     let bytes: usize = copies.iter().map(|c| c.2).sum();
     if bytes > 4 << 20 {
-        wide(copy_jobs(copies));
+        wide(copy_jobs(copies, false));
         return;
     }
     for (src, dst, len) in copies {
@@ -2142,7 +2142,15 @@ pub(crate) fn take_snapshots() {
     if snaps.is_empty() {
         return;
     }
-    wide(copy_jobs(snaps));
+    // Streaming stores evict snapshots from L2/L3 cache right before `find_all`
+    // and `copy_back_with` read them back, so keep cached copies by default and
+    // reserve non-temporal streaming for `VICTORY_RYZEN_PREP=1` on large batches.
+    #[cfg(target_arch = "x86_64")]
+    let stream = crate::asked_for!("VICTORY_RYZEN_PREP")
+        && snaps.iter().map(|s| s.2).sum::<usize>() >= 10 << 20;
+    #[cfg(not(target_arch = "x86_64"))]
+    let stream = false;
+    wide(copy_jobs(snaps, stream));
 }
 
 /// Copies `len` bytes using AVX2 non-temporal stores (`VMOVNTDQ`).
@@ -2194,27 +2202,30 @@ unsafe fn copy_snapshot_avx2(src: *const u8, dst: *mut u8, len: usize) {
     _mm_sfence();
 }
 
-/// Copies `len` bytes from `src` to `dst`, using AVX2 non-temporal stores
-/// (`VMOVNTDQ`) for large ranges (>= 64 KiB) so snapshot writes do not pollute
-/// L2/L3 cache or incur read-for-ownership DRAM traffic.
+/// Copies `len` bytes from `src` to `dst`. When `stream` is true (`VICTORY_RYZEN_PREP=1`
+/// on large snapshot batches), uses AVX2 non-temporal stores (`VMOVNTDQ`) for ranges
+/// `>= 64 KiB`; otherwise keeps ordinary cached copies so `find_all` / `copy_back_with`
+/// find the snapshot hot in L2/L3 cache.
 ///
 /// # Safety
 /// `src` and `dst` must be valid for `len` bytes and must not overlap.
 #[inline]
-unsafe fn copy_snapshot(src: *const u8, dst: *mut u8, len: usize) {
+unsafe fn copy_snapshot(src: *const u8, dst: *mut u8, len: usize, stream: bool) {
     #[cfg(target_arch = "x86_64")]
-    if len >= 64 * 1024 && std::arch::is_x86_feature_detected!("avx2") {
+    if stream && len >= 64 * 1024 && std::arch::is_x86_feature_detected!("avx2") {
         // SAFETY: AVX2 support verified at runtime; caller guarantees valid non-overlapping ranges.
         unsafe { copy_snapshot_avx2(src, dst, len) };
         return;
     }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = stream;
     // SAFETY: caller guarantees valid non-overlapping `src` and `dst`.
     unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
 }
 
 /// `copies` (from, to, bytes) as pieces of work of about [`WIDE_JOB`]
 /// bytes each: long ones cut, short ones together.
-fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
+fn copy_jobs(copies: Vec<(usize, usize, usize)>, stream: bool) -> Vec<Job> {
     let mut jobs: Vec<Job> = Vec::new();
     let mut group: Vec<(usize, usize, usize)> = Vec::new();
     let mut bytes = 0;
@@ -2225,7 +2236,7 @@ fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
                 for (src, dst, len) in group {
                     // SAFETY: the caller's ranges: a host copy's mapping and
                     // its snapshot, which do not overlap.
-                    unsafe { copy_snapshot(src as *const u8, dst as *mut u8, len) };
+                    unsafe { copy_snapshot(src as *const u8, dst as *mut u8, len, stream) };
                 }
             }));
         }
@@ -2520,7 +2531,7 @@ mod wide_tests {
         // Ranges of the buffer, each to the same offsets of the other.
         let cuts = [0, 1, 1, 4096, 70_000, WIDE_JOB + 3, 2 * WIDE_JOB + 3, 2 * WIDE_JOB + 9, len];
         let copies: Vec<(usize, usize, usize)> = cuts.windows(2).map(|w| (s + w[0], d + w[0], w[1] - w[0])).collect();
-        let jobs = copy_jobs(copies);
+        let jobs = copy_jobs(copies, false);
         assert!(jobs.len() >= 3);
         wide(jobs);
         assert!(src == dst);
@@ -6542,28 +6553,31 @@ mod snapshot_copy_tests {
             }
             for &src_off in &offsets {
                 for &dst_off in &offsets {
-                    let mut dst_buf = vec![CANARY; len + 64];
-                    // SAFETY: `src_off + len` and `dst_off + len` stay inside their distinct buffers.
-                    unsafe {
-                        copy_snapshot(
-                            src_buf.as_ptr().add(src_off),
-                            dst_buf.as_mut_ptr().add(dst_off),
-                            len,
+                    for stream in [false, true] {
+                        let mut dst_buf = vec![CANARY; len + 64];
+                        // SAFETY: `src_off + len` and `dst_off + len` stay inside their distinct buffers.
+                        unsafe {
+                            copy_snapshot(
+                                src_buf.as_ptr().add(src_off),
+                                dst_buf.as_mut_ptr().add(dst_off),
+                                len,
+                                stream,
+                            );
+                        }
+                        assert_eq!(
+                            &dst_buf[dst_off..dst_off + len],
+                            &src_buf[src_off..src_off + len],
+                            "mismatch for len={len} src_off={src_off} dst_off={dst_off} stream={stream}"
+                        );
+                        assert!(
+                            dst_buf[..dst_off].iter().all(|&b| b == CANARY),
+                            "leading canary clobbered for len={len} src_off={src_off} dst_off={dst_off} stream={stream}"
+                        );
+                        assert!(
+                            dst_buf[dst_off + len..].iter().all(|&b| b == CANARY),
+                            "trailing canary clobbered for len={len} src_off={src_off} dst_off={dst_off} stream={stream}"
                         );
                     }
-                    assert_eq!(
-                        &dst_buf[dst_off..dst_off + len],
-                        &src_buf[src_off..src_off + len],
-                        "mismatch for len={len} src_off={src_off} dst_off={dst_off}"
-                    );
-                    assert!(
-                        dst_buf[..dst_off].iter().all(|&b| b == CANARY),
-                        "leading canary clobbered for len={len} src_off={src_off} dst_off={dst_off}"
-                    );
-                    assert!(
-                        dst_buf[dst_off + len..].iter().all(|&b| b == CANARY),
-                        "trailing canary clobbered for len={len} src_off={src_off} dst_off={dst_off}"
-                    );
                 }
             }
         }

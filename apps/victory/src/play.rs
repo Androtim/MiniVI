@@ -62,7 +62,6 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_CARD_REHASH_RUNS", "1"),
     ("VICTORY_JOIN_COPIES", "1"),
     ("VICTORY_CARD_STEPS", "2"),
-    ("VICTORY_CARD_AWAKE", "1"),
     ("VICTORY_CARD_BUFFERS_MIN_KB", "64"),
     ("VICTORY_INDIRECT_WINDOW", "1"),
     ("VICTORY_INDIRECT_BATCH", "2"),
@@ -84,8 +83,8 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_TEXTURE_POOL", "1"),
     ("VICTORY_RIPE_BLOCKS", "0"),
     ("VICTORY_TEXTURE_NO_WAIT", "1"),
-    ("VICTORY_TEXTURE_CATCHUP", "0"),
-    ("VICTORY_TEXTURE_STAGE_MS", "16"),
+    ("VICTORY_TEXTURE_CATCHUP", "1"),
+    ("VICTORY_TEXTURE_STAGE_MS", "24"),
     ("VICTORY_LEVELS_ON_DEMAND", "0"),
     ("VICTORY_READBACK_POOL", "1"),
     ("VICTORY_READBACK_POOL_MB", "64"),
@@ -104,7 +103,6 @@ const SETTINGS: &[(&str, &str)] = &[
     // Light without the title's ray tracing
     ("VICTORY_AMBIENT", "0.8"),
     ("VICTORY_AMBIENT_AIR", "1.5"),
-    ("VICTORY_AMBIENT_SPECULAR", "1"),
     // Pixel programs keep the console's early depth test
     ("VICTORY_EARLY_DEPTH", "1"),
     // Left out: the decal heap's defragmentation and the heat-haze pass
@@ -122,6 +120,8 @@ const SETTINGS: &[(&str, &str)] = &[
 /// `VICTORY_...` variable is cleared before the settings are put in (a
 /// restart from the menu inherits the last run's).
 const KEPT: &[&str] = &[
+    "VICTORY_HOME",
+    "VICTORY_ADAPTER",
     "VICTORY_CONFIG",
     "VICTORY_GAME_DIR",
     "VICTORY_CACHE_DIR",
@@ -420,6 +420,12 @@ fn settings_with_vram(
     if low_vram {
         set("VICTORY_SLOT_EVICT_PERCENT", if framegen { "84" } else { "86" });
         set("VICTORY_SLOT_EVICT_LOW_PERCENT", if framegen { "78" } else { "80" });
+        if !series_s {
+            // Burst catch-up on 8 GB Series X (1440p) overshoots the tighter budget
+            // before DXGI updates headroom, triggering WDDM paging.
+            set("VICTORY_TEXTURE_CATCHUP", "0");
+            set("VICTORY_TEXTURE_STAGE_MS", "16");
+        }
         set("VICTORY_CARD_BUFFERS_MB", if rt_on { "512" } else { "1024" });
         set("VICTORY_CARD_WINDOWS_MB", "256");
         set("VICTORY_CARD_ROOM_FOR_TARGETS_MB", "512");
@@ -1069,6 +1075,12 @@ mod tests {
         );
         assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), None);
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("1000"));
+        assert_eq!(get("VICTORY_CARD_AWAKE"), None);
+        assert_eq!(get("VICTORY_AMBIENT_SPECULAR"), None);
+        assert_eq!(get("VICTORY_TEXTURE_CATCHUP"), Some("1"));
+        assert_eq!(get("VICTORY_TEXTURE_STAGE_MS"), Some("24"));
+        assert!(KEPT.contains(&"VICTORY_HOME"));
+        assert!(KEPT.contains(&"VICTORY_ADAPTER"));
         assert_eq!((get("VICTORY_MENU_DLSS"), get("VICTORY_MENU_FRAMEGEN")), (Some("quality"), Some("0")));
         assert_eq!((get("VICTORY_MENU_CONSOLE"), get("VICTORY_MENU_FPS")), (Some("series-x"), Some("1000")));
     }
@@ -1264,6 +1276,8 @@ mod tests {
         assert_eq!(get("VICTORY_NAN_SCRUB"), Some("1"));
         assert_eq!(get("VICTORY_SLOT_EVICT_PERCENT"), Some("86"));
         assert_eq!(get("VICTORY_SLOT_EVICT_LOW_PERCENT"), Some("80"));
+        assert_eq!(get("VICTORY_TEXTURE_CATCHUP"), Some("0"));
+        assert_eq!(get("VICTORY_TEXTURE_STAGE_MS"), Some("16"));
         assert_eq!(get("VICTORY_RT_MEMORY_MB"), None);
 
         let mut fg = options();
@@ -1282,6 +1296,8 @@ mod tests {
         assert!(series_s);
         assert_eq!(s.get("VICTORY_TEXTURE_MIP_DROP"), None);
         assert_eq!(s.get("VICTORY_CARD_BUFFERS_MB").map(String::as_str), Some("1024"));
+        assert_eq!(s.get("VICTORY_TEXTURE_CATCHUP").map(String::as_str), Some("1"));
+        assert_eq!(s.get("VICTORY_TEXTURE_STAGE_MS").map(String::as_str), Some("24"));
         assert_eq!(s.get("VICTORY_RT_MEMORY_MB"), None);
 
         let rt_menu = parse_menu("VICTORY_BVH_BUILDER=1\r\n");
@@ -1300,6 +1316,8 @@ mod tests {
         assert_eq!(get("VICTORY_READBACK_POOL"), Some("1"));
         assert_eq!(get("VICTORY_READBACK_POOL_MB"), Some("64"));
         assert_eq!(get("VICTORY_NAN_SCRUB"), Some("1"));
+        assert_eq!(get("VICTORY_TEXTURE_CATCHUP"), Some("1"));
+        assert_eq!(get("VICTORY_TEXTURE_STAGE_MS"), Some("24"));
         assert_eq!(get("VICTORY_TEXTURE_MIP_DROP"), None);
         assert_eq!(get("VICTORY_CARD_BUFFERS_MB"), None);
     }
