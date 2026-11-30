@@ -45,6 +45,7 @@ static const uint BUDGET = 1u << 27;
 static const uint GROUPS = 1u << 20;
 groupshared uint costs[64];
 groupshared uint fits[64];
+groupshared uint group_all_fit;
 groupshared uint largest_asked;
 groupshared uint all_asked;
 uint load(uint source, uint at) {
@@ -118,44 +119,69 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint first = id.x - gi;
     uint n = count > first ? min(64u, count - first) : 0u;
     if (gi == 0 && n > 0) {
-        uint before;
-        budget.InterlockedOr(0, 0, before);
-        [allow_uav_condition]
-        while (before < BUDGET) {
-            uint next = before;
-            for (uint j = 0; j < n; j++) {
-                uint c = costs[j];
-                if (c > 0 && next < BUDGET) {
-                    next = (BUDGET - next < c) ? (REST ? BUDGET : next) : (next + c);
+        group_all_fit = 0;
+        uint total = 0;
+        uint biggest = 0;
+        for (uint t = 0; t < n; t++) {
+            uint c = costs[t];
+            biggest = max(biggest, c);
+            if (c > 0 && total <= BUDGET) {
+                total = (BUDGET - total < c) ? (BUDGET + 1u) : (total + c);
+            }
+        }
+        if (total == 0) {
+            group_all_fit = 1;
+        } else {
+            uint before;
+            budget.InterlockedOr(0, 0, before);
+            [allow_uav_condition]
+            while (before < BUDGET && total <= BUDGET - before) {
+                uint prev;
+                budget.InterlockedCompareExchange(0, before, before + total, prev);
+                if (prev == before) {
+                    group_all_fit = 1;
+                    break;
+                }
+                before = prev;
+            }
+            if (group_all_fit == 0) {
+                [allow_uav_condition]
+                while (before < BUDGET) {
+                    uint next = before;
+                    for (uint j = 0; j < n; j++) {
+                        uint c = costs[j];
+                        if (c > 0 && next < BUDGET) {
+                            next = (BUDGET - next < c) ? (REST ? BUDGET : next) : (next + c);
+                        }
+                    }
+                    if (next == before) break;
+                    uint prev;
+                    budget.InterlockedCompareExchange(0, before, next, prev);
+                    if (prev == before) break;
+                    before = prev;
+                }
+                uint at = before;
+                uint refused = 0;
+                for (uint k = 0; k < n; k++) {
+                    uint c = costs[k];
+                    uint fit = 1;
+                    if (c > 0) {
+                        fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
+                        at = (at >= BUDGET || BUDGET - at < c) ? (REST ? BUDGET : at) : (at + c);
+                        refused += 1 - fit;
+                    }
+                    fits[k] = fit;
+                }
+                // Diagnostics: the records that run empty for want of budget.
+                if (refused > 0) {
+                    uint told;
+                    budget.InterlockedAdd(12, refused, told);
                 }
             }
-            if (next == before) break;
-            uint prev;
-            budget.InterlockedCompareExchange(0, before, next, prev);
-            if (prev == before) break;
-            before = prev;
         }
-        uint at = before;
-        uint refused = 0;
-        uint biggest = 0;
-        for (uint k = 0; k < n; k++) {
-            uint c = costs[k];
-            uint fit = 1;
-            if (c > 0) {
-                fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
-                at = (at >= BUDGET || BUDGET - at < c) ? (REST ? BUDGET : at) : (at + c);
-                refused += 1 - fit;
-                biggest = max(biggest, c);
-            }
-            fits[k] = fit;
-        }
-        // Diagnostics: the records that run empty for want of budget, and
-        // the largest cost there was (small ones are not told).
-        uint told;
-        if (refused > 0) {
-            budget.InterlockedAdd(12, refused, told);
-        }
+        // Diagnostics: the largest cost there was (small ones are not told).
         if (biggest >= (1u << 22)) {
+            uint told;
             budget.InterlockedMax(16, biggest, told);
         }
     }
@@ -168,7 +194,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (!active) {
         return;
     }
-    if (fits[gi] == 0) {
+    if (group_all_fit == 0 && fits[gi] == 0) {
         record[0] = 0;
         record[1] = 0;
         if (kind > 1) {
