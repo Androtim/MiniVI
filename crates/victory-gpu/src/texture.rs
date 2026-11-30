@@ -1778,8 +1778,8 @@ impl Staging {
         if alone && !exact && last.hash.is_some() {
             return 0;
         }
-        if !alone && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false)) {
-            if !exact && last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
+        if !alone && let Some((now, changed)) = waited(1, || crate::watch::writes_since(start, start + size, false, last.asked)) {
+            if !exact && last.asked != 0 && !changed {
                 return 0;
             }
             last.asked = now;
@@ -1808,9 +1808,9 @@ impl Staging {
         let mut blind = false;
         if !alone
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
-            && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
+            && let Some((now, changed)) = waited(1, || crate::watch::writes_since(start, start + size, true, last.asked))
         {
-            let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
+            let unwritten = last.asked != 0 && !changed;
             last.asked = now;
             let frame = crate::frame::current();
             let turn = frame
@@ -2171,8 +2171,8 @@ impl Staging {
         let started = std::time::Instant::now();
         let (start, size) = (self.memory as usize, self.read);
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-        let asked = crate::watch::writes(start, start + size, false)
-            .or_else(|| crate::watch::writes(start, start + size, true));
+        let asked = crate::watch::writes_since(start, start + size, false, u64::MAX)
+            .or_else(|| crate::watch::writes_since(start, start + size, true, u64::MAX));
         if let Some((now, _)) = asked {
             last.asked = now;
         }
