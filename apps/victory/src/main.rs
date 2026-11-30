@@ -398,6 +398,10 @@ enum Console {
 
 fn main() -> Result<()> {
     #[cfg(windows)]
+    if victory_hle::reap_from_args() {
+        return Ok(());
+    }
+    #[cfg(windows)]
     match_d3d12_core();
     // Before anything else can take the address space it needs.
     #[cfg(windows)]

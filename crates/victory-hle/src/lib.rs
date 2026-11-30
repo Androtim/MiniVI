@@ -28,6 +28,8 @@ pub use victory_gpu::console;
 #[cfg(windows)]
 pub use victory_gpu::streamline;
 #[cfg(windows)]
+pub use victory_gpu::ending::reap_from_args;
+#[cfg(windows)]
 pub use victory_gpu::reserve_upload_space;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::replay;
