@@ -994,18 +994,21 @@ pub(crate) fn removal_context() -> String {
     text
 }
 
-/// Says [`removal_context`] in the log, once: called by whoever finds the
-/// host device removed.
+/// Says [`removal_context`] and any DRED output in the log, once: called by
+/// whoever finds the host device removed. Concurrent callers block until the
+/// first thread finishes logging so early process exit cannot truncate the report.
 pub(crate) fn log_removal_context() {
-    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !(trail_on() || dred_any()) || SAID.swap(true, Ordering::Relaxed) {
+    if !(trail_on() || dred_any()) {
         return;
     }
-    tracing::error!("when the host device went: {}", removal_context());
-    if dred_any() {
-        let data = host().map(|h| h.removal_data(&[])).unwrap_or_default();
-        tracing::error!("device-removed data{}", if data.is_empty() { "; none" } else { &data });
-    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::error!("when the host device went: {}", removal_context());
+        if dred_any() {
+            let data = host().map(|h| h.removal_data(&[])).unwrap_or_default();
+            tracing::error!("device-removed data{}", if data.is_empty() { "; none" } else { &data });
+        }
+    });
 }
 
 /// Time spent in submissions since the last frame-rate line, in
