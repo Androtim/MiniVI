@@ -239,8 +239,73 @@ pub(crate) fn open(device: &ID3D12Device, from: From) -> windows::core::Result<I
         match from {
             From::Region(at) => device.cast::<ID3D12Device3>()?.OpenExistingHeapFromAddress(at as *const c_void),
             From::Part(at, bytes) => device.cast::<ID3D12Device13>()?.OpenExistingHeapFromAddress1(at as *const c_void, bytes),
+            From::Section(handle) if section_by_view() => {
+                // A view of the whole section, kept mapped until the section
+                // is let go ([`section_view_gone`]); the heap and the title's
+                // views share its pages.
+                let device3 = device.cast::<ID3D12Device3>()?;
+                let view = mem::MapViewOfFile(handle as _, mem::FILE_MAP_ALL_ACCESS, 0, 0, 0);
+                if view.Value.is_null() {
+                    return Err(windows::core::Error::from_thread());
+                }
+                match device3.OpenExistingHeapFromAddress(view.Value.cast_const()) {
+                    Ok(heap) => {
+                        SECTION_VIEWS.lock().unwrap_or_else(|e| e.into_inner()).push((handle, view.Value as usize));
+                        Ok(heap)
+                    }
+                    Err(e) => {
+                        // Never fall back to OpenExistingHeapFromFileMapping: that heap
+                        // keeps the section's commit charge committed past process exit.
+                        mem::UnmapViewOfFile(view);
+                        tracing::warn!(error = %e, "a section's heap from a view of it was refused: its memory is copied instead");
+                        Err(e)
+                    }
+                }
+            }
             From::Section(handle) => device.cast::<ID3D12Device3>()?.OpenExistingHeapFromFileMapping(HANDLE(handle as *mut c_void)),
         }
+    }
+}
+
+/// Whether a heap on a section is opened from a view of the whole section
+/// (`OpenExistingHeapFromAddress`) rather than from the section itself
+/// (`OpenExistingHeapFromFileMapping`); `VICTORY_SECTION_BY_VIEW=0`: from
+/// the section, as before.
+///
+/// Opening a heap directly from a section can retain the section's whole
+/// Windows commit charge after the process exits, whereas opening from a
+/// `MapViewOfFile` view of the same section releases it cleanly.
+fn section_by_view() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SECTION_BY_VIEW").is_none_or(|v| v != "0"))
+}
+
+/// The views [`open`] made of sections for their heaps: section, view.
+static SECTION_VIEWS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// A view of a section, unmapped when dropped.
+struct SectionView(usize);
+
+impl Drop for SectionView {
+    fn drop(&mut self) {
+        // SAFETY: a view `open` mapped and nothing else unmaps.
+        unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: self.0 as *mut c_void }) };
+    }
+}
+
+/// The title let `section` go (which drops its heap): the views made of it
+/// for heaps are unmapped once the submissions sent until now have run
+/// (`crate::host::retire`), not before; without this the view would keep
+/// the section and its commit charge until the process ends.
+pub(crate) fn section_view_gone(section: usize) {
+    let gone: Vec<usize> = {
+        let mut views = SECTION_VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+        let gone = views.iter().filter(|(s, _)| *s == section).map(|&(_, v)| v).collect();
+        views.retain(|(s, _)| *s != section);
+        gone
+    };
+    for view in gone {
+        crate::host::retire(SectionView(view));
     }
 }
 
@@ -322,6 +387,7 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 /// The runtime lets go of a section, and of its handle: no view the title
 /// sees is of it any more, and [`beside`]'s view goes.
 pub fn title_memory_section_gone(section: usize) {
+    section_view_gone(section);
     let whole = {
         let mut v = views_mut();
         let at = v.whole.iter().position(|w| w.0 == section);
@@ -1032,6 +1098,7 @@ unsafe fn section(p: &mut Probe, rig: &mut Rig) {
             }
         }
         drop(opened);
+        section_view_gone(handle as usize);
         if !unmapped && !view.Value.is_null() {
             mem::UnmapViewOfFile2(process, view, mem::MEM_PRESERVE_PLACEHOLDER);
         }
@@ -1088,6 +1155,7 @@ unsafe fn cost(p: &mut Probe, rig: &mut Rig, memory: &dyn Fn() -> Option<[u64; 4
                 ms(speed)
             ));
             drop((placed, opened));
+            section_view_gone(handle as usize);
             windows_sys::Win32::Foundation::CloseHandle(handle);
         }
         // Today's kind of host copy, for the comparison.
@@ -1520,6 +1588,35 @@ pub(crate) mod tests {
             assert!(text.contains("census,   view memory, one run of a section (one placed buffer): 1 of"), "{text}");
             views_gone(view as usize, 3 * K64);
             mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn section_view_gone_drains_only_the_target_section() {
+        // SAFETY: owns both pagefile sections and mapped views created here.
+        unsafe {
+            let invalid = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+            let h1 = mem::CreateFileMappingW(invalid, std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_COMMIT, 0, K64 as u32, std::ptr::null());
+            let h2 = mem::CreateFileMappingW(invalid, std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_COMMIT, 0, K64 as u32, std::ptr::null());
+            assert!(!h1.is_null() && !h2.is_null());
+            let v1 = mem::MapViewOfFile(h1, mem::FILE_MAP_ALL_ACCESS, 0, 0, 0);
+            let v2 = mem::MapViewOfFile(h2, mem::FILE_MAP_ALL_ACCESS, 0, 0, 0);
+            assert!(!v1.Value.is_null() && !v2.Value.is_null());
+            {
+                let mut views = SECTION_VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+                views.push((h1 as usize, v1.Value as usize));
+                views.push((h2 as usize, v2.Value as usize));
+            }
+            section_view_gone(h1 as usize);
+            {
+                let mut views = SECTION_VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+                assert!(!views.iter().any(|&(s, _)| s == h1 as usize));
+                assert!(views.iter().any(|&(s, v)| s == h2 as usize && v == v2.Value as usize));
+                views.retain(|&(s, _)| s != h2 as usize);
+            }
+            mem::UnmapViewOfFile(v2);
+            windows_sys::Win32::Foundation::CloseHandle(h1);
+            windows_sys::Win32::Foundation::CloseHandle(h2);
         }
     }
 }
