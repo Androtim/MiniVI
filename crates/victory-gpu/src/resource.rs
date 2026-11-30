@@ -1312,6 +1312,8 @@ struct Hosted {
     /// made after that came back: not taken so again for [`PROTECT_MS`].
     slot_evicted: std::sync::atomic::AtomicU64,
     slot_returned: std::sync::atomic::AtomicU64,
+    /// Last millisecond (+1) a sweep saw this placed texture's first page mapped (`0`: never).
+    mapped_seen: std::sync::atomic::AtomicU64,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -2537,6 +2539,108 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
 /// it; a thread that asked for it and has not yet recorded its use (which
 /// makes the list or the slot hold it) is protected by that idle time alone.
 /// Every caller uses it at once, within the title's call.
+#[cfg(windows)]
+const STREAMED_OUT_IDLE_MS: u64 = 6_000;
+
+fn parse_sweep_unmapped(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_none_or(|v| v != "0")
+}
+
+#[cfg(windows)]
+fn sweep_unmapped_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_sweep_unmapped(std::env::var_os("VICTORY_SWEEP_UNMAPPED").as_deref()))
+}
+
+#[cfg(any(windows, test))]
+fn streamed_out_candidate(placed: bool, fills: bool, used: u64, idle: bool, host_wrote: bool) -> bool {
+    placed && fills && used != 0 && idle && !host_wrote
+}
+
+fn parse_mapped_recheck_ms(val: Option<&str>) -> u64 {
+    val.and_then(|v| v.trim().parse().ok()).unwrap_or(10_000)
+}
+
+#[cfg(windows)]
+fn mapped_recheck_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| parse_mapped_recheck_ms(std::env::var("VICTORY_MAPPED_RECHECK_MS").ok().as_deref()))
+}
+
+#[cfg(any(windows, test))]
+fn mapped_lately_at(seen: u64, now: u64, window: u64) -> bool {
+    window > 0 && seen != 0 && now.saturating_add(1) < seen.saturating_add(window)
+}
+
+#[cfg(windows)]
+fn mapped_lately(r: &Resource) -> bool {
+    mapped_lately_at(
+        r.host.mapped_seen.load(std::sync::atomic::Ordering::Relaxed),
+        crate::host::now_ms(),
+        mapped_recheck_ms(),
+    )
+}
+
+#[cfg(windows)]
+fn seen_mapped(r: &Resource, mapped: bool) -> bool {
+    if mapped {
+        r.host
+            .mapped_seen
+            .store(crate::host::now_ms().saturating_add(1), std::sync::atomic::Ordering::Relaxed);
+    }
+    mapped
+}
+
+#[cfg(windows)]
+fn sweep_budget() -> Option<std::time::Duration> {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let ms = *MS.get_or_init(|| {
+        std::env::var("VICTORY_SWEEP_BUDGET_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0)
+    });
+    (ms > 0).then(|| std::time::Duration::from_millis(ms))
+}
+
+#[cfg(windows)]
+fn over_budget(began: std::time::Instant) -> bool {
+    sweep_budget().is_some_and(|budget| began.elapsed() > budget)
+}
+
+#[cfg(windows)]
+fn evict_idle_host(at: usize, r: &Resource, idle_ms: u64, idle_frames: u64) -> Option<u64> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let gone = {
+        let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let idle = made.as_ref().is_some_and(|(host, _)| {
+            crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, idle_frames)
+                && std::sync::Arc::strong_count(host) == 1
+                && crate::host::references(&host.texture) == 1
+        });
+        if idle {
+            // Under the lock: the next use must not find the staging
+            // state of the texture let go (it says "uploaded").
+            crate::texture::unstage(at as This);
+            r.host.wanted.store(u32::MAX, Relaxed);
+            // Not used since: the looks pass it by (`used == 0`) until
+            // a use makes its copy again. The next use stamps it under this lock.
+            r.host.used.store(0, Relaxed);
+            r.host.mapped_seen.store(0, Relaxed);
+            made.take()
+        } else {
+            None
+        }
+    };
+    let (host, _) = gone?;
+    let freed = host.card_bytes();
+    r.host.gone.store(true, Relaxed);
+    KINDS[2].fetch_add(1, Relaxed);
+    KINDS[3].fetch_add(freed, Relaxed);
+    crate::host::retire(host);
+    Some(freed)
+}
+
 /// Called before a submission starts, by the thread that submits.
 /// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
 #[cfg(windows)]
@@ -2570,6 +2674,46 @@ pub(crate) fn let_go_idle() {
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
     let all = textures();
+    let began = std::time::Instant::now();
+    // First, free copies of placed textures whose title memory is no longer mapped.
+    if sweep_unmapped_on() {
+        const UNMAPPED_PART: usize = 8192;
+        static UNMAPPED_FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let (mut looked, mut next) = (0, 0);
+        let mut cut = false;
+        for &at in all.range(UNMAPPED_FROM.load(Relaxed)..).take(UNMAPPED_PART) {
+            if looked % 64 == 63 && over_budget(began) {
+                next = at;
+                cut = true;
+                break;
+            }
+            looked += 1;
+            next = at + 1;
+            // SAFETY: as below.
+            let r = unsafe { &*(at as *const Resource) };
+            let used = r.host.used.load(Relaxed);
+            if !streamed_out_candidate(
+                r.host.placed.load(Relaxed),
+                fills(&r.desc),
+                used,
+                used != 0 && crate::host::long_ago(used, STREAMED_OUT_IDLE_MS, IDLE_FRAMES),
+                false,
+            ) || crate::texture::host_wrote(at)
+                || mapped_lately(r)
+                || seen_mapped(r, crate::texture::committed(r.data().cast_const(), 1))
+            {
+                continue;
+            }
+            if let Some(freed) = evict_idle_host(at, r, STREAMED_OUT_IDLE_MS, IDLE_FRAMES) {
+                went += 1;
+                bytes += freed;
+                if first.is_none() {
+                    first = Some(at);
+                }
+            }
+        }
+        UNMAPPED_FROM.store(if looked == UNMAPPED_PART || cut { next } else { 0 }, Relaxed);
+    }
     // With a limit, the longest idle first.
     let mut by_age: Vec<(u64, usize)> = Vec::new();
     if most != u64::MAX {
@@ -2599,7 +2743,6 @@ pub(crate) fn let_go_idle() {
     };
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
-    let began = std::time::Instant::now();
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most {
             break;
@@ -2616,40 +2759,12 @@ pub(crate) fn let_go_idle() {
         if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
             continue;
         }
-        let gone = {
-            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-            let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
-                    && std::sync::Arc::strong_count(host) == 1
-                    && crate::host::references(&host.texture) == 1
-            });
-            if idle {
-                // Under the lock: the next use must not find the staging
-                // state of the texture let go (it says "uploaded").
-                crate::texture::unstage(at as This);
-                r.host.wanted.store(u32::MAX, Relaxed);
-                // Not used since: the looks pass it by (`used == 0`) until
-                // a use makes its copy again. Kept, it stayed idle and every
-                // look over the line sorted and locked it, finding nothing
-                // to let go: a look cost 3 ms after a minute and 14 ms after
-                // 30 (issue #12). The next use stamps it under this lock.
-                r.host.used.store(0, Relaxed);
-                made.take()
-            } else {
-                None
-            }
-        };
-        if let Some((host, _)) = gone {
-            let freed = host.card_bytes();
-            r.host.gone.store(true, Relaxed);
-            KINDS[2].fetch_add(1, Relaxed);
-            KINDS[3].fetch_add(freed, Relaxed);
+        if let Some(freed) = evict_idle_host(at, r, idle_ms, IDLE_FRAMES) {
             went += 1;
             bytes += freed;
             if first.is_none() {
                 first = Some(at);
             }
-            crate::host::retire(host);
         }
     }
     // The table of textures is let go first: `slot_evict` takes it itself,
@@ -3542,6 +3657,7 @@ fn hand_out_resource(
             grown: std::sync::atomic::AtomicBool::new(false),
             slot_evicted: std::sync::atomic::AtomicU64::new(0),
             slot_returned: std::sync::atomic::AtomicU64::new(0),
+            mapped_seen: std::sync::atomic::AtomicU64::new(0),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -5794,5 +5910,37 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(super::real_budget_blocks(true, free, u64::MAX, u64::MAX - 1));
         assert!(super::real_budget_blocks(true, free, 0, 0));
         assert_eq!(super::weighed_bytes(u64::MAX, u64::MAX, free, kept, u64::MAX, true), u64::MAX);
+    }
+
+    #[test]
+    fn streamed_out_candidates_are_idle_placed_filled_copies() {
+        assert!(super::streamed_out_candidate(true, true, 7, true, false));
+        assert!(!super::streamed_out_candidate(false, true, 7, true, false));
+        assert!(!super::streamed_out_candidate(true, false, 7, true, false));
+        assert!(!super::streamed_out_candidate(true, true, 7, true, true));
+        assert!(!super::streamed_out_candidate(true, true, 0, true, false));
+        assert!(!super::streamed_out_candidate(true, true, 7, false, false));
+    }
+
+    #[test]
+    fn mapped_recheck_ms_defaults_to_10s_and_allows_zero_opt_out() {
+        use std::ffi::OsStr;
+        assert!(super::parse_sweep_unmapped(None));
+        assert!(super::parse_sweep_unmapped(Some(OsStr::new("1"))));
+        assert!(!super::parse_sweep_unmapped(Some(OsStr::new("0"))));
+        assert_eq!(super::parse_mapped_recheck_ms(None), 10_000);
+        assert_eq!(super::parse_mapped_recheck_ms(Some("invalid")), 10_000);
+        assert_eq!(super::parse_mapped_recheck_ms(Some(" 0 ")), 0);
+        assert_eq!(super::parse_mapped_recheck_ms(Some("2500")), 2_500);
+    }
+
+    #[test]
+    fn mapped_lately_respects_window_and_zero_opt_out() {
+        let seen = 1_000 + 1;
+        assert!(super::mapped_lately_at(seen, 1_000, 10_000));
+        assert!(super::mapped_lately_at(seen, 10_999, 10_000));
+        assert!(!super::mapped_lately_at(seen, 11_000, 10_000));
+        assert!(!super::mapped_lately_at(0, 1_000, 10_000));
+        assert!(!super::mapped_lately_at(seen, 1_000, 0));
     }
 }
