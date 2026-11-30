@@ -669,10 +669,7 @@ pub(crate) fn pipeline(
     MADE.fetch_add(1, Ordering::Relaxed);
     crate::host::trail(|| {
         let label = LABEL.with(|l| l.borrow().clone());
-        format!(
-            "pipeline library: made {label} in {:.1} ms (the library did not load it: {refused})",
-            began.elapsed().as_secs_f64() * 1e3
-        )
+        format!("pipeline library: made {label} in {:.1} ms ({})", began.elapsed().as_secs_f64() * 1e3, not_loaded(&refused))
     });
     let _all = one_call();
     let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
@@ -683,6 +680,17 @@ pub(crate) fn pipeline(
         library.added.fetch_add(1, Ordering::Relaxed);
     }
     Ok(pso)
+}
+
+/// Formats why a library load missed for host-trail logs: `E_INVALIDARG` means
+/// the pipeline simply has not been stored yet (normal cold-cache miss), not a
+/// driver failure.
+fn not_loaded(refused: &windows::core::Error) -> String {
+    if refused.code() == windows::Win32::Foundation::E_INVALIDARG {
+        "new: not in the library yet".to_owned()
+    } else {
+        format!("the library did not load it: {refused}")
+    }
 }
 
 /// Writes the library and the early list if pipelines were added since the
@@ -1121,5 +1129,14 @@ mod tests {
         let final_bytes = std::fs::read(&target).unwrap();
         assert_eq!(final_bytes.len(), 4096);
         assert!(final_bytes.iter().all(|&b| b == final_bytes[0]));
+    }
+
+    #[test]
+    fn not_loaded_distinguishes_cold_invalidarg_from_other_errors() {
+        use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG};
+        let cold = windows::core::Error::from(E_INVALIDARG);
+        assert_eq!(super::not_loaded(&cold), "new: not in the library yet");
+        let err = windows::core::Error::from(E_FAIL);
+        assert!(super::not_loaded(&err).starts_with("the library did not load it: "));
     }
 }
