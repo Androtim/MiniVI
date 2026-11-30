@@ -2121,6 +2121,17 @@ impl std::hash::Hasher for PageHash {
     }
 }
 
+fn parse_land_rest_ms(val: Option<&str>) -> u64 {
+    val.and_then(|v| v.trim().parse().ok()).unwrap_or(50)
+}
+
+/// How long a block opened by [`landing`] rests open (`VICTORY_LAND_REST_MS`,
+/// default 50 ms; `0` opts out to immediate re-guarding on next asking).
+fn land_rest() -> std::time::Duration {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    std::time::Duration::from_millis(*MS.get_or_init(|| parse_land_rest_ms(std::env::var("VICTORY_LAND_REST_MS").ok().as_deref())))
+}
+
 /// What shaders wrote is about to go into title memory at `[at, at + len)`.
 pub(crate) fn landing(at: usize, len: usize) {
     {
@@ -2135,7 +2146,7 @@ pub(crate) fn landing(at: usize, len: usize) {
             }
         }
     }
-    writing(at, len);
+    writing_with_rest(at, len, land_rest());
 }
 
 
@@ -2694,6 +2705,10 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    writing_with_rest(at, len, std::time::Duration::ZERO);
+}
+
+fn writing_with_rest(at: usize, len: usize, rest: std::time::Duration) {
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
@@ -2705,6 +2720,13 @@ pub fn writing(at: usize, len: usize) {
             crate::faultbook::note(crate::faultbook::What::Ours, at / BLOCK, last, opened as u64);
         }
         let _ = opened;
+        if !rest.is_zero() {
+            let now = std::time::Instant::now();
+            for block in at / BLOCK..last {
+                let kept = g.opened.get(&block).map_or(std::time::Duration::ZERO, |&(_, hot)| hot);
+                g.opened.insert(block, (now, kept.max(rest)));
+            }
+        }
     }
     // A placed texture there changes with no descriptor written.
     crate::descriptor::host::remapped(at, len);
@@ -5780,5 +5802,39 @@ mod many_askers_tests {
         assert!(!super::was_recently_opened(fresh_block));
         super::note_recent_open(fresh_block);
         assert!(super::was_recently_opened(fresh_block));
+    }
+
+    #[test]
+    fn land_rest_parser_defaults_to_50ms_and_allows_zero_opt_out() {
+        assert_eq!(super::parse_land_rest_ms(None), 50);
+        assert_eq!(super::parse_land_rest_ms(Some("invalid")), 50);
+        assert_eq!(super::parse_land_rest_ms(Some(" 0 ")), 0);
+        assert_eq!(super::parse_land_rest_ms(Some("120")), 120);
+    }
+
+    #[test]
+    fn landing_marks_opened_blocks_resting() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
+        };
+        // SAFETY: pagefile section of two blocks, mapped read-write and unmapped cleanly.
+        let (section, view) = unsafe {
+            let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, (2 * super::BLOCK) as u32, std::ptr::null());
+            assert!(!section.is_null());
+            let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 2 * super::BLOCK).Value as usize;
+            (section, view)
+        };
+        assert_ne!(view, 0);
+        assert!(super::guard(view, view + 2 * super::BLOCK).is_some());
+        super::landing(view + 100, 64);
+        assert!(super::guards().rests(view / super::BLOCK, std::time::Duration::ZERO));
+
+        super::title_memory_unmapping(view, 2 * super::BLOCK);
+        // SAFETY: our test view and section.
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ });
+            CloseHandle(section);
+        }
     }
 }
