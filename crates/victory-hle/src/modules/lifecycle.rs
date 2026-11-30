@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HMENU};
 use windows_sys::core::{PCSTR, PCWSTR, w};
 
@@ -44,9 +44,6 @@ fn constrained() -> MutexGuard<'static, Vec<Registration>> {
 
 /// How long the console lets suspend routines run before it ends the title.
 const SUSPEND_DEADLINE: Duration = Duration::from_secs(1);
-/// Hard cap for post-suspend cleanup (`stop_rumble`, `save_pipeline_cache`)
-/// before forcing process termination so quit cannot hang on a wedged GPU.
-const EXIT_DEADLINE: Duration = Duration::from_secs(3);
 
 const ERROR_INVALID_PARAMETER: u32 = 87;
 
@@ -537,20 +534,14 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
-    // Bound cleanup so a wedged pipeline serialization or driver call cannot trap exit.
-    std::thread::spawn(|| {
-        std::thread::sleep(EXIT_DEADLINE);
-        tracing::warn!(seconds = EXIT_DEADLINE.as_secs(), "shutdown cleanup exceeded deadline; forcing process exit");
-        // SAFETY: hard fallback after EXIT_DEADLINE when normal cleanup stalls.
-        unsafe { TerminateProcess(GetCurrentProcess(), 0) };
-    });
     // A pad left rumbling would run on until it is switched off.
     crate::modules::gameinput::stop_rumble();
-    // Compiled host pipelines kept for the next run.
+    // Save compiled pipelines and run bounded ExitProcess teardown so the host
+    // GPU driver flushes its shader cache without risking a permanent hang.
     #[cfg(windows)]
-    victory_gpu::pipeline::save_pipeline_cache();
-    // SAFETY: ends this process, as the console ends a suspended title.
-    unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    victory_gpu::ending::end_process(0, true);
+    #[cfg(not(windows))]
+    std::process::exit(0);
 }
 
 pub(crate) fn module() -> HleModule {
