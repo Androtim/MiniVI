@@ -24,6 +24,7 @@ use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
     GetModuleFileNameW, GetModuleHandleExW,
 };
+use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
 use windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits;
 
 const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
@@ -91,6 +92,28 @@ fn append_record(file: &std::path::Path, text: &str) -> std::io::Result<()> {
         // Retrying a short write could put another report between its pieces.
         Err(Error::new(ErrorKind::WriteZero, "incomplete crash record append"))
     }
+}
+
+fn system_memory_line() -> Option<String> {
+    let mut info = PERFORMANCE_INFORMATION {
+        cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the pointer and size describe a writable PERFORMANCE_INFORMATION.
+    if unsafe { K32GetPerformanceInfo(&mut info, info.cb) } == 0 {
+        return None;
+    }
+    Some(format_system_memory(&info))
+}
+
+fn format_system_memory(info: &PERFORMANCE_INFORMATION) -> String {
+    let mib = |pages: usize| pages.saturating_mul(info.PageSize) >> 20;
+    format!(
+        "  system memory at crash: {} MiB of {} MiB committed, {} MiB physical available",
+        mib(info.CommitTotal),
+        mib(info.CommitLimit),
+        mib(info.PhysicalAvailable),
+    )
 }
 
 /// The title's last lines of debug output, kept for crash reports.
@@ -605,6 +628,9 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         code as u32,
         locate(at)
     ));
+    if to_file && let Some(memory) = system_memory_line() {
+        line(memory);
+    }
     line(format!(
         "  rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} rsp {:#x} rbp {:#x}",
         context.Rax,
@@ -785,6 +811,21 @@ mod tests {
     use windows_sys::Win32::System::Diagnostics::Debug::{
         EXCEPTION_RECORD, RtlCaptureContext, RtlCaptureStackBackTrace,
     };
+
+    #[test]
+    fn system_memory_report_uses_the_reported_page_size() {
+        let info = PERFORMANCE_INFORMATION {
+            CommitTotal: 2048,
+            CommitLimit: 4096,
+            PhysicalAvailable: 512,
+            PageSize: 16 * 1024,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_system_memory(&info),
+            "  system memory at crash: 32 MiB of 64 MiB committed, 8 MiB physical available"
+        );
+    }
 
     #[test]
     fn concurrent_crash_records_stay_together() {
