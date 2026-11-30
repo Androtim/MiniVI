@@ -2402,18 +2402,28 @@ pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
 /// (a texture streams in whole mips; the small ones lie first). Read
 /// through the kernel, so pages not there count as zeros.
 pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
+    fingerprint_and_empty(at, len).0
+}
+
+/// [`fingerprint`] alongside whether all sampled bytes were zero (not streamed
+/// yet or cleared placeholder memory).
+pub(crate) fn fingerprint_and_empty(at: u64, len: u64) -> (u64, bool) {
     const WINDOW: usize = 16 << 10;
     thread_local! {
         static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     let len = len as usize;
     let mut print = 0u128;
+    let mut empty = true;
     READ.with(|read| {
         let mut read = read.borrow_mut();
         read.resize(3 * WINDOW, 0);
         let mut take = |from: usize, bytes: usize| {
             read[..bytes].fill(0);
             crate::host::copy_mapped(read.as_mut_ptr(), (at as usize + from) as *const u8, bytes, false);
+            if empty && read[..bytes].iter().any(|&b| b != 0) {
+                empty = false;
+            }
             print = print.rotate_left(37) ^ digest(&read[..bytes]).0;
         };
         if len <= 3 * WINDOW {
@@ -2425,7 +2435,7 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
         }
     });
     let first = (print as u64 ^ (print >> 64) as u64).to_le_bytes();
-    u64::from_le_bytes(first) | 1
+    (u64::from_le_bytes(first) | 1, empty)
 }
 
 /// Whether a title texture has a staging buffer: a list recorded its
@@ -3530,7 +3540,7 @@ mod on_demand_staging_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_hash_every;
+    use super::{fingerprint, fingerprint_and_empty, parse_hash_every};
 
     #[test]
     fn hash_every_defaults_to_8_and_rejects_zero_or_invalid() {
@@ -3540,5 +3550,32 @@ mod tests {
         assert_eq!(parse_hash_every(Some("abc")), 8);
         assert_eq!(parse_hash_every(Some(" 32 ")), 32);
         assert_eq!(parse_hash_every(Some("1")), 1);
+    }
+
+    #[test]
+    fn fingerprint_and_empty_detects_zero_and_nonzero_windows() {
+        let mut small = vec![0u8; 4096];
+        let (fp0, empty0) = fingerprint_and_empty(small.as_ptr() as u64, small.len() as u64);
+        assert!(empty0);
+        assert_eq!(fp0, fingerprint(small.as_ptr() as u64, small.len() as u64));
+
+        small[123] = 7;
+        let (fp1, empty1) = fingerprint_and_empty(small.as_ptr() as u64, small.len() as u64);
+        assert!(!empty1);
+        assert_ne!(fp1, fp0);
+        assert_eq!(fp1, fingerprint(small.as_ptr() as u64, small.len() as u64));
+
+        let mut large = vec![0u8; 128 << 10];
+        let (lfp0, lempty0) = fingerprint_and_empty(large.as_ptr() as u64, large.len() as u64);
+        assert!(lempty0);
+        assert_eq!(lfp0, fingerprint(large.as_ptr() as u64, large.len() as u64));
+
+        for idx in [0usize, (large.len() / 2) & !0xfff, large.len() - 1] {
+            large[idx] = 0x5A;
+            let (lfp, lempty) = fingerprint_and_empty(large.as_ptr() as u64, large.len() as u64);
+            assert!(!lempty, "non-zero byte at {idx} must clear empty");
+            assert_eq!(lfp, fingerprint(large.as_ptr() as u64, large.len() as u64));
+            large[idx] = 0;
+        }
     }
 }
