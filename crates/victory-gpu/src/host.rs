@@ -901,6 +901,63 @@ pub(crate) fn made_host() -> Option<&'static Host> {
 
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
+/// The card's memory the layer itself holds now, in bytes: host textures
+/// (the title's, the targets, the twins), the heaps of textures made level
+/// by level, the card sides of copies of title memory, and the free part of
+/// the texture blocks.
+fn own_card_bytes() -> u64 {
+    crate::resource::HOST_TEXTURES[1].load(Ordering::Relaxed)
+        + crate::tiles::STATS[3].load(Ordering::Relaxed)
+        + crate::shadow::live_span_bytes()
+        + crate::pool::texture_room()
+}
+
+/// Within this much of its budget the card's memory in use is taken as
+/// stopped at the budget ([`use_past_the_cap`]).
+const AT_THE_CAP: u64 = 32 << 20;
+
+/// What was in use, and what the layer held ([`own_card_bytes`]), at the
+/// last look that found the card's memory under its budget.
+static UNDER_THE_CAP: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The card's memory in use as the guards should weigh it. Some drivers clamp
+/// `CurrentUsage` at the budget even as the layer allocates past it; when
+/// reported usage sits within `AT_THE_CAP` of the budget, weigh usage as the
+/// last reading under budget plus what the layer allocated since (or the
+/// reported value if higher).
+fn use_past_the_cap(budget: u64, reported: u64, own: u64) -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    if reported.saturating_add(AT_THE_CAP) < budget {
+        UNDER_THE_CAP[0].store(reported, Relaxed);
+        UNDER_THE_CAP[1].store(own, Relaxed);
+        return reported;
+    }
+    let (then, own_then) = (UNDER_THE_CAP[0].load(Relaxed), UNDER_THE_CAP[1].load(Relaxed));
+    let used = past_the_cap(reported, then, own_then, own);
+    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if used > budget.saturating_add(256 << 20) {
+        let n = SAID.fetch_add(1, Relaxed);
+        if n == 0 || n.is_multiple_of(5_000) {
+            tracing::info!(
+                reported_mb = reported >> 20,
+                budget_mb = budget >> 20,
+                estimated_mb = used >> 20,
+                "the card's memory in use is reported at its budget: weighed by what the layer made since it was under it"
+            );
+        }
+    }
+    used
+}
+
+/// [`use_past_the_cap`] at the cap: `then` in use and `own_then` the
+/// layer's at the last look under the budget, `own` the layer's now.
+fn past_the_cap(reported: u64, then: u64, own_then: u64, own: u64) -> u64 {
+    if then == 0 {
+        return reported;
+    }
+    reported.max(then.saturating_add(own.saturating_sub(own_then)))
+}
+
 /// The most of the card's memory taken as this process's budget, in bytes, whatever the system
 /// gives (`VICTORY_VRAM_BUDGET_MB=<n>`, 2048 at least; not given: the system's budget). The
 /// texture queue's line, the card copies of title buffers and what is kept for render targets
@@ -1151,6 +1208,18 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    /// At the budget the use is what it was under it, with what the layer
+    /// made since; what is reported, where that is more.
+    #[test]
+    fn use_at_the_budget_counts_what_the_layer_made_since() {
+        use super::past_the_cap;
+        const MIB: u64 = 1 << 20;
+        assert_eq!(past_the_cap(6491 * MIB, 6400 * MIB, 3100 * MIB, 4250 * MIB), 7550 * MIB);
+        assert_eq!(past_the_cap(6491 * MIB, 6400 * MIB, 3100 * MIB, 2000 * MIB), 6491 * MIB);
+        assert_eq!(past_the_cap(7200 * MIB, 6400 * MIB, 3100 * MIB, 3200 * MIB), 7200 * MIB);
+        assert_eq!(past_the_cap(6491 * MIB, 0, 0, 4000 * MIB), 6491 * MIB);
+    }
+
     /// Swap-chain tearing flags stay zero unless tearing is active.
     #[test]
     fn tearing_chain_flags_match_support() {
@@ -11745,7 +11814,8 @@ impl Host {
         }
         // (`VICTORY_VRAM_BUDGET_MB`: no more than that is taken as the budget)
         let budget = vram_budget_cap().map_or(own.Budget, |cap| own.Budget.min(cap));
-        Some([budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
+        let used = use_past_the_cap(own.Budget, own.CurrentUsage, own_card_bytes());
+        Some([budget, used, shared.Budget, shared.CurrentUsage])
     }
 
     /// Both of the system's memory groups for this process, in bytes: for
