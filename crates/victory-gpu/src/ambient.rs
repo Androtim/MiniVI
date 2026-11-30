@@ -370,6 +370,7 @@ void keep(uint3 at : SV_DispatchThreadID) {
         float3 c = max(radiance[p], 0.0);
         c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
         // Lamps and glints count, but not for everything.
+        c = min(c, float3(30.0, 30.0, 30.0));
         c /= max(1.0, dot(c, LUMA) / 20.0);
         // Not the stand-in's own light, reflected (`once`).
         float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
@@ -391,7 +392,8 @@ void mean() {
     // Its fourth part: seconds since the light around last jumped (from
     // 0.001; 0: nothing kept yet).
     float age = was.a > 0.0 && !jumped ? was.a + dt : 0.001;
-    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, jumped ? 1.0 : follow) : now, age);
+    float3 updated = was.a > 0.0 ? lerp(was.rgb, now, jumped ? 1.0 : follow) : now;
+    cells[CELLS] = float4(min(updated, 2.0), age);
 }
 #endif
 
@@ -454,7 +456,9 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
     float far = float(at.z) / float(d);
     float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
+    cap = min(cap, 0.5);
     float3 c = scattered[at];
+    c = any((asuint(c) & 0x7f800000u) == 0x7f800000u) ? 0.0 : c;
     float has = dot(c, LUMA);
     if (has > cap) scattered[at] = c * (cap / has);
 }
@@ -610,7 +614,11 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float top = max(dot(found, LUMA) * bound, 1e-6);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
-    float3 now = max(was, found);
+    // On indoor surfaces and characters (z < 100m), temporal probe buffers without
+    // ray tracing leave blocky probe tiles on faces and hair. Use the clean
+    // indirect estimate `found` nearby and blend `was` back in for distant sky.
+    float sky = saturate((c.z - 100.0) / 150.0);
+    float3 now = lerp(found, max(was, found), sky);
     light[p] = pack(now);
     if (once > 0.0) {
         // At the places the next keep reads, the share of the light that is
@@ -620,7 +628,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
         uint2 k = min(uint2((gc - float2(cell)) * 5.0), uint2(4, 4));
         uint2 q = uint2((float2(cell) + (float2(k) + 0.5) / 5.0) * size / float2(CX, CY));
         if (q.x == uint(p.x) && q.y == uint(p.y)) {
-            float share = dot(was, LUMA) / max(dot(now, LUMA), 1e-6);
+            float share = dot(was * sky, LUMA) / max(dot(now, LUMA), 1e-6);
             cells[SHARES + (cell.y * CX + cell.x) * 25 + k.y * 5 + k.x] = float4(share, 1.0, 0.0, 0.0);
         }
     }
