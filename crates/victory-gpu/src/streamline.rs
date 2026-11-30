@@ -1340,8 +1340,23 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     };
     let sizes: Vec<(u32, Option<[u32; 2]>)> = plan::MODES.iter().map(|&m| (m, optimal(&mut calls, m))).collect();
     let optimal_of_mode = |m: u32| sizes.iter().find(|s| s.0 == m).and_then(|s| s.1);
-    let mode = plan::pick_mode(camera.render, output, optimal_of_mode)
-        .ok_or_else(|| format!("no DLSS mode takes a {:?} render for a {output:?} output", camera.render))?;
+    let mode = match plan::pick_mode_by(camera.render, output, optimal_of_mode) {
+        Some(mode) => mode,
+        None => {
+            let mode = plan::pick_mode_by(camera.render, output, |m| plan::standard_size(m, output))
+                .ok_or_else(|| format!("no DLSS mode takes a {:?} render for a {output:?} output", camera.render))?;
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Relaxed) {
+                tracing::warn!(
+                    render = ?camera.render,
+                    output = ?output,
+                    mode = plan::sl_mode_name(mode),
+                    "Streamline optimal-settings query did not cover render size; falling back to standard DLSS scale factors"
+                );
+            }
+            mode
+        }
+    };
     let mut options = abi::DlssOptions::new(mode, output, plan.asked.preset);
     options.pre_exposure = if pre_exposure > 0.0 { pre_exposure } else { 1.0 };
     options.color_buffers_hdr = abi::boolean(camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE != 0);
