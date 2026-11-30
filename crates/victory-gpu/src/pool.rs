@@ -110,6 +110,13 @@ fn fullest() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_FULLEST").is_none_or(|v| v != "0"))
 }
 
+/// Whether allocations scan all ripe blocks for the tightest fitting free range
+/// (`VICTORY_POOL_BEST_FIT=1`, off by default; takes precedence over [`fullest`]).
+fn best_fit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_BEST_FIT").is_some_and(|v| v == "1"))
+}
+
 /// What had no place: `known` if a piece of `len` bytes at `align` would
 /// have none where that had none, else this one.
 fn smaller(known: Option<(u64, u64)>, len: u64, align: u64) -> (u64, u64) {
@@ -257,19 +264,28 @@ struct Ripe {
     started: u64,
     finished: u64,
     ahead: usize,
-    /// Whether a block may be made ([`gate`]), and whether the fullest
-    /// block with room is taken first ([`fullest`]).
+    /// Whether a block may be made ([`gate`]), whether the tightest free
+    /// range across all ripe blocks is chosen ([`best_fit`]), and whether
+    /// the fullest block with room is taken first ([`fullest`]).
     grow: Grow,
+    best_fit: bool,
     fullest: bool,
 }
 
 impl Ripe {
-    const ALL: Ripe = Ripe { started: 0, finished: 0, ahead: 0, grow: Grow::Yes, fullest: false };
+    const ALL: Ripe = Ripe { started: 0, finished: 0, ahead: 0, grow: Grow::Yes, best_fit: false, fullest: false };
 
     fn now() -> Ripe {
         let (started, finished) = crate::host::submissions();
         // Not more than are kept ([`room`]): they would go and be made again.
-        Ripe { started, finished, ahead: ahead().min(SPARES.load(Ordering::Relaxed)), grow: Grow::Yes, fullest: fullest() }
+        Ripe {
+            started,
+            finished,
+            ahead: ahead().min(SPARES.load(Ordering::Relaxed)),
+            grow: Grow::Yes,
+            best_fit: best_fit(),
+            fullest: fullest(),
+        }
     }
 
     /// Whether a piece of `len` bytes is cut from a block at all.
@@ -301,6 +317,11 @@ impl Ranges {
             let at = start.next_multiple_of(align);
             (at + len <= start + size).then_some((start, size, at))
         })?;
+        Some(self.take_at(start, size, at, len))
+    }
+
+    /// Splits a pre-selected range `[start, start + size)` around `[at, at + len)`.
+    fn take_at(&mut self, start: u64, size: u64, at: u64, len: u64) -> u64 {
         self.0.remove(&start);
         if at > start {
             self.0.insert(start, at - start);
@@ -308,7 +329,7 @@ impl Ranges {
         if at + len < start + size {
             self.0.insert(at + len, start + size - at - len);
         }
-        Some(at)
+        at
     }
 
     fn give(&mut self, mut start: u64, mut len: u64) {
@@ -401,6 +422,8 @@ impl<B: Clone> Pool<B> {
         let mut found = None;
         if known {
             // Not looked for.
+        } else if ripe.best_fit {
+            found = self.cut_best_ripe(len, align, ripe);
         } else if ripe.fullest {
             let fits = |b: &&Block<B>| ripe.is(b) && b.room >= len && !b.no_fit.is_some_and(|(l, a)| len >= l && align >= a);
             let mut order: Vec<(u64, usize)> =
@@ -473,6 +496,36 @@ impl<B: Clone> Pool<B> {
         let again = start < block.used_to;
         block.used_to = block.used_to.max(start + len);
         Some((Piece { block: i, start, len }, block.memory.clone(), again))
+    }
+
+    fn cut_best_ripe(&mut self, len: u64, align: u64, ripe: Ripe) -> Option<(usize, u64)> {
+        let mut best = None;
+        let mut ceiling = BLOCK;
+        'blocks: for (i, block) in self.blocks.iter().enumerate() {
+            let Some(block) = block else { continue };
+            if !ripe.is(block) || block.room < len || block.no_fit.is_some_and(|(l, a)| len >= l && align >= a) {
+                continue;
+            }
+            for (&start, &size) in &block.free.0 {
+                if size < len || size > ceiling {
+                    continue;
+                }
+                let at = start.next_multiple_of(align);
+                let key = (size, at - start, i, at);
+                if at + len <= start + size && best.is_none_or(|old| key < old) {
+                    best = Some(key);
+                    // With zero padding, all later ranges of the same size lose the tie.
+                    ceiling = size - u64::from(at == start);
+                    // Exact fits are already aligned and win all ties.
+                    if size == len {
+                        break 'blocks;
+                    }
+                }
+            }
+        }
+        let (size, padding, i, at) = best?;
+        let block = self.blocks[i].as_mut()?;
+        Some((i, block.free.take_at(at - padding, size, at, len)))
     }
 
     fn grow(&mut self, now: u64, make: &mut impl FnMut() -> Option<B>) -> Option<B> {
@@ -1505,6 +1558,61 @@ mod tests {
         assert_eq!(creates.get(), 1);
         // Oversized request for remaining free hole fails cleanly without growing.
         assert!(pool.take_ripe(BLOCK / 2, 65536, 0, no_grow, make).is_none());
+        assert_eq!(creates.get(), 1);
+    }
+
+    #[test]
+    fn best_fit_skips_unripe_exact_ranges_until_no_ripe_block_fits() {
+        let mut pool: Pool<u32> = Pool::new(2);
+        pool.add(0, 1);
+        pool.add(1, 2);
+        let len = 4096;
+        let block = pool.blocks[1].as_mut().unwrap();
+        block.free = Ranges(BTreeMap::from([(len, len)]));
+        block.room = len;
+        block.used_to = BLOCK - len;
+
+        let ripe = Ripe { started: 2, finished: 1, ahead: 1, grow: Grow::Yes, best_fit: true, fullest: false };
+        let (first, ..) = pool.take_ripe(len, len, 0, ripe, || None).unwrap();
+        assert_eq!((first.block, first.start), (0, 0));
+        let (second, ..) = pool.take_ripe(BLOCK - len, len, 0, ripe, || None).unwrap();
+        assert_eq!((second.block, second.start), (0, len));
+        // Now no ripe block fits, so the unripe fallback picks block 1's exact range.
+        let (third, ..) = pool.take_ripe(len, len, 0, ripe, || None).unwrap();
+        assert_eq!((third.block, third.start), (1, len));
+        assert_eq!(pool.census().free, 0);
+    }
+
+    #[test]
+    fn best_fit_breaks_equal_sizes_by_padding_before_block_order() {
+        let mut pool: Pool<u32> = Pool::new(2);
+        let len = 4096;
+        for (memory, start) in [(0, len + 1), (1, len), (2, len)] {
+            let i = pool.add(memory, 0);
+            let block = pool.blocks[i].as_mut().unwrap();
+            block.free = Ranges(BTreeMap::from([(start, 2 * len)]));
+            block.room = 2 * len;
+            block.used_to = BLOCK - 2 * len;
+        }
+        let ripe = Ripe { best_fit: true, ..Ripe::ALL };
+        let (picked, ..) = pool.take_ripe(len, len, 0, ripe, || Some(99)).unwrap();
+        assert_eq!((picked.block, picked.start), (1, len));
+        assert_eq!(pool.blocks[1].as_ref().unwrap().free.0, BTreeMap::from([(2 * len, len)]));
+        assert_eq!(pool.census().free, 5 * len);
+    }
+
+    #[test]
+    fn best_fit_respects_grow_no_when_no_hole_fits() {
+        let mut pool: Pool<u32> = Pool::new(2);
+        let creates = std::cell::Cell::new(0);
+        let make = || {
+            creates.set(creates.get() + 1);
+            Some(creates.get())
+        };
+        let _ = pool.take(BLOCK / 2, 4096, 0, make).unwrap();
+        let _ = pool.take(BLOCK / 2 - 4096, 4096, 0, make).unwrap();
+        let ripe = Ripe { grow: Grow::No, best_fit: true, ..Ripe::ALL };
+        assert!(pool.take_ripe(8192, 4096, 0, ripe, make).is_none());
         assert_eq!(creates.get(), 1);
     }
 }
