@@ -118,11 +118,27 @@ pub const MODES: [u32; 6] = [
     abi::DLSS_ULTRA_PERFORMANCE,
 ];
 
-/// The DLSS mode for a title that renders `render` for an output of
-/// `output`: of the modes whose optimal render size (`optimal`, from the
-/// library) holds `render` (DLSS makes its feature for that size and takes
-/// smaller ones as a sub-rectangle), the one with the smallest.
-pub fn pick_mode(render: [u32; 2], output: [u32; 2], optimal: impl Fn(u32) -> Option<[u32; 2]>) -> Option<u32> {
+/// Standard DLSS scale-factor render dimensions for `mode` at `output` when
+/// Streamline's optimal-settings query returns no usable mode.
+pub fn standard_size(mode: u32, output: [u32; 2]) -> Option<[u32; 2]> {
+    if output[0] == 0 || output[1] == 0 {
+        return None;
+    }
+    Some(match mode {
+        abi::DLSS_DLAA => output,
+        abi::DLSS_ULTRA_QUALITY => [(output[0] * 77 / 100).max(1), (output[1] * 77 / 100).max(1)],
+        abi::DLSS_MAX_QUALITY => [(output[0] * 2 / 3).max(1), (output[1] * 2 / 3).max(1)],
+        abi::DLSS_BALANCED => [(output[0] * 58 / 100).max(1), (output[1] * 58 / 100).max(1)],
+        abi::DLSS_MAX_PERFORMANCE => [(output[0] / 2).max(1), (output[1] / 2).max(1)],
+        abi::DLSS_ULTRA_PERFORMANCE => [(output[0] / 3).max(1), (output[1] / 3).max(1)],
+        _ => return None,
+    })
+}
+
+/// The DLSS mode for `render` and `output` using only the sizes returned by
+/// `optimal`: of the modes whose size holds `render` within `output`, the one
+/// with the smallest pixel area.
+pub fn pick_mode_by(render: [u32; 2], output: [u32; 2], optimal: impl Fn(u32) -> Option<[u32; 2]>) -> Option<u32> {
     if render[0] == 0 || render[1] == 0 || render[0] > output[0] || render[1] > output[1] {
         return None;
     }
@@ -132,6 +148,13 @@ pub fn pick_mode(render: [u32; 2], output: [u32; 2], optimal: impl Fn(u32) -> Op
         .filter(|&(_, size)| size[0] >= render[0] && size[1] >= render[1] && size[0] <= output[0] && size[1] <= output[1])
         .min_by_key(|&(_, size)| u64::from(size[0]) * u64::from(size[1]))
         .map(|(mode, _)| mode)
+}
+
+/// The DLSS mode for a title that renders `render` for an output of
+/// `output`: prefers `optimal` from the library and falls back to
+/// [`standard_size`] when the plugin reports nothing large enough.
+pub fn pick_mode(render: [u32; 2], output: [u32; 2], optimal: impl Fn(u32) -> Option<[u32; 2]>) -> Option<u32> {
+    pick_mode_by(render, output, optimal).or_else(|| pick_mode_by(render, output, |mode| standard_size(mode, output)))
 }
 
 // FidelityFX API upscale flags (`FFX_UPSCALE_ENABLE_*`).
@@ -382,7 +405,24 @@ mod tests {
         // Nothing for a render larger than the output, or empty.
         assert_eq!(pick_mode([2561, 1440], out, optimal_1440p), None);
         assert_eq!(pick_mode([0, 1440], out, optimal_1440p), None);
-        assert_eq!(pick_mode([1280, 720], out, |_| None), None);
+        assert_eq!(pick_mode_by([1280, 720], out, |_| None), None);
+    }
+
+    #[test]
+    fn pick_mode_falls_back_to_standard_scale_factors_when_plugin_answers_none_or_too_small() {
+        let out = [2560, 1440];
+        assert_eq!(pick_mode([1706, 960], out, |_| None), Some(abi::DLSS_MAX_QUALITY));
+        assert_eq!(pick_mode(out, out, |_| None), Some(abi::DLSS_DLAA));
+        assert_eq!(pick_mode([1280, 720], out, |_| None), Some(abi::DLSS_MAX_PERFORMANCE));
+        assert_eq!(pick_mode([1920, 1080], [3840, 2160], |_| None), Some(abi::DLSS_MAX_PERFORMANCE));
+        // Plugin only returns sizes smaller than the title's render target.
+        let only_perf = |m: u32| (m == abi::DLSS_MAX_PERFORMANCE).then_some([1280, 720]);
+        assert_eq!(pick_mode_by([1706, 960], out, only_perf), None);
+        assert_eq!(pick_mode([1706, 960], out, only_perf), Some(abi::DLSS_MAX_QUALITY));
+        // Invalid inputs remain rejected.
+        assert_eq!(pick_mode([0, 0], out, |_| None), None);
+        assert_eq!(pick_mode([2561, 1440], out, |_| None), None);
+        assert_eq!(standard_size(abi::DLSS_MAX_QUALITY, [0, 1440]), None);
     }
 
     #[test]
