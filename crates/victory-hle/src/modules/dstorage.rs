@@ -677,9 +677,10 @@ struct Lane {
     closed: bool,
 }
 
-// SAFETY: requests point into title memory and our own objects, which stay
-// valid until the title has seen them complete; status arrays count their
-// references atomically.
+// SAFETY: requests point into title memory, which stays valid until the
+// title has seen them complete, and our own objects, of which reads hold a
+// reference ([`FileHold`], as status entries do of their arrays); those count
+// their references atomically.
 unsafe impl Send for Lane {}
 
 /// A read a worker runs.
@@ -689,6 +690,7 @@ struct Job {
     request: Request,
     note: Note,
     staging: u64,
+    file: Option<FileHold>,
 }
 
 // SAFETY: as for `Lane`.
@@ -893,7 +895,7 @@ pub(crate) mod stream_log {
 fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
     loop {
-        let Some(job) = lanes.start() else {
+        let Some(mut job) = lanes.start() else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
@@ -908,6 +910,9 @@ fn work(scheduler: &'static Scheduler) {
         if let Some(traced) = traced {
             traced.end(&job, &result);
         }
+        // Done with the file: if the title has released it, it closes here,
+        // not under the lock.
+        drop(job.file.take());
         lanes = scheduler.lock();
         lanes.finish(&job, result);
         lanes.count(&job, started);
@@ -963,14 +968,13 @@ impl Lanes {
             .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
-        let &(seq, Read { request, note }) = lane.reads.front()?;
-        let staging = staging_bytes(&request);
+        let staging = staging_bytes(&lane.reads.front()?.1.request);
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             self.refused += 1;
             return None;
         }
-        lane.reads.pop_front();
+        let (seq, Read { request, note, file }) = lane.reads.pop_front()?;
         lane.running.insert(seq);
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
@@ -984,6 +988,7 @@ impl Lanes {
             request,
             note,
             staging,
+            file,
         })
     }
 
@@ -1177,10 +1182,41 @@ enum Command {
 }
 
 /// An enqueued request, and what the trace knows of it.
-#[derive(Clone, Copy)]
 struct Read {
     request: Request,
     note: Note,
+    /// Its file, held until the read is done or dropped.
+    file: Option<FileHold>,
+}
+
+impl Read {
+    fn new(request: Request, note: Note) -> Read {
+        Read { request, note, file: FileHold::of(&request) }
+    }
+}
+
+/// A reference on the file a read is of. The title may release its last
+/// one with reads of the file in flight: on the console that
+/// (`IDStorageFileX::Close`) waits for them, and they complete with the
+/// file's bytes, so the file object stays until they are done.
+struct FileHold(*mut Instance<File>);
+
+impl FileHold {
+    /// The request's file, unless its source is memory.
+    fn of(request: &Request) -> Option<FileHold> {
+        if request.options & MEMORY_SOURCE != 0 || request.source.is_null() {
+            return None;
+        }
+        let file = request.source.cast::<Instance<File>>().cast_mut();
+        add_ref_instance(file);
+        Some(FileHold(file))
+    }
+}
+
+impl Drop for FileHold {
+    fn drop(&mut self) {
+        release(self.0);
+    }
 }
 
 /// The streaming trace (`VICTORY_DSTORAGE_TRACE`): 0 or unset: off; 1: a
@@ -1407,7 +1443,7 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
         return;
     };
     let note = Note::enqueued(&request);
-    queue(this, Command::Read(Read { request, note }));
+    queue(this, Command::Read(Read::new(request, note)));
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -1906,7 +1942,7 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
         return Ok(());
     }
-    // SAFETY: a file object we created; the title keeps it open.
+    // SAFETY: a file object we created; the read holds a reference.
     let files = &unsafe { &*request.source.cast::<Instance<File>>() }
         .state
         .files;
@@ -2317,6 +2353,29 @@ mod tests {
         void(queue, 0x40);
     }
 
+    /// The title releases its last reference right after submitting reads
+    /// of the file: they complete with the file's bytes, as on the console,
+    /// where the last release waits for them.
+    #[test]
+    fn a_file_released_with_reads_in_flight_is_read() {
+        const READS: usize = 8;
+        const SIZE: usize = 64 << 10;
+        let contents = pattern(READS * SIZE);
+        let (_dir, file) = file_with(&contents);
+        let (queue, array) = (new_queue(0), status_array(1));
+        let mut out = vec![0u8; contents.len()];
+        for (i, chunk) in out.chunks_mut(SIZE).enumerate() {
+            enqueue(queue, &request(0, chunk.as_mut_ptr().cast(), SIZE, file, (i * SIZE) as u64, SIZE));
+        }
+        enqueue_status(queue, array, 0);
+        void(queue, 0x30);
+        let release: extern "system" fn(*mut c_void) -> u32 = call(file, 0x10);
+        release(file);
+        assert_eq!(wait(array, 0), S_OK);
+        assert!(out == contents, "the reads have the file's bytes");
+        void(queue, 0x40);
+    }
+
     #[test]
     fn memory_sources_inflate_too() {
         let plain = pattern(70_000);
@@ -2677,7 +2736,7 @@ mod tests {
         (r.destination_size, r.source_size) = (size, size);
         let lane = lanes.lanes.get_mut(&id).unwrap();
         let note = Note::default();
-        lane.unsubmitted.push(Command::Read(Read { request: r, note }));
+        lane.unsubmitted.push(Command::Read(Read::new(r, note)));
     }
 
     #[test]
