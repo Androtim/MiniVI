@@ -208,6 +208,60 @@ pub(super) struct Own {
 
 /// Runs whose pairs are one piece of work.
 const RUNS_AT_A_TIME: usize = 4096;
+/// Target byte size per parallel copy task into upload memory.
+const COPY_TASK_BYTES: usize = 128 << 10;
+/// Minimum total long-run copy bytes to parallelize when there is no scatter work.
+const PARALLEL_COPY_MIN_BYTES: u64 = 256 << 10;
+/// Minimum number of long runs to parallelize even when each is small.
+const PARALLEL_COPY_MIN_RUNS: usize = 64;
+/// Minimum bytes for the many-small-runs path to create at least two tasks.
+const PARALLEL_COPY_SMALL_BYTES: u64 = COPY_TASK_BYTES as u64 + 1;
+
+fn parallel_copy_work(moves: usize, total_run_bytes: u64, scatter: bool) -> bool {
+    moves > 0
+        && (scatter
+            || total_run_bytes >= PARALLEL_COPY_MIN_BYTES
+            || (moves >= PARALLEL_COPY_MIN_RUNS && total_run_bytes >= PARALLEL_COPY_SMALL_BYTES))
+}
+
+/// Slices large copy runs into [`COPY_TASK_BYTES`] pieces and packs smaller runs
+/// into contiguous task ranges `(piece_start, piece_end)` of ~[`COPY_TASK_BYTES`]
+/// so parallel workers fill upload memory concurrently without fine-grained
+/// claiming overhead.
+fn pack_copy_tasks(moves: &[(usize, usize, usize)]) -> (Vec<(usize, usize, usize)>, Vec<(usize, usize)>) {
+    let mut pieces = Vec::with_capacity(moves.len());
+    let mut tasks = Vec::new();
+    let mut task_start = 0usize;
+    let mut task_bytes = 0usize;
+    for &(mut from, mut to, mut len) in moves {
+        while len > COPY_TASK_BYTES {
+            if task_bytes > 0 {
+                tasks.push((task_start, pieces.len()));
+                task_start = pieces.len();
+                task_bytes = 0;
+            }
+            pieces.push((from, to, COPY_TASK_BYTES));
+            tasks.push((task_start, pieces.len()));
+            task_start = pieces.len();
+            from += COPY_TASK_BYTES;
+            to += COPY_TASK_BYTES;
+            len -= COPY_TASK_BYTES;
+        }
+        if len > 0 {
+            if task_bytes > 0 && task_bytes + len > COPY_TASK_BYTES {
+                tasks.push((task_start, pieces.len()));
+                task_start = pieces.len();
+                task_bytes = 0;
+            }
+            pieces.push((from, to, len));
+            task_bytes += len;
+        }
+    }
+    if task_start < pieces.len() {
+        tasks.push((task_start, pieces.len()));
+    }
+    (pieces, tasks)
+}
 
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, std::sync::Arc<Vec<(usize, usize)>>)]) -> Option<Own> {
@@ -219,6 +273,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, std::sync::Arc
     let is_short = |&(a, b): &(usize, usize)| short(a, b - a);
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
+    let mut total_run_bytes = 0u64;
     let mut total_moves = 0usize;
     let mut total_words = 0usize;
     let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
@@ -236,8 +291,10 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, std::sync::Arc
         if long_count > 0 {
             for &r @ (a, b) in ranges.iter() {
                 if !is_short(&r) {
-                    runs.push((a, at, b - a));
-                    at += ((b - a) as u64).next_multiple_of(16);
+                    let len = b - a;
+                    runs.push((a, at, len));
+                    at += (len as u64).next_multiple_of(16);
+                    total_run_bytes += len as u64;
                 }
             }
             total_moves += long_count;
@@ -272,7 +329,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, std::sync::Arc
             }
         }
     }
-    let one = |i: usize| {
+    let run_scatter = |i: usize| {
         let (from, ranges, to) = work[i];
         let mut to = to as *mut [u32; 2];
         for &r @ (a, b) in ranges {
@@ -292,17 +349,45 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, std::sync::Arc
             }
         }
     };
-    if work.len() <= 1 || total_words < INLINE_WORDS {
-        for i in 0..work.len() {
-            one(i);
-        }
-    } else {
-        crate::land::each_under(work.len(), &one);
-    }
-    STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
+    STATS[0].fetch_add(total_run_bytes, Ordering::Relaxed);
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
     STATS[2].fetch_add(total_words as u64, Ordering::Relaxed);
-    crate::shadow::copy_all(moves);
+    if parallel_copy_work(moves.len(), total_run_bytes, !work.is_empty()) {
+        let (copy_pieces, copy_tasks) = pack_copy_tasks(&moves);
+        let n_scatter = work.len();
+        let total_tasks = n_scatter + copy_tasks.len();
+        let one = |i: usize| {
+            if i < n_scatter {
+                run_scatter(i);
+            } else {
+                let (lo, hi) = copy_tasks[i - n_scatter];
+                for &(from, to, len) in &copy_pieces[lo..hi] {
+                    // SAFETY: disjoint non-overlapping destination slices in
+                    // `memory.data` and read-only CPU-side source mappings.
+                    unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, len) };
+                }
+            }
+        };
+        if total_tasks > 1 {
+            crate::land::each_under(total_tasks, &one);
+        } else if total_tasks == 1 {
+            one(0);
+        }
+    } else {
+        if !work.is_empty() {
+            if work.len() > 1 && total_words >= INLINE_WORDS {
+                crate::land::each_under(work.len(), &run_scatter);
+            } else {
+                for i in 0..work.len() {
+                    run_scatter(i);
+                }
+            }
+        }
+        for &(from, to, len) in &moves {
+            // SAFETY: inside the CPU-side mapping and `memory.data`.
+            unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, len) };
+        }
+    }
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     Some(Own { memory, copies })
 }
@@ -379,5 +464,71 @@ impl Own {
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
         self.memory
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        COPY_TASK_BYTES, PARALLEL_COPY_MIN_BYTES, PARALLEL_COPY_MIN_RUNS, PARALLEL_COPY_SMALL_BYTES,
+        pack_copy_tasks, parallel_copy_work,
+    };
+
+    #[test]
+    fn parallel_copy_threshold_requires_multiple_tasks() {
+        assert!(!parallel_copy_work(PARALLEL_COPY_MIN_RUNS, COPY_TASK_BYTES as u64, false));
+        assert!(parallel_copy_work(PARALLEL_COPY_MIN_RUNS, PARALLEL_COPY_SMALL_BYTES, false));
+        assert!(!parallel_copy_work(PARALLEL_COPY_MIN_RUNS - 1, PARALLEL_COPY_SMALL_BYTES, false));
+        assert!(parallel_copy_work(1, PARALLEL_COPY_MIN_BYTES, false));
+        assert!(parallel_copy_work(1, 0, true));
+    }
+
+    #[test]
+    fn pack_copy_tasks_splits_large_and_groups_small() {
+        let moves = vec![
+            (0x1000, 0x2000, 4096),
+            (0x3000, 0x4000, 8192),
+            (0x10_0000, 0x20_0000, COPY_TASK_BYTES * 2 + 5000),
+            (0x90_0000, 0xa0_0000, 1024),
+        ];
+        let (pieces, tasks) = pack_copy_tasks(&moves);
+        assert!(tasks.len() >= 3);
+        let mut covered = 0usize;
+        let mut reconstructed = Vec::new();
+        for &(lo, hi) in &tasks {
+            assert!(lo < hi);
+            assert_eq!(lo, covered);
+            covered = hi;
+            for &p in &pieces[lo..hi] {
+                reconstructed.push(p);
+            }
+        }
+        assert_eq!(covered, pieces.len());
+        let expected_bytes: usize = moves.iter().map(|m| m.2).sum();
+        let actual_bytes: usize = reconstructed.iter().map(|m| m.2).sum();
+        assert_eq!(actual_bytes, expected_bytes);
+        // Verify contiguous reconstruction of the large split move
+        assert_eq!(reconstructed[2], (0x10_0000, 0x20_0000, COPY_TASK_BYTES));
+        assert_eq!(reconstructed[3], (0x10_0000 + COPY_TASK_BYTES, 0x20_0000 + COPY_TASK_BYTES, COPY_TASK_BYTES));
+        assert_eq!(reconstructed[4], (0x10_0000 + COPY_TASK_BYTES * 2, 0x20_0000 + COPY_TASK_BYTES * 2, 5000));
+    }
+
+    #[test]
+    fn pack_copy_tasks_handles_empty_exact_and_zero_length() {
+        let (pieces, tasks) = pack_copy_tasks(&[]);
+        assert!(pieces.is_empty());
+        assert!(tasks.is_empty());
+
+        let (pieces, tasks) = pack_copy_tasks(&[(0x1000, 0x2000, 0), (0x3000, 0x4000, 0)]);
+        assert!(pieces.is_empty());
+        assert!(tasks.is_empty());
+
+        let (pieces, tasks) = pack_copy_tasks(&[
+            (0x1000, 0x2000, 0),
+            (0x10_0000, 0x20_0000, COPY_TASK_BYTES),
+            (0x30_0000, 0x40_0000, 0),
+        ]);
+        assert_eq!(pieces, vec![(0x10_0000, 0x20_0000, COPY_TASK_BYTES)]);
+        assert_eq!(tasks, vec![(0, 1)]);
     }
 }
