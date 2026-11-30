@@ -123,7 +123,99 @@ struct Last {
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
     hot_until: u64,
+    /// Linear planes the CPU writes ([`Staging::movie_plane`]): the digest of
+    /// the memory at the last asking ([`Staging::plane_unchanged`]), the frame
+    /// of that asking and what it found, how many askings in a row found it
+    /// changed, and the frame until which it is taken as changing unasked.
+    plane: Option<Digest>,
+    plane_frame: u64,
+    plane_same: bool,
+    plane_changes: u32,
+    plane_trust_until: u64,
 }
+
+impl Last {
+    /// Returns whether a linear plane's memory still matches the last committed
+    /// upload digest without mutating `self.plane` so unsubmitted or failed
+    /// `plane_upload` attempts cannot poison subsequent frames.
+    ///
+    /// If the plane already missed earlier in `frame`, subsequent checks in the
+    /// same frame reuse `false` so every list uploads it. If the earlier check
+    /// in `frame` found it unchanged, re-sampling catches any mid-frame write
+    /// immediately rather than skipping a list on stale bytes.
+    fn plane_is_unchanged(&mut self, frame: u64, sample: impl FnOnce() -> Digest) -> bool {
+        if frame < self.plane_trust_until {
+            return false;
+        }
+        if self.plane.is_some() && self.plane_frame == frame && !self.plane_same {
+            return false;
+        }
+        let now = sample();
+        let same = self.plane == Some(now);
+        self.plane_frame = frame;
+        self.plane_same = same;
+        if same {
+            self.plane_changes = 0;
+        }
+        same
+    }
+
+    /// Returns whether commits on `frame` should hash a snapshot for
+    /// subsequent skip checks (false while inside a video trust window).
+    fn wants_plane_digest(&self, frame: u64) -> bool {
+        frame >= self.plane_trust_until
+    }
+
+    /// Commits `sample` as the digest of a filled/submitted linear plane upload.
+    /// Four consecutive changing commits enter a 30-frame video trust window and
+    /// clear the stored digest so expiry cannot match pre-window contents.
+    fn commit_plane_uploaded(&mut self, frame: u64, sample: Option<Digest>) {
+        const VIDEO: u32 = 4;
+        const TRUST: u64 = 30;
+        if frame < self.plane_trust_until {
+            self.plane = None;
+            self.plane_frame = frame;
+            self.plane_same = false;
+            return;
+        }
+        let Some(now) = sample else {
+            self.plane = None;
+            self.plane_frame = frame;
+            self.plane_same = false;
+            self.plane_changes = 0;
+            return;
+        };
+        let changed = self.plane.is_some_and(|prev| prev != now);
+        self.plane_frame = frame;
+        self.plane_same = false;
+        if changed {
+            self.plane_changes += 1;
+            if self.plane_changes >= VIDEO {
+                self.plane_changes = 0;
+                self.plane_trust_until = frame + TRUST;
+                self.plane = None;
+                return;
+            }
+        } else {
+            self.plane_changes = 0;
+        }
+        self.plane = Some(now);
+    }
+}
+
+/// Whether a linear plane the CPU writes is uploaded again only when its
+/// memory changed (`VICTORY_PLANE_SAME=0`: by every list that uses it, every
+/// frame, as before). Every single-level linear R8 texture counts as such a
+/// plane, avoiding redundant full-plane upload staging copies when the plane
+/// contents have not changed since the last frame.
+fn plane_same() -> bool {
+    crate::toggled!("VICTORY_PLANE_SAME")
+}
+
+/// Since the start: uploads of linear CPU-written planes recorded, uploads
+/// skipped because memory had not changed, and skipped bytes.
+static PLANES: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// Frames a guarded texture is hashed at every check from its first check,
 /// and after the hash found a change the guard did not see.
@@ -864,15 +956,43 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         let footprint = staging.footprints[0].Footprint;
         let pitch = footprint.RowPitch as usize;
         let bytes = pitch * staging.rows[0] as usize;
+        // Its memory is what it was when a list last filled its upload:
+        // the host copy already holds these bytes.
+        if plane_same()
+            && staging.uploaded.load(Relaxed)
+            && !staging.dirty.load(Relaxed)
+            && staging.plane_unchanged()
+        {
+            let n = PLANES[1].fetch_add(1, Relaxed) + 1;
+            PLANES[2].fetch_add(bytes as u64, Relaxed);
+            if n == 1 || n.is_multiple_of(20_000) {
+                tracing::info!(
+                    left_out = n,
+                    mb = PLANES[2].load(Relaxed) >> 20,
+                    uploaded = PLANES[0].load(Relaxed),
+                    "linear planes the CPU writes: uploads left out as their memory had not changed (VICTORY_PLANE_SAME=0: all made)"
+                );
+            }
+            return;
+        }
+        PLANES[0].fetch_add(1, Relaxed);
         let plane = staging.clone();
         let Some(source) = list.plane_upload(bytes as u64, (at, len), move |dst| {
-            fill_plane(&plane.layout, at, len, dst, bytes, pitch);
+            let want = plane_same() && plane.wants_plane_digest();
+            let snap = fill_plane(&plane.layout, at, len, dst, bytes, pitch, want);
+            if plane_same() {
+                plane.commit_plane_uploaded(snap);
+            }
         }) else {
             once!("no upload buffer for a CPU-written movie plane");
             return;
         };
         record_upload(list, resource, texture, &staging, &source, 0);
-        staging.uploaded.store(true, Relaxed);
+        let uploaded_flag = staging.clone();
+        list.defer_host(move || {
+            uploaded_flag.uploaded.store(true, Relaxed);
+            uploaded_flag.dirty.store(false, Relaxed);
+        });
         return;
     }
     // When GPU detiling is enabled and the upload already fits the card ring,
@@ -1214,25 +1334,67 @@ fn fill_plane(
     dst: usize,
     bytes: usize,
     pitch: usize,
-) {
-    let _pin = crate::watch::title_memory_reading();
+    want_digest: bool,
+) -> Option<Digest> {
     // SAFETY: the list owns this full upload allocation until its GPU work completes.
     let out = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, bytes) };
     let mip = &layout.mips[0];
-    if mip.offset == 0
+    let straight = mip.offset == 0
         && mip.pitch as usize * layout.desc.element_bytes as usize == pitch
-        && bytes <= len
-        && crate::host::read_into(at as *const _, out)
-    {
-        return;
+        && bytes <= len;
+    let write_from = |src: &[u8], out: &mut [u8]| {
+        if straight {
+            out.copy_from_slice(&src[..out.len()]);
+            Ok(())
+        } else {
+            layout.detile(src, 0, 0, out, pitch, out.len())
+        }
+    };
+    let lockless = !crate::asked_for!("VICTORY_PLANE_PIN");
+    if want_digest {
+        return with_read(len, |read| {
+            if !lockless || !crate::host::read_into(at as *const _, read) {
+                let _pin = crate::watch::title_memory_reading();
+                crate::host::copy_mapped(read.as_mut_ptr(), at as *const u8, len, false);
+            }
+            if let Err(error) = write_from(read, out) {
+                out.fill(0);
+                once!("could not copy the linear plane into the list's upload buffer: {error:?}");
+                return None;
+            }
+            Some(digest(read))
+        });
+    }
+    // First without the runtime's lock on its mappings: a read that has every
+    // page reads the plane's bytes safely, and one that misses a page fails and
+    // retries below with the mapping lock held, avoiding submitting-thread waits
+    // behind XMemMapPhysicalPages.
+    // `VICTORY_PLANE_PIN=1`: always take the lock first, as before.
+    if lockless {
+        let read = if straight {
+            crate::host::read_into(at as *const _, out)
+        } else {
+            with_read(len, |read| {
+                crate::host::read_into(at as *const _, read)
+                    && layout.detile(read, 0, 0, out, pitch, bytes).is_ok()
+            })
+        };
+        if read {
+            return None;
+        }
+    }
+    let _pin = crate::watch::title_memory_reading();
+    if straight && crate::host::read_into(at as *const _, out) {
+        return None;
     }
     with_read(len, |read| {
         crate::host::copy_mapped(read.as_mut_ptr(), at as *const u8, len, false);
-        if let Err(error) = layout.detile(read, 0, 0, out, pitch, bytes) {
+        if let Err(error) = write_from(read, out) {
             out.fill(0);
             once!("could not copy the linear plane into the list's upload buffer: {error:?}");
         }
     });
+    None
 }
 
 /// Levels on demand: the levels a list claimed for its zeros
@@ -1534,6 +1696,34 @@ impl Staging {
             && self.footprints.len() == 1
             && self.footprints[0].Offset == 0
             && self.footprints[0].Footprint.Format == DXGI_FORMAT_R8_UNORM
+    }
+
+    /// Whether a linear plane's memory ([`Staging::movie_plane`]) matches the
+    /// digest committed by an earlier filled upload ([`plane_same`]).
+    fn plane_unchanged(&self) -> bool {
+        let frame = crate::frame::current();
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        last.plane_is_unchanged(frame, || {
+            let (at, len) = self.memory();
+            with_title(at as *const u8, len, digest)
+        })
+    }
+
+    /// Whether commits on the current frame should capture a snapshot digest.
+    fn wants_plane_digest(&self) -> bool {
+        let frame = crate::frame::current();
+        self.last
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .wants_plane_digest(frame)
+    }
+
+    /// Commits a linear plane upload's snapshot digest once its fill runs for
+    /// submission.
+    fn commit_plane_uploaded(&self, sample: Option<Digest>) {
+        let frame = crate::frame::current();
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        last.commit_plane_uploaded(frame, sample);
     }
 
     /// Returns the bytes of title memory read.
@@ -3086,6 +3276,76 @@ mod allocation_costs {
             timed("texture placed in 64 MB heaps", N, 1, &place);
             timed("texture placed in 64 MB heaps", N, 8, &place);
         }
+    }
+}
+
+#[cfg(test)]
+mod plane_same_tests {
+    #[test]
+    fn plane_step_skips_static_and_trusts_active_video() {
+        let mut last = super::Last::default();
+        let d = |seed: u8| super::digest(&[seed; 16]);
+        let samples = std::cell::Cell::new(0usize);
+        let unchanged = |last: &mut super::Last, frame: u64, val: u8| {
+            last.plane_is_unchanged(frame, || {
+                samples.set(samples.get() + 1);
+                d(val)
+            })
+        };
+        let commit = |last: &mut super::Last, frame: u64, val: Option<u8>| {
+            let snap = (val.is_some() && last.wants_plane_digest(frame)).then(|| {
+                samples.set(samples.get() + 1);
+                d(val.unwrap())
+            });
+            last.commit_plane_uploaded(frame, snap);
+        };
+
+        // First upload commits baseline directly; no redundant second upload needed.
+        commit(&mut last, 1, Some(10));
+        assert_eq!(samples.get(), 1);
+        assert!(unchanged(&mut last, 2, 10));
+        assert!(unchanged(&mut last, 2, 10));
+        assert_eq!(samples.get(), 3);
+
+        // Mid-frame write misses the skip; if its upload is never committed
+        // (e.g., plane_upload returns None or the list is discarded), `last.plane`
+        // must not advance to the new digest.
+        assert!(!unchanged(&mut last, 2, 99));
+        assert_eq!(samples.get(), 4);
+        assert!(!unchanged(&mut last, 2, 99));
+        assert_eq!(samples.get(), 4);
+        assert!(!unchanged(&mut last, 3, 99));
+        assert_eq!(samples.get(), 5);
+
+        // Committing the change records change 1; subsequent static frames skip again.
+        commit(&mut last, 3, Some(99));
+        assert_eq!(samples.get(), 6);
+        assert!(unchanged(&mut last, 4, 99));
+        assert_eq!(samples.get(), 7);
+
+        // Four consecutive changing commits reach VIDEO (4) and enter the 30-frame trust window.
+        commit(&mut last, 5, Some(11)); // change 1 (after static frame 4 reset)
+        commit(&mut last, 6, Some(12)); // change 2
+        commit(&mut last, 7, Some(13)); // change 3
+        commit(&mut last, 8, Some(14)); // change 4 -> trust_until = 38, clears pre-window digest
+        assert_eq!(samples.get(), 11);
+
+        // Inside the trust window [9..37], returns false without hashing.
+        assert!(!last.wants_plane_digest(9));
+        assert!(!unchanged(&mut last, 9, 14));
+        assert!(!unchanged(&mut last, 37, 14));
+        // Different video frame uploaded during the trust window leaves no stale digest behind.
+        commit(&mut last, 20, Some(99));
+        assert_eq!(samples.get(), 11);
+
+        // At frame 38, trust expires; returning to pre-window value 14 must NOT falsely skip.
+        assert!(last.wants_plane_digest(38));
+        assert!(!unchanged(&mut last, 38, 14));
+        assert_eq!(samples.get(), 12);
+        // Committing value 14 at frame 38 re-establishes the baseline so frame 39 skips.
+        commit(&mut last, 38, Some(14));
+        assert!(unchanged(&mut last, 39, 14));
+        assert_eq!(samples.get(), 14);
     }
 }
 
