@@ -278,6 +278,12 @@ impl Detached {
     pub(crate) fn release_tables(&mut self) {
         self._state.tables_done();
     }
+
+    /// Gives the list's scratch chunks to the next lists once its submission has landed
+    /// ([`crate::host::HostList::release_scratch`]), like [`Self::release_tables`].
+    pub(crate) fn release_scratch(&self) {
+        self.host.release_scratch();
+    }
 }
 
 /// A host list that has run and waits to be used again, the bytes of
@@ -323,19 +329,27 @@ fn idle_most() -> usize {
     })
 }
 
-/// Immediately drops excess idle host lists down to 64 under host RAM pressure.
 #[cfg(windows)]
-pub(crate) fn trim_on_pressure() {
-    let mut dropped = Vec::new();
-    {
+fn trim_idle_count(pushed_at: impl Iterator<Item = u64>, len: usize, now: u64) -> usize {
+    const WARM: usize = 16;
+    const REST_MS: u64 = 2_000;
+    stale(pushed_at, now, REST_MS).min(len.saturating_sub(WARM))
+}
+
+/// Drop old excess lists only under pressure. Recent lists and a small warm
+/// reserve stay reusable; only reset, GPU-complete lists are in IDLE.
+#[cfg(windows)]
+pub(crate) fn trim_idle(now: u64) {
+    let retired = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        let excess = idle.0.len().saturating_sub(64);
-        if excess > 0 {
-            dropped = idle.0.drain(..excess).collect();
-            idle.1 -= dropped.iter().map(|Idle(_, b, _)| b).sum::<u64>();
-        }
-    }
-    drop(dropped);
+        let n = trim_idle_count(idle.0.iter().map(|entry| entry.2), idle.0.len(), now);
+        let retired: Vec<Idle> = idle.0.drain(..n).collect();
+        idle.1 -= retired.iter().map(|entry| entry.1).sum::<u64>();
+        retired
+    };
+    TRIMMED_LISTS.fetch_add(retired.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    // Releasing D3D12 objects and returning scratch must not hold the pool lock.
+    drop(retired);
 }
 
 // Idle-list trim: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),
@@ -2583,6 +2597,24 @@ mod tests {
         assert_eq!(stale(std::iter::empty(), 1000, 100), 0);
         // A clock that reads earlier than a push does not make it stale.
         assert_eq!(stale([2000u64].into_iter(), 1000, 100), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn trim_idle_keeps_warm_reserve_and_recent_lists() {
+        let mut times = [0u64; 20];
+        times[17] = 1_500;
+        times[18] = 3_500;
+        times[19] = 4_000;
+        // 18 entries are past 2_000 ms at now=5_000, but WARM=16 preserves the 16 newest (retires 4).
+        assert_eq!(trim_idle_count(times.iter().copied(), times.len(), 5_000), 4);
+        // If only 2 entries are old enough and total=20, only those 2 retire (18 remain >= 16).
+        let mut mostly_recent = [1_000u64; 20];
+        mostly_recent[0] = 0;
+        mostly_recent[1] = 100;
+        assert_eq!(trim_idle_count(mostly_recent.iter().copied(), mostly_recent.len(), 2_500), 2);
+        // Never drops below the warm reserve of 16 even if all entries are ancient.
+        assert_eq!(trim_idle_count([0u64; 16].into_iter(), 16, 10_000), 0);
     }
 
     #[test]

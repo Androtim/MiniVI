@@ -487,6 +487,13 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 /// names any more (copies of windows of title memory, staging buffers,
 /// host copies of textures the title fills).
 /// `VICTORY_SWEEP=0` keeps everything, as before.
+/// Pressure-only retirement of idle host lists and oversized fetch buffers.
+/// A process-wide opt-out for matched measurements and compatibility diagnosis.
+fn idle_reclaim() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_IDLE_RECLAIM").is_none_or(|v| v != "0"))
+}
+
 fn sweep() {
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
@@ -508,9 +515,11 @@ fn sweep() {
     crate::book::check();
     crate::residency::refresh();
     if crate::residency::pressured() {
+        if idle_reclaim() {
+            crate::list::trim_idle(now);
+        }
         trim_spare_chunks();
         crate::shadow::trim_snapshot_pool();
-        crate::list::trim_on_pressure();
     }
     uav_pool::sweep_uav_spare();
     crate::pool::room(host().and_then(|h| h.video_memory()));
@@ -2321,6 +2330,13 @@ fn scratch_pool() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_POOL").is_none_or(|v| v != "0"))
 }
 
+/// Whether a list gives its scratch chunks back when its submission lands
+/// ([`HostList::release_scratch`]; on by default, `VICTORY_SCRATCH_AT_LANDING=0`: at its reset).
+fn scratch_at_landing() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_AT_LANDING").is_none_or(|v| v != "0"))
+}
+
 /// Things of some sizes that nothing holds now, kept for whoever next asks
 /// for one of the same size.
 struct Spare<T> {
@@ -2995,6 +3011,62 @@ fn give_list_uploads(uploads: Vec<(Chunk, u64, bool)>) {
     drop(freed);
 }
 
+/// [`give_chunks`] for a list whose submission has landed but which is reset only after the
+/// bury lag ([`HostList::release_scratch`]): the chunks the spare pool takes go there, and
+/// the others are handed back, to be freed at that reset as before (nothing is freed earlier
+/// than it was).
+fn spare_what_fits(chunks: Vec<(Chunk, u64)>) -> Vec<(Chunk, u64)> {
+    let mut kept = Vec::new();
+    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    let limit = if keep_freed() && !crate::residency::limited_host_ram() {
+        SPARE_KEPT
+    } else {
+        SPARE_MOST
+    };
+    for (chunk, size) in chunks {
+        match spare.give(chunk, size, limit) {
+            None => {
+                ALIVE[3].fetch_add(1, Ordering::Relaxed);
+                ALIVE[4].fetch_add(size, Ordering::Relaxed);
+            }
+            Some(chunk) => kept.push((chunk, size)),
+        }
+    }
+    kept
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FetchResize {
+    Keep,
+    Release,
+    Grow,
+    Shrink(u64),
+}
+
+fn fetch_resize_action(
+    capacity: u64,
+    needed: u64,
+    large_at: u64,
+    now: u64,
+    pressured: bool,
+    reclaim: bool,
+) -> (FetchResize, bool) {
+    let wanted = needed.next_multiple_of(16 << 20);
+    let grow = needed > capacity;
+    let reset_age = wanted >= capacity;
+    let shrink = reclaim && pressured && wanted < capacity && now.saturating_sub(large_at) >= 2_000;
+    let action = if !grow && !shrink {
+        FetchResize::Keep
+    } else if wanted == 0 {
+        FetchResize::Release
+    } else if grow {
+        FetchResize::Grow
+    } else {
+        FetchResize::Shrink(wanted)
+    };
+    (action, reset_age || grow || shrink)
+}
+
 /// What the host keeps for copies in the card's own memory
 /// ([`crate::shadow::cards`]): three lists of ours and the compare.
 struct CardWork {
@@ -3015,6 +3087,8 @@ struct CardWork {
     differs: (ID3D12Resource, usize, u64),
     /// Where the pieces that differ are fetched to: PC memory, mapped.
     fetched: Option<(ID3D12Resource, usize, u64)>,
+    /// Last time this capacity was needed, not merely read from.
+    fetched_large_at: u64,
     /// The dwords of `differs` taken by plans whose results were not read
     /// yet.
     taken: u32,
@@ -4606,6 +4680,8 @@ struct RelayFetch {
     sent: u64,
     /// Buffer, mapping, bytes.
     buffer: Option<(ID3D12Resource, usize, u64)>,
+    /// Last time this capacity was needed, not merely read from.
+    buffer_large_at: u64,
     /// Pieces caught while a later flight was writing them.
     suspects: torn::Suspects,
     /// What earlier fetches brought of flights not landed yet.
@@ -5468,6 +5544,7 @@ impl Host {
                 pso,
                 differs: (differs, data as usize, RESULTS),
                 fetched: None,
+                fetched_large_at: 0,
                 taken: 0,
                 out: 0,
             })
@@ -5840,6 +5917,7 @@ impl Host {
                 event,
                 sent: 0,
                 buffer: None,
+                buffer_large_at: 0,
                 suspects: torn::Suspects::default(),
                 had: crate::land::Had::default(),
             })
@@ -5959,6 +6037,11 @@ impl Host {
         // The sends these flights ran behind, all a fetch on the copy queue
         // is known to have run behind.
         let behind = plans.iter().map(|p| p.0.sent_as).max().unwrap_or(0);
+        if let Some(f) = fetch.as_mut() {
+            // The preceding fetch and its CPU readers finished on this same
+            // relay thread before this call; none refers to the old mapping now.
+            self.resize_fetch(&mut f.buffer, &mut f.buffer_large_at, total);
+        }
         if pieces.is_empty() {
             // Nothing to fetch: every send so far is older than the next
             // fetch, if that goes to the queue the sends went to.
@@ -5972,12 +6055,6 @@ impl Host {
         let Some(f) = fetch.as_mut() else {
             fail(format_args!("no list, fence or event to fetch what shaders wrote to the card's memory (VICTORY_RELAY=1)"));
         };
-        if f.buffer.as_ref().is_none_or(|b| b.2 < total) {
-            // The old one, too small, is let go first: its memory may be
-            // what the new one needs (the last fetch on it was waited for).
-            f.buffer = None;
-            f.buffer = self.fetch_buffer(total);
-        }
         let Some((buffer, data, _)) = f.buffer.clone() else {
             if !crate::fetchmem::on() {
                 fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes, VICTORY_RELAY=1)"));
@@ -6222,6 +6299,7 @@ impl Host {
                     }
                     for detached in &mut flight.lists {
                         detached.release_tables();
+                        detached.release_scratch();
                     }
                     landed.push((flight.lists, flight.order));
                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
@@ -6323,11 +6401,10 @@ impl Host {
             crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
         }
         let mut written = vec![0usize; plan.ranges.len()];
+        // Serialized by CARD_WORK and the submission lock; the previous copy
+        // fence and CPU merge were waited for before returning.
+        self.resize_fetch(&mut work.fetched, &mut work.fetched_large_at, total);
         if !pieces.is_empty() {
-            if work.fetched.as_ref().is_none_or(|f| f.2 < total) {
-                work.fetched = None;
-                work.fetched = self.fetch_buffer(total);
-            }
             let Some((fetched, data, _)) = &work.fetched else {
                 if !crate::fetchmem::on() {
                     fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
@@ -6712,6 +6789,7 @@ impl Host {
                         }
                         for detached in &mut flight.lists {
                             detached.release_tables();
+                            detached.release_scratch();
                         }
                         landed.push((flight.lists, flight.order));
                     }
@@ -7727,6 +7805,20 @@ impl HostList {
         // SAFETY: our list, open; what went into it goes with the reset.
         let _ = unsafe { self.list.Close() };
         false
+    }
+
+    /// Its submission has landed: the card read its scratch chunks for the last time, so
+    /// the next lists may take them now ([`spare_what_fits`]) rather than at its reset,
+    /// after the bury lag. Only with shared chunks ([`scratch_pool`]);
+    /// `VICTORY_SCRATCH_AT_LANDING=0`: at the reset, as before.
+    pub(crate) fn release_scratch(&self) {
+        if !scratch_pool() || !scratch_at_landing() {
+            return;
+        }
+        let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        (scratch.current, scratch.used) = (0, 0);
+        let chunks = std::mem::take(&mut scratch.chunks);
+        scratch.chunks = spare_what_fits(chunks);
     }
 
     /// Its prelude to [`PRELUDES`] (or gone, past [`PRELUDES_KEPT`]). Only
@@ -11790,6 +11882,48 @@ impl Host {
         );
     }
 
+    /// Reuse ordinary fetch capacity; release a peak only after two seconds
+    /// below that size and under memory pressure. Called between completed
+    /// fetch/merge operations, never while GPU or CPU users hold the mapping.
+    fn resize_fetch(
+        &self,
+        buffer: &mut Option<(ID3D12Resource, usize, u64)>,
+        large_at: &mut u64,
+        needed: u64,
+    ) {
+        let now = now_ms();
+        let capacity = buffer.as_ref().map_or(0, |b| b.2);
+        let (action, update_age) = fetch_resize_action(
+            capacity,
+            needed,
+            *large_at,
+            now,
+            crate::residency::pressured(),
+            idle_reclaim(),
+        );
+        if update_age {
+            *large_at = now;
+        }
+        match action {
+            FetchResize::Keep => {}
+            FetchResize::Release => *buffer = None,
+            FetchResize::Grow => {
+                // The old one, too small, is let go first: its memory may be
+                // what the new one needs (the last fetch on it was waited
+                // for). The new one steps down when refused (`fetchmem`);
+                // failed growth keeps the caller's allocation-failure path.
+                *buffer = None;
+                *buffer = self.fetch_buffer(needed);
+            }
+            FetchResize::Shrink(wanted) => {
+                if let Some(replacement) = self.shared_buffer_staging(wanted).map(|(b, p)| (b, p as usize, wanted)) {
+                    // Failed shrinking leaves a usable old allocation.
+                    *buffer = Some(replacement);
+                }
+            }
+        }
+    }
+
     /// A buffer to fetch `total` bytes into: the usual size (16 MiB steps)
     /// while the PC has room, smaller ones when host memory pressure
     /// is on or the system turns it down, and one more try of the
@@ -13267,6 +13401,29 @@ mod list_upload_pool_tests {
         trim_spare_chunks();
         assert!(SPARE_LIST_UPLOAD.lock().unwrap_or_else(|e| e.into_inner()).kept.is_empty());
         assert!(SPARE_LIST_SHARED_UPLOAD.lock().unwrap_or_else(|e| e.into_inner()).kept.is_empty());
+    }
+
+    #[test]
+    fn fetch_resize_action_covers_grow_hold_release_and_pressure_shrink() {
+        use super::{FetchResize, fetch_resize_action};
+        const MB16: u64 = 16 << 20;
+        const MB32: u64 = 32 << 20;
+
+        // Grow when needed exceeds capacity.
+        assert_eq!(fetch_resize_action(0, 1, 0, 1_000, false, true), (FetchResize::Grow, true));
+        assert_eq!(fetch_resize_action(MB16, MB16 + 1, 500, 1_000, false, true), (FetchResize::Grow, true));
+
+        // Hold when wanted matches capacity (resets age) or before 2s grace elapses.
+        assert_eq!(fetch_resize_action(MB32, MB16 + 1, 500, 1_000, true, true), (FetchResize::Keep, true));
+        assert_eq!(fetch_resize_action(MB32, MB16, 1_000, 2_999, true, true), (FetchResize::Keep, false));
+
+        // Without pressure or when idle reclaim is disabled, oversized buffers stay warm.
+        assert_eq!(fetch_resize_action(MB32, MB16, 1_000, 5_000, false, true), (FetchResize::Keep, false));
+        assert_eq!(fetch_resize_action(MB32, 0, 1_000, 5_000, true, false), (FetchResize::Keep, false));
+
+        // Under pressure and reclaim after >= 2_000 ms below capacity: shrink to wanted or release at 0.
+        assert_eq!(fetch_resize_action(MB32, MB16, 1_000, 3_000, true, true), (FetchResize::Shrink(MB16), true));
+        assert_eq!(fetch_resize_action(MB32, 0, 1_000, 3_000, true, true), (FetchResize::Release, true));
     }
 }
 
