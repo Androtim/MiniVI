@@ -109,6 +109,23 @@ pub(crate) struct Staging {
     /// (`title_memory_reading`) instead of taking `no_wait()` /
     /// `refresh_unlocked()` or the 30-frame partial-read throttle.
     exact: std::sync::atomic::AtomicBool,
+    /// Bitmask of mip levels (< 32) whose slice in this staging buffer has been
+    /// written with detiled data (starts at 0 because fresh/reused staging
+    /// memory is zero-initialized). Avoids redundant `linear.fill(0)` on
+    /// unheld levels that have never been written.
+    written_mips: std::sync::atomic::AtomicU32,
+}
+
+/// Whether an unheld staging slice for `mip` may contain previously written
+/// detiled data that must be cleared back to zero.
+fn should_zero_unheld_mip(written_mips: u32, mip: u32) -> bool {
+    mip < 32 && written_mips & (1 << mip) != 0
+}
+
+/// Computes the next `written_mips` mask after writing `written_now` and clearing
+/// `zeroed_now`.
+fn update_written_mips(prev: u32, written_now: u32, zeroed_now: u32) -> u32 {
+    (prev & !zeroed_now) | written_now
 }
 
 /// What a texture's staging buffer holds: the hash of the memory detiled
@@ -1831,6 +1848,14 @@ impl Staging {
                 "a sampled texture's memory is all zero (not streamed yet, or a failed BCPack read)"
             );
         }
+        struct MipsGuard<'a>(&'a std::sync::atomic::AtomicU32, u32, u32, u32);
+        impl Drop for MipsGuard<'_> {
+            fn drop(&mut self) {
+                self.0
+                    .store(update_written_mips(self.1, self.2, self.3), std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let mut mips_guard = MipsGuard(&self.written_mips, self.written_mips.load(std::sync::atomic::Ordering::Relaxed), 0, 0);
         for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
             let (mip, slice) = self.part(i);
             let f = footprint.Footprint;
@@ -1845,8 +1870,12 @@ impl Staging {
                 std::slice::from_raw_parts_mut(cpu.data.add(footprint.Offset as usize), len)
             };
             if mip < 32 && held & (1 << mip) == 0 {
-                // Not the title's: zeros, not what lies in that memory.
-                linear.fill(0);
+                // Only zero-fill unheld slices that previously held detiled bytes;
+                // fresh and recycled staging slices already start zeroed.
+                if should_zero_unheld_mip(mips_guard.1, mip) {
+                    linear.fill(0);
+                    mips_guard.3 |= 1 << mip;
+                }
                 continue;
             }
             if let Err(e) =
@@ -1855,6 +1884,9 @@ impl Staging {
             {
                 tracing::warn!(?e, mip, slice, "texture not detiled");
                 return;
+            }
+            if mip < 32 {
+                mips_guard.2 |= 1 << mip;
             }
         }
     }
@@ -2605,6 +2637,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
         waiting: std::sync::atomic::AtomicU64::new(0),
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
+        written_mips: std::sync::atomic::AtomicU32::new(0),
     });
     map.insert(resource as usize, s.clone());
     Some(s)
@@ -3091,7 +3124,7 @@ mod allocation_costs {
 
 #[cfg(test)]
 mod on_demand_staging_tests {
-    use super::on_demand_first;
+    use super::{on_demand_first, should_zero_unheld_mip, update_written_mips};
     use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
@@ -3196,5 +3229,25 @@ mod on_demand_staging_tests {
             on_demand_first(&layout, region.ptr, 3, [0, u64::MAX], Some(512)),
             3
         );
+    }
+
+    #[test]
+    fn written_mips_tracks_zeroing_across_multiple_slices() {
+        let mut mask = 0u32;
+        assert!(!should_zero_unheld_mip(mask, 2));
+        // First refresh detiles mip 2 across all slices.
+        mask = update_written_mips(mask, 1 << 2, 0);
+        assert_eq!(mask, 1 << 2);
+        // When mip 2 later becomes unheld on a 6-slice cubemap, every slice sees `true`
+        // during the pass before the post-pass update clears bit 2.
+        let mut zeroed_now = 0u32;
+        for _slice in 0..6 {
+            assert!(should_zero_unheld_mip(mask, 2));
+            zeroed_now |= 1 << 2;
+        }
+        mask = update_written_mips(mask, 0, zeroed_now);
+        assert_eq!(mask, 0);
+        // Subsequent refreshes skip redundant zero-fills while mip 2 remains unheld.
+        assert!(!should_zero_unheld_mip(mask, 2));
     }
 }
