@@ -1197,7 +1197,106 @@ impl Bits {
 /// So too for the blocks of placeholders that were copied as zeros
 /// (`Guards::held`): nothing can be there before the runtime maps it, and
 /// it tells of that ([`title_memory_remapped`]) before the title is.
-static PUBLISHED: Bits = Bits::new();
+static PUBLISHED: Noted = Noted(Bits::new(), false);
+
+/// [`Bits`] whose changes that may let title memory differ from what a copy
+/// took are noted in [`REOPENED`]: [`PUBLISHED`]'s clears (a block that can
+/// be written again, or was remapped) and [`BESIDE`]'s sets (bytes put in
+/// through another view). The bit changes first, then the note.
+struct Noted(Bits, bool);
+
+impl Noted {
+    fn set(&self, block: usize) {
+        self.0.set(block);
+        if self.1 {
+            reopened(block);
+        }
+    }
+
+    fn clear(&self, block: usize) {
+        self.0.clear(block);
+        if !self.1 {
+            reopened(block);
+        }
+    }
+
+    fn all(&self, first: usize, last: usize) -> bool {
+        self.0.all(first, last)
+    }
+
+    fn any(&self, first: usize, last: usize) -> bool {
+        self.0.any(first, last)
+    }
+
+    fn clear_all(&self, first: usize, last: usize) {
+        self.0.clear_all(first, last);
+    }
+
+    fn take(&self, block: usize) -> bool {
+        self.0.take(block)
+    }
+
+    fn word(&self, word: usize) -> u64 {
+        self.0.word(word)
+    }
+}
+
+/// Blocks reopened ([`Noted`]), the last [`REOPENED_LEN`] of them, by their
+/// sequence number in [`REOPENED_SEQ`]: each slot holds `(number << 31) | block`.
+const REOPENED_LEN: usize = 1 << 16;
+static REOPENED: [std::sync::atomic::AtomicU64; REOPENED_LEN] = [const { std::sync::atomic::AtomicU64::new(u64::MAX) }; REOPENED_LEN];
+static REOPENED_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const BLOCK_BITS: u32 = 31;
+
+fn reopened(block: usize) {
+    use std::sync::atomic::Ordering::{Release, SeqCst};
+    let n = REOPENED_SEQ.fetch_add(1, SeqCst);
+    REOPENED[n as usize % REOPENED_LEN].store((n << BLOCK_BITS) | (block as u64 & ((1 << BLOCK_BITS) - 1)), Release);
+}
+
+/// The number the next reopened block will get: taken before a look that
+/// finds ranges published so any block reopened afterward gets a sequence >= it.
+#[allow(dead_code)]
+pub(crate) fn reopened_seq() -> u64 {
+    let n = REOPENED_SEQ.load(std::sync::atomic::Ordering::SeqCst);
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    n
+}
+
+fn reopened_since_in(
+    since: u64,
+    now: u64,
+    ring: &[std::sync::atomic::AtomicU64; REOPENED_LEN],
+) -> Option<Vec<(usize, u64)>> {
+    use std::sync::atomic::Ordering::Acquire;
+    if now.saturating_sub(since) > REOPENED_LEN as u64 / 2 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(now.saturating_sub(since) as usize);
+    for n in since..now {
+        let v = ring[n as usize % REOPENED_LEN].load(Acquire);
+        if v >> BLOCK_BITS != n & (u64::MAX >> BLOCK_BITS) {
+            return None;
+        }
+        out.push(((v & ((1 << BLOCK_BITS) - 1)) as usize, n));
+    }
+    out.sort_unstable();
+    Some(out)
+}
+
+/// The blocks reopened from sequence `since` on, as `(block, number)` sorted by
+/// block; `None` if overflowed past [`REOPENED_LEN`] / 2 or not yet stored.
+#[allow(dead_code)]
+pub(crate) fn reopened_since(since: u64) -> Option<Vec<(usize, u64)>> {
+    let now = REOPENED_SEQ.load(std::sync::atomic::Ordering::SeqCst);
+    reopened_since_in(since, now, &REOPENED)
+}
+
+/// Whether all of `[start, end)` lies in published blocks.
+#[allow(dead_code)]
+pub(crate) fn published_now(start: usize, end: usize) -> bool {
+    published(start, end)
+}
 
 /// The blocks read-only by our hand, or about to be: set under the guards'
 /// lock ahead of the protection, cleared under it when the block is open
@@ -1223,7 +1322,7 @@ static PROTECTED: Bits = Bits::new();
 /// guards' notes of them still say. A change of what the address shows
 /// ([`title_memory_remapped`], [`title_memory_unmapping`]) forgets the bit:
 /// the block is told as written then anyway.
-static BESIDE: Bits = Bits::new();
+static BESIDE: Noted = Noted(Bits::new(), true);
 
 /// The blocks a write fault is opening, or has opened, without the guards'
 /// lock ([`open_unlocked`]), until the next holder of the lock has brought
@@ -5780,5 +5879,31 @@ mod many_askers_tests {
         assert!(!super::was_recently_opened(fresh_block));
         super::note_recent_open(fresh_block);
         assert!(super::was_recently_opened(fresh_block));
+    }
+
+    #[test]
+    fn reopened_ring_records_published_clears_and_beside_sets_in_sorted_order() {
+        let published_bits = super::Noted(super::Bits::new(), false);
+        let beside_bits = super::Noted(super::Bits::new(), true);
+        let since = super::reopened_seq();
+
+        // Non-reopening operations do not emit entries into REOPENED.
+        published_bits.set(10);
+        beside_bits.set(20);
+        beside_bits.clear(20);
+        published_bits.clear(10);
+        beside_bits.set(5);
+
+        let entries = super::reopened_since(since).expect("ring did not overflow");
+        assert_eq!(entries, vec![(5, since + 2), (10, since + 1), (20, since)]);
+    }
+
+    #[test]
+    fn reopened_since_returns_none_when_ring_overflows() {
+        let seq = super::reopened_seq();
+        assert_eq!(super::reopened_since_in(seq, seq, &super::REOPENED), Some(Vec::new()));
+        assert!(
+            super::reopened_since_in(seq, seq + (super::REOPENED_LEN as u64 / 2) + 1, &super::REOPENED).is_none()
+        );
     }
 }
