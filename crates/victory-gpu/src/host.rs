@@ -292,6 +292,57 @@ static ASIDE_CV: std::sync::Condvar = std::sync::Condvar::new();
 static MAPPED_REQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static MAPPED_DONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Parses an environment timeout in milliseconds (`0` = unbounded / `None`),
+/// falling back to `default` when unset or unparseable.
+fn parse_wait_ms(raw: Option<&str>, default: u64) -> Option<std::time::Duration> {
+    let ms = raw.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default);
+    (ms > 0).then(|| std::time::Duration::from_millis(ms))
+}
+
+/// How long [`mapped`] waits for the aside copy queue (`VICTORY_WAIT_RESIDENT_MS`,
+/// default `2000`; `0`: wait without a timeout). Bounding the wait avoids a
+/// permanent deadlock when the copy queue sits behind a title queue waiting on
+/// a later submission from the calling thread.
+fn wait_resident_ms() -> Option<std::time::Duration> {
+    static MS: OnceLock<Option<std::time::Duration>> = OnceLock::new();
+    *MS.get_or_init(|| parse_wait_ms(std::env::var("VICTORY_WAIT_RESIDENT_MS").ok().as_deref(), 2000))
+}
+
+/// Waits for `fence` to reach `value` via `event`, bounded by [`wait_resident_ms`].
+/// Returns whether `fence` actually reached `value`.
+///
+/// # Safety
+/// `event` must remain valid and not be re-targeted by another caller for the
+/// duration of this call (guaranteed while `AsideState::flushing` is `true`).
+unsafe fn aside_wait(fence: &ID3D12Fence, event: HANDLE, value: u64) -> bool {
+    let Some(limit) = wait_resident_ms() else {
+        // SAFETY: the caller guarantees `event` is valid for this wait.
+        unsafe { WaitForSingleObject(event, INFINITE) };
+        return true;
+    };
+    let started = std::time::Instant::now();
+    // SAFETY: `fence` and `event` are live D3D12 / Win32 objects owned by `ASIDE`.
+    while unsafe { fence.GetCompletedValue() } < value {
+        let left = limit.as_millis().saturating_sub(started.elapsed().as_millis());
+        if left == 0 {
+            static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                let ms = limit.as_millis() as u64;
+                tracing::warn!(
+                    times = n,
+                    ms,
+                    "the wait for new card memory to be mapped did not end in time: continuing without it (VICTORY_WAIT_RESIDENT_MS)"
+                );
+            }
+            return false;
+        }
+        // SAFETY: `event` is valid and `left > 0`.
+        unsafe { WaitForSingleObject(event, left.min(u128::from(u32::MAX)) as u32) };
+    }
+    true
+}
+
 /// New memory of the card is mapped into its address space when this
 /// returns: a copy of a few bytes is sent to a queue of ours after the
 /// memory was made, which the system starts only when all mappings asked
@@ -328,7 +379,7 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
                 continue;
             }
             // SAFETY: plain object creation; the objects the list names are kept.
-            let (event, target, wait) = unsafe {
+            let (fence, event, value, target, wait) = unsafe {
                 if state.aside.is_none() {
                     let buffer = |kind: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES| -> windows::core::Result<ID3D12Resource> {
                         let mut made: Option<ID3D12Resource> = None;
@@ -374,23 +425,29 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
                 let Some(a) = state.aside.as_mut() else {
                     return Ok(());
                 };
-                a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
-                a.value += 1;
-                a.queue.Signal(&a.fence, a.value)?;
+                // If an earlier timed-out submission is still on the GPU, wait on
+                // that value without submitting the aside list a second time.
+                if a.fence.GetCompletedValue() >= a.value {
+                    a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
+                    a.value += 1;
+                    a.queue.Signal(&a.fence, a.value)?;
+                }
                 let wait = a.fence.GetCompletedValue() < a.value;
                 if wait {
                     a.fence.SetEventOnCompletion(a.value, a.event)?;
                 }
-                (a.event, target, wait)
+                (a.fence.clone(), a.event, a.value, target, wait)
             };
             state.flushing = true;
             drop(state);
             let mut guard = FlushGuard { target, succeeded: false };
-            if wait {
+            let completed = if wait {
                 // SAFETY: `state.flushing` prevents any other thread from touching `Aside::event`.
-                unsafe { WaitForSingleObject(event, INFINITE) };
-            }
-            guard.succeeded = true;
+                unsafe { aside_wait(&fence, event, value) }
+            } else {
+                true
+            };
+            guard.succeeded = completed;
             drop(guard);
             waited_gpu = true;
             break;
@@ -4713,10 +4770,26 @@ fn late_threads() {
 /// time flights have landed. Counted as a settle for `why`, and its time
 /// as waiting for the card. The caller may hold the submission lock: the
 /// thread that lands flights never takes it.
+/// How long a submission waits at [`late_most`] lists in the air before
+/// proceeding (`VICTORY_LATE_MOST_WAIT_MS`, default `250`; `0`: unbounded).
+/// Bounding this prevents a permanent load-screen freeze when an in-flight
+/// queue waits on a fence signalled by a subsequent title submission.
+fn late_most_wait() -> Option<std::time::Duration> {
+    static MS: OnceLock<Option<std::time::Duration>> = OnceLock::new();
+    *MS.get_or_init(|| parse_wait_ms(std::env::var("VICTORY_LATE_MOST_WAIT_MS").ok().as_deref(), 250))
+}
+
+/// Waits on the relay thread for `done(&line)` to hold, or returns once the
+/// queue empties without settling. See [`relay_wait_most`] for bounded waits.
 fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
+    relay_wait_most(why, done, None);
+}
+
+/// [`relay_wait`], bounded by `most` if given; returns whether `done(&line)` holds.
+fn relay_wait_most(why: usize, done: impl Fn(&Line) -> bool, most: Option<std::time::Duration>) -> bool {
     let mut line = line();
     if done(&line) {
-        return;
+        return true;
     }
     LATE_STATS[1].fetch_add(1, Ordering::Relaxed);
     LATE_STATS[why].fetch_add(1, Ordering::Relaxed);
@@ -4743,8 +4816,18 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
             }
             break;
         }
-        line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
+        match most {
+            Some(limit) => {
+                let rest = limit.saturating_sub(waiting.elapsed());
+                if rest.is_zero() {
+                    break;
+                }
+                line = LINE_LANDED.wait_timeout(line, rest).unwrap_or_else(|e| e.into_inner()).0;
+            }
+            None => line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner()),
+        }
     }
+    let met = done(&line);
     drop(line);
     stood(waiting);
     working(was_working);
@@ -4754,6 +4837,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
     blamed(why, us);
+    met
 }
 
 /// What the thread that lands flights fetches card copies' pieces with
@@ -5124,6 +5208,20 @@ mod late_tests {
             assert_eq!(touches(&ranges, from, to), hit, "{from}..{to}");
         }
         assert!(!touches(&[], 0, usize::MAX));
+    }
+
+    #[test]
+    fn wait_ms_parser_handles_defaults_zero_and_invalid_values() {
+        use std::time::Duration;
+        assert_eq!(super::parse_wait_ms(None, 250), Some(Duration::from_millis(250)));
+        assert_eq!(super::parse_wait_ms(Some("0"), 250), None);
+        assert_eq!(super::parse_wait_ms(Some(" 500 "), 250), Some(Duration::from_millis(500)));
+        assert_eq!(super::parse_wait_ms(Some("bad"), 2000), Some(Duration::from_millis(2000)));
+    }
+
+    #[test]
+    fn relay_wait_most_returns_true_when_predicate_already_holds() {
+        assert!(super::relay_wait_most(super::WHY_MOST, |_| true, Some(std::time::Duration::from_millis(10))));
     }
 }
 
@@ -6689,7 +6787,16 @@ impl Host {
             self.settle(&mut submitted, WHY_READ);
         } else if most && relay_exact() {
             // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < late_most());
+            if !relay_wait_most(WHY_MOST, |line| line.lists < late_most(), late_most_wait()) {
+                static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    tracing::warn!(
+                        times = n,
+                        "lists in the air did not land in time: sending the next submission anyway (VICTORY_LATE_MOST_WAIT_MS)"
+                    );
+                }
+            }
         } else if most {
             self.settle(&mut submitted, WHY_MOST);
         } else {
