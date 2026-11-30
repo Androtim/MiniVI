@@ -57,9 +57,17 @@ fn threads() -> usize {
 }
 
 /// Whether views of the title's pages are written through one of ours.
-fn beside_on() -> bool {
+pub(crate) fn beside_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_BESIDE").is_none_or(|v| v != "0"))
+}
+
+/// Whether a landing batches a copy's pieces into one `land_card` and opens
+/// their guards a run at a time (`VICTORY_LAND_BATCH=0`: one piece at a time
+/// and the 256 KiB jobs, as before; for an A/B in one binary).
+pub(crate) fn batch_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_BATCH").is_none_or(|v| v != "0"))
 }
 
 /// Whether pieces an earlier fetch holds as they are now are left out
@@ -416,21 +424,58 @@ pub(crate) fn ordered(pieces: &[Piece]) -> Vec<(usize, usize, usize)> {
     out
 }
 
-/// Pieces (title address, bytes; in [`ordered`]'s order) as jobs: runs of
-/// about [`JOB`] bytes that end where a block ends.
-pub(crate) fn jobs(pieces: &[(usize, usize)]) -> Vec<std::ops::Range<usize>> {
+/// Pieces (copy, title address, bytes; in [`ordered`]'s order) as jobs: runs
+/// within one copy, each of about [`JOB`] bytes that end where a block ends,
+/// and a copy's pieces cut into at most `threads()` jobs, so that one big
+/// copy still keeps every landing thread at work.
+pub(crate) fn jobs(pieces: &[(usize, usize, usize)]) -> Vec<std::ops::Range<usize>> {
     let mut out: Vec<std::ops::Range<usize>> = Vec::new();
-    let (mut from, mut bytes) = (0, 0);
-    for (i, &(at, len)) in pieces.iter().enumerate() {
-        let new_block = i == 0 || pieces[i - 1].0 / BLOCK != at / BLOCK;
-        if bytes >= JOB && new_block {
-            out.push(from..i);
-            (from, bytes) = (i, 0);
+    if !batch_on() {
+        // As before the switch: runs of about [`JOB`] bytes that end where a
+        // block ends, whatever copy they are of.
+        let (mut from, mut bytes) = (0, 0);
+        for (i, &(_, at, len)) in pieces.iter().enumerate() {
+            let new_block = i == 0 || pieces[i - 1].1 / BLOCK != at / BLOCK;
+            if bytes >= JOB && new_block {
+                out.push(from..i);
+                (from, bytes) = (i, 0);
+            }
+            bytes += len;
         }
-        bytes += len;
+        if from < pieces.len() {
+            out.push(from..pieces.len());
+        }
+        return out;
     }
-    if from < pieces.len() {
-        out.push(from..pieces.len());
+    let threads = threads();
+    let mut from = 0;
+    while from < pieces.len() {
+        let copy = pieces[from].0;
+        let mut to = from;
+        let mut bytes = 0;
+        while to < pieces.len() && pieces[to].0 == copy {
+            bytes += pieces[to].2;
+            to += 1;
+        }
+        // One job per [`JOB`], and no more than the threads: with three
+        // threads a copy of four megabytes is three jobs of about 1.3 MB,
+        // not sixteen of 256 KiB, and every thread still gets one.
+        let jobs = bytes.div_ceil(JOB).clamp(1, threads);
+        let most = bytes.div_ceil(jobs).max(1);
+        let run = &pieces[from..to];
+        let (mut start, mut in_job, mut previous) = (from, 0, None);
+        for (k, &(_, at, len)) in run.iter().enumerate() {
+            let new_block = previous.is_none_or(|p| p / BLOCK != at / BLOCK);
+            if in_job >= most && new_block {
+                out.push(start..from + k);
+                start = from + k;
+                in_job = 0;
+            }
+            in_job += len;
+            previous = Some(at);
+        }
+        out.push(start..to);
+        from = to;
     }
     out
 }
@@ -569,32 +614,110 @@ impl Notes {
     }
 }
 
-/// Lands one piece: `parts` (offsets from and to) of the bytes at `now`,
-/// which the card wrote, go into title memory from `title` on and into
-/// `held` ([`crate::safecopy::merge`] says how, and what `take` is). The
-/// piece lies in one 64 KiB block of title memory. Returns the bytes put.
+/// What [`piece_scan`] found of one piece: the pages that differ, its end,
+/// and the title range whose guard must be open before any of it is written.
+pub(crate) struct Scan {
+    differing: [bool; BLOCK / PAGE + 1],
+    end: usize,
+    guard: Option<(usize, usize)>,
+}
+
+impl Scan {
+    /// The title range whose guard [`piece_put`] writes through, if any: it
+    /// is opened first, by [`piece_at`] or by the caller that batches several
+    /// pieces ([`crate::shadow::Shadow::land_card`]).
+    pub(crate) fn guard(&self) -> Option<(usize, usize)> {
+        self.guard
+    }
+}
+
+/// Every page of a piece, for one put through a view of ours.
+const ALL_PAGES: [bool; BLOCK / PAGE + 1] = [true; BLOCK / PAGE + 1];
+
+/// Opens the guard over title memory `[from, to)` for a landing write, as
+/// [`piece`] does for one piece; [`piece_scan`]'s callers batch the ranges
+/// ([`crate::shadow::Shadow::land_card`]) so the guards' lock is taken once
+/// for all of them.
+pub(crate) fn open_guard(from: usize, to: usize) {
+    if to <= from {
+        return;
+    }
+    let opening = std::time::Instant::now();
+    crate::watch::landing(from, to - from);
+    spent(stat::NOTES, opening);
+}
+
+/// `ranges` sorted, joined where they touch or overlap: the title ranges one
+/// [`crate::watch::landing`] opens at once. A page between two pieces that
+/// touch nothing is left alone.
+pub(crate) fn runs(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    ranges.retain(|&(from, to)| from < to);
+    ranges.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (from, to) in ranges {
+        match out.last_mut() {
+            Some(last) if from <= last.1 => last.1 = last.1.max(to),
+            _ => out.push((from, to)),
+        }
+    }
+    out
+}
+
+/// The pages of one piece that differ, before any is written: `None` when
+/// none does; else the title range whose guard must be open first, and the
+/// pages themselves (indexed from `title / PAGE` on).
 ///
 /// # Safety
-/// `now` and `held` are ours from 0 to the last part's end, and nothing but
-/// the card writes `now` there, nothing but this call `held`.
-pub(crate) unsafe fn piece(
+/// [`piece`]'s.
+pub(crate) unsafe fn piece_scan(
     title: usize,
     now: *const u8,
     held: *mut u8,
     parts: &[(usize, usize)],
-    take: bool,
-    notes: &mut Notes,
-    copy: *const crate::shadow::Shadow,
-) -> u64 {
-    // SAFETY: the caller's.
-    unsafe { piece_at(title, now, held, parts, take, notes, beside_on(), copy) }
+    beside: bool,
+) -> Option<Scan> {
+    let end = parts.last().map(|p| p.1)?;
+    // From here until the piece is put the runtime changes no mapping: our
+    // view's address stays where the title sees `title`. Not waited for: if
+    // a change is under way, what the record of the views says now does
+    // ([`anytime`]), or the title's own address.
+    let reading = beside.then(crate::watch::title_memory_reading_now).flatten();
+    let near = if reading.is_some() || beside && anytime() { crate::inplace::beside(title, end) } else { None };
+    count(stat::PIECES, 1);
+    if near.is_some() {
+        // Put through a view of ours: every page is written, and no guard is
+        // opened (the view is beside it).
+        return Some(Scan { differing: ALL_PAGES, end, guard: None });
+    }
+    drop(reading);
+    let mut differing = [false; BLOCK / PAGE + 1];
+    let base = title / PAGE;
+    for_pages(title, parts, |from, n| {
+        // SAFETY: the caller's.
+        if unsafe { crate::safecopy::differ(now.add(from), held.add(from), n) } {
+            differing[(title + from) / PAGE - base] = true;
+        }
+    });
+    let Some(first) = differing.iter().position(|&d| d) else {
+        count(stat::DIRECT, 1);
+        for_pages(title, parts, |_, _| count(stat::PAGES, 1));
+        return None;
+    };
+    let last = differing.iter().rposition(|&d| d).unwrap_or(first);
+    let from = ((base + first) * PAGE).max(title);
+    let to = ((base + last + 1) * PAGE).min(title + end);
+    Some(Scan { differing, end, guard: Some((from, to)) })
 }
 
-/// [`piece`], and whether a view of ours is looked for.
+/// [`piece_scan`]'s piece written: title memory and `held` take what the card
+/// wrote ([`crate::safecopy::merge`] says how, and what `take` is). The guard
+/// of [`Scan::guard`] is open; a piece put through a view of ours is looked
+/// for here, as [`piece`] looks.
 ///
 /// # Safety
-/// [`piece`]'s.
-unsafe fn piece_at(
+/// [`piece`]'s, with the guard of [`Scan::guard`] open.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn piece_put(
     title: usize,
     now: *const u8,
     held: *mut u8,
@@ -603,42 +726,20 @@ unsafe fn piece_at(
     notes: &mut Notes,
     beside: bool,
     copy: *const crate::shadow::Shadow,
+    scan: &Scan,
 ) -> u64 {
-    let Some(end) = parts.last().map(|p| p.1) else {
-        return 0;
-    };
-    // From here until the piece is put the runtime changes no mapping: our
-    // view's address stays where the title sees `title`. Not waited for: if
-    // a change is under way, what the record of the views says now does
-    // ([`anytime`]), or the title's own address.
+    let end = scan.end;
     let reading = beside.then(crate::watch::title_memory_reading_now).flatten();
-    let beside = if reading.is_some() || beside && anytime() { crate::inplace::beside(title, end) } else { None };
-    count(stat::PIECES, 1);
-    count(if beside.is_some() { stat::BESIDE } else { stat::DIRECT }, 1);
-    // The pages that differ, before any is written: none, and the guard
-    // stays; else it is opened once for the piece.
-    let mut differing = [true; BLOCK / PAGE + 1];
-    let base = title / PAGE;
-    if beside.is_none() {
-        drop(reading);
-        differing.fill(false);
-        for_pages(title, parts, |from, n| {
-            // SAFETY: the caller's.
-            if unsafe { crate::safecopy::differ(now.add(from), held.add(from), n) } {
-                differing[(title + from) / PAGE - base] = true;
-            }
-        });
-        let Some(first) = differing.iter().position(|&d| d) else {
-            for_pages(title, parts, |_, _| count(stat::PAGES, 1));
-            return 0;
-        };
-        let last = differing.iter().rposition(|&d| d).unwrap_or(first);
-        let (from, to) = (((base + first) * PAGE).max(title), ((base + last + 1) * PAGE).min(title + end));
-        let opening = std::time::Instant::now();
-        crate::watch::landing(from, to - from);
-        spent(stat::NOTES, opening);
+    let view = if reading.is_some() || beside && anytime() { crate::inplace::beside(title, end) } else { None };
+    if view.is_none() && scan.guard.is_none() {
+        // A piece scanned through a view that has gone since: none of its
+        // pages was looked at, so the guard is opened here, whole.
+        open_guard(title, title + end);
     }
-    let into = beside.unwrap_or(title);
+    count(if view.is_some() { stat::BESIDE } else { stat::DIRECT }, 1);
+    let into = view.unwrap_or(title);
+    let base = title / PAGE;
+    let differing = if view.is_some() { &ALL_PAGES } else { &scan.differing };
     let since = crate::watch::changes();
     let (mut pages, mut new_pages, mut blocks, mut dwords, mut missing) = (0, 0u64, 0, 0, 0);
     let mut span: Option<(usize, usize)> = None;
@@ -648,10 +749,10 @@ unsafe fn piece_at(
             return;
         }
         // SAFETY: the caller's; title memory, by an address that shows it
-        // (`beside`) or the title's own.
+        // (`view`) or the title's own.
         let merge = |take| unsafe { crate::safecopy::merge(into.wrapping_add(from) as *mut u8, now.add(from), held.add(from), n, take) };
-        let mut done = merge(take && beside.is_some());
-        if !done.there && beside.is_none() {
+        let mut done = merge(take && view.is_some());
+        if !done.there && view.is_none() {
             // Away only while the runtime changes a mapping beside it: the
             // rest of it when that is done. What is still not there then is
             // taken as the caller says.
@@ -674,7 +775,7 @@ unsafe fn piece_at(
         missing += u64::from(!done.there);
         if done.new > 0 {
             new_pages += 1;
-            if beside.is_some() {
+            if view.is_some() {
                 let page = (title + from) / PAGE;
                 // (Two parts in one page.)
                 if notes.pages.last() != Some(&page) {
@@ -703,6 +804,53 @@ unsafe fn piece_at(
     dwords * 4
 }
 
+/// Lands one piece: `parts` (offsets from and to) of the bytes at `now`,
+/// which the card wrote, go into title memory from `title` on and into
+/// `held` ([`crate::safecopy::merge`] says how, and what `take` is). The
+/// piece lies in one 64 KiB block of title memory. Returns the bytes put.
+///
+/// # Safety
+/// `now` and `held` are ours from 0 to the last part's end, and nothing but
+/// the card writes `now` there, nothing but this call `held`.
+pub(crate) unsafe fn piece(
+    title: usize,
+    now: *const u8,
+    held: *mut u8,
+    parts: &[(usize, usize)],
+    take: bool,
+    notes: &mut Notes,
+    copy: *const crate::shadow::Shadow,
+) -> u64 {
+    // SAFETY: the caller's.
+    unsafe { piece_at(title, now, held, parts, take, notes, beside_on(), copy) }
+}
+
+/// [`piece`], and whether a view of ours is looked for.
+///
+/// # Safety
+/// [`piece`]'s.
+#[allow(clippy::too_many_arguments)]
+unsafe fn piece_at(
+    title: usize,
+    now: *const u8,
+    held: *mut u8,
+    parts: &[(usize, usize)],
+    take: bool,
+    notes: &mut Notes,
+    beside: bool,
+    copy: *const crate::shadow::Shadow,
+) -> u64 {
+    // SAFETY: the caller's.
+    let Some(scan) = (unsafe { piece_scan(title, now, held, parts, beside) }) else {
+        return 0;
+    };
+    if let Some((from, to)) = scan.guard {
+        open_guard(from, to);
+    }
+    // SAFETY: the caller's; the guard of what differs is open.
+    unsafe { piece_put(title, now, held, parts, take, notes, beside, copy, &scan) }
+}
+
 /// `parts` of a piece that begins at `title`, cut where 4 KiB pages of title
 /// memory end: offset and bytes.
 fn for_pages(title: usize, parts: &[(usize, usize)], mut f: impl FnMut(usize, usize)) {
@@ -712,6 +860,72 @@ fn for_pages(title: usize, parts: &[(usize, usize)], mut f: impl FnMut(usize, us
             let n = (PAGE - (title + at) % PAGE).min(to - at);
             f(at, n);
             at += n;
+        }
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+
+    /// The guard ranges of a landing: sorted, and joined only where they
+    /// touch or overlap, so `watch::landing` opens the pages it would have
+    /// opened piece by piece and no page between them that is clean.
+    #[test]
+    fn guard_runs_join_only_what_touches() {
+        assert_eq!(runs(vec![(PAGE, 2 * PAGE), (2 * PAGE, 3 * PAGE)]), vec![(PAGE, 3 * PAGE)]);
+        assert_eq!(runs(vec![(PAGE, 3 * PAGE), (2 * PAGE, 4 * PAGE)]), vec![(PAGE, 4 * PAGE)]);
+        assert_eq!(runs(vec![(4 * PAGE, 5 * PAGE), (PAGE, 2 * PAGE)]), vec![(PAGE, 2 * PAGE), (4 * PAGE, 5 * PAGE)]);
+        // A clean page between two pieces is not opened.
+        assert_eq!(runs(vec![(PAGE, 2 * PAGE), (3 * PAGE, 4 * PAGE)]), vec![(PAGE, 2 * PAGE), (3 * PAGE, 4 * PAGE)]);
+        assert!(runs(Vec::new()).is_empty());
+        assert!(runs(vec![(PAGE, PAGE)]).is_empty(), "an empty range opens nothing");
+    }
+
+    /// `jobs` never puts two copies in one job (so `Shadow::land_card` asks
+    /// its locks once for one copy's pieces), and cuts one big copy into at
+    /// most `threads()` jobs, so every landing thread still has one.
+    #[test]
+    fn jobs_keep_copies_apart_and_fill_the_threads() {
+        let pieces: Vec<(usize, usize, usize)> = (0..64).map(|i| (7usize, i * BLOCK, BLOCK)).collect();
+        let ranges = jobs(&pieces);
+        assert!(!ranges.is_empty());
+        assert!(ranges.len() <= threads(), "no more jobs than landing threads: {}", ranges.len());
+        assert!(ranges.iter().all(|job| !job.is_empty()));
+        assert_eq!(ranges.iter().map(|job| job.len()).sum::<usize>(), pieces.len());
+        for w in ranges.windows(2) {
+            assert_eq!(w[0].end, w[1].start, "in order, no gap");
+        }
+        let mut both = pieces.clone();
+        for i in 0..16 {
+            both.push((9usize, i * BLOCK, BLOCK));
+        }
+        for job in jobs(&both) {
+            assert!(both[job.clone()].windows(2).all(|w| w[0].0 == w[1].0), "one copy to a job");
+        }
+    }
+
+    /// Every piece is in exactly one job, in order, and a job is cut only
+    /// where a 64 KiB block ends.
+    #[test]
+    fn jobs_cover_every_piece_once_and_cut_at_blocks() {
+        let pieces: Vec<(usize, usize, usize)> = (0..37)
+            .map(|i| (3usize, i * BLOCK + i % 3 * PAGE, BLOCK - i % 3 * PAGE))
+            .collect();
+        let jobs = jobs(&pieces);
+        assert_eq!(jobs.first().map(|job| job.start), Some(0));
+        assert_eq!(jobs.last().map(|job| job.end), Some(pieces.len()));
+        for w in jobs.windows(2) {
+            assert_eq!(w[0].end, w[1].start);
+        }
+        for job in &jobs {
+            if job.start > 0 {
+                assert_ne!(
+                    pieces[job.start - 1].1 / BLOCK,
+                    pieces[job.start].1 / BLOCK,
+                    "a job begins where a block begins"
+                );
+            }
         }
     }
 }

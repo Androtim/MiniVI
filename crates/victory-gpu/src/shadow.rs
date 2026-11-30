@@ -1111,6 +1111,27 @@ fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> Vec<(usize,
     out
 }
 
+/// Offsets in `[0, to - from)` not covered by sorted disjoint `skip` ranges, appended to `out`.
+fn outside_sorted_into(from: usize, to: usize, skip: &[(usize, usize)], out: &mut Vec<(usize, usize)>) {
+    let mut at = from;
+    let start = skip.partition_point(|&(_, b)| b <= from);
+    for &(a, b) in &skip[start..] {
+        if a >= to {
+            break;
+        }
+        if a > at {
+            out.push((at - from, a - from));
+        }
+        at = at.max(b);
+        if at >= to {
+            return;
+        }
+    }
+    if at < to {
+        out.push((at - from, to - from));
+    }
+}
+
 #[cfg(test)]
 mod relay_tests {
     use super::{Flights, changed_runs, merge_piece, outside};
@@ -5527,20 +5548,108 @@ impl Shadow {
             sent.near(fetched_after, from, to, &mut skip);
             skip
         };
-        let mut put = 0;
+        let skip = if skip.is_empty() { skip } else { joined(skip) };
+        if !crate::land::batch_on() {
+            // As before the switch: one piece at a time, its guard opened for
+            // it (`VICTORY_LAND_BATCH=0`).
+            let mut parts: Vec<(usize, usize)> = Vec::new();
+            let mut put = 0;
+            for &(lo, hi, now) in pieces {
+                if lo >= hi || hi > self.len as usize {
+                    continue;
+                }
+                parts.clear();
+                if skip.is_empty() {
+                    parts.push((0, hi - lo));
+                } else {
+                    outside_sorted_into(lo, hi, &skip, &mut parts);
+                }
+                // SAFETY: inside the mapping (checked above), in a range
+                // declared and not done with, which no refresh writes; the
+                // title's bytes are kept out by the lock; the caller's.
+                // Where title memory is not mapped the CPU's side keeps what
+                // the card wrote, as before.
+                let merged = unsafe {
+                    crate::land::piece(self.start as usize + lo, now as *const u8, self.data.add(lo), &parts, true, notes, self)
+                };
+                self.walls_merged(hi - lo, merged as usize);
+                if merged > 0 {
+                    self.note_landing(lo, hi);
+                }
+                put += merged;
+            }
+            return put;
+        }
+        // What differs in each piece, first: the pages whose guard must be
+        // open before any of it is written. They are opened a run at a time,
+        // joined where they touch ([`crate::land::runs`]), each run just
+        // before its first piece is written, so the guards' lock is taken
+        // once a run rather than once a piece and no clean page between two
+        // runs is opened.
+        let mut scans: Vec<Option<crate::land::Scan>> = Vec::with_capacity(pieces.len());
+        let mut guards: Vec<(usize, usize)> = Vec::new();
+        let mut parts: Vec<(usize, usize)> = Vec::new();
         for &(lo, hi, now) in pieces {
             if lo >= hi || hi > self.len as usize {
+                scans.push(None);
                 continue;
             }
-            let near: Vec<(usize, usize)> = skip.iter().copied().filter(|&(a, b)| a < hi && b > lo).collect();
-            let parts: Vec<(usize, usize)> = outside(lo, hi, near).into_iter().map(|(a, b)| (a - lo, b - lo)).collect();
+            parts.clear();
+            if skip.is_empty() {
+                parts.push((0, hi - lo));
+            } else {
+                outside_sorted_into(lo, hi, &skip, &mut parts);
+            }
             // SAFETY: inside the mapping (checked above), in a range
             // declared and not done with, which no refresh writes; the
             // title's bytes are kept out by the lock; the caller's.
-            // Where title memory is not mapped the CPU's side keeps what
-            // the card wrote, as before.
-            let merged =
-                unsafe { crate::land::piece(self.start as usize + lo, now as *const u8, self.data.add(lo), &parts, true, notes, self) };
+            let scan = unsafe {
+                crate::land::piece_scan(self.start as usize + lo, now as *const u8, self.data.add(lo), &parts, crate::land::beside_on())
+            };
+            if let Some(range) = scan.as_ref().and_then(crate::land::Scan::guard) {
+                guards.push(range);
+            }
+            scans.push(scan);
+        }
+        let runs = crate::land::runs(guards);
+        let mut opened = vec![false; runs.len()];
+        let mut put = 0;
+        for (i, &(lo, hi, now)) in pieces.iter().enumerate() {
+            let Some(scan) = &scans[i] else {
+                continue;
+            };
+            if let Some((from, to)) = scan.guard() {
+                let at = runs.partition_point(|&(_, run_to)| run_to <= from);
+                let inside = at < runs.len() && runs[at].0 <= from;
+                if !inside {
+                    // (A guard is always one of the ranges `runs` was made
+                    // of; opened alone if that ever changes.)
+                    crate::land::open_guard(from, to);
+                } else if !opened[at] {
+                    crate::land::open_guard(runs[at].0, runs[at].1);
+                    opened[at] = true;
+                }
+            }
+            parts.clear();
+            if skip.is_empty() {
+                parts.push((0, hi - lo));
+            } else {
+                outside_sorted_into(lo, hi, &skip, &mut parts);
+            }
+            // SAFETY: as above; the guard of what differs is open.
+            let merged = unsafe {
+                crate::land::piece_put(
+                    self.start as usize + lo,
+                    now as *const u8,
+                    self.data.add(lo),
+                    &parts,
+                    true,
+                    notes,
+                    crate::land::beside_on(),
+                    self,
+                    scan,
+                )
+            };
             self.walls_merged(hi - lo, merged as usize);
             if merged > 0 {
                 self.note_landing(lo, hi);

@@ -118,11 +118,11 @@ fn ordered_pieces_hold_the_same_bytes() {
                 assert!(here.windows(2).all(|w| w[0].1 + w[0].2 < w[1].1), "apart, in order");
             }
         }
-        let cut: Vec<(usize, usize)> = out.iter().map(|&(_, at, len)| (at, len)).collect();
+        let cut: Vec<(usize, usize, usize)> = out.iter().map(|&(_, at, len)| (0, at, len)).collect();
         let jobs = jobs(&cut);
         assert_eq!(jobs.iter().cloned().flatten().collect::<Vec<_>>(), (0..cut.len()).collect::<Vec<_>>());
         for w in jobs.windows(2) {
-            assert_ne!(cut[w[0].end - 1].0 / BLOCK, cut[w[1].start].0 / BLOCK);
+            assert_ne!(cut[w[0].end - 1].1 / BLOCK, cut[w[1].start].1 / BLOCK);
         }
     }
 }
@@ -320,12 +320,12 @@ fn landings_beside_the_title_and_its_refreshes_lose_nothing() {
             }
             let pieces: Vec<Piece> = (0..BLOCKS).map(|b| (1, at + b * BLOCK, BLOCK)).collect();
             let order = ordered(&pieces);
-            let cut: Vec<(usize, usize)> = order.iter().map(|&(_, at, len)| (at, len)).collect();
+            let cut: Vec<(usize, usize, usize)> = order.iter().map(|&(_, at, len)| (0, at, len)).collect();
             let jobs = jobs(&cut);
             let into = held.as_mut_ptr() as usize;
             each(jobs.len(), &|j| {
                 let mut notes = Notes::default();
-                for &(address, len) in &cut[jobs[j].clone()] {
+                for &(_, address, len) in &cut[jobs[j].clone()] {
                     let offset = address - at;
                     // SAFETY: each job its own pieces of the two vectors.
                     unsafe {
@@ -451,7 +451,7 @@ fn what_landing_costs() {
                 let pool = Pool::new("victory-land", threads);
                 for beside in [false, true] {
                     frame(&format!("{threads} threads, beside {beside}"), dense, 2, &|landing| {
-                        let cut: Vec<(usize, usize)> = landing.iter().map(|p| (p.0, BLOCK)).collect();
+                        let cut: Vec<(usize, usize, usize)> = landing.iter().map(|p| (0, p.0, BLOCK)).collect();
                         let jobs = jobs(&cut);
                         pool.each(jobs.len(), &|j| {
                             let mut notes = Notes::default();
