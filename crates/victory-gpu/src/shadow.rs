@@ -1849,6 +1849,13 @@ pub(crate) fn wait_spin() -> u64 {
     })
 }
 
+fn resolve_wide_threads(asked: Option<&str>, parallelism: Option<usize>) -> (usize, bool) {
+    if let Some(n) = asked.and_then(|v| v.trim().parse::<usize>().ok()) {
+        return (n.clamp(1, 32), true);
+    }
+    (parallelism.map_or(4, |n| n * 3 / 8).clamp(2, 8), false)
+}
+
 /// How many threads are kept for [`wide`]: three eighths of the logical processors, 2 to 8
 /// (`VICTORY_WIDE_THREADS=<n>`, 1 to 32, in its place). A quarter of them, 2 to 6, until
 /// 2026-11-27: on 16 logical processors 4 threads; with 8, the opening's cutscenes had 13
@@ -1856,13 +1863,18 @@ pub(crate) fn wait_spin() -> u64 {
 /// streams in 38.9 ms a frame in place of 41.6 (runs v5q, v6q; gameplay not measured, the
 /// title's own threads want processors there, hence 6 of 16).
 fn wide_threads() -> usize {
-    static ASKED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    let asked = *ASKED.get_or_init(|| {
-        let n = std::env::var("VICTORY_WIDE_THREADS").ok()?.trim().parse::<usize>().ok()?.clamp(1, 32);
-        tracing::info!(n, "threads kept for refreshes on several threads (VICTORY_WIDE_THREADS)");
-        Some(n)
-    });
-    asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() * 3 / 8).clamp(2, 8))
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| {
+        let asked = std::env::var("VICTORY_WIDE_THREADS").ok();
+        let (n, from_env) = resolve_wide_threads(
+            asked.as_deref(),
+            std::thread::available_parallelism().ok().map(std::num::NonZeroUsize::get),
+        );
+        if from_env {
+            tracing::info!(n, "threads kept for refreshes on several threads (VICTORY_WIDE_THREADS)");
+        }
+        n
+    })
 }
 
 fn run_scoped_helper(workers: &Workers, work: ScopedWork, len: usize, grain: usize, chunks: usize) {
@@ -2503,6 +2515,18 @@ mod wide_tests {
         while (began.elapsed().as_micros() as u64) < us {
             std::hint::spin_loop();
         }
+    }
+
+    #[test]
+    fn resolve_wide_threads_clamps_env_and_scales_parallelism() {
+        assert_eq!(super::resolve_wide_threads(Some("0"), Some(16)), (1, true));
+        assert_eq!(super::resolve_wide_threads(Some("64"), Some(16)), (32, true));
+        assert_eq!(super::resolve_wide_threads(Some(" 6 "), Some(16)), (6, true));
+        assert_eq!(super::resolve_wide_threads(Some("bad"), Some(16)), (6, false));
+        assert_eq!(super::resolve_wide_threads(None, None), (4, false));
+        assert_eq!(super::resolve_wide_threads(None, Some(4)), (2, false));
+        assert_eq!(super::resolve_wide_threads(None, Some(16)), (6, false));
+        assert_eq!(super::resolve_wide_threads(None, Some(32)), (8, false));
     }
 
     #[test]
