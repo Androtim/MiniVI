@@ -340,20 +340,29 @@ pub(crate) fn land(back: &Back) {
     }
 }
 
-/// Plans parallel landing of a batch of `(at, end, footprints_len, mips, valid)`
-/// readbacks: drops invalid entries, deduplicates earlier exact overwrites of
-/// the same title allocation and shape, and groups overlapping `[at, end)`
-/// intervals into independent chronological chains that can run concurrently.
-fn plan_batch(entries: &[(usize, usize, usize, u32, bool)]) -> Vec<Vec<usize>> {
+struct BatchEntry {
+    owner: usize,
+    at: usize,
+    end: usize,
+    footprints: usize,
+    mips: u32,
+    valid: bool,
+}
+
+/// Plans parallel landing of a batch of readbacks: drops invalid entries,
+/// deduplicates earlier exact overwrites of the same resource/allocation and
+/// shape, and groups overlapping `[at, end)` intervals into independent
+/// chronological chains that can run concurrently.
+fn plan_batch(entries: &[BatchEntry]) -> Vec<Vec<usize>> {
     use std::collections::HashSet;
-    let mut seen_exact = HashSet::<(usize, usize, usize, u32)>::new();
+    let mut seen_exact = HashSet::<(usize, usize, usize, usize, u32)>::new();
     let mut active = Vec::new();
-    for (idx, &(at, end, fp_len, mips, valid)) in entries.iter().enumerate().rev() {
-        if !valid || at >= end {
+    for (idx, e) in entries.iter().enumerate().rev() {
+        if !e.valid || e.at >= e.end {
             continue;
         }
-        if seen_exact.insert((at, end, fp_len, mips)) {
-            active.push((idx, at, end));
+        if seen_exact.insert((e.owner, e.at, e.end, e.footprints, e.mips)) {
+            active.push((idx, e.at, e.end));
         }
     }
     active.reverse();
@@ -396,7 +405,14 @@ pub(crate) fn land_batch(backs: &[Back]) {
         .iter()
         .map(|b| {
             let (at, end) = b.range();
-            (at, end, b.footprints.len(), b.mips, b.ticket.valid.load(Ordering::Acquire))
+            BatchEntry {
+                owner: b.ticket.owner,
+                at,
+                end,
+                footprints: b.footprints.len(),
+                mips: b.mips,
+                valid: b.ticket.valid.load(Ordering::Acquire),
+            }
         })
         .collect();
     let chains = plan_batch(&meta);
@@ -559,14 +575,15 @@ mod tests {
     #[test]
     fn plan_batch_deduplicates_exact_overwrites_and_keeps_overlapping_chains_ordered() {
         let entries = [
-            (0x1000, 0x2000, 4, 2, true),  // 0: superseded by 2
-            (0x3000, 0x4000, 1, 1, false), // 1: invalid -> dropped
-            (0x1000, 0x2000, 4, 2, true),  // 2: latest for 0x1000..0x2000
-            (0x1800, 0x2800, 2, 1, true),  // 3: overlaps 2 -> same chain in order [2, 3]
-            (0x5000, 0x6000, 1, 1, true),  // 4: disjoint -> own chain [4]
+            BatchEntry { owner: 1, at: 0x1000, end: 0x2000, footprints: 4, mips: 2, valid: true },  // 0: superseded by 2
+            BatchEntry { owner: 9, at: 0x3000, end: 0x4000, footprints: 1, mips: 1, valid: false }, // 1: invalid -> dropped
+            BatchEntry { owner: 1, at: 0x1000, end: 0x2000, footprints: 4, mips: 2, valid: true },  // 2: latest for owner 1
+            BatchEntry { owner: 2, at: 0x1000, end: 0x2000, footprints: 4, mips: 2, valid: true },  // 3: distinct owner -> kept
+            BatchEntry { owner: 3, at: 0x1800, end: 0x2800, footprints: 2, mips: 1, valid: true },  // 4: overlaps 2,3 -> same chain
+            BatchEntry { owner: 4, at: 0x5000, end: 0x6000, footprints: 1, mips: 1, valid: true },  // 5: disjoint -> own chain
         ];
         let chains = plan_batch(&entries);
-        assert_eq!(chains, vec![vec![2, 3], vec![4]]);
+        assert_eq!(chains, vec![vec![2, 3, 4], vec![5]]);
     }
 
     #[test]

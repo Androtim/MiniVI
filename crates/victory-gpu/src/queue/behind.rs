@@ -326,9 +326,10 @@ impl<W: Work> Lane<W> {
     }
 
     /// Inserts previously unfolded `parts` back into the queue behind everything
-    /// before `number` while preserving submission order under `self.lock()`.
+    /// before `number` (and ahead of any already-present siblings with `number`)
+    /// while preserving submission order under `self.lock()`.
     fn insert_unfolded(state: &mut State<W>, number: u64, queue: usize, runs: usize, mark: u64, parts: Vec<W>) {
-        let at = state.items.iter().position(|e| e.number > number).unwrap_or(state.items.len());
+        let at = state.items.iter().position(|e| e.number >= number).unwrap_or(state.items.len());
         state.runs -= runs;
         state.runs += parts.iter().filter(|p| p.runs()).count();
         for (i, what) in parts.into_iter().enumerate() {
@@ -437,7 +438,7 @@ impl<W: Work> Lane<W> {
                 let at = state.items.iter().position(|e| e.queue == entry.queue && e.number < limit);
                 at.and_then(|at| Some((at, state.items.remove(at)?)))
             };
-            let Some((_, next)) = next else {
+            let Some((at, next)) = next else {
                 break;
             };
             // (Back where it was: parts of one submission share a number.)
@@ -448,9 +449,7 @@ impl<W: Work> Lane<W> {
                     Self::insert_unfolded(&mut state, number, queue, part_runs, mark, parts);
                     continue;
                 }
-                let mut state = self.lock();
-                let at = state.items.iter().position(|e| e.number > next.number).unwrap_or(state.items.len());
-                state.items.insert(at, next);
+                self.lock().items.insert(at, next);
                 break;
             }
             let Entry { number, queue, what, mark: theirs } = next;
@@ -465,9 +464,7 @@ impl<W: Work> Lane<W> {
                     }
                 }
                 Err(what) => {
-                    let mut state = self.lock();
-                    let at = state.items.iter().position(|e| e.number > number).unwrap_or(state.items.len());
-                    state.items.insert(at, Entry { number, queue, what, mark: theirs });
+                    self.lock().items.insert(at, Entry { number, queue, what, mark: theirs });
                     break;
                 }
             }
@@ -1402,5 +1399,32 @@ mod tests {
         }
         lane.drain();
         assert_eq!(*log.lock().unwrap(), ["unfolded", "concurrent"]);
+    }
+
+    #[test]
+    fn unfolded_parts_preserve_order_when_take_along_rejects_first_part() {
+        let lane = Lane::new();
+        let log: Log = Default::default();
+        let f = fence();
+        lane.push(1, [T::Group(vec!["g1"], log.clone(), vec![])]);
+        lane.push(
+            1,
+            [T::Folded(
+                f,
+                0,
+                vec![T::Wait(f, 1), T::Run("after_wait", log.clone())],
+            )],
+        );
+        // Step 1 unfolds `Folded` ahead of `Group`? No: `g1` runs first and unfolds
+        // `Folded` in its coalescing loop, then tries `take_along(Wait)` which fails.
+        // Re-inserting `Wait` must keep it BEFORE `"after_wait"` (same submission number).
+        look(&lane);
+        assert_eq!(*log.lock().unwrap(), ["g1"]);
+        assert_eq!(lane.lock().items.len(), 2);
+
+        crate::fence::set(f as This, 1);
+        look(&lane);
+        assert_eq!(*log.lock().unwrap(), ["g1", "after_wait"]);
+        assert!(lane.lock().items.is_empty());
     }
 }
