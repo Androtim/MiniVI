@@ -316,12 +316,20 @@ impl<W: Work> Lane<W> {
         while self.step(limit) {}
     }
 
-    /// The parts of `entry`, which stands for them, in place `at`.
-    fn unfold(state: &mut State<W>, at: usize, entry: Entry<W>) {
+    /// Unfolds `entry` into its constituent parts without holding `self.lock()`.
+    fn unfold_entry(entry: Entry<W>) -> (u64, usize, usize, u64, Vec<W>) {
         let began = Instant::now();
         let (number, queue, runs, mark) = (entry.number, entry.queue, usize::from(entry.what.runs()), entry.mark);
         let parts = entry.what.unfold();
         STATS[UNFOLDING].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        (number, queue, runs, mark, parts)
+    }
+
+    /// Inserts previously unfolded `parts` back into the queue behind everything
+    /// before `number` (and ahead of any already-present siblings with `number`)
+    /// while preserving submission order under `self.lock()`.
+    fn insert_unfolded(state: &mut State<W>, number: u64, queue: usize, runs: usize, mark: u64, parts: Vec<W>) {
+        let at = state.items.iter().position(|e| e.number >= number).unwrap_or(state.items.len());
         state.runs -= runs;
         state.runs += parts.iter().filter(|p| p.runs()).count();
         for (i, what) in parts.into_iter().enumerate() {
@@ -413,13 +421,11 @@ impl<W: Work> Lane<W> {
             self.lock().raise(entry.queue, later);
         }
         if entry.what.folded() {
-            // Its parts take its place: behind everything before it, before
-            // everything after it (they share its number; the first of them
-            // is found first).
+            // Unfold without holding `self.lock()` so submitting threads are not stalled.
+            let (number, queue, runs, mark, parts) = Self::unfold_entry(entry);
             let mut state = self.lock();
             state.running = None;
-            let at = state.items.iter().position(|e| e.number > entry.number).unwrap_or(state.items.len());
-            Self::unfold(&mut state, at, entry);
+            Self::insert_unfolded(&mut state, number, queue, runs, mark, parts);
             drop(state);
             self.moved.notify_all();
             return true;
@@ -437,13 +443,13 @@ impl<W: Work> Lane<W> {
             };
             // (Back where it was: parts of one submission share a number.)
             if next.what.folded() {
-                let free = next.what.ask().is_none_or(|ask| W::met(&ask));
-                let mut state = self.lock();
-                if free {
-                    Self::unfold(&mut state, at, next);
+                if next.what.ask().is_none_or(|ask| W::met(&ask)) {
+                    let (number, queue, part_runs, mark, parts) = Self::unfold_entry(next);
+                    let mut state = self.lock();
+                    Self::insert_unfolded(&mut state, number, queue, part_runs, mark, parts);
                     continue;
                 }
-                state.items.insert(at, next);
+                self.lock().items.insert(at, next);
                 break;
             }
             let Entry { number, queue, what, mark: theirs } = next;
@@ -1026,6 +1032,7 @@ pub(super) fn line(frames: f64) {
 mod tests {
     use super::*;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
 
     type Log = Arc<Mutex<Vec<String>>>;
 
@@ -1042,6 +1049,8 @@ mod tests {
         Group(Vec<&'static str>, Log, Vec<(usize, u64)>),
         /// Stands for its parts, which are known once the fence has the value.
         Folded(usize, u64, Vec<T>),
+        /// Unfolds while signaling `started` and waiting on `gate` to verify lock-free `push`.
+        BlockingFold(Arc<(Mutex<bool>, Condvar)>, Arc<AtomicBool>, Vec<T>),
     }
 
     impl Work for T {
@@ -1059,14 +1068,22 @@ mod tests {
             matches!(self, T::Present(..))
         }
         fn runs(&self) -> bool {
-            matches!(self, T::Run(..) | T::Slow(..) | T::Group(..) | T::Folded(..))
+            matches!(self, T::Run(..) | T::Slow(..) | T::Group(..) | T::Folded(..) | T::BlockingFold(..))
         }
         fn folded(&self) -> bool {
-            matches!(self, T::Folded(..))
+            matches!(self, T::Folded(..) | T::BlockingFold(..))
         }
         fn unfold(self) -> Vec<T> {
             match self {
                 T::Folded(_, _, parts) => parts,
+                T::BlockingFold(gate, started, parts) => {
+                    started.store(true, std::sync::atomic::Ordering::Release);
+                    let mut open = gate.0.lock().unwrap();
+                    while !*open {
+                        open = gate.1.wait(open).unwrap();
+                    }
+                    parts
+                }
                 other => vec![other],
             }
         }
@@ -1089,7 +1106,7 @@ mod tests {
         }
         fn go(self, forced: bool) {
             match self {
-                T::Folded(..) => unreachable!("a folded one is unfolded"),
+                T::Folded(..) | T::BlockingFold(..) => unreachable!("a folded one is unfolded"),
                 T::Wait(..) => {
                     if forced {
                         FORCED_HERE.with(|f| f.set(f.get() + 1));
@@ -1353,5 +1370,61 @@ mod tests {
         while log.lock().unwrap().len() < 6 {
             std::thread::yield_now();
         }
+    }
+
+    #[test]
+    fn concurrent_push_does_not_block_during_unfold() {
+        let lane: &'static Lane<T> = Box::leak(Box::new(Lane::new()));
+        std::thread::spawn(|| lane.serve());
+        let log: Log = Default::default();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let started = Arc::new(AtomicBool::new(false));
+        lane.push(
+            1,
+            [T::BlockingFold(
+                gate.clone(),
+                started.clone(),
+                vec![T::Run("unfolded", log.clone())],
+            )],
+        );
+        while !started.load(std::sync::atomic::Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        // `push()` must acquire `LANE` lock and succeed immediately while `unfold()` is blocked.
+        lane.push(1, [T::Run("concurrent", log.clone())]);
+        {
+            let mut open = gate.0.lock().unwrap();
+            *open = true;
+            gate.1.notify_all();
+        }
+        lane.drain();
+        assert_eq!(*log.lock().unwrap(), ["unfolded", "concurrent"]);
+    }
+
+    #[test]
+    fn unfolded_parts_preserve_order_when_take_along_rejects_first_part() {
+        let lane = Lane::new();
+        let log: Log = Default::default();
+        let f = fence();
+        lane.push(1, [T::Group(vec!["g1"], log.clone(), vec![])]);
+        lane.push(
+            1,
+            [T::Folded(
+                f,
+                0,
+                vec![T::Wait(f, 1), T::Run("after_wait", log.clone())],
+            )],
+        );
+        // Step 1 unfolds `Folded` ahead of `Group`? No: `g1` runs first and unfolds
+        // `Folded` in its coalescing loop, then tries `take_along(Wait)` which fails.
+        // Re-inserting `Wait` must keep it BEFORE `"after_wait"` (same submission number).
+        look(&lane);
+        assert_eq!(*log.lock().unwrap(), ["g1"]);
+        assert_eq!(lane.lock().items.len(), 2);
+
+        crate::fence::set(f as This, 1);
+        look(&lane);
+        assert_eq!(*log.lock().unwrap(), ["g1", "after_wait"]);
+        assert!(lane.lock().items.is_empty());
     }
 }

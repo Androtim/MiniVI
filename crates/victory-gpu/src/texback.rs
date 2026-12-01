@@ -20,7 +20,7 @@
 //! before, as it would before the console's GPU has run.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, OnceLock, RwLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -66,12 +66,12 @@ struct Ticket {
     valid: AtomicBool,
 }
 
-static TICKETS: Mutex<Vec<Weak<Ticket>>> = Mutex::new(Vec::new());
+static TICKETS: RwLock<Vec<Weak<Ticket>>> = RwLock::new(Vec::new());
 static TRACKING: AtomicBool = AtomicBool::new(false);
 
 fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
     let ticket = Arc::new(Ticket { owner, at, end, valid: AtomicBool::new(true) });
-    let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut tickets = TICKETS.write().unwrap_or_else(|e| e.into_inner());
     tickets.retain(|weak| weak.strong_count() != 0);
     tickets.push(Arc::downgrade(&ticket));
     TRACKING.store(true, Ordering::Relaxed);
@@ -82,7 +82,7 @@ fn invalidate(matches: impl Fn(&Ticket) -> bool) {
     if !TRACKING.load(Ordering::Relaxed) {
         return;
     }
-    TICKETS.lock().unwrap_or_else(|e| e.into_inner()).retain(|weak| {
+    TICKETS.write().unwrap_or_else(|e| e.into_inner()).retain(|weak| {
         let Some(ticket) = weak.upgrade() else { return false };
         if matches(&ticket) {
             ticket.valid.store(false, Ordering::Release);
@@ -239,7 +239,7 @@ pub(crate) fn land(back: &Back) {
     static COPIED: AtomicU64 = AtomicU64::new(0);
     static STALE: AtomicU64 = AtomicU64::new(0);
     let _mapping = crate::watch::title_memory_reading();
-    let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+    let _ticket_guard = TICKETS.read().unwrap_or_else(|e| e.into_inner());
     if !back.ticket.valid.load(Ordering::Acquire) {
         let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
         if skipped.is_power_of_two() {
@@ -340,32 +340,139 @@ pub(crate) fn land(back: &Back) {
     }
 }
 
+struct BatchEntry {
+    owner: usize,
+    at: usize,
+    end: usize,
+    footprints: usize,
+    mips: u32,
+    valid: bool,
+}
+
+/// Plans parallel landing of a batch of readbacks: drops invalid entries,
+/// deduplicates earlier exact overwrites of the same resource/allocation and
+/// shape, and groups overlapping `[at, end)` intervals into independent
+/// chronological chains that can run concurrently.
+fn plan_batch(entries: &[BatchEntry]) -> Vec<Vec<usize>> {
+    use std::collections::HashSet;
+    let mut seen_exact = HashSet::<(usize, usize, usize, usize, u32)>::new();
+    let mut active = Vec::new();
+    for (idx, e) in entries.iter().enumerate().rev() {
+        if !e.valid || e.at >= e.end {
+            continue;
+        }
+        if seen_exact.insert((e.owner, e.at, e.end, e.footprints, e.mips)) {
+            active.push((idx, e.at, e.end));
+        }
+    }
+    active.reverse();
+
+    let mut chains: Vec<Vec<(usize, usize, usize)>> = Vec::new();
+    for (idx, at, end) in active {
+        let mut merged = vec![(idx, at, end)];
+        let mut next_chains = Vec::with_capacity(chains.len() + 1);
+        for chain in chains {
+            if chain.iter().any(|&(_, c_at, c_end)| c_at < end && at < c_end) {
+                merged.extend(chain);
+            } else {
+                next_chains.push(chain);
+            }
+        }
+        merged.sort_unstable_by_key(|&(i, ..)| i);
+        next_chains.push(merged);
+        chains = next_chains;
+    }
+
+    chains
+        .into_iter()
+        .map(|chain| chain.into_iter().map(|(i, ..)| i).collect())
+        .collect()
+}
+
+/// Lands a batch of readbacks across disjoint title allocations concurrently,
+/// skipping earlier exact overwrites while preserving chronological order for
+/// overlapping ranges.
+pub(crate) fn land_batch(backs: &[Back]) {
+    match backs {
+        [] => return,
+        [single] => {
+            land(single);
+            return;
+        }
+        _ => {}
+    }
+    let meta: Vec<_> = backs
+        .iter()
+        .map(|b| {
+            let (at, end) = b.range();
+            BatchEntry {
+                owner: b.ticket.owner,
+                at,
+                end,
+                footprints: b.footprints.len(),
+                mips: b.mips,
+                valid: b.ticket.valid.load(Ordering::Acquire),
+            }
+        })
+        .collect();
+    let chains = plan_batch(&meta);
+    if chains.len() <= 1 {
+        for chain in &chains {
+            for &idx in chain {
+                land(&backs[idx]);
+            }
+        }
+        return;
+    }
+    crate::shadow::wide_each_scoped(chains.len(), 1, &|lo, hi| {
+        for chain in &chains[lo..hi] {
+            for &idx in chain {
+                land(&backs[idx]);
+            }
+        }
+    });
+}
+
 /// Half-open byte span `[from, to)` covering the first to the last byte where
 /// `tiled` differs from `title`, or `(0, 0)` when both slices match.
 fn diff_range(tiled: &[u8], title: &[u8]) -> (usize, usize) {
+    const CHUNK: usize = 64;
     let len = tiled.len().min(title.len());
-    let Some(first) = tiled[..len].iter().zip(&title[..len]).position(|(a, b)| a != b) else {
+    let mut front = 0;
+    while front + CHUNK <= len && tiled[front..front + CHUNK] == title[front..front + CHUNK] {
+        front += CHUNK;
+    }
+    let Some(rel_first) = tiled[front..len].iter().zip(&title[front..len]).position(|(a, b)| a != b) else {
         return (0, 0);
     };
-    let tail = tiled[..len]
+    let first = front + rel_first;
+    let mut end = len;
+    while end >= first + CHUNK && tiled[end - CHUNK..end] == title[end - CHUNK..end] {
+        end -= CHUNK;
+    }
+    let rel_tail = tiled[first..end]
         .iter()
-        .zip(&title[..len])
+        .zip(&title[first..end])
         .rev()
         .position(|(a, b)| a != b)
         .unwrap_or(0);
-    (first, len - tail)
+    (first, end - rel_tail)
 }
 
 /// Bytes put into title memory, and landings that put none.
 static PUT: AtomicU64 = AtomicU64::new(0);
 static SAME: AtomicU64 = AtomicU64::new(0);
 
+fn parse_same(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_none_or(|v| v != "0")
+}
+
 /// Whether a landing puts only the bytes that differ from title memory
-/// (`VICTORY_TEXBACK_SAME=1`; off by default). Each landing is tiled and
-/// written before the title is told its submission ran.
+/// (`VICTORY_TEXBACK_SAME=0` disables; on by default). Each landing is tiled
+/// and written before the title is told its submission ran.
 fn same() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_TEXBACK_SAME"))
+    *ON.get_or_init(|| parse_same(std::env::var_os("VICTORY_TEXBACK_SAME").as_deref()))
 }
 
 
@@ -447,6 +554,36 @@ mod tests {
         ends[0] = 9;
         ends[63] = 9;
         assert_eq!(diff_range(&ends, &base), (0, 64));
+
+        // Exercise 64-byte chunk skip across multi-chunk spans.
+        let large_base = vec![0x3Cu8; 1025];
+        assert_eq!(diff_range(&large_base, &large_base), (0, 0));
+        let mut large_mid = large_base.clone();
+        large_mid[300] = 0x77;
+        large_mid[901] = 0x88;
+        assert_eq!(diff_range(&large_mid, &large_base), (300, 902));
+    }
+
+    #[test]
+    fn same_defaults_on_and_honors_zero_override() {
+        use std::ffi::OsStr;
+        assert!(parse_same(None));
+        assert!(parse_same(Some(OsStr::new("1"))));
+        assert!(!parse_same(Some(OsStr::new("0"))));
+    }
+
+    #[test]
+    fn plan_batch_deduplicates_exact_overwrites_and_keeps_overlapping_chains_ordered() {
+        let entries = [
+            BatchEntry { owner: 1, at: 0x1000, end: 0x2000, footprints: 4, mips: 2, valid: true },  // 0: superseded by 2
+            BatchEntry { owner: 9, at: 0x3000, end: 0x4000, footprints: 1, mips: 1, valid: false }, // 1: invalid -> dropped
+            BatchEntry { owner: 1, at: 0x1000, end: 0x2000, footprints: 4, mips: 2, valid: true },  // 2: latest for owner 1
+            BatchEntry { owner: 2, at: 0x1000, end: 0x2000, footprints: 4, mips: 2, valid: true },  // 3: distinct owner -> kept
+            BatchEntry { owner: 3, at: 0x1800, end: 0x2800, footprints: 2, mips: 1, valid: true },  // 4: overlaps 2,3 -> same chain
+            BatchEntry { owner: 4, at: 0x5000, end: 0x6000, footprints: 1, mips: 1, valid: true },  // 5: disjoint -> own chain
+        ];
+        let chains = plan_batch(&entries);
+        assert_eq!(chains, vec![vec![2, 3, 4], vec![5]]);
     }
 
     #[test]

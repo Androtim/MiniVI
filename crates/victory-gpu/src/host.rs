@@ -5907,6 +5907,10 @@ fn read_backs(list: &HostList) {
     for back in &list.deferred().texture_backs {
         crate::texback::land(back);
     }
+    read_buffer_backs(list);
+}
+
+fn read_buffer_backs(list: &HostList) {
     for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer of ours, written by the list that has
@@ -7270,12 +7274,26 @@ impl Host {
         let mut last = 0;
         let mut landed = Vec::new();
         let mut telling = std::time::Instant::now();
-        for item in items {
-            telling = match item {
-                Late::Run(mut flight) => {
+        while !items.is_empty() {
+            if matches!(items[0], Late::Run(_)) {
+                let batch_end = items.iter().position(|item| !matches!(item, Late::Run(_))).unwrap_or(items.len());
+                let mut tex_backs = Vec::new();
+                for item in &mut items[..batch_end] {
+                    if let Late::Run(flight) = item {
+                        for &i in &flight.order {
+                            tex_backs.append(&mut flight.lists[i].host().deferred().texture_backs);
+                        }
+                    }
+                }
+                if !tex_backs.is_empty() {
+                    crate::texback::land_batch(&tex_backs);
+                    telling = crate::land::spent(crate::land::stat::READ_BACKS, telling);
+                }
+                for item in items.drain(..batch_end) {
+                    let Late::Run(mut flight) = item else { unreachable!() };
                     last = flight.number;
                     for &i in &flight.order {
-                        read_backs(flight.lists[i].host());
+                        read_buffer_backs(flight.lists[i].host());
                     }
                     if let Some(card) = flight.card {
                         self.card_done(card);
@@ -7289,17 +7307,24 @@ impl Host {
                         }
                     }
                     landed.push((flight.lists, flight.order));
-                    crate::land::spent(crate::land::stat::READ_BACKS, telling)
+                    telling = crate::land::spent(crate::land::stat::READ_BACKS, telling);
                 }
-                Late::Write(at, what, bytes) => {
-                    what.write(at as *mut u8, bytes);
-                    crate::land::spent(crate::land::stat::TOLD, telling)
+            } else {
+                let single_end = items.iter().position(|item| matches!(item, Late::Run(_))).unwrap_or(items.len());
+                for item in items.drain(..single_end) {
+                    telling = match item {
+                        Late::Write(at, what, bytes) => {
+                            what.write(at as *mut u8, bytes);
+                            crate::land::spent(crate::land::stat::TOLD, telling)
+                        }
+                        Late::Signal(fence, value) => {
+                            crate::fence::set(fence as crate::object::This, value);
+                            crate::land::spent(crate::land::stat::TOLD, telling)
+                        }
+                        Late::Run(_) => unreachable!(),
+                    };
                 }
-                Late::Signal(fence, value) => {
-                    crate::fence::set(fence as crate::object::This, value);
-                    crate::land::spent(crate::land::stat::TOLD, telling)
-                }
-            };
+            }
         }
         if tell_first {
             let _giving = crate::timeline::span("landing: descriptor slots given back, after telling");
