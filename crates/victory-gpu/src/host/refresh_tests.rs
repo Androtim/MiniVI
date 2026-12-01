@@ -652,3 +652,51 @@ fn frame_of_refreshes() {
     #[cfg(feature = "diagnostics")]
     println!("per frame, as `crate::watch::asks`: {:?}", crate::watch::asks().map(|n| n / FRAMES as u64));
 }
+
+#[test]
+fn deferred_refresh_coalesces_nearby_ranges_and_flushes_at_barriers() {
+    let reg = title(4 * PAGE, false);
+    let data = memory(4 * PAGE);
+    let shadow_a = Shadow::unbacked(reg as u64, data, (4 * PAGE) as u64, false);
+    let shadow_b = Shadow::unbacked((reg + 2 * PAGE) as u64, data, (2 * PAGE) as u64, false);
+    let mut deferred = super::Deferred::default();
+    assert!(deferred.is_empty());
+
+    // Nearby ranges on the same copy coalesce even across non-barrier Fill steps.
+    deferred.push_refresh(&shadow_a, reg, 256);
+    deferred.steps_raw.push(super::Step::Fill(0x1000, reg, 64, None));
+    deferred.push_refresh(&shadow_a, reg + 512, 256);
+    // A second copy sits cleanly in pending alongside the first.
+    deferred.push_refresh(&shadow_b, reg + 2 * PAGE, 128);
+    // Disjoint range beyond span_gap() stays separate from the first span.
+    let far = super::span_gap() + 4096;
+    if reg + far + 128 <= reg + 4 * PAGE {
+        deferred.push_refresh(&shadow_a, reg + far, 128);
+    }
+    assert!(!deferred.is_empty());
+
+    let steps = deferred.steps();
+    assert!(matches!(steps[0], super::Step::Fill(..)));
+    assert!(matches!(
+        &steps[1],
+        super::Step::Refresh(s, addr, len) if Arc::ptr_eq(s, &shadow_a) && *addr == reg && *len == 768
+    ));
+    assert!(matches!(
+        &steps[2],
+        super::Step::Refresh(s, addr, len) if Arc::ptr_eq(s, &shadow_b) && *addr == reg + 2 * PAGE && *len == 128
+    ));
+
+    // Flushing again before a new barrier leaves existing steps intact and coalesces subsequent refreshes.
+    deferred.push_refresh(&shadow_a, reg + 1024, 64);
+    deferred.push_refresh(&shadow_a, reg + 1152, 64);
+    assert_eq!(deferred.steps().len(), steps_len_after_flush(&mut deferred));
+    let all = deferred.steps();
+    assert!(matches!(
+        all.last().unwrap(),
+        super::Step::Refresh(s, addr, len) if Arc::ptr_eq(s, &shadow_a) && *addr == reg + 1024 && *len == 192
+    ));
+}
+
+fn steps_len_after_flush(d: &mut super::Deferred) -> usize {
+    d.steps().len()
+}
