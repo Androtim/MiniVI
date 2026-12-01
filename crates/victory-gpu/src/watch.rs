@@ -1112,6 +1112,33 @@ impl Bits {
         self.swap_on(block);
     }
 
+    /// Sets every bit of `[first, last)`.
+    fn set_all(&self, first: usize, last: usize) {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, SeqCst};
+        let last = last.min(Bits::PIECES * Bits::WORDS * 64);
+        let mut block = first;
+        while block < last {
+            let word = block / 64;
+            let until = ((word + 1) * 64).min(last);
+            let mask = (u64::MAX >> (64 - (until - block))) << (block % 64);
+            let Some(place) = self.0.get(word / Bits::WORDS) else {
+                break;
+            };
+            if place.load(Acquire).is_null() {
+                let piece: Box<BitsPiece> = Box::new([const { std::sync::atomic::AtomicU64::new(0) }; Bits::WORDS]);
+                let piece = Box::into_raw(piece);
+                if place.compare_exchange(std::ptr::null_mut(), piece, AcqRel, Acquire).is_err() {
+                    // SAFETY: made just now, and another thread's is there.
+                    drop(unsafe { Box::from_raw(piece) });
+                }
+            }
+            if let Some(piece) = self.piece(word) {
+                piece[word % Bits::WORDS].fetch_or(mask, SeqCst);
+            }
+            block = until;
+        }
+    }
+
     /// Sets it; whether it was set already (so too of a block outside the
     /// address space, which has no bit).
     fn swap_on(&self, block: usize) -> bool {
@@ -1241,6 +1268,13 @@ static PUBLISHED: Bits = Bits::new();
 /// lock ([`writing`]): some 700 pieces a frame are landed in memory that is
 /// no view.
 static PROTECTED: Bits = Bits::new();
+
+/// Lock-free atomic mirrors of `Guards::{clean, held}` and `Guards::absent \ Guards::held`,
+/// updated exclusively through [`Guards`] mutation helpers so lock-free `publish()` and
+/// clean/held `guard()` fast-paths never acquire `GUARDS`.
+static CLEAN: Bits = Bits::new();
+static HELD: Bits = Bits::new();
+static ABSENT_UNHELD: Bits = Bits::new();
 
 /// The blocks the title's bytes were put in beside their guards
 /// ([`put_beside`]) and that no asking has told as written since. Such a
@@ -1508,11 +1542,11 @@ fn settle(g: &mut Guards) {
             g.unalias(block);
         }
         for &other in &others {
-            g.clean.remove(other);
+            g.clear_clean(other);
             PUBLISHED.clear(other);
         }
         if g.protected.remove(block) {
-            g.clean.remove(block);
+            g.clear_clean(block);
             PUBLISHED.clear(block);
             PROTECTED.clear(block);
         }
@@ -1611,14 +1645,19 @@ pub(crate) fn opened_for_writing(at: usize) {
 
 /// An asking made blocks of `pages` clean and noted them in the journal.
 fn publish(pages: &[usize]) {
-    let g = guards();
     for &page in pages {
-        if (g.clean.contains(page) || g.held.contains(page)) && !unsettled(page, page + 1) {
+        if (CLEAN.any(page, page + 1) || HELD.any(page, page + 1))
+            && !BESIDE.any(page, page + 1)
+            && !unsettled(page, page + 1)
+        {
             PUBLISHED.set(page);
             // (Put there since, or opened by a fault since: whoever did
             // clears the bit after this is set, or its own bit is found
             // here.)
-            if BESIDE.any(page, page + 1) || unsettled(page, page + 1) {
+            if (!CLEAN.any(page, page + 1) && !HELD.any(page, page + 1))
+                || BESIDE.any(page, page + 1)
+                || unsettled(page, page + 1)
+            {
                 PUBLISHED.clear(page);
             }
         }
@@ -1692,7 +1731,7 @@ pub fn title_memory_allocated(at: usize, len: usize) {
     let mut g = guards();
     let blocks: Vec<usize> = g.held.range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).collect();
     for block in blocks {
-        g.held.remove(block);
+        g.clear_held(block);
         PUBLISHED.clear(block);
     }
 }
@@ -1722,7 +1761,7 @@ pub(crate) fn look_at_holes() {
             // (Or unmapped memory was mapped since the part was taken: told
             // already, and forgotten.)
             let mut g = guards();
-            if g.held.remove(block) {
+            if g.clear_held(block) {
                 PUBLISHED.clear(block);
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| {
@@ -2047,6 +2086,53 @@ impl Guards {
             ALIASED.clear(block);
         }
     }
+
+    fn set_clean(&mut self, block: usize) {
+        self.clean.insert(block);
+        CLEAN.set(block);
+    }
+
+    fn set_clean_range(&mut self, from: usize, to: usize) {
+        self.clean.insert_all(from..to);
+        CLEAN.set_all(from, to);
+    }
+
+    fn clear_clean(&mut self, block: usize) {
+        self.clean.remove(block);
+        CLEAN.clear(block);
+    }
+
+    fn set_absent(&mut self, block: usize) {
+        self.absent.insert(block);
+        if !self.held.contains(block) {
+            ABSENT_UNHELD.set(block);
+        }
+    }
+
+    fn clear_absent(&mut self, block: usize) -> bool {
+        let was = self.absent.remove(block);
+        if was {
+            ABSENT_UNHELD.clear(block);
+        }
+        was
+    }
+
+    fn set_held(&mut self, block: usize) {
+        self.held.insert(block);
+        HELD.set(block);
+        ABSENT_UNHELD.clear(block);
+    }
+
+    fn clear_held(&mut self, block: usize) -> bool {
+        let was = self.held.remove(block);
+        if was {
+            HELD.clear(block);
+            if self.absent.contains(block) {
+                ABSENT_UNHELD.set(block);
+            }
+        }
+        was
+    }
 }
 
 static GUARDS: Mutex<Guards> = Mutex::new(Guards {
@@ -2327,9 +2413,24 @@ pub(crate) fn written_since_taken(at: usize, len: usize) -> bool {
     if len == 0 {
         return false;
     }
-    let g = guards();
-    (at / BLOCK..=(at + len - 1) / BLOCK)
-        .all(|b| !g.clean.contains(b) && !g.absent.contains(b) && !g.protected.contains(b))
+    let (first, last) = (at / BLOCK, (at + len - 1) / BLOCK + 1);
+    !PROTECTED.any(first, last) && !CLEAN.any(first, last) && !HELD.any(first, last) && !ABSENT_UNHELD.any(first, last)
+}
+
+/// True when every block in `[first, last)` is covered by clean (and not
+/// `BESIDE`-written) guards or held placeholders, and none is mid-fault.
+fn range_all_known_lockfree(first: usize, last: usize) -> bool {
+    if first >= last {
+        return true;
+    }
+    for word in first / 64..last.div_ceil(64) {
+        let mask = in_word(word * 64, first, last);
+        let known = (CLEAN.word(word) & !BESIDE.word(word) | HELD.word(word)) & !OPENING.word(word) & !TOLD.word(word);
+        if known & mask != mask {
+            return false;
+        }
+    }
+    true
 }
 
 /// For view memory: the pages of `[start, end)`'s blocks written since
@@ -2346,27 +2447,26 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     let known = !*ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"))
-        && (PROTECTED.any(first, first + 1) || {
-            let g = guards_timed();
-            g.protected.contains(first) || g.absent.contains(first)
-        });
+        && (PROTECTED.any(first, first + 1) || HELD.any(first, first + 1) || ABSENT_UNHELD.any(first, first + 1));
     if !known && !is_view(start, end) {
         return None;
     }
     install();
+    if range_all_known_lockfree(first, last) {
+        // Nothing written, mapped or new since the range was last taken.
+        #[cfg(feature = "diagnostics")]
+        tally(3, 1);
+        return Some(Vec::new());
+    }
     // The holes that an ordinary commit may have filled, with no word of the
     // runtime's. Windows is asked with the lock not held (the range is, no
     // other thread asks about it: `ASKING`); what the runtime tells meanwhile
     // takes the block out of the set, and it is looked at as any other.
-    let unsure: Vec<usize> = {
+    let unsure: Vec<usize> = if ABSENT_UNHELD.any(first, last) {
         let g = guards_timed();
-        if g.clean.range(first..last).count() == last - first && !BESIDE.any(first, last) && !unsettled(first, last) {
-            // Nothing written, mapped or new since the range was last taken.
-            #[cfg(feature = "diagnostics")]
-            tally(3, 1);
-            return Some(Vec::new());
-        }
         g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect()
+    } else {
+        Vec::new()
     };
     let mut came: Vec<(usize, bool)> = Vec::new();
     let mut uncommitted_until = first;
@@ -2388,7 +2488,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     #[cfg(feature = "diagnostics")]
     tally(4, 1);
     for &(block, view) in &came {
-        if g.absent.remove(block) && !view {
+        if g.clear_absent(block) && !view {
             g.foreign.insert(block);
         }
     }
@@ -2400,32 +2500,24 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         let known = (g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word)) & !OPENING.word(word) & !TOLD.word(word);
         written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
     }
-    // Query soft-view ranges while holding `g` and refresh after each lock
-    // yield below so concurrent view realizations are never missed.
-    let mut soft = if written.is_empty() {
-        Vec::new()
-    } else {
-        soft_runs(first * BLOCK, (last - first) * BLOCK)
-    };
     let mut run: Option<(usize, usize)> = None;
     for &block in &written {
         if let Some((from, to)) = run
             && to != block
         {
-            protect(&mut g, from, to, &soft);
+            protect(&mut g, from, to);
             run = None;
             // Faults of the title's wait for the lock: each block is done on
             // its own, and looked at anew below.
             drop(g);
             g = guards_timed();
-            soft = soft_runs(block * BLOCK, (last - block) * BLOCK);
         }
         // Opened by a fault that took no lock, or another view of such a
         // block's page, and not settled yet: told as written, and left as it
         // is (`OPENING`).
         if unsettled(block, block + 1) {
             if let Some((from, to)) = run.take() {
-                protect(&mut g, from, to, &soft);
+                protect(&mut g, from, to);
             }
             continue;
         }
@@ -2438,22 +2530,22 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             // because one could not be made so. (Or clean, and bytes were put
             // in beside the guard: it stays.)
             if let Some((from, to)) = run.take() {
-                protect(&mut g, from, to, &soft);
+                protect(&mut g, from, to);
             }
             if g.clean.contains(block) {
                 continue;
             }
             if cover(&mut g, block, block + 1) {
-                g.clean.insert(block);
+                g.set_clean(block);
             }
         } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
             run = Some((run.map_or(block, |r| r.0), block + 1));
         } else if let Some((from, to)) = run.take() {
-            protect(&mut g, from, to, &soft);
+            protect(&mut g, from, to);
         }
     }
     if let Some((from, to)) = run {
-        protect(&mut g, from, to, &soft);
+        protect(&mut g, from, to);
     }
     drop(g);
     #[cfg(feature = "diagnostics")]
@@ -2511,10 +2603,10 @@ fn is_view(start: usize, end: usize) -> bool {
 /// at every other view of them are made read-only too: a write through
 /// one of those is this memory written, and only a fault can say so.
 /// `VICTORY_VIEW_GUARD=0` leaves the other views as they are, as before.
-fn protect(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)]) {
+fn protect(g: &mut Guards, from: usize, to: usize) {
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Taken, from, to, 0);
-    protect_here(g, from, to, soft);
+    protect_here(g, from, to);
     cover(g, from, to);
 }
 
@@ -2555,7 +2647,7 @@ fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
         }
         if !covered {
             all = false;
-            g.clean.remove(block);
+            g.clear_clean(block);
         }
     }
     all
@@ -2626,8 +2718,9 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
 }
 
 /// [`protect`] for one range, without the other views of its pages.
-fn protect_here(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)]) {
+fn protect_here(g: &mut Guards, from: usize, to: usize) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    let soft = soft_runs(from * BLOCK, (to - from) * BLOCK);
     let set = |from: usize, to: usize| {
         let mut old = 0;
         #[cfg(feature = "diagnostics")]
@@ -2657,7 +2750,7 @@ fn protect_here(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)])
     };
     let note = |g: &mut Guards, from: usize, to: usize| {
         g.protected.insert_all(from..to);
-        g.clean.insert_all(from..to);
+        g.set_clean_range(from, to);
     };
     // Ahead of the protection (`PROTECTED`).
     (from..to).for_each(|block| PROTECTED.set(block));
@@ -2691,9 +2784,9 @@ fn protect_here(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)])
             tally(9, 1);
         }
         if block < uncommitted_until {
-            g.absent.insert(block);
+            g.set_absent(block);
             if known_holes() && placeholder(block) {
-                g.held.insert(block);
+                g.set_held(block);
             }
         }
     }
@@ -2737,7 +2830,7 @@ fn open(g: &mut Guards, start: usize, end: usize) -> usize {
                 let other = other / BLOCK;
                 if one {
                     // Before the first can be written.
-                    g.clean.remove(other);
+                    g.clear_clean(other);
                     PUBLISHED.clear(other);
                     continue;
                 }
@@ -2763,7 +2856,7 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
     // write of the others' bytes.
     for &block in blocks {
         g.protected.remove(block);
-        g.clean.remove(block);
+        g.clear_clean(block);
         PUBLISHED.clear(block);
     }
     for &block in blocks {
@@ -2828,8 +2921,8 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
             // Nothing known of them stands while they are left alone.
             let absent: Vec<usize> = g.absent.range(first..last).collect();
             for block in absent {
-                g.absent.remove(block);
-                if g.held.remove(block) {
+                g.clear_absent(block);
+                if g.clear_held(block) {
                     PUBLISHED.clear(block);
                 }
             }
@@ -2969,7 +3062,7 @@ pub fn title_memory_splitting(at: usize, len: usize) {
     // (The view itself too: the part that stays is read-only until then. And
     // all of them told as written before the first is writable.)
     for &other in &others {
-        g.clean.remove(other / BLOCK);
+        g.clear_clean(other / BLOCK);
         PUBLISHED.clear(other / BLOCK);
     }
     open(&mut g, at, at.saturating_add(len));
@@ -3218,7 +3311,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
     let blocks: Vec<usize> = g.protected.range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).collect();
     for block in blocks {
         g.protected.remove(block);
-        g.clean.remove(block);
+        g.clear_clean(block);
         PUBLISHED.clear(block);
         PROTECTED.clear(block);
     }
@@ -3246,8 +3339,8 @@ pub fn title_memory_freed(at: usize, len: usize) {
     }
     let absent: Vec<usize> = g.absent.range(first..end).collect();
     for block in absent {
-        g.absent.remove(block);
-        if g.held.remove(block) {
+        g.clear_absent(block);
+        if g.clear_held(block) {
             PUBLISHED.clear(block);
         }
     }
@@ -3349,8 +3442,8 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGuard<'static,
     BESIDE.clear_all(range.start, range.end);
     let absent: Vec<usize> = g.absent.range(range.clone()).collect();
     for block in absent {
-        g.absent.remove(block);
-        if g.held.remove(block) {
+        g.clear_absent(block);
+        if g.clear_held(block) {
             PUBLISHED.clear(block);
         }
     }
@@ -5927,5 +6020,101 @@ mod many_askers_tests {
         let report = super::lock_holders(1.0);
         assert!(report.contains("watch.rs:"), "unexpected report: {report}");
         assert!(report.contains("<-"), "expected holder <- waiter pair: {report}");
+    }
+
+    #[test]
+    fn guards_atomic_mirrors_stay_in_lockstep_and_unlock_guard_fast_path() {
+        let base = 0x5500_0000_0000usize / super::BLOCK;
+        let clean_blk = base;
+        let held_blk = base + 1;
+        let unheld_blk = base + 2;
+        let range_clean = (base + 3)..(base + 5);
+
+        {
+            let mut g = super::guards();
+            g.set_clean(clean_blk);
+            g.set_absent(held_blk);
+            g.set_held(held_blk);
+            g.set_absent(unheld_blk);
+            g.set_clean_range(range_clean.start, range_clean.end);
+        }
+
+        assert!(super::CLEAN.any(clean_blk, clean_blk + 1));
+        assert!(super::HELD.any(held_blk, held_blk + 1));
+        assert!(!super::ABSENT_UNHELD.any(held_blk, held_blk + 1));
+        assert!(super::ABSENT_UNHELD.any(unheld_blk, unheld_blk + 1));
+        assert!(!super::HELD.any(unheld_blk, unheld_blk + 1));
+        assert!(super::range_all_known_lockfree(clean_blk, held_blk + 1));
+        assert!(super::range_all_known_lockfree(range_clean.start, range_clean.end));
+        assert!(!super::range_all_known_lockfree(clean_blk, unheld_blk + 1));
+
+        super::BESIDE.set(clean_blk);
+        assert!(!super::range_all_known_lockfree(clean_blk, held_blk + 1));
+        super::BESIDE.clear(clean_blk);
+        assert!(super::range_all_known_lockfree(clean_blk, held_blk + 1));
+
+        super::OPENING.set(held_blk);
+        assert!(!super::range_all_known_lockfree(clean_blk, held_blk + 1));
+        super::OPENING.clear(held_blk);
+        assert!(super::range_all_known_lockfree(clean_blk, held_blk + 1));
+
+        {
+            let mut g = super::guards();
+            assert!(g.clear_held(held_blk));
+            assert!(!super::HELD.any(held_blk, held_blk + 1));
+            assert!(super::ABSENT_UNHELD.any(held_blk, held_blk + 1));
+            assert!(g.clear_absent(held_blk));
+            assert!(!super::ABSENT_UNHELD.any(held_blk, held_blk + 1));
+            assert!(g.clear_absent(unheld_blk));
+            assert!(!super::ABSENT_UNHELD.any(unheld_blk, unheld_blk + 1));
+            g.clear_clean(clean_blk);
+            for b in range_clean {
+                g.clear_clean(b);
+            }
+        }
+        assert!(!super::CLEAN.any(clean_blk, base + 5));
+    }
+
+    #[test]
+    fn publish_is_lock_free_and_respects_beside_and_unsettled() {
+        let base = 0x5600_0000_0000usize / super::BLOCK;
+        let clean_blk = base;
+        let held_blk = base + 1;
+        let beside_blk = base + 2;
+        let opening_blk = base + 3;
+
+        {
+            let mut g = super::guards();
+            g.set_clean(clean_blk);
+            g.set_absent(held_blk);
+            g.set_held(held_blk);
+            g.set_clean(beside_blk);
+            g.set_clean(opening_blk);
+        }
+        super::BESIDE.set(beside_blk);
+        super::OPENING.set(opening_blk);
+
+        // Calling publish while GUARDS is held on this thread proves it never acquires GUARDS.
+        let held_guard = super::guards();
+        super::publish(&[clean_blk, held_blk, beside_blk, opening_blk]);
+        drop(held_guard);
+
+        assert!(super::PUBLISHED.any(clean_blk, clean_blk + 1));
+        assert!(super::PUBLISHED.any(held_blk, held_blk + 1));
+        assert!(!super::PUBLISHED.any(beside_blk, beside_blk + 1));
+        assert!(!super::PUBLISHED.any(opening_blk, opening_blk + 1));
+
+        {
+            let mut g = super::guards();
+            for b in [clean_blk, beside_blk, opening_blk] {
+                g.clear_clean(b);
+                super::PUBLISHED.clear(b);
+            }
+            g.clear_absent(held_blk);
+            g.clear_held(held_blk);
+            super::PUBLISHED.clear(held_blk);
+        }
+        super::BESIDE.clear(beside_blk);
+        super::OPENING.clear(opening_blk);
     }
 }
