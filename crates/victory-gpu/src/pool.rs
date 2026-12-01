@@ -75,15 +75,13 @@ fn normalize_block_used(used: u64, block_size: u64) -> u64 {
 /// ([`crate::host::keep_freed`]), else [`SPARE`]. Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
-    let limit = spares(memory, crate::host::keep_freed() && !pressure, pressure);
-    SPARES.store(limit, Ordering::Relaxed);
+    let keep = crate::host::keep_freed() && !pressure;
+    let limit = spares(memory, keep, pressure);
+    let texture_limit = texture_spares(memory, keep, pressure, crate::residency::limited_host_ram());
+    // Store the texture limit so `Ripe::now()` and `Pool::rested()` agree with `room()`.
+    SPARES.store(texture_limit, Ordering::Relaxed);
     let tick = now();
     let finished_sub = crate::host::submissions().1;
-    let texture_limit = if crate::residency::limited_host_ram() {
-        limit.min(SPARE)
-    } else {
-        limit
-    };
     // Collect evicted empty blocks under each lock and release COM handles outside locks.
     let mut dropped_heaps: Vec<ID3D12Heap> = Vec::new();
     for class_pool in &TEXTURES {
@@ -121,6 +119,11 @@ fn spares(memory: Option<[u64; 4]>, keep: bool, pressure: bool) -> usize {
         Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
         _ => SPARE,
     }
+}
+
+fn texture_spares(memory: Option<[u64; 4]>, keep: bool, pressure: bool, limited_host_ram: bool) -> usize {
+    let limit = spares(memory, keep, pressure);
+    if limited_host_ram { limit.min(SPARE) } else { limit }
 }
 
 /// Milliseconds until a piece given back is used again. (It was three
@@ -1845,5 +1848,32 @@ mod tests {
         assert!(sparse_small < BLOCK_BYTES / 2);
         assert_eq!(dense_medium, (BLOCK_BYTES * 3) / 4);
         assert!(dense_medium >= BLOCK_BYTES / 2);
+    }
+
+    #[test]
+    fn limited_host_ram_spare_limit_does_not_oscillate_with_room_and_ahead() {
+        assert_eq!(texture_spares(Some([100, 50, 0, 0]), true, false, true), SPARE);
+        assert_eq!(texture_spares(Some([100, 50, 0, 0]), true, false, false), SPARE_KEPT);
+        assert_eq!(texture_spares(Some([100, 95, 0, 0]), true, false, true), 0);
+        assert_eq!(texture_spares(Some([100, 50, 0, 0]), true, true, true), 0);
+
+        let block_size = TEXTURE_BLOCKS[0];
+        let mut pool: Pool<u64> = Pool::new(block_size, 0, SPARE_KEPT);
+        let mut dropped = Vec::new();
+        let made = std::cell::Cell::new(0u64);
+        let mut make = || {
+            made.set(made.get() + 1);
+            Some(made.get())
+        };
+        let texture_limit = texture_spares(Some([100, 50, 0, 0]), true, false, true);
+        let ripe = Ripe { ahead: 2usize.min(texture_limit), ..Ripe::ALL };
+        for tick in 1..=5 {
+            let _ = pool.take_ripe(4096, 4096, tick, 0, ripe, &mut dropped, &mut make).unwrap();
+            pool.reclaim(tick, 0, texture_limit, true, &mut dropped);
+        }
+        assert_eq!(pool.given, 0);
+        assert!(dropped.is_empty());
+        assert_eq!(made.get(), 2);
+        assert_eq!(pool.blocks(), 2);
     }
 }

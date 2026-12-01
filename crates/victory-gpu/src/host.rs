@@ -12308,7 +12308,7 @@ impl Meter {
                          given back; textures waiting for a place: {no_place_now} looks since the last line, {no_place} since the \
                          start",
                         if crate::pool::gate() { "" } else { " (VICTORY_POOL_GATE=0: a block is made whenever none has room)" },
-                        n * 64,
+                        (free + h0 + h1 + h2 + h3) >> 20,
                         free >> 20,
                         h0 >> 20,
                         h1 >> 20,
