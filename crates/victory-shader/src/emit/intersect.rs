@@ -38,6 +38,87 @@ thread_local! {
     /// and their directory.)
     pub(in crate::emit) static TEST_MEMORY: std::cell::Cell<Option<(u32, u64)>> =
         const { std::cell::Cell::new(None) };
+    /// Opt-in for unit tests to lower with `VICTORY_BVH_NO_HIT=1`.
+    pub(in crate::emit) static TEST_NO_HIT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// Opt-in for unit tests to lower with `VICTORY_BVH_MISS=1`.
+    pub(in crate::emit) static TEST_MISS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    /// Whether the program currently being translated traces shadow rays
+    /// ([`occlusion_program`]).
+    pub(in crate::emit) static OCCLUSION: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Sets thread-local `OCCLUSION` for `container` while running `f`, restoring
+/// its prior value on return or unwind.
+pub(in crate::emit) fn with_program<T>(container: &[u8], f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            OCCLUSION.set(self.0);
+        }
+    }
+    let _reset = Reset(OCCLUSION.replace(occlusion_program(container)));
+    f()
+}
+
+/// Returns whether `container` is a shadow-ray shader (`CS_RaytraceShadows*`).
+/// Such shaders only mark a pixel occluded when traversal ends on a triangle hit;
+/// unless `VICTORY_SHADOW_RAYS_LIT=1` is set, unbuilt-structure misses would leave
+/// shadow rays unshadowed and produce bright dots across shaded surfaces.
+pub(in crate::emit) fn occlusion_program(container: &[u8]) -> bool {
+    const NAME: &[u8] = b"CS_RaytraceShadows";
+    !shadow_rays_lit() && container.windows(NAME.len()).any(|w| w == NAME)
+}
+
+/// `VICTORY_SHADOW_RAYS_LIT=1`: shadow rays miss nodes like other rays when
+/// ray-tracing structures are not built (keyed in the shader cache).
+fn shadow_rays_lit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADOW_RAYS_LIT").is_some_and(|v| v == "1"))
+}
+
+/// Child pointer returned by a box node for shadow rays without structures: a
+/// kind-0 triangle one node past the structure base, so traversal follows it
+/// without reading memory and does not treat it as zero ("no hit").
+const OCCLUDER: u32 = 8;
+
+/// Hit distance fraction along the ray returned for synthetic shadow occlusion.
+const OCCLUDER_AT: f32 = 0.996;
+
+/// `VICTORY_BVH_NO_HIT=1` (disabled when `VICTORY_BVH_BUILDER=1`): node tests
+/// short-circuit without reading `SLOT_MEMORY` or touching `SLOT_FAULTS`
+/// (returning miss, or synthetic occlusion for `CS_RaytraceShadows*` unless
+/// `VICTORY_SHADOW_RAYS_LIT=1`).
+fn no_hit() -> bool {
+    #[cfg(test)]
+    if TEST_NO_HIT.get() {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_BVH_NO_HIT").is_some_and(|v| v == "1")
+            && !std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")
+    })
+}
+
+/// `VICTORY_BVH_MISS=1` (disabled when `VICTORY_BVH_BUILDER=1`): node tests
+/// miss (or return synthetic occlusion for `CS_RaytraceShadows*`) with no
+/// title-memory reads (keyed in the shader cache).
+fn bvh_miss() -> bool {
+    #[cfg(test)]
+    if TEST_MISS.get() {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_BVH_MISS").is_some_and(|v| v == "1")
+            && !std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")
+    })
 }
 
 /// Where the instruction's node is.
@@ -136,6 +217,42 @@ impl<'a> Lower<'a> {
             inverse: [f[7], f[8], f[9]],
         };
         let c = self.cur;
+        if no_hit() || bvh_miss() {
+            // Structures are not built: skip memory/fault-buffer lookups entirely.
+            let (k4, k6) = (self.s.m.i32(4), self.s.m.i32(6));
+            let pair = self.s.m.bin(c, Bin::And, pointer, k6);
+            let is_box = self.s.m.cmp(c, pred::EQ, pair, k4);
+            let none = self.s.m.i32(bvh::NONE);
+            if OCCLUSION.get() {
+                // Shadow rays return synthetic occlusion so shaded pixels stay shadowed.
+                let k7 = self.s.m.i32(7);
+                let kind = self.s.m.bin(c, Bin::And, pointer, k7);
+                let is_triangle = self.s.m.cmp(c, pred::IULT, kind, k4);
+                let at = self.s.m.f32(OCCLUDER_AT.to_bits());
+                let t = self.s.m.bin(c, Bin::Mul, ray.extent, at);
+                let far = self.s.m.f32(1e38f32.to_bits());
+                let near = self.s.m.cmp(c, pred::OLT, t, far);
+                let t = self.s.m.select(c, near, t, far);
+                let t = self.as_int(t);
+                let hit = [1.0f32, 0.25, 0.25].map(|f| self.s.m.i32(f.to_bits()));
+                let child = self.s.m.i32(OCCLUDER);
+                let boxes = [child, none, none, none];
+                let triangle = [t, hit[0], hit[1], hit[2]];
+                for k in 0..4 {
+                    let miss = self.s.m.i32(bvh::MISS[k].to_bits());
+                    let leaf = self.s.m.select(c, is_triangle, triangle[k], miss);
+                    let r = self.s.m.select(c, is_box, boxes[k], leaf);
+                    self.write(inst, Reg::V(dst + k as u8), r, guard);
+                }
+                return Ok(());
+            }
+            for (k, miss) in bvh::MISS.into_iter().enumerate() {
+                let miss = self.s.m.i32(miss.to_bits());
+                let r = self.s.m.select(c, is_box, none, miss);
+                self.write(inst, Reg::V(dst + k as u8), r, guard);
+            }
+            return Ok(());
+        }
         let at = match nodes {
             BvhNodes::Resource => {
                 let src = self
