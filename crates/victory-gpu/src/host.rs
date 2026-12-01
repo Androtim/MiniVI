@@ -5391,11 +5391,11 @@ impl RelayBack {
             }
         }
         land::spent(land::stat::BACK, merging);
-        for ((_, from, to), written) in self.work.iter().zip(written) {
+        for ((shadow, from, to), written) in self.work.iter().zip(written) {
             COPY_BACK[1].fetch_add(written, Ordering::Relaxed);
+            shadow.note_quiet_compared_address(*from, *to, written as usize);
             #[cfg(feature = "diagnostics")]
             crate::copystat::compared(*from, to - from, written as usize);
-            let _ = (from, to);
         }
     }
 }
@@ -6755,12 +6755,14 @@ impl Host {
                     if upcheck::on() {
                         upcheck::declared(r.shadow.id(), r.span.from as usize, r.span.to as usize);
                     }
+                    let mut range_changed = !r.compared;
                     if any_fetched {
                         let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
                         for p in 0..r.span.pieces {
                             if fetched.binary_search(&(copy, r.span.first + p)).is_err() {
                                 continue;
                             }
+                            range_changed = true;
                             let (lo, hi) = r.shadow.card_piece(&r.span, p);
                             if lo < hi && !seen.contains(&(copy, lo, hi)) {
                                 let key = (r.shadow.id(), r.shadow.span().0 as usize + lo, hi - lo);
@@ -6779,6 +6781,9 @@ impl Host {
                                 total += (hi - lo) as u64;
                             }
                         }
+                    }
+                    if r.compared {
+                        r.shadow.note_quiet_compared(r.span.from as usize, r.span.to as usize, usize::from(range_changed));
                     }
                     crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
                 }
@@ -7299,6 +7304,9 @@ impl Host {
         }
         for (r, written) in plan.ranges.iter().zip(written) {
             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+            if r.compared {
+                r.shadow.note_quiet_compared(r.span.from as usize, r.span.to as usize, written);
+            }
             let (from, to) = r.declared;
             #[cfg(feature = "diagnostics")]
             crate::copystat::compared(from, to - from, written);
@@ -12178,6 +12186,7 @@ impl Meter {
         submit_split_line(frames);
         fresh_open_line(frames);
         crate::heap_marks::line(frames);
+        crate::quiet::log(frames);
         #[cfg(feature = "diagnostics")]
         split_line(frames);
         {
