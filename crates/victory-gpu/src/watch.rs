@@ -3199,6 +3199,12 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
 }
 
+/// Runs `f`, gathering per-range descriptor invalidation notes on this thread
+/// into one lock acquisition at completion ([`crate::descriptor::host::remapped_gathered`]).
+pub fn title_memory_notes_gathered<R>(f: impl FnOnce() -> R) -> R {
+    crate::descriptor::host::remapped_gathered(f)
+}
+
 /// The runtime is about to unmap title memory `[at, at + len)`: it is
 /// nothing of ours any more. Its protection goes with it. Until the change
 /// is done ([`Remapping`]) no refresh guards what is there: one that did

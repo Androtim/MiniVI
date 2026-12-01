@@ -1055,15 +1055,57 @@ fn stale_rule() -> Rule {
 /// ([`HostHeap::texture_slots_remapped`]). Called with the runtime's own
 /// locks held: this locks one mutex of its own and calls nothing.
 pub(crate) fn remapped(at: usize, len: usize) {
-    use std::sync::atomic::Ordering::Relaxed;
-    let (start, end) = (at as u64, at.saturating_add(len) as u64);
-    if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
+    let kept = GATHERED.with_borrow_mut(|kept| match kept {
+        Some(kept) => {
+            kept.push((at, len));
+            true
+        }
+        None => false,
+    });
+    if kept {
         return;
     }
-    let mut ranges = REMAPPED.lock().unwrap_or_else(|e| e.into_inner());
-    STALE[1].fetch_add(1, Relaxed);
-    if ranges.record(start, end, REMAP_LIMIT) {
-        STALE[2].fetch_add(1, Relaxed);
+    remapped_ranges([(at, len)]);
+}
+
+thread_local! {
+    /// Ranges deferred by [`remapped`] while inside [`remapped_gathered`].
+    static GATHERED: std::cell::RefCell<Option<Vec<(usize, usize)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` while buffering per-range `remapped` calls into a single lock
+/// acquisition at completion (`VICTORY_MAP_ONCE=1`).
+pub(crate) fn remapped_gathered<R>(f: impl FnOnce() -> R) -> R {
+    struct Flush;
+    impl Drop for Flush {
+        fn drop(&mut self) {
+            if let Some(kept) = GATHERED.with_borrow_mut(Option::take) {
+                remapped_ranges(kept);
+            }
+        }
+    }
+    if GATHERED.with_borrow(Option::is_some) {
+        return f();
+    }
+    GATHERED.with_borrow_mut(|kept| *kept = Some(Vec::new()));
+    let _flush = Flush;
+    f()
+}
+
+/// Records `spans` into `REMAPPED` under a single mutex acquisition.
+pub(crate) fn remapped_ranges(spans: impl IntoIterator<Item = (usize, usize)>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut ranges = None;
+    for (at, len) in spans {
+        let (start, end) = (at as u64, at.saturating_add(len) as u64);
+        if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
+            continue;
+        }
+        let locked = ranges.get_or_insert_with(|| REMAPPED.lock().unwrap_or_else(|e| e.into_inner()));
+        STALE[1].fetch_add(1, Relaxed);
+        if locked.record(start, end, REMAP_LIMIT) {
+            STALE[2].fetch_add(1, Relaxed);
+        }
     }
 }
 
@@ -7097,6 +7139,22 @@ mod tests {
         }
         assert_eq!(heap.refresh_remapped(&history, 11), 0);
         assert!(heap.texture_slots_due(12, 8).0.is_empty(), "slot 1 must not be spuriously rescanned");
+    }
+
+    #[test]
+    fn remapped_gathered_batches_notes_until_outer_exit() {
+        let at = 0x5000_0000usize;
+        SPANNED[0].fetch_min(at as u64, std::sync::atomic::Ordering::Relaxed);
+        SPANNED[1].fetch_max((at + 0x1_0000) as u64, std::sync::atomic::Ordering::Relaxed);
+        let before = REMAPPED.lock().unwrap_or_else(|e| e.into_inner()).latest;
+        remapped_gathered(|| {
+            remapped(at, 0x1000);
+            remapped_gathered(|| remapped(at + 0x2000, 0x1000));
+            // Inner nested scope must not flush early before the outer call ends.
+            assert_eq!(REMAPPED.lock().unwrap_or_else(|e| e.into_inner()).latest, before);
+        });
+        let after = REMAPPED.lock().unwrap_or_else(|e| e.into_inner()).latest;
+        assert_eq!(after, before + 2);
     }
 
     /// Memory the runtime maps under a slot's texture makes the slot due
