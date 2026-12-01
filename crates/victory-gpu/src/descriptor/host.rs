@@ -124,6 +124,139 @@ impl Made {
 
 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// Bitset allocator over a view heap's `capacity` dynamic descriptor slots.
+/// Unused tail bits past `capacity` in the final word are initialized to `1`
+/// so word-level scans never cross the heap boundary.
+pub(crate) struct DynamicPool {
+    cursor: u32,
+    capacity: u32,
+    taken: Vec<u64>,
+}
+
+impl DynamicPool {
+    fn new(capacity: u32) -> Self {
+        let cap = capacity as usize;
+        let words = cap.div_ceil(64);
+        let mut taken = vec![0u64; words];
+        let rem = cap & 63;
+        if rem != 0
+            && let Some(last) = taken.last_mut()
+        {
+            *last = !0u64 << rem;
+        }
+        Self { cursor: 0, capacity, taken }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn is_taken(&self, index: usize) -> Option<bool> {
+        (index < self.capacity as usize).then(|| (self.taken[index / 64] >> (index & 63)) & 1 != 0)
+    }
+
+    fn find_run_in_range(&self, start: usize, end: usize, n: usize) -> Option<usize> {
+        let end = end.min(self.capacity as usize);
+        if n == 0 || end.saturating_sub(start) < n {
+            return None;
+        }
+        let first_word = start / 64;
+        let last_word = (end - 1) / 64;
+        let mut run = 0usize;
+        for w in first_word..=last_word {
+            let mut word = self.taken[w];
+            if w == first_word {
+                let sb = start & 63;
+                if sb != 0 {
+                    word |= (1u64 << sb) - 1;
+                }
+            }
+            if w == last_word {
+                let eb = end & 63;
+                if eb != 0 {
+                    word |= !0u64 << eb;
+                }
+            }
+            if word == 0 {
+                let run_start = w * 64 - run;
+                run += 64;
+                if run >= n {
+                    return Some(run_start);
+                }
+            } else if word == u64::MAX {
+                run = 0;
+            } else {
+                let tz = word.trailing_zeros() as usize;
+                if run + tz >= n {
+                    return Some(w * 64 - run);
+                }
+                if n <= 64 {
+                    let mut free = (!word) & !((1u64 << tz) - 1);
+                    while free != 0 {
+                        let bit = free.trailing_zeros() as usize;
+                        let len = (!(free >> bit)).trailing_zeros() as usize;
+                        if len >= n {
+                            return Some(w * 64 + bit);
+                        }
+                        let next_bit = bit + len;
+                        if next_bit >= 64 {
+                            break;
+                        }
+                        free &= !0u64 << next_bit;
+                    }
+                }
+                run = word.leading_zeros() as usize;
+            }
+        }
+        None
+    }
+
+    fn mark_taken(&mut self, first: usize, n: usize) {
+        let end = first.saturating_add(n).min(self.capacity as usize);
+        if first >= end {
+            return;
+        }
+        let first_word = first / 64;
+        let last_word = (end - 1) / 64;
+        for w in first_word..=last_word {
+            let lo = if w == first_word { first & 63 } else { 0 };
+            let hi = if w == last_word && (end & 63) != 0 { end & 63 } else { 64 };
+            let mask = ((!0u64) << lo) & ((!0u64) >> (64 - hi));
+            self.taken[w] |= mask;
+        }
+    }
+
+    fn clear_taken(&mut self, first: usize, n: usize) -> u32 {
+        let end = first.saturating_add(n).min(self.capacity as usize);
+        if first >= end {
+            return 0;
+        }
+        let first_word = first / 64;
+        let last_word = (end - 1) / 64;
+        let mut given = 0u32;
+        for w in first_word..=last_word {
+            let lo = if w == first_word { first & 63 } else { 0 };
+            let hi = if w == last_word && (end & 63) != 0 { end & 63 } else { 64 };
+            let mask = ((!0u64) << lo) & ((!0u64) >> (64 - hi));
+            given += (self.taken[w] & mask).count_ones();
+            self.taken[w] &= !mask;
+        }
+        given
+    }
+
+    fn alloc(&mut self, n: usize) -> Option<usize> {
+        let cap = self.capacity as usize;
+        if n == 0 || n > cap {
+            return None;
+        }
+        let cursor = self.cursor as usize;
+        let second_end = cursor.saturating_add(n.saturating_sub(1)).min(cap);
+        let first = self
+            .find_run_in_range(cursor, cap, n)
+            .or_else(|| self.find_run_in_range(0, second_end, n))?;
+        self.mark_taken(first, n);
+        self.cursor = ((first + n) % cap) as u32;
+        Some(first)
+    }
+}
+
 pub(crate) struct HostHeap {
     /// Identity of this host heap instance, checked by [`release`] so a stale
     /// list resetting after a title heap was replaced at the same address does
@@ -182,7 +315,7 @@ pub(crate) struct HostHeap {
     kept_raw: Box<[std::sync::atomic::AtomicUsize]>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
-    next: Mutex<(u32, Vec<bool>)>,
+    next: Mutex<DynamicPool>,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a table needs, the search is not made. Once the world
     /// had taken them all, every later table of the frame searched every
@@ -1987,7 +2120,11 @@ pub(crate) fn slot_story(slot: u32) -> String {
         let mut text = if index < host.count {
             format!("title slot {index}, made from {}", host.describe_slot(index).unwrap_or_default())
         } else {
-            let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).1.get((index - host.count) as usize).copied();
+            let taken = host
+                .next
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_taken((index - host.count) as usize);
             format!("dynamic slot {} (taken {taken:?})", index - host.count)
         };
         if twin {
@@ -2336,7 +2473,7 @@ impl HostHeap {
             away_count: std::sync::atomic::AtomicUsize::new(0),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
             kept_raw: (0..count + extra).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
-            next: Mutex::new((0, vec![false; extra as usize])),
+            next: Mutex::new(DynamicPool::new(extra)),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
@@ -2507,6 +2644,11 @@ impl HostHeap {
         self.marks.get(index).map(|write| write != 0)
     }
 
+    /// Current number of unallocated dynamic slots in this heap.
+    pub(crate) fn dynamic_free(&self) -> u32 {
+        self.free.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
@@ -2518,34 +2660,12 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let (next, taken) = &mut *guard;
         let free = self.free.load(std::sync::atomic::Ordering::Relaxed);
         let enough = free >= n && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
-        let n = n as usize;
-        // Search from `next` on, then from the start (extending past cursor by
-        // n - 1 so contiguous runs crossing the cursor are not missed).
-        let cursor = *next as usize;
-        let end = self.dynamic as usize;
-        let second_end = cursor.saturating_add(n.saturating_sub(1)).min(end);
-        let starts = (cursor..end).chain(0..second_end);
-        let mut run = 0;
-        let mut found = None;
-        let mut last = usize::MAX;
-        for at in starts.take(if enough { usize::MAX } else { 0 }) {
-            // A run cannot wrap past the end.
-            if at != last.wrapping_add(1) {
-                run = 0;
-            }
-            last = at;
-            run = if taken[at] { 0 } else { run + 1 };
-            if run == n {
-                found = Some(at + 1 - n);
-                break;
-            }
-        }
+        let found = if enough { guard.alloc(n as usize) } else { None };
         let Some(first) = found else {
             if enough {
-                self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
+                self.too_long.fetch_min(n, std::sync::atomic::Ordering::Relaxed);
             }
             self.note_room();
             static ONCE: std::sync::Once = std::sync::Once::new();
@@ -2554,7 +2674,7 @@ impl HostHeap {
                     n,
                     free,
                     capacity = self.dynamic,
-                    fragmented = free as usize >= n,
+                    fragmented = free >= n,
                     "no free dynamic descriptor slots: a table is not made"
                 );
             });
@@ -2568,10 +2688,8 @@ impl HostHeap {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        taken[first..first + n].fill(true);
-        self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
+        self.free.fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
         self.note_room();
-        *next = ((first + n) % end) as u32;
         Some(self.count + first as u32)
     }
 
@@ -3856,19 +3974,41 @@ impl HostHeap {
     ///
     /// [`dynamic`]: HostHeap::dynamic
     pub(crate) fn release(&self, id: u64, first: u32, n: u32) {
-        if id != self.id {
+        if id != self.id || n == 0 {
             return;
         }
         let Some(at) = first.checked_sub(self.count) else {
             return;
         };
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = (at + n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
+        let given = guard.clear_taken(at as usize, n as usize);
+        if given > 0 {
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            slots.fill(false);
+            self.note_room();
+        }
+    }
+
+    /// Gives back a batch of `(id, first, n)` dynamic slot ranges under a
+    /// single [`Self::next`] lock acquisition.
+    pub(crate) fn release_batch(&self, ranges: &[(u64, u32, u32)]) {
+        if ranges.is_empty() {
+            return;
+        }
+        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let mut total_given = 0u32;
+        for &(id, first, n) in ranges {
+            if id != self.id || n == 0 {
+                continue;
+            }
+            let Some(at) = first.checked_sub(self.count) else {
+                continue;
+            };
+            total_given += guard.clear_taken(at as usize, n as usize);
+        }
+        if total_given > 0 {
+            self.free.fetch_add(total_given, std::sync::atomic::Ordering::Relaxed);
+            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
             self.note_room();
         }
     }
@@ -3876,12 +4016,22 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
-        let kept = make_twinned(view, self.at(index), self.twin(index));
+        self.make_at_inner(index, view, false);
+    }
+
+    /// Like [`HostHeap::make_at`], assuming the caller has already settled pending
+    /// residency work once for the table.
+    pub(crate) fn make_at_settled(&self, index: u32, view: &View) {
+        self.make_at_inner(index, view, true);
+    }
+
+    fn make_at_inner(&self, index: u32, view: &View, settled: bool) {
+        let kept = make_twinned(view, self.at_inner(index, settled), self.twin_inner(index, settled));
         if kept.is_none() {
-            null_for(view, self.at(index));
+            null_for(view, self.at_inner(index, settled));
         }
-        self.put(index);
-        self.twin_made(index, kept.is_some() && twinned(view));
+        self.copy_to_inner(index, 0, settled);
+        self.twin_made_inner(index, kept.is_some() && twinned(view), settled);
         self.write_stride(index, if kept.is_some() { view_stride_word(view) } else { 0 });
         self.write_address(index, view_address(view).unwrap_or(0));
         self.keep(index, kept.flatten());
@@ -3893,6 +4043,22 @@ impl HostHeap {
     /// ([`ListViews`]). What is known of the record in this recording;
     /// `None` (the slot is not made): not a view kept so.
     pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> Option<Listed> {
+        let mut copies = ListedCopyBatch::new();
+        let listed = self.make_listed_batched(recording, words, index, &mut copies)?;
+        copies.flush();
+        Some(listed)
+    }
+
+    /// Like [`HostHeap::make_listed`], accumulating descriptor copies into `copies`
+    /// so an entire table can flush with one `CopyDescriptors` call, assuming
+    /// pending residency work has already been settled for the batch.
+    pub(crate) fn make_listed_batched(
+        &self,
+        recording: u64,
+        words: [u32; 3],
+        index: u32,
+        copies: &mut ListedCopyBatch,
+    ) -> Option<Listed> {
         if self.sampler {
             return None;
         }
@@ -3927,12 +4093,20 @@ impl HostHeap {
                 views.made.insert(words, ListView { view, at, twin, stride_word, address, kept, listed });
             }
             let made = &views.made[&words];
-            self.copy_from(index, views.slot(made.at));
+            #[cfg(feature = "diagnostics")]
+            if let Some(written) = self.written.get(index as usize) {
+                written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+            }
+            copies.push(self.cpu_inner(index, true), views.slot(made.at));
             if made.twin && twins {
-                self.copy_from(self.raw + index, views.slot(made.at + 1));
+                #[cfg(feature = "diagnostics")]
+                if let Some(written) = self.written.get((self.raw + index) as usize) {
+                    written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+                }
+                copies.push(self.cpu_inner(self.raw + index, true), views.slot(made.at + 1));
                 self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
             } else {
-                self.clear_twin(index);
+                self.clear_twin_inner(index, true);
             }
             self.write_stride(index, made.stride_word);
             self.write_address(index, made.address);
@@ -3943,6 +4117,7 @@ impl HostHeap {
 
     /// As [`HostHeap::copy_to`], from the slot `from`, which the card does not
     /// see.
+    #[allow(dead_code)]
     fn copy_from(&self, to: u32, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
         #[cfg(feature = "diagnostics")]
         if let Some(written) = self.written.get(to as usize) {
@@ -3955,15 +4130,25 @@ impl HostHeap {
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
     pub(crate) fn make_null(&self, index: u32) {
+        self.make_null_inner(index, false);
+    }
+
+    /// Like [`HostHeap::make_null`], assuming the caller has already settled pending
+    /// residency work once for the table.
+    pub(crate) fn make_null_settled(&self, index: u32) {
+        self.make_null_inner(index, true);
+    }
+
+    fn make_null_inner(&self, index: u32, settled: bool) {
         if self.sampler {
             self.null_sampler(index);
         } else {
-            null_view(self.at(index));
-            self.put(index);
+            null_view(self.at_inner(index, settled));
+            self.copy_to_inner(index, 0, settled);
             self.write_stride(index, 0);
             self.write_address(index, 0);
         }
-        self.clear_twin(index);
+        self.clear_twin_inner(index, settled);
         self.keep(index, None);
     }
 
@@ -7685,6 +7870,100 @@ mod tests {
         assert_eq!(read_address(s0), 0x0000_0123_DEAD_BEEFu64);
         heap.make_null(s0);
         assert_eq!(read_address(s0), 0);
+    }
+
+    #[test]
+    fn dynamic_pool_bitset_handles_word_boundaries_large_runs_and_batch_release() {
+        let mut pool = DynamicPool::new(200);
+        // Word boundaries: 63, then 2 crossing word 0->1, then 65 crossing words 1->2.
+        let a = pool.alloc(63).unwrap();
+        let b = pool.alloc(2).unwrap();
+        let c = pool.alloc(65).unwrap();
+        assert_eq!((a, b, c), (0, 63, 65));
+        // Tail capacity enforcement (200 - 130 = 70 free; 71 must fail, 70 succeeds and wraps cursor to 0).
+        assert_eq!(pool.alloc(71), None);
+        assert_eq!(pool.alloc(70), Some(130));
+        assert_eq!(pool.alloc(1), None);
+        // Free a and b, allocate 64 crossing 0->1.
+        assert_eq!(pool.clear_taken(a, 63), 63);
+        assert_eq!(pool.clear_taken(a, 63), 0); // idempotent double-release
+        assert_eq!(pool.clear_taken(b, 2), 2);
+        let d = pool.alloc(64).unwrap();
+        assert_eq!(d, 0);
+        // Only bit 64 remains free across the entire pool.
+        assert_eq!(pool.alloc(2), None);
+        assert_eq!(pool.alloc(1), Some(64));
+        assert_eq!(pool.alloc(1), None);
+
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        let initial_free = heap.dynamic_free();
+        let r0 = heap.dynamic(10).unwrap();
+        let r1 = heap.dynamic(66).unwrap();
+        assert_eq!(heap.dynamic_free(), initial_free - 76);
+        heap.release_batch(&[
+            (heap.id().wrapping_add(1), r0, 10), // mismatched heap id ignored
+            (heap.id(), 0, 4),                   // below self.count ignored
+            (heap.id(), r0, 10),
+            (heap.id(), r1, 66),
+        ]);
+        assert_eq!(heap.dynamic_free(), initial_free);
+    }
+}
+
+/// Accumulates single-slot copies from [`ListViews`] to host dynamic slots so an entire
+/// table flushes in one batched `CopyDescriptors` call.
+pub(crate) struct ListedCopyBatch {
+    dst: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    src: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+}
+
+impl ListedCopyBatch {
+    pub(crate) fn new() -> Self {
+        Self { dst: Vec::new(), src: Vec::new() }
+    }
+
+    fn push(&mut self, dst: D3D12_CPU_DESCRIPTOR_HANDLE, src: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        self.dst.push(dst);
+        self.src.push(src);
+    }
+
+    pub(crate) fn flush(&mut self) {
+        if self.dst.is_empty() {
+            return;
+        }
+        if let Some(host) = host() {
+            if self.dst.len() == 1 {
+                // SAFETY: `self.dst[0]` lies in the live shader-visible host heap and
+                // `self.src[0]` lies in the calling thread's live `ListViews` heap.
+                unsafe {
+                    host.device.CopyDescriptorsSimple(
+                        1,
+                        self.dst[0],
+                        self.src[0],
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    );
+                }
+            } else {
+                let n = self.dst.len() as u32;
+                // SAFETY: all `n` source and destination handles are distinct live CPU
+                // descriptors matching `CBV_SRV_UAV`; `None` sizes copy 1 descriptor each.
+                unsafe {
+                    host.device.CopyDescriptors(
+                        n,
+                        self.dst.as_ptr(),
+                        None,
+                        n,
+                        self.src.as_ptr(),
+                        None,
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    );
+                }
+            }
+        }
+        self.dst.clear();
+        self.src.clear();
     }
 }
 

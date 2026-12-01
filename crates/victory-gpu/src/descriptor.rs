@@ -966,6 +966,38 @@ pub(crate) fn release_dynamic(heap: usize, id: u64, first: u32, n: u32) {
     }
 }
 
+/// Gives back a list's dynamic slot allocations under one [`SHADER_HEAPS`] read
+/// lock acquisition and one [`host::HostHeap::release_batch`] lock per contiguous
+/// heap run, clearing `slots`.
+#[cfg(windows)]
+pub(crate) fn release_dynamic_batch(slots: &mut Vec<(usize, u64, u32, u32)>) {
+    if slots.is_empty() {
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut i = 0;
+    let mut batch: Vec<(u64, u32, u32)> = Vec::new();
+    while i < slots.len() {
+        let heap = slots[i].0;
+        let host = heaps
+            .iter()
+            .any(|&(_, _, h)| h == heap)
+            // SAFETY: registered heaps remain live while `SHADER_HEAPS` read lock is held.
+            .then(|| unsafe { &*(heap as *const Heap) })
+            .and_then(|h| h.host.get()?.as_ref());
+        batch.clear();
+        while i < slots.len() && slots[i].0 == heap {
+            let (_, id, first, n) = slots[i];
+            batch.push((id, first, n));
+            i += 1;
+        }
+        if let Some(host) = host {
+            host.release_batch(&batch);
+        }
+    }
+    slots.clear();
+}
+
 /// Runs `f` with the host heap of the title's largest view heap, if there is
 /// one (nothing is waited for).
 #[cfg(windows)]

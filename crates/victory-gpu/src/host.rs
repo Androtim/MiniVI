@@ -73,13 +73,28 @@ unsafe impl Send for Host {}
 // SAFETY: as above.
 unsafe impl Sync for Host {}
 
+/// Shards retired GPU object queues across 64 cache-line-padded shards so
+/// concurrent recording threads never contend on a single global mutex.
+const RETIRED_SHARDS: usize = 64;
+
+#[repr(align(64))]
+struct RetiredShard {
+    oldest: std::sync::atomic::AtomicU64,
+    queue: Mutex<std::collections::VecDeque<(u64, Retired)>>,
+}
+
 /// Host objects the title let go of while a submission may still use them
 /// (a texture its descriptors name, a descriptor slot's old resource), by
 /// the submission count they wait for. The title's descriptor writes and
 /// releases reach the host at once, from its own threads, while the host
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
-static RETIRED: Mutex<std::collections::VecDeque<(u64, Retired)>> = Mutex::new(std::collections::VecDeque::new());
+static RETIRED: [RetiredShard; RETIRED_SHARDS] = [const {
+    RetiredShard {
+        oldest: std::sync::atomic::AtomicU64::new(u64::MAX),
+        queue: Mutex::new(std::collections::VecDeque::new()),
+    }
+}; RETIRED_SHARDS];
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -762,6 +777,32 @@ pub(crate) fn submissions() -> (u64, u64) {
     (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire))
 }
 
+/// Whether retired objects are sharded across 64 thread-local queues
+/// (`VICTORY_RETIRED_SHARDS=0`: collapse to shard 0).
+fn retired_shards_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RETIRED_SHARDS").is_none_or(|v| v != "0"))
+}
+
+fn retired_shard() -> &'static RetiredShard {
+    if !retired_shards_enabled() {
+        return &RETIRED[0];
+    }
+    static NEXT_SHARD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    thread_local! {
+        static SHARD: usize = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) & (RETIRED_SHARDS - 1);
+    }
+    let idx = SHARD.try_with(|&i| i).unwrap_or(0);
+    &RETIRED[idx]
+}
+
+fn push_retired(started: u64, item: Retired) {
+    let shard = retired_shard();
+    let mut retired = shard.queue.lock().unwrap_or_else(|e| e.into_inner());
+    retired.push_back((started, item));
+    shard.oldest.fetch_min(started, Ordering::Release);
+}
+
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
@@ -774,10 +815,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push_back((started, Retired::Any(Box::new(object))));
+    push_retired(started, Retired::Any(Box::new(object)));
 }
 
 /// [`retire`] for a resource.
@@ -790,7 +828,7 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
+    push_retired(started, Retired::Resource(object));
 }
 
 /// How many submissions later than it could (the last one that may use it
@@ -863,15 +901,24 @@ fn graveyard(done: Vec<(u64, Retired)>) {
 fn bury(finished: u64) {
     uav_pool::drain_retired_uavs(finished);
     let finished = finished.saturating_sub(bury_lag());
-    let done: Vec<(u64, Retired)> = {
-        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-        let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
-        if n == 0 {
-            return;
+    let mut done: Vec<(u64, Retired)> = Vec::new();
+    for shard in &RETIRED {
+        if shard.oldest.load(Ordering::Acquire) > finished {
+            continue;
         }
-        retired.drain(..n).collect()
-    };
-    if !done.is_empty() && bury_beside() {
+        let mut retired = shard.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
+        if n > 0 {
+            done.extend(retired.drain(..n));
+        }
+        shard
+            .oldest
+            .store(retired.front().map_or(u64::MAX, |e| e.0), Ordering::Release);
+    }
+    if done.is_empty() {
+        return;
+    }
+    if bury_beside() {
         graveyard(done);
     } else {
         drop(done);
@@ -880,7 +927,9 @@ fn bury(finished: u64) {
 
 #[cfg(test)]
 mod graveyard_tests {
-    use super::{Retired, graveyard, parse_bury_beside};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::{RETIRED, Retired, bury, graveyard, parse_bury_beside, push_retired};
 
     #[test]
     fn bury_beside_defaults_on_and_honors_zero_opt_out() {
@@ -905,6 +954,49 @@ mod graveyard_tests {
             .recv_timeout(std::time::Duration::from_secs(2))
             .expect("graveyard worker must drop retired objects promptly");
         assert_ne!(dropped_on, caller);
+    }
+
+    #[test]
+    fn sharded_retired_queues_drain_across_threads_in_order() {
+        struct CountDrop(std::sync::Arc<AtomicUsize>);
+        impl Drop for CountDrop {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        // Clear any leftover entries from earlier tests in the same process.
+        bury(u64::MAX);
+        // Wait briefly for graveyard thread if bury_beside is enabled.
+        let dropped = std::sync::Arc::new(AtomicUsize::new(0));
+        let base_sub = 1_000_000u64;
+        let threads: Vec<_> = (0..4u64)
+            .map(|t| {
+                let dropped = dropped.clone();
+                std::thread::spawn(move || {
+                    push_retired(base_sub + t * 10, Retired::Any(Box::new(CountDrop(dropped.clone()))));
+                    push_retired(base_sub + 100 + t * 10, Retired::Any(Box::new(CountDrop(dropped))));
+                })
+            })
+            .collect();
+        for th in threads {
+            th.join().unwrap();
+        }
+        // `bury(finished)` subtracts `bury_lag()`; account for `bury_lag()` when choosing cutoffs.
+        let lag = super::bury_lag();
+        bury(base_sub + 35 + lag);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while dropped.load(Ordering::SeqCst) < 4 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(dropped.load(Ordering::SeqCst), 4, "only entries <= base_sub+35 must drain");
+
+        bury(base_sub + 150 + lag);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while dropped.load(Ordering::SeqCst) < 8 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(dropped.load(Ordering::SeqCst), 8, "remaining entries must drain");
+        assert!(RETIRED.iter().all(|s| s.oldest.load(Ordering::Acquire) == u64::MAX));
     }
 }
 
@@ -9652,10 +9744,18 @@ impl HostList {
     /// [`HostList::scratch`] and the buffer it lies in, for a descriptor
     /// slot to hold: the slot outlives the list's use of it.
     pub(crate) fn scratch_held(&self, len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
+        let (buffer, base, gpu, data) = self.scratch_held_with_base(len)?;
+        let _ = base;
+        Some((buffer, gpu, data))
+    }
+
+    /// Like [`HostList::scratch_held`], also returning the buffer's base GPU
+    /// virtual address so callers avoid a redundant `GetGPUVirtualAddress` COM call.
+    pub(crate) fn scratch_held_with_base(&self, len: u64) -> Option<(ID3D12Resource, u64, u64, *mut u8)> {
         let (buffer, at, data) = self.scratch_at(len)?;
         // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() } + at;
-        Some((buffer, gpu, data))
+        let base = unsafe { buffer.GetGPUVirtualAddress() };
+        Some((buffer, base, base + at, data))
     }
 
     /// [`HostList::scratch`]: the buffer, the offset in it and the CPU
