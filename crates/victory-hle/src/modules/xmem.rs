@@ -150,11 +150,10 @@ pub fn reserve_title_spare() {
     if mb == 0 {
         return;
     }
-    const MEM_TOP_DOWN: u32 = 0x10_0000;
-    reserve_title_spare_mb(mb, MEM_TOP_DOWN);
+    reserve_title_spare_mb(mb);
 }
 
-fn reserve_title_spare_mb(mb: usize, _flags_top_down: u32) {
+fn reserve_title_spare_mb(mb: usize) {
     let (lowest, highest) = address_range(0);
     reserve_window_spare(&TITLE_SPARE, mb, lowest, highest, "title spare");
 }
@@ -219,18 +218,25 @@ fn reserve_window_spare(slot: &Mutex<usize>, mb: usize, lowest: usize, highest: 
     );
 }
 
-/// Releases [`TITLE_SPARE`] and [`LOW_SPARE`], returning whether either was held.
-fn release_title_spare() -> bool {
-    let mut freed = false;
-    for spare in [&TITLE_SPARE, &LOW_SPARE] {
-        let mut spare = spare.lock().unwrap_or_else(|e| e.into_inner());
-        if *spare != 0 {
-            // SAFETY: our own reservation, nothing committed or mapped inside it.
-            freed |= unsafe { VirtualFree(*spare as *mut c_void, 0, MEM_RELEASE) } != 0;
-            *spare = 0;
-        }
+fn release_spare_slot(slot: &Mutex<usize>) -> bool {
+    let mut spare = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if *spare == 0 {
+        return false;
     }
+    // SAFETY: our own reservation, nothing committed or mapped inside it.
+    let freed = unsafe { VirtualFree(*spare as *mut c_void, 0, MEM_RELEASE) } != 0;
+    *spare = 0;
     freed
+}
+
+/// Releases the startup spare belonging to `flags`' address window
+/// (`ADDRESS_32BIT` -> [`LOW_SPARE`], otherwise [`TITLE_SPARE`]).
+fn release_spare_for(flags: u64) -> bool {
+    if flags & ADDRESS_32BIT != 0 {
+        release_spare_slot(&LOW_SPARE)
+    } else {
+        release_spare_slot(&TITLE_SPARE)
+    }
 }
 
 /// Returns `(largest_free_bytes, free_region_count)` in `[lowest, highest)`.
@@ -373,7 +379,7 @@ pub extern "system" fn XMemVirtualAlloc(
     if at.is_null() && constrained {
         let error = std::io::Error::last_os_error();
         let (gap, runs) = largest_free_gap(lowest, highest);
-        let spare = release_title_spare();
+        let spare = release_spare_for(flags);
         if spare {
             at = allocate(kind);
         }
@@ -4314,29 +4320,48 @@ mod tests {
     #[test]
     fn title_spare_reserves_and_releases_within_title_window() {
         let _guard = SPARE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        const MEM_TOP_DOWN: u32 = 0x10_0000;
         let (lowest, highest) = address_range(0);
         let (gap, runs) = largest_free_gap(lowest, highest);
         assert!(gap > 0 && runs > 0);
         // Reserve a small test spare window and verify release frees it cleanly.
-        assert!(!release_title_spare());
-        reserve_title_spare_mb(16, MEM_TOP_DOWN);
-        assert!(release_title_spare());
-        assert!(!release_title_spare());
+        assert!(!release_spare_for(0));
+        reserve_title_spare_mb(16);
+        assert!(release_spare_for(0));
+        assert!(!release_spare_for(0));
     }
 
     #[test]
     fn low_spare_reserves_below_4gib_and_releases_cleanly() {
         let _guard = SPARE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        assert!(!release_title_spare());
+        assert!(!release_spare_for(ADDRESS_32BIT));
         reserve_low_spare_mb(16);
         let addr = *LOW_SPARE.lock().unwrap_or_else(|e| e.into_inner());
         assert!(
             (0x1_0000..=(u32::MAX as usize)).contains(&addr),
             "expected low spare below 4 GiB, got {addr:#x}"
         );
-        assert!(release_title_spare());
+        assert!(release_spare_for(ADDRESS_32BIT));
         assert_eq!(*LOW_SPARE.lock().unwrap_or_else(|e| e.into_inner()), 0);
-        assert!(!release_title_spare());
+        assert!(!release_spare_for(ADDRESS_32BIT));
+    }
+
+    #[test]
+    fn releasing_one_window_spare_leaves_other_intact() {
+        let _guard = SPARE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = release_spare_for(0);
+        let _ = release_spare_for(ADDRESS_32BIT);
+
+        reserve_title_spare_mb(16);
+        reserve_low_spare_mb(16);
+
+        assert!(release_spare_for(ADDRESS_32BIT));
+        assert_eq!(*LOW_SPARE.lock().unwrap_or_else(|e| e.into_inner()), 0);
+        assert_ne!(*TITLE_SPARE.lock().unwrap_or_else(|e| e.into_inner()), 0);
+        assert!(!release_spare_for(ADDRESS_32BIT));
+        assert_ne!(*TITLE_SPARE.lock().unwrap_or_else(|e| e.into_inner()), 0);
+
+        assert!(release_spare_for(0));
+        assert_eq!(*TITLE_SPARE.lock().unwrap_or_else(|e| e.into_inner()), 0);
+        assert!(!release_spare_for(0));
     }
 }
