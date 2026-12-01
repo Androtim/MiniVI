@@ -260,7 +260,7 @@ fn wait_resident_buffers_value(value: Option<&std::ffi::OsStr>) -> bool {
 
 /// Whether plain buffers are waited for as well ([`wait_resident`]).
 /// `VICTORY_WAIT_RESIDENT=textures` waits for texture blocks and textures only.
-fn wait_resident_buffers() -> bool {
+pub(crate) fn wait_resident_buffers() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| wait_resident_buffers_value(std::env::var_os("VICTORY_WAIT_RESIDENT").as_deref()))
 }
@@ -284,15 +284,15 @@ pub(crate) fn not_resident() -> D3D12_HEAP_FLAGS {
 
 /// [`not_resident`], [`resident`] and [`mapped`] for a plain buffer
 /// ([`wait_resident_buffers`]).
-fn buffer_not_resident() -> D3D12_HEAP_FLAGS {
+pub(crate) fn buffer_not_resident() -> D3D12_HEAP_FLAGS {
     if wait_resident_buffers() { not_resident() } else { D3D12_HEAP_FLAG_NONE }
 }
 
-fn buffer_resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
+pub(crate) fn buffer_resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
     if wait_resident_buffers() { resident(device, object) } else { Ok(()) }
 }
 
-fn buffer_mapped(device: &ID3D12Device) -> windows::core::Result<()> {
+pub(crate) fn buffer_mapped(device: &ID3D12Device) -> windows::core::Result<()> {
     if wait_resident_buffers() { mapped(device) } else { Ok(()) }
 }
 
@@ -13508,6 +13508,13 @@ impl Host {
     fn shared_buffer_with(&self, size: u64, wait_residency: bool) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
+        if wait_residency
+            && let Some((buffer, data)) = crate::ahead::alloc_pooled_shared(self, size)
+        {
+            #[cfg(feature = "diagnostics")]
+            crate::book::made(&buffer, || "a pooled shared buffer".into());
+            return Some((buffer, data));
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
             CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
@@ -13674,6 +13681,13 @@ impl Host {
     fn uav_buffer_with(&self, size: u64, wait_residency: bool) -> Option<ID3D12Resource> {
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
+        if wait_residency
+            && let Some(buffer) = crate::ahead::alloc_pooled_card(self, size)
+        {
+            #[cfg(feature = "diagnostics")]
+            crate::book::made(&buffer, || "a pooled unordered access buffer".into());
+            return Some(buffer);
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
