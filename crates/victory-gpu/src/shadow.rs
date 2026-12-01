@@ -105,6 +105,8 @@ pub(crate) struct Shadow {
     wc: AtomicU8,
     /// A window in card memory the CPU maps ([`window_mapped_for`]).
     mapped: bool,
+    /// Set when unregistered or evicted from its lookup table so descriptor-heap caches drop stale entries.
+    retired: AtomicBool,
     /// Skips repeated copyback declarations after consecutive zero-change compares.
     quiet: crate::quiet::Quiet,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
@@ -4162,6 +4164,16 @@ impl Shadow {
         list.defer_refresh(self, address as usize, len as usize);
     }
 
+    /// Whether this copy has been unregistered or retired from its lookup table.
+    pub(crate) fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
+    }
+
+    /// Marks this copy as retired from its lookup table.
+    pub(crate) fn mark_retired(&self) {
+        self.retired.store(true, Ordering::Release);
+    }
+
     /// The bytes of the host buffer.
     pub(crate) fn width(&self) -> u64 {
         // SAFETY: a live buffer.
@@ -4205,6 +4217,7 @@ impl Shadow {
             changes_only: Default::default(),
             wc: AtomicU8::new(0),
             mapped: false,
+            retired: AtomicBool::new(false),
             quiet: Default::default(),
             place: None,
         }
@@ -6331,7 +6344,11 @@ pub(crate) fn register_with_flags(resource: usize, start: u64, len: u64, unorder
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    buffers().remove(&(start, resource));
+    if let Some(entry) = buffers().remove(&(start, resource))
+        && let Some(shadow) = entry.shadow
+    {
+        shadow.mark_retired();
+    }
 }
 
 /// The title buffer holding `address`, as (start, length), without making
@@ -6373,6 +6390,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     }
     let n = gone.len() as u64;
     for shadow in gone {
+        shadow.mark_retired();
         crate::host::retire(shadow);
     }
     n
@@ -7401,5 +7419,19 @@ mod hash_pool_tests {
     fn snapshot_pressure_cap_keeps_warm_floor_until_critical() {
         assert_eq!(super::snapshot_pressure_cap(false), (4, 16 << 20));
         assert_eq!(super::snapshot_pressure_cap(true), (0, 0));
+    }
+
+    #[test]
+    fn unregister_marks_cached_shadow_retired() {
+        let Some(_) = host() else { return };
+        let mut backing = vec![0u8; 4096];
+        let start = backing.as_mut_ptr() as u64;
+        let fake_resource = 0xDEAD_C0DE_7777usize;
+        super::register_with_flags(fake_resource, start, 4096, false);
+        let shadow = super::find(start, 64).expect("registered buffer gets shadow");
+        assert!(!shadow.is_retired());
+        super::unregister(fake_resource, start);
+        assert!(shadow.is_retired());
+        drop(shadow);
     }
 }

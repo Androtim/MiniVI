@@ -7442,6 +7442,9 @@ impl Host {
         late_threads();
         if let Some(cut) = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
+            for list in &runs {
+                list.take_coming();
+            }
             card_steps::cut_for(&runs)
         } {
             match split(lists, order, cut) {
@@ -7867,6 +7870,9 @@ impl Host {
         late: bool,
         publish: bool,
     ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        for run in runs {
+            run.take_coming();
+        }
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_begins();
@@ -8773,7 +8779,6 @@ impl HostList {
         self.batches_common();
         self.between_common();
         self.card_budget_out();
-        self.take_coming();
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
@@ -8792,7 +8797,7 @@ impl HostList {
     }
 
     /// `work` finds, on a thread of ours, refreshes that belong at this
-    /// place among the list's steps; they are there when the list is closed.
+    /// place among the list's steps; they are spliced before submission.
     pub(crate) fn refreshes_coming(&self, work: impl FnOnce() -> Vec<aside::Refresh> + Send + 'static) {
         self.take_coming();
         let at = self.deferred().steps().len();
@@ -8801,7 +8806,7 @@ impl HostList {
     }
 
     /// The refreshes that were still to come are put among the steps.
-    fn take_coming(&self) {
+    pub(crate) fn take_coming(&self) {
         let Some((at, coming)) = self.coming.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             return;
         };
@@ -9003,6 +9008,7 @@ impl HostList {
     pub(crate) fn has_recorded_work(&self) -> bool {
         !self.deferred().is_empty()
             || !self.states.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            || self.coming.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 
     /// Moves a title texture's host copy to `wanted` (a host state) in this
@@ -10458,7 +10464,7 @@ fn split_line(frames: f64) {
     );
     tracing::info!(
         "the pass over the heap's views per frame: {:.1} ms looking at slots, {:.1} their copies' spans and refreshes, {:.1} textures; the \
-         first two beside the recording (VICTORY_HEAP_PASS_ASIDE), {:.1} ms waited for at the lists' close",
+         first two beside the recording (VICTORY_HEAP_PASS_ASIDE), {:.1} ms waited for at submission",
         h[0],
         h[1],
         h[2],
