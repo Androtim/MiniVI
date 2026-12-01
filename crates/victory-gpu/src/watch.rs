@@ -240,7 +240,14 @@ impl PageEpochs {
         leaf[page & (Self::L2_LEN - 1)].store(now, Release);
     }
 
-    fn all_within(&self, first: usize, last: usize, taken: &[std::sync::atomic::AtomicU64], ranged: u64) -> bool {
+    fn all_within(
+        &self,
+        first: usize,
+        last: usize,
+        taken: &[std::sync::atomic::AtomicU64],
+        ranged: u64,
+        all_copied: bool,
+    ) -> bool {
         use std::sync::atomic::Ordering::Acquire;
         if last > Self::MAX_PAGES {
             return false;
@@ -267,7 +274,7 @@ impl PageEpochs {
             let w = leaf[first & (Self::L2_LEN - 1)].load(Acquire);
             return w <= t;
         }
-        if ranged == 0 && taken.iter().any(|at| at.load(Acquire) == 0) {
+        if !all_copied && ranged == 0 && taken.iter().any(|at| at.load(Acquire) == 0) {
             return false;
         }
         let mut page = first;
@@ -980,6 +987,7 @@ pub(crate) fn nothing_new_with(
     base: usize,
     copied_at: &[std::sync::atomic::AtomicU64],
     ranged: u64,
+    all_copied: bool,
 ) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let known = published(start, end);
@@ -993,7 +1001,7 @@ pub(crate) fn nothing_new_with(
     let Some(taken) = first.checked_sub(base).and_then(|from| copied_at.get(from..last - base)) else {
         return false;
     };
-    WRITTEN_EPOCHS.all_within(first, last, taken, ranged)
+    WRITTEN_EPOCHS.all_within(first, last, taken, ranged, all_copied)
 }
 
 /// Zero-allocation single-range lock-free [`nothing_new_with`]: skips [`JOURNAL`]
@@ -1005,6 +1013,7 @@ pub(crate) fn nothing_new_single(
     base: usize,
     copied_at: &[std::sync::atomic::AtomicU64],
     ranged: u64,
+    all_copied: bool,
 ) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let known = published(start, end);
@@ -1018,7 +1027,7 @@ pub(crate) fn nothing_new_single(
     let Some(taken) = first.checked_sub(base).and_then(|from| copied_at.get(from..last - base)) else {
         return false;
     };
-    WRITTEN_EPOCHS.all_within(first, last, taken, ranged)
+    WRITTEN_EPOCHS.all_within(first, last, taken, ranged, all_copied)
 }
 impl Tracked {
     /// Takes changed pages of `[from, to)`, cut to the tracked range. A
@@ -4321,24 +4330,27 @@ mod parts_tests {
         let table = PageEpochs::new();
         let taken = [AtomicU64::new(5), AtomicU64::new(5), AtomicU64::new(5), AtomicU64::new(5)];
         // Untouched region: all within when taken != 0.
-        assert!(table.all_within(100, 101, &taken[..1], 0));
-        assert!(table.all_within(100, 104, &taken, 0));
+        assert!(table.all_within(100, 101, &taken[..1], 0, false));
+        assert!(table.all_within(100, 104, &taken, 0, false));
+        assert!(table.all_within(100, 104, &taken, 0, true));
         // Untaken page (0) with ranged == 0 returns false; with ranged >= write returns true.
         let untaken = [AtomicU64::new(0)];
-        assert!(!table.all_within(100, 101, &untaken, 0));
-        assert!(table.all_within(100, 101, &untaken, 5));
+        assert!(!table.all_within(100, 101, &untaken, 0, false));
+        assert!(table.all_within(100, 101, &untaken, 5, false));
         // Writing page 102 at epoch 6 invalidates [100, 104) and [102, 103), not [100, 102).
         table.set(102, 6);
-        assert!(table.all_within(100, 102, &taken[..2], 0));
-        assert!(!table.all_within(102, 103, &taken[2..3], 0));
-        assert!(!table.all_within(100, 104, &taken, 0));
-        assert!(table.all_within(100, 104, &taken, 6));
+        assert!(table.all_within(100, 102, &taken[..2], 0, false));
+        assert!(table.all_within(100, 102, &taken[..2], 0, true));
+        assert!(!table.all_within(102, 103, &taken[2..3], 0, false));
+        assert!(!table.all_within(100, 104, &taken, 0, false));
+        assert!(!table.all_within(100, 104, &taken, 0, true));
+        assert!(table.all_within(100, 104, &taken, 6, false));
         // Cross-L1 / L0 boundary page (beyond 64 MiB and 4 GiB) works cleanly.
         let high = (1usize << 16) + 1025;
         table.set(high, 12);
         let one = [AtomicU64::new(11)];
-        assert!(!table.all_within(high, high + 1, &one, 0));
-        assert!(table.all_within(high, high + 1, &one, 12));
+        assert!(!table.all_within(high, high + 1, &one, 0, false));
+        assert!(table.all_within(high, high + 1, &one, 12, false));
     }
 }
 
