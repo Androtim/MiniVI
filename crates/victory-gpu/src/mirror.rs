@@ -26,7 +26,7 @@
 //! Nothing is added while the diffuse stand-in is off or has kept no frame
 //! yet, nor while the title's rays run.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::RECT;
@@ -72,28 +72,27 @@ fn parse(set: Option<&str>) -> f32 {
     }
 }
 
-/// The title texture that holds the colour of the mirror view's surfaces, as
-/// the last material mask was made from it, and the frame that was in.
-static COLOUR: AtomicUsize = AtomicUsize::new(0);
-static COLOUR_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Cross-list fallback holding `(resource, frame)` of the mirror view's surface
+/// colour when the mask draw and sky pass record on different command lists.
+static COLOUR_FALLBACK: Mutex<(usize, u64)> = Mutex::new((0, u64::MAX));
 
 /// The mask's draw reads `resource` as the view's colour.
 pub(crate) fn note_colour(resource: usize) {
-    COLOUR.store(resource, Relaxed);
-    COLOUR_FRAME.store(crate::frame::current(), Relaxed);
+    let mut slot = COLOUR_FALLBACK.lock().unwrap_or_else(|e| e.into_inner());
+    *slot = (resource, crate::frame::current());
 }
 
 /// The colour noted in the frame being recorded, if one was (an address
 /// from an earlier frame may be of a texture the title has released).
 pub(crate) fn colour() -> Option<usize> {
-    let colour = COLOUR.load(Relaxed);
-    (colour != 0 && COLOUR_FRAME.load(Relaxed) == crate::frame::current()).then_some(colour)
+    let (colour, frame) = *COLOUR_FALLBACK.lock().unwrap_or_else(|e| e.into_inner());
+    (colour != 0 && frame == crate::frame::current()).then_some(colour)
 }
 
 /// Passes recorded since the start, for diagnostics.
 pub(crate) static LIT: AtomicU64 = AtomicU64::new(0);
 
-const VIEWS: u32 = 64;
+const VIEWS: u32 = 1024;
 
 /// The stand-in's buffers as `crate::ambient` lays them out: 64 x 36 cells
 /// and then their slow mean; 160 x 90 points of three entries, each colour's
@@ -102,7 +101,7 @@ const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=4, b0), DescriptorTable(SRV(t0)), UAV(u1), UAV(u2)"
 #define CELLS (64 * 36)
 #define PX 160
-cbuffer Set : register(b0) { float level; float decode; float constant; float spare; };
+cbuffer Set : register(b0) { float level; float decode; float constant; float gathered; };
 Texture2D<float4> colour : register(t0);
 RWStructuredBuffer<float4> cells : register(u1);
 RWStructuredBuffer<float4> points : register(u2);
@@ -111,8 +110,8 @@ struct Corner {
     nointerpolation float3 around : AROUND;
 };
 // The light around, once for the triangle: the constant, or the mean of one
-// point in a hundred with a fifth of the picture's slow mean (as the
-// resolve's stand-in mixes them for a texel).
+// point in a hundred with a fifth of the picture's slow mean (when gathered),
+// or the slow mean alone before any points are gathered (as bound_light).
 [RootSignature(RS)]
 Corner corner(uint i : SV_VertexID) {
     Corner c;
@@ -121,15 +120,19 @@ Corner corner(uint i : SV_VertexID) {
         c.around = float3(1.0, 0.98, 0.94) * constant;
         return c;
     }
-    float3 sum = 0.0;
-    for (uint y = 0; y < 9; y++) for (uint x = 0; x < 16; x++) {
-        uint at0 = ((y * 10 + 5) * PX + x * 10 + 5) * 3;
-        float3 l = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
-        sum += any(isnan(l)) || any(isinf(l)) ? 0.0 : max(l, 0.0);
-    }
     float3 mean = cells[CELLS].rgb;
     mean = any(isnan(mean)) || any(isinf(mean)) ? 0.0 : max(mean, 0.0);
-    c.around = lerp(sum / 144.0, mean, 0.2) * level;
+    if (gathered > 0.0) {
+        float3 sum = 0.0;
+        for (uint y = 0; y < 9; y++) for (uint x = 0; x < 16; x++) {
+            uint at0 = ((y * 10 + 5) * PX + x * 10 + 5) * 3;
+            float3 l = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+            sum += any(isnan(l)) || any(isinf(l)) ? 0.0 : max(l, 0.0);
+        }
+        c.around = lerp(sum / 144.0, mean, 0.2) * level;
+    } else {
+        c.around = mean * level;
+    }
     return c;
 }
 [RootSignature(RS)]
@@ -250,18 +253,38 @@ impl Pass {
     }
 }
 
-/// Records the pass: into title texture `lit` (in the render target state),
-/// within `rect`, the light around times the colour in title texture
-/// `colour` (readable by pixel shaders). It leaves a heap, a root signature,
+fn is_typeless(format: u32) -> bool {
+    format != 0 && crate::resource::family(format) == format && crate::resource::family(format.saturating_add(1)) == format
+}
+
+fn resolve_rtv_format(resource_format: DXGI_FORMAT, rtv_desc: Option<&D3D12_RENDER_TARGET_VIEW_DESC>) -> Option<DXGI_FORMAT> {
+    let chosen = match rtv_desc.map(|d| d.Format) {
+        Some(f) if f.0 != 0 => f,
+        _ => resource_format,
+    };
+    (chosen.0 != 0 && !is_typeless(chosen.0 as u32)).then_some(chosen)
+}
+
+/// Records the pass: transitions title texture `lit` to render target and
+/// `colour` to pixel shader resource once eligible, then blends the light around
+/// times `colour` into `lit` within `rect`. It leaves a heap, a root signature,
 /// a pipeline, a target, a viewport, a scissor and a topology of ours on the
 /// host list: the caller sets the title's again (`State::replay`). False if
 /// nothing was recorded.
-pub(crate) fn light(list: &HostList, lit: This, colour: This, rect: RECT) -> bool {
+pub(crate) fn light(
+    list: &HostList,
+    lit: This,
+    rtv_desc: Option<&D3D12_RENDER_TARGET_VIEW_DESC>,
+    colour: This,
+    rect: RECT,
+) -> bool {
+    const RENDER_TARGET: u32 = 0x4;
+    const PIXEL_SHADER_RESOURCE: u32 = 0x80;
     let multiple = level();
     if multiple == 0.0 || crate::pipeline::builder_runs() {
         return false;
     }
-    let Some((cells, points, share, constant)) = crate::ambient::around() else {
+    let Some((cells, points, share, constant, gathered)) = crate::ambient::around() else {
         return false;
     };
     let (level, constant) = (share * multiple, constant * multiple);
@@ -289,9 +312,14 @@ pub(crate) fn light(list: &HostList, lit: This, colour: This, rect: RECT) -> boo
         28 => (28, 1.0),
         _ => return false,
     };
-    let Some(pipeline) = pass.pipeline(to.Format) else {
+    let Some(rtv_format) = resolve_rtv_format(to.Format, rtv_desc) else {
         return false;
     };
+    let Some(pipeline) = pass.pipeline(rtv_format) else {
+        return false;
+    };
+    crate::list::ensure_state(list, lit, RENDER_TARGET);
+    crate::list::ensure_state(list, colour, PIXEL_SHADER_RESOURCE);
     let slot = pass.next.fetch_add(1, Relaxed) % VIEWS;
     let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT(view),
@@ -303,15 +331,18 @@ pub(crate) fn light(list: &HostList, lit: This, colour: This, rect: RECT) -> boo
     };
     let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * pass.step) as usize };
     let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
-    let rtv = host.rtv(Some(target), None);
-    let words = [level.to_bits(), decode.to_bits(), constant.to_bits(), 0];
+    let rtv = host.rtv(Some(target), rtv_desc);
+    let gathered_word = (if gathered { 1.0f32 } else { 0.0 }).to_bits();
+    let words = [level.to_bits(), decode.to_bits(), constant.to_bits(), gathered_word];
+    list.keep(target);
+    list.keep(source);
     list.keep(cells);
     list.keep(points);
     list.keep(&pipeline);
     let l = &list.list;
     // SAFETY: an open list; a slot of our heap; live resources and objects
-    // (the pass's own live as long as the process, the pipeline is kept by
-    // the list); the buffer is the stand-in's, always in the unordered
+    // (the pass's own live as long as the process, target/source/pipeline are
+    // kept by the list); the buffer is the stand-in's, always in the unordered
     // access state.
     unsafe {
         host.device.CreateShaderResourceView(source, Some(&srv), cpu);
@@ -343,7 +374,7 @@ pub(crate) fn light(list: &HostList, lit: This, colour: This, rect: RECT) -> boo
             constant,
             size = ?[to.Width, u64::from(to.Height)],
             rect = ?[rect.left, rect.top, rect.right, rect.bottom],
-            format = to.Format.0,
+            format = rtv_format.0,
             "a mirror's view is given the light around (VICTORY_MIRROR_AMBIENT)"
         );
     }
@@ -380,5 +411,38 @@ mod tests {
         assert_eq!(parse(Some("-1")), 1.0);
         assert_eq!(parse(Some("x")), 1.0);
         assert_eq!(parse(Some("100")), 16.0);
+    }
+
+    #[test]
+    fn typeless_and_rtv_format_resolution() {
+        assert!(is_typeless(27));
+        assert!(is_typeless(9));
+        assert!(!is_typeless(28));
+        assert!(!is_typeless(26));
+        assert!(!is_typeless(10));
+
+        assert_eq!(resolve_rtv_format(DXGI_FORMAT(27), None), None);
+        assert_eq!(resolve_rtv_format(DXGI_FORMAT(9), None), None);
+        assert_eq!(resolve_rtv_format(DXGI_FORMAT(0), None), None);
+        assert_eq!(resolve_rtv_format(DXGI_FORMAT(26), None), Some(DXGI_FORMAT(26)));
+        assert_eq!(resolve_rtv_format(DXGI_FORMAT(10), None), Some(DXGI_FORMAT(10)));
+
+        let rtv_srgb = D3D12_RENDER_TARGET_VIEW_DESC { Format: DXGI_FORMAT(29), ..Default::default() };
+        let rtv_f16 = D3D12_RENDER_TARGET_VIEW_DESC { Format: DXGI_FORMAT(10), ..Default::default() };
+        let rtv_zero = D3D12_RENDER_TARGET_VIEW_DESC { Format: DXGI_FORMAT(0), ..Default::default() };
+        assert_eq!(resolve_rtv_format(DXGI_FORMAT(27), Some(&rtv_srgb)), Some(DXGI_FORMAT(29)));
+        assert_eq!(resolve_rtv_format(DXGI_FORMAT(9), Some(&rtv_f16)), Some(DXGI_FORMAT(10)));
+        assert_eq!(resolve_rtv_format(DXGI_FORMAT(27), Some(&rtv_zero)), None);
+    }
+
+    #[test]
+    fn fallback_colour_is_frame_scoped() {
+        {
+            let mut slot = COLOUR_FALLBACK.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = (0xdead_beef, crate::frame::current().wrapping_add(1));
+        }
+        assert_eq!(colour(), None);
+        note_colour(0x1234_5678);
+        assert_eq!(colour(), Some(0x1234_5678));
     }
 }

@@ -184,6 +184,10 @@ fn specular() -> Option<Specular> {
     *SET.get_or_init(|| parse_specular(&std::env::var("VICTORY_AMBIENT_SPECULAR").unwrap_or_default()))
 }
 
+pub(crate) fn specular_on() -> bool {
+    specular().is_some()
+}
+
 /// `VICTORY_AMBIENT_ONCE=1`: the estimate is one bounce of the light the
 /// title's own lighting put there, not of the stand-in's too.
 ///
@@ -381,7 +385,9 @@ cbuffer Set : register(b0) {
     float jump; float fresh; float dt; float fill;
     float filter;
 };
+#ifndef BOUND
 Texture2D<float> depth : register(t0);
+#endif
 // Cells: the light they send out (then, at CELLS, the slow mean), from
 // CELLS + 1 on where they are, from SHARES on the share of the title's own
 // light at each of the 25 places of a cell the keep reads (x; y: written).
@@ -391,6 +397,7 @@ RWStructuredBuffer<float4> cells : register(u1);
 RWStructuredBuffer<float4> points : register(u2);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 
+#ifndef BOUND
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
     float d = depth.Load(int3(clamp(p, int2(0, 0), int2(size) - 1), 0));
@@ -398,6 +405,7 @@ float3 seen(int2 p, float2 size) {
     float2 ndc = (float2(p) + 0.5) / size * 2.0 - 1.0;
     return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
 }
+#endif
 
 #ifdef KEEP
 RWTexture2D<float3> radiance : register(u0);
@@ -563,11 +571,12 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
 #endif
 
 #ifdef BOUND
+#define RS_BOUND "RootConstants(num32BitConstants=17, b0), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 RWTexture2D<float3> reflected : register(u0);
 // Fallback when the miss program has no scene depth among its tables:
 // use the gathered screen points around the surface texel regardless of direction,
 // falling back to the slow room mean before any points are gathered.
-[RootSignature(RS)]
+[RootSignature(RS_BOUND)]
 [numthreads(8, 8, 1)]
 void bound_light(uint3 at : SV_DispatchThreadID) {
     uint w, h;
@@ -730,7 +739,7 @@ struct Pass {
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
     /// `None`: it did not compile (the remaining stand-in passes stay active).
-    bound: Option<ID3D12PipelineState>,
+    bound: Option<(ID3D12RootSignature, ID3D12PipelineState)>,
     cells: ID3D12Resource,
     points: ID3D12Resource,
 }
@@ -770,9 +779,22 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     };
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
-    let bound = pipeline("BOUND", s!("bound_light"))
-        .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for reflections without the scene's depth"))
-        .ok();
+    let bound = (|| -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
+        let code = crate::host::compile(&format!("#define BOUND\n{SOURCE}"), s!("bound_light"), s!("cs_5_1"))?;
+        // SAFETY: the root signature is embedded in the compiled shader; plain creations.
+        unsafe {
+            let bound_root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&bound_root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            };
+            let bound_pso = device.CreateComputePipelineState(&desc)?;
+            Ok((bound_root, bound_pso))
+        }
+    })()
+    .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for reflections without the scene's depth"))
+    .ok();
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -814,26 +836,32 @@ static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(
 /// Whether screen points have been gathered at least once (`without_depth`).
 static GATHERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Enables the reflections fallback when a miss dispatch has no scene depth
-/// (`VICTORY_AMBIENT_SPECULAR_BOUND=1`).
-fn bound_asked() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_SPECULAR_BOUND").is_some_and(|v| v == "1"))
+fn parse_bound(set: Option<&str>) -> bool {
+    set.map(str::trim) != Some("0")
 }
 
-/// For mirror views ([`crate::mirror`]): room cells/points buffers and active
-/// ambient estimate settings, or `None` when disabled or not yet kept.
-pub(crate) fn around() -> Option<(&'static ID3D12Resource, &'static ID3D12Resource, f32, f32)> {
+/// Enables the reflections fallback when a miss dispatch has no scene depth
+/// (default on; `VICTORY_AMBIENT_SPECULAR_BOUND=0` disables).
+fn bound_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_bound(std::env::var("VICTORY_AMBIENT_SPECULAR_BOUND").ok().as_deref()))
+}
+
+/// For mirror views ([`crate::mirror`]): room cells/points buffers, active
+/// ambient estimate settings, and whether screen points were gathered, or `None`
+/// when disabled or not yet kept.
+pub(crate) fn around() -> Option<(&'static ID3D12Resource, &'static ID3D12Resource, f32, f32, bool)> {
     let (level, constant) = match set() {
         Set::Off => return None,
         Set::Estimate(level) => (level, 0.0),
         Set::Constant(level) => (0.0, level),
     };
+    let gathered = GATHERED.load(std::sync::atomic::Ordering::Relaxed);
     if constant == 0.0 && !KEPT.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
     }
     let pass = pass()?;
-    Some((&pass.cells, &pass.points, level, constant))
+    Some((&pass.cells, &pass.points, level, constant, gathered))
 }
 
 /// What the passes read and write, as views in the heap the list has set.
@@ -935,7 +963,7 @@ pub(crate) fn note_miss(note: MissNote) {
          {} frames, {} dispatches of CS_RayMiss followed (surfaces: {}), each by an estimate along \
          the reflected direction put in right after it (before CS_ResolveScreenSpace); {} of water or the alpha layer \
          and {} before a frame's light was kept left as the title had them; {} without depth \
-         given room ambient instead (VICTORY_AMBIENT_SPECULAR_BOUND=1: now {})",
+         given room ambient instead (VICTORY_AMBIENT_SPECULAR_BOUND=0 disables: now {})",
         now.duration_since(since).as_secs_f32(),
         s.frames.swap(0, Relaxed),
         s.ran.swap(0, Relaxed),
@@ -948,8 +976,8 @@ pub(crate) fn note_miss(note: MissNote) {
 }
 
 /// Reflections fallback after a miss dispatch that bound the reflection output
-/// image without a usable scene depth (`VICTORY_AMBIENT_SPECULAR_BOUND=1`).
-pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
+/// image without a usable scene depth (default on; `VICTORY_AMBIENT_SPECULAR_BOUND=0` disables).
+pub(crate) fn without_depth(list: &HostList, image: D3D12_GPU_DESCRIPTOR_HANDLE, size: [u32; 2]) -> bool {
     use std::sync::atomic::Ordering;
     let Some(Specular { share, sky }) = specular() else {
         return false;
@@ -960,16 +988,16 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
     let Some(pass) = pass() else {
         return false;
     };
-    let Some(bound) = &pass.bound else {
+    let Some((bound_root, bound_pso)) = &pass.bound else {
         return false;
     };
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| {
         tracing::info!(
-            size = ?views.size,
+            size = ?size,
             share,
             sky,
-            "a stand-in for reflections without the scene's depth (VICTORY_AMBIENT_SPECULAR_BOUND=1)"
+            "a stand-in for reflections without the scene's depth (VICTORY_AMBIENT_SPECULAR_BOUND=0 disables)"
         );
     });
     list.keep(&pass.cells);
@@ -981,17 +1009,16 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
     }
     let l = &list.list;
     // SAFETY: an open list with the view heap set; image is already in UAV state
-    // and bound_light does not read the SRV depth slot.
+    // and RS_BOUND matches bound_light's UAV/root-UAV slots with no unused SRV table.
     unsafe {
         uav_barrier(l);
-        l.SetComputeRootSignature(&pass.root);
+        l.SetComputeRootSignature(bound_root);
         l.SetComputeRoot32BitConstants(0, 17, words.as_ptr().cast(), 0);
-        l.SetComputeRootDescriptorTable(1, views.image);
-        l.SetComputeRootDescriptorTable(2, views.image);
-        l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
-        l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
-        l.SetPipelineState(bound);
-        l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+        l.SetComputeRootDescriptorTable(1, image);
+        l.SetComputeRootUnorderedAccessView(2, pass.cells.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(3, pass.points.GetGPUVirtualAddress());
+        l.SetPipelineState(bound_pso);
+        l.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
         uav_barrier(l);
     }
     true
@@ -1302,6 +1329,15 @@ mod tests {
         assert_eq!(scrub([f32::NAN, 0.4, 0.8]), [0.0, 0.4, 0.8]);
         assert_eq!(scrub([0.3, f32::INFINITY, 0.7]), [0.3, 0.0, 0.7]);
         assert_eq!(scrub([0.2, -0.5, 0.9]), [0.2, 0.0, 0.9]);
+    }
+
+    #[test]
+    fn bound_fallback_defaults_on_with_zero_kill_switch() {
+        assert!(parse_bound(None));
+        assert!(parse_bound(Some("")));
+        assert!(parse_bound(Some("1")));
+        assert!(!parse_bound(Some("0")));
+        assert!(!parse_bound(Some(" 0 ")));
     }
 
     #[test]

@@ -546,6 +546,9 @@ pub(crate) struct State {
     /// the indirect light follows (`crate::ambient`): root parameter, bytes
     /// into the view heap.
     ambient_tables: Vec<(u8, u32)>,
+    /// Colour texture resource and frame from the latest mirror mask draw on
+    /// this command list, checked before falling back across lists.
+    mirror_colour: Option<(usize, u64)>,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
     /// Graphics, compute.
@@ -1801,7 +1804,7 @@ impl State {
 
     /// The draw that makes a mirror view's material mask reads the view's
     /// colour: the 2D texture of 8 bits a channel among its tables' views.
-    fn mirror_colour(&self, p: &HostPipeline) {
+    fn mirror_colour(&mut self, p: &HostPipeline) {
         for stage in &p.stages {
             let t = stage.translated();
             for u in t.used.iter().filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table) {
@@ -1821,6 +1824,7 @@ impl State {
                 // SAFETY: a live resource.
                 let d = unsafe { texture.GetDesc() };
                 if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && matches!(d.Format.0, 27..=29) {
+                    self.mirror_colour = Some((resource, crate::frame::current()));
                     crate::mirror::note_colour(resource);
                     return;
                 }
@@ -1832,9 +1836,15 @@ impl State {
     /// first target): the light around, added there within the draw's
     /// scissor. True if the pass was recorded.
     fn mirror_light(&self, list: &HostList) -> bool {
-        const RENDER_TARGET: u32 = 0x4;
-        const PIXEL_SHADER_RESOURCE: u32 = 0x80;
-        let (Some(&lit), Some(colour)) = (self.targets.first(), crate::mirror::colour()) else {
+        let Some(&lit) = self.targets.first() else {
+            return false;
+        };
+        let Some(colour) = self
+            .mirror_colour
+            .filter(|&(_, f)| f == crate::frame::current())
+            .map(|(r, _)| r)
+            .or_else(crate::mirror::colour)
+        else {
             return false;
         };
         if crate::mirror::level() == 0.0 || colour == lit {
@@ -1850,9 +1860,12 @@ impl State {
             },
             (None, None) => return false,
         };
-        crate::list::ensure_state(list, lit as This, RENDER_TARGET);
-        crate::list::ensure_state(list, colour as This, PIXEL_SHADER_RESOURCE);
-        crate::mirror::light(list, lit as This, colour as This, rect)
+        let rtv_desc = self
+            .target_handles
+            .iter()
+            .find_map(|&h| crate::descriptor::rtv_record(h).filter(|r| r.resource as usize == lit))
+            .and_then(|r| r.desc());
+        crate::mirror::light(list, lit as This, rtv_desc.as_ref(), colour as This, rect)
     }
 
     /// Brings the host list up to date for a draw; false if the draw cannot
@@ -4051,15 +4064,21 @@ impl State {
     }
 
     /// Leaves out `CS_RayMiss` for opaque and transparent surfaces unless
-    /// `VICTORY_RAYMISS_KEEP=1`: without built RT structures almost every unresolved
-    /// screen-space ray misses into `CS_RayMiss` and receives bright sky light,
-    /// producing frosted white/blue grain on indoor wood floors at grazing angles.
-    /// Water keeps `CS_RayMiss` so it does not retain stale bytes.
+    /// `VICTORY_RAYMISS_SKIP=0`, the RT structure builder runs, or
+    /// `VICTORY_AMBIENT_SPECULAR` handles reflection miss light: without built RT
+    /// structures almost every unresolved screen-space ray misses into
+    /// `CS_RayMiss` and receives bright sky light, producing frosted white/blue
+    /// grain on indoor floors at grazing angles. Water keeps `CS_RayMiss`.
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
-        static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        !*KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP"))
-            && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
-            && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+        static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let skip_enabled = *SKIP.get_or_init(|| std::env::var_os("VICTORY_RAYMISS_SKIP").is_none_or(|v| v != "0"));
+        sky_miss_should_skip(
+            skip_enabled,
+            crate::pipeline::builder_runs(),
+            crate::ambient::specular_on(),
+            p.stages.first().and_then(|s| s.shader.ambient),
+            self.miss_layer(p),
+        )
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
@@ -4294,13 +4313,7 @@ impl State {
             role == Role::Miss
                 && of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
                 && of.Format.0 == 26
-                && crate::ambient::without_depth(list, &Views {
-                    image,
-                    depth: image,
-                    size: [of.Width as u32, of.Height],
-                    slices: 1,
-                    depth_size: [of.Width as u32, of.Height],
-                })
+                && crate::ambient::without_depth(list, image, [of.Width as u32, of.Height])
         };
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");
@@ -5556,7 +5569,7 @@ impl State {
             return false;
         };
         if kind == DISPATCH && self.sky_miss_left_out(p) {
-            once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_KEEP=1 runs it)");
+            once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_SKIP=0 disables)");
             return false;
         }
         if kind == MESH && (mesh_test() == 1 || !mesh_kept(self.pipeline)) {
@@ -6500,4 +6513,32 @@ mod record_hash_tests {
         let zeros: Vec<u64> = (2..100).map(|n| of(&vec![[0; 3]; n])).collect();
         assert!(zeros.iter().all(|h| seen.insert(*h)));
     }
+
+    #[test]
+    fn sky_miss_skip_respects_builder_specular_and_kill_switch() {
+        use super::sky_miss_should_skip;
+        use crate::ambient::{MISS_ALPHA, MISS_OPAQUE, Role};
+        let water = 2u32;
+        assert!(sky_miss_should_skip(true, false, false, Some(Role::Miss), MISS_OPAQUE));
+        assert!(sky_miss_should_skip(true, false, false, Some(Role::Miss), MISS_ALPHA));
+        assert!(!sky_miss_should_skip(true, false, false, Some(Role::Miss), water));
+        assert!(!sky_miss_should_skip(true, true, false, Some(Role::Miss), MISS_OPAQUE));
+        assert!(!sky_miss_should_skip(true, false, true, Some(Role::Miss), MISS_OPAQUE));
+        assert!(!sky_miss_should_skip(false, false, false, Some(Role::Miss), MISS_OPAQUE));
+        assert!(!sky_miss_should_skip(true, false, false, Some(Role::Resolve), MISS_OPAQUE));
+    }
+}
+
+fn sky_miss_should_skip(
+    skip_enabled: bool,
+    builder_runs: bool,
+    specular_on: bool,
+    role: Option<crate::ambient::Role>,
+    layer: u32,
+) -> bool {
+    skip_enabled
+        && !builder_runs
+        && !specular_on
+        && role == Some(crate::ambient::Role::Miss)
+        && matches!(layer, crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
 }
