@@ -3316,26 +3316,21 @@ pub(crate) static SPARE_TRIMMED: std::sync::atomic::AtomicU64 = std::sync::atomi
 
 const DEFAULT_REAPER_LIMIT: usize = 256;
 
-fn parse_reaper_limit(raw: Option<&str>) -> usize {
-    match raw.map(str::trim) {
-        Some("0") => 0,
-        Some(v) => v.parse::<usize>().ok().unwrap_or(DEFAULT_REAPER_LIMIT).clamp(1, 4096),
-        None => DEFAULT_REAPER_LIMIT,
-    }
+fn reaper_enabled(raw: Option<&str>) -> bool {
+    raw.is_none_or(|v| v.trim() != "0")
 }
 
 /// Drops retired GPU/CPU buffers on a single background thread so periodic
 /// pressure sweeps do not stall the submitting thread on `Release` / `VirtualFree`.
-/// Uses a bounded queue (`VICTORY_REAPER_LIMIT`, default `256`) so queued frees
-/// cannot accumulate unboundedly during eviction waves.
+/// Uses an internal `256`-entry bounded queue so queued frees cannot accumulate
+/// unboundedly during eviction waves (`VICTORY_REAPER=0` disables background reaping).
 pub(crate) fn drop_aside<T: Send + 'static>(value: T) {
     static REAPER: OnceLock<Option<std::sync::mpsc::SyncSender<Box<dyn FnOnce() + Send>>>> = OnceLock::new();
     let tx = REAPER.get_or_init(|| {
-        let limit = parse_reaper_limit(std::env::var("VICTORY_REAPER_LIMIT").ok().as_deref());
-        if limit == 0 {
+        if !reaper_enabled(std::env::var("VICTORY_REAPER").ok().as_deref()) {
             return None;
         }
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Box<dyn FnOnce() + Send>>(limit);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Box<dyn FnOnce() + Send>>(DEFAULT_REAPER_LIMIT);
         std::thread::Builder::new()
             .name("victory-reaper".into())
             .spawn(move || {
@@ -3358,7 +3353,7 @@ pub(crate) fn drop_aside<T: Send + 'static>(value: T) {
 }
 
 const SPARE_PRESSURE_FLOOR: u64 = 32 << 20;
-const SPARE_CRITICAL_FLOOR: u64 = 8 << 20;
+const SPARE_CRITICAL_FLOOR: u64 = 16 << 20;
 
 /// Drops excess spare scratch chunks, list upload buffers, and idle texture
 /// readback buffers under host memory pressure (retaining a small warm floor
@@ -3527,7 +3522,7 @@ impl FetchWatermark {
         self.window_start_ms = now_ms;
     }
 
-    fn should_shrink(&mut self, capacity: u64, needed: u64, now_ms: u64, pressured: bool) -> bool {
+    fn should_shrink(&mut self, capacity: u64, needed: u64, now_ms: u64, pressured: bool) -> Option<u64> {
         if self.window_start_ms == 0 {
             self.window_start_ms = now_ms;
         }
@@ -3543,13 +3538,14 @@ impl FetchWatermark {
             FETCH_SHRINK_NORMAL_WINDOW_MS
         };
         if now_ms.saturating_sub(self.window_start_ms) < window {
-            return false;
+            return None;
         }
         let target = self.peak_bytes.max(floor);
         let divisor = if pressured { 2 } else { 4 };
-        let shrink = capacity > floor && capacity >= target.saturating_mul(divisor);
+        let shrink_to = (capacity > floor && capacity >= target.saturating_mul(divisor))
+            .then(|| target.max(needed));
         self.reset(now_ms);
-        shrink
+        shrink_to
     }
 }
 
@@ -7123,15 +7119,20 @@ impl Host {
         };
         let now = now_ms();
         let pressured = crate::residency::pressured();
-        let shrink = f
+        let shrink_to = f
             .buffer
             .as_ref()
-            .is_some_and(|b| f.watermark.should_shrink(b.2, total, now, pressured));
-        if f.buffer.as_ref().is_none_or(|b| b.2 < total) || shrink {
+            .and_then(|b| f.watermark.should_shrink(b.2, total, now, pressured));
+        let alloc_size = if f.buffer.as_ref().is_none_or(|b| b.2 < total) {
+            Some(total)
+        } else {
+            shrink_to
+        };
+        if let Some(bytes) = alloc_size {
             // The old one, too small or oversized, is let go first: its memory may
             // be what the new one needs (the last fetch on it was waited for).
             f.buffer = None;
-            f.buffer = self.fetch_buffer(total);
+            f.buffer = self.fetch_buffer(bytes);
             f.watermark.reset(now);
         }
         let Some((buffer, data, _)) = f.buffer.clone() else {
@@ -7525,13 +7526,18 @@ impl Host {
         if !pieces.is_empty() {
             let now = now_ms();
             let pressured = crate::residency::pressured();
-            let shrink = work
+            let shrink_to = work
                 .fetched
                 .as_ref()
-                .is_some_and(|f| work.fetch_watermark.should_shrink(f.2, total, now, pressured));
-            if work.fetched.as_ref().is_none_or(|f| f.2 < total) || shrink {
+                .and_then(|f| work.fetch_watermark.should_shrink(f.2, total, now, pressured));
+            let alloc_size = if work.fetched.as_ref().is_none_or(|f| f.2 < total) {
+                Some(total)
+            } else {
+                shrink_to
+            };
+            if let Some(bytes) = alloc_size {
                 work.fetched = None;
-                work.fetched = self.fetch_buffer(total);
+                work.fetched = self.fetch_buffer(bytes);
                 work.fetch_watermark.reset(now);
             }
             let Some((fetched, data, _)) = &work.fetched else {
@@ -14507,12 +14513,12 @@ mod list_upload_pool_tests {
     }
 
     #[test]
-    fn reaper_limit_parses_default_zero_and_clamps() {
-        assert_eq!(parse_reaper_limit(None), DEFAULT_REAPER_LIMIT);
-        assert_eq!(parse_reaper_limit(Some("0")), 0);
-        assert_eq!(parse_reaper_limit(Some("128")), 128);
-        assert_eq!(parse_reaper_limit(Some("99999")), 4096);
-        assert_eq!(parse_reaper_limit(Some("bad")), DEFAULT_REAPER_LIMIT);
+    fn reaper_enabled_defaults_on_and_honors_zero_kill_switch() {
+        assert!(reaper_enabled(None));
+        assert!(reaper_enabled(Some("1")));
+        assert!(reaper_enabled(Some("other")));
+        assert!(!reaper_enabled(Some("0")));
+        assert!(!reaper_enabled(Some(" 0 ")));
     }
 
     #[test]
@@ -14520,19 +14526,27 @@ mod list_upload_pool_tests {
         let mut w = FetchWatermark::default();
         w.reset(1_000);
         let mib = 1 << 20;
+        let kib = 1 << 10;
         // Within window: never shrinks.
-        assert!(!w.should_shrink(64 * mib, 4 * mib, 2_500, false));
-        // Past 2s window with 4 MiB peak (target 16 MiB * 4 == 64 MiB): shrinks.
-        assert!(w.should_shrink(64 * mib, 4 * mib, 3_000, false));
+        assert_eq!(w.should_shrink(64 * mib, 4 * mib, 2_500, false), None);
+        // Past 2s window with 4 MiB peak and a tiny 64 KiB current call:
+        // shrinks to floor (16 MiB), never down to 64 KiB.
+        assert_eq!(w.should_shrink(64 * mib, 64 * kib, 3_000, false), Some(16 * mib));
+
+        // Past 2s window on 96 MiB cap with a 20 MiB earlier peak and 64 KiB current call:
+        // preserves peak_bytes (20 MiB), never under-allocating to 64 KiB.
+        w.reset(4_000);
+        assert_eq!(w.should_shrink(96 * mib, 20 * mib, 5_000, false), None);
+        assert_eq!(w.should_shrink(96 * mib, 64 * kib, 6_000, false), Some(20 * mib));
 
         // Unpressured 16 MiB floor never self-churns.
-        w.reset(4_000);
-        assert!(!w.should_shrink(16 * mib, 2 * mib, 7_000, false));
+        w.reset(7_000);
+        assert_eq!(w.should_shrink(16 * mib, 2 * mib, 10_000, false), None);
 
-        // Under pressure: 16 MiB shrinks when peak stays <= 4 MiB across the 500 ms window.
-        w.reset(8_000);
-        assert!(!w.should_shrink(16 * mib, 2 * mib, 8_200, true));
-        assert!(w.should_shrink(16 * mib, 2 * mib, 8_500, true));
+        // Under pressure: 16 MiB shrinks to 4 MiB floor even when current call is 64 KiB.
+        w.reset(11_000);
+        assert_eq!(w.should_shrink(16 * mib, 2 * mib, 11_200, true), None);
+        assert_eq!(w.should_shrink(16 * mib, 64 * kib, 11_500, true), Some(4 * mib));
     }
 }
 
