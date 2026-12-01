@@ -1836,14 +1836,14 @@ pub(crate) fn make_waiting() {
 #[cfg(windows)]
 #[allow(clippy::type_complexity)]
 pub(crate) fn evictable_slots(
-    raws: &std::collections::HashMap<usize, usize>,
+    raws: &crate::host::ByCopy<usize>,
     frame: u64,
     cutoff: u64,
-) -> (std::collections::HashMap<usize, Vec<(usize, u32)>>, u64, u64) {
-    let set: std::collections::HashSet<usize> = raws.keys().copied().collect();
-    let mut by_texture: std::collections::HashMap<usize, Vec<(usize, u32)>> = std::collections::HashMap::new();
-    let mut blocked = std::collections::HashSet::new();
-    let mut seen = std::collections::HashSet::new();
+) -> (crate::host::ByCopy<Vec<(usize, u32)>>, u64, u64) {
+    type RawSet = std::collections::HashSet<usize, std::hash::BuildHasherDefault<crate::host::AddressHash>>;
+    let mut by_texture = crate::host::ByCopy::<Vec<(usize, u32)>>::default();
+    let mut blocked = RawSet::default();
+    let mut seen = RawSet::default();
     {
         // (The heaps stay while the lock is held: `mirror`.)
         let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
@@ -1852,7 +1852,7 @@ pub(crate) fn evictable_slots(
             let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() else {
                 continue;
             };
-            for (index, raw, ok, lately) in host.slots_showing(&set, frame, cutoff) {
+            for (index, raw, ok, lately) in host.slots_showing(raws, frame, cutoff) {
                 if lately {
                     seen.insert(raw);
                 }

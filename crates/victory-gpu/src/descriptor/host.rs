@@ -3451,28 +3451,51 @@ impl HostHeap {
     /// ([`seen_since`]): a texture a draw reads through a table every frame
     /// never asks for its host copy again, so its last use says nothing of
     /// that.
+    /// Scans `kept_raw` lock-free to avoid per-slot mutex acquisition in `slot_evict`.
+    fn slots_showing_from_raws(
+        kept_raw: &[std::sync::atomic::AtomicUsize],
+        count: u32,
+        sampler: bool,
+        raws: &crate::host::ByCopy<usize>,
+        frame: u64,
+        cutoff: u64,
+        tabled_lately: impl Fn(u32) -> bool,
+        tabled_stamp: impl Fn(u32) -> u32,
+    ) -> Vec<(u32, usize, bool, bool)> {
+        if raws.is_empty() {
+            return Vec::new();
+        }
+        kept_raw
+            .iter()
+            .enumerate()
+            .filter_map(|(i, hint)| {
+                let raw = hint.load(std::sync::atomic::Ordering::Acquire);
+                if raw == 0 || !raws.contains_key(&raw) {
+                    return None;
+                }
+                let i = i as u32;
+                let ok = i < count && !sampler && tabled_lately(i);
+                Some((i, raw, ok, seen_since(tabled_stamp(i), cutoff, frame)))
+            })
+            .collect()
+    }
+
     pub(crate) fn slots_showing(
         &self,
-        raws: &std::collections::HashSet<usize>,
+        raws: &crate::host::ByCopy<usize>,
         frame: u64,
         cutoff: u64,
     ) -> Vec<(u32, usize, bool, bool)> {
-        self.kept
-            .iter()
-            .enumerate()
-            .filter_map(|(i, slot)| {
-                // (A lock to a slot: see `kept`.)
-                let raw = {
-                    let r = slot.lock().unwrap_or_else(|e| e.into_inner());
-                    windows::core::Interface::as_raw(r.as_ref()?) as usize
-                };
-                raws.contains(&raw).then(|| {
-                    let i = i as u32;
-                    let ok = i < self.count && !self.sampler && self.tabled_lately(i, frame);
-                    (i, raw, ok, seen_since(self.tabled_stamp(i), cutoff, frame))
-                })
-            })
-            .collect()
+        Self::slots_showing_from_raws(
+            &self.kept_raw,
+            self.count,
+            self.sampler,
+            raws,
+            frame,
+            cutoff,
+            |i| self.tabled_lately(i, frame),
+            |i| self.tabled_stamp(i),
+        )
     }
 
     /// Title slot `index` goes back to null at once, its host copy about to
@@ -7906,5 +7929,78 @@ mod bake_flip_tests {
         heap.keep_ref(0, None);
         assert_eq!(heap.kept_raw[0].load(Relaxed), 0);
         assert!(heap.kept_in(0).is_none());
+    }
+
+    #[test]
+    fn slots_showing_from_raws_filters_zero_and_classifies_slots() {
+        use std::sync::atomic::AtomicUsize;
+
+        let kept_raw = [
+            AtomicUsize::new(0),
+            AtomicUsize::new(0x1000),
+            AtomicUsize::new(0x2000),
+            AtomicUsize::new(0x1000),
+        ];
+        let mut raws = crate::host::ByCopy::default();
+        assert!(HostHeap::slots_showing_from_raws(&kept_raw, 3, false, &raws, 100, 90, |_| true, |_| 95).is_empty());
+
+        raws.insert(0x1000, 1);
+        // Slot 1: title slot (`< 3`), `tabled_lately=true`, stamp=95 (> cutoff 90 -> seen=true).
+        // Slot 3: dynamic slot (`>= 3`), -> `ok=false`, stamp=80 (< cutoff 90 -> seen=false).
+        let got = HostHeap::slots_showing_from_raws(
+            &kept_raw,
+            3,
+            false,
+            &raws,
+            100,
+            90,
+            |i| i == 1 || i == 3,
+            |i| if i == 1 { 95 } else { 80 },
+        );
+        assert_eq!(got, vec![(1, 0x1000, true, true), (3, 0x1000, false, false)]);
+
+        let sampler_got = HostHeap::slots_showing_from_raws(&kept_raw, 3, true, &raws, 100, 90, |_| true, |_| 95);
+        assert_eq!(sampler_got, vec![(1, 0x1000, false, true), (3, 0x1000, false, true)]);
+    }
+
+    #[test]
+    fn slots_showing_reflects_keep_ref_updates() {
+        use windows::core::Interface;
+        let Some(h) = crate::host::host() else {
+            return;
+        };
+        let Some(heap) = HostHeap::new(true, 4) else {
+            return;
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 256,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let props = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let mut res: Option<ID3D12Resource> = None;
+        // SAFETY: plain test buffer on live device.
+        unsafe {
+            h.device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut res)
+        }
+        .expect("test buffer");
+        let res = res.unwrap();
+        let raw = res.as_raw() as usize;
+        let mut raws = crate::host::ByCopy::default();
+        raws.insert(raw, 42);
+
+        assert!(heap.slots_showing(&raws, 10, 5).is_empty());
+        heap.keep_ref(2, Some(&res));
+        assert_eq!(heap.slots_showing(&raws, 10, 5), vec![(2, raw, false, false)]);
+        heap.keep_ref(2, None);
+        assert!(heap.slots_showing(&raws, 10, 5).is_empty());
     }
 }

@@ -2723,6 +2723,7 @@ pub(crate) fn let_go_idle() {
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
+    let written = crate::texture::host_written_snapshot();
     let all = textures();
     let began = std::time::Instant::now();
     // First, free copies of placed textures whose title memory is no longer mapped.
@@ -2748,7 +2749,7 @@ pub(crate) fn let_go_idle() {
                 used,
                 used != 0 && crate::host::long_ago(used, STREAMED_OUT_IDLE_MS, IDLE_FRAMES),
                 false,
-            ) || crate::texture::host_wrote(at)
+            ) || written.contains(&at)
                 || mapped_lately(r)
                 || seen_mapped(r, crate::texture::committed(r.data().cast_const(), 1))
             {
@@ -2806,7 +2807,7 @@ pub(crate) fn let_go_idle() {
         let r = unsafe { &*(at as *const Resource) };
         // (Without its lock first: most were used lately or have none.)
         let used = r.host.used.load(Relaxed);
-        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
+        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || written.contains(&at) {
             continue;
         }
         if let Some(freed) = evict_idle_host(at, r, idle_ms, IDLE_FRAMES) {
@@ -3008,22 +3009,24 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
     };
     // Held to the end: a texture leaves the table before it is freed, under
     // this lock (`Drop for Resource`).
+    let written = crate::texture::host_written_snapshot();
     let all = textures();
     let mut copies = Vec::new();
-    let mut raws = std::collections::HashMap::new();
-    let mut at_raw = std::collections::HashMap::new();
+    let mut raws = crate::host::ByCopy::default();
+    let mut at_raw = crate::host::ByCopy::default();
     for &at in all.iter() {
         // SAFETY: as in `let_go_idle`.
         let r = unsafe { &*(at as *const Resource) };
-        if !fills(&r.desc) || crate::texture::host_wrote(at) {
+        let stamp = r.host.used.load(Relaxed);
+        if stamp == 0
+            || !crate::host::long_ago(stamp, idle_ms, frames)
+            || !fills(&r.desc)
+            || written.contains(&at)
+        {
             continue;
         }
         let back = r.host.slot_returned.load(Relaxed);
         if back != 0 && !crate::host::long_ago(back, PROTECT_MS, 0) {
-            continue;
-        }
-        let stamp = r.host.used.load(Relaxed);
-        if stamp == 0 || !crate::host::long_ago(stamp, idle_ms, frames) {
             continue;
         }
         let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());

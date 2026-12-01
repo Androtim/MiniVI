@@ -323,19 +323,27 @@ fn idle_most() -> usize {
     })
 }
 
-/// Immediately drops excess idle host lists down to 64 under host RAM pressure.
+fn pressure_idle_cap(idle_most: usize, critical: bool) -> usize {
+    (if critical { 64 } else { 256 }).min(idle_most)
+}
+
+/// Drops excess idle host lists under host RAM pressure (retaining a frame's
+/// working set until commit is critically low) and retires them asynchronously.
 #[cfg(windows)]
-pub(crate) fn trim_on_pressure() {
+pub(crate) fn trim_on_pressure(critical: bool) {
+    let keep = pressure_idle_cap(idle_most(), critical);
     let mut dropped = Vec::new();
     {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        let excess = idle.0.len().saturating_sub(64);
+        let excess = idle.0.len().saturating_sub(keep);
         if excess > 0 {
             dropped = idle.0.drain(..excess).collect();
             idle.1 -= dropped.iter().map(|Idle(_, b, _)| b).sum::<u64>();
         }
     }
-    drop(dropped);
+    if !dropped.is_empty() {
+        crate::host::drop_aside(dropped);
+    }
 }
 
 // Idle-list trim: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),
@@ -2782,5 +2790,12 @@ mod tests {
         for object in [buffer, list, allocator] {
             assert_eq!(release(object), 0);
         }
+    }
+
+    #[test]
+    fn pressure_idle_cap_preserves_frame_working_set_until_critical() {
+        assert_eq!(super::pressure_idle_cap(512, false), 256);
+        assert_eq!(super::pressure_idle_cap(512, true), 64);
+        assert_eq!(super::pressure_idle_cap(32, false), 32);
     }
 }

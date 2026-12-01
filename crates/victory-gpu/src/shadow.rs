@@ -1657,12 +1657,33 @@ fn snapshot_pool_bytes(limited_ram: bool, override_mb: Option<u64>) -> usize {
     if limited_ram { 128 << 20 } else { 512 << 20 }
 }
 
-/// Drops cached CPU snapshot buffers immediately under host memory pressure.
-pub(crate) fn trim_snapshot_pool() {
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let gone = std::mem::take(&mut *pool);
-    drop(pool);
-    drop(gone);
+fn snapshot_pressure_cap(critical: bool) -> (usize, usize) {
+    if critical { (0, 0) } else { (4, 16 << 20) }
+}
+
+/// Trims cached CPU snapshot buffers under host memory pressure (preserving a
+/// small warm floor unless commit is critically low) and drops them off-thread.
+pub(crate) fn trim_snapshot_pool(critical: bool) {
+    let (max_count, max_bytes) = snapshot_pressure_cap(critical);
+    let gone = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if max_count == 0 {
+            std::mem::take(&mut *pool)
+        } else {
+            let (mut kept, mut total) = (0usize, 0usize);
+            for v in pool.iter().take(max_count) {
+                total = total.saturating_add(v.capacity());
+                if kept > 0 && total > max_bytes {
+                    break;
+                }
+                kept += 1;
+            }
+            pool.split_off(kept)
+        }
+    };
+    if !gone.is_empty() {
+        crate::host::drop_aside(gone);
+    }
 }
 
 /// Returns a snapshot buffer to the pool: at most [`snapshots_kept`] kept,
@@ -1690,7 +1711,9 @@ fn give_back(v: Vec<u8>) {
     // (Given back to the kernel without the lock: milliseconds.)
     let gone = pool.split_off(kept);
     drop(pool);
-    drop(gone);
+    if !gone.is_empty() {
+        crate::host::drop_aside(gone);
+    }
 }
 
 const NOT_WATCHED: u8 = 2;
@@ -7372,5 +7395,11 @@ mod hash_pool_tests {
                 hash_give(b.class.unwrap(), b.buffer, b.gpu);
             }
         }
+    }
+
+    #[test]
+    fn snapshot_pressure_cap_keeps_warm_floor_until_critical() {
+        assert_eq!(super::snapshot_pressure_cap(false), (4, 16 << 20));
+        assert_eq!(super::snapshot_pressure_cap(true), (0, 0));
     }
 }
