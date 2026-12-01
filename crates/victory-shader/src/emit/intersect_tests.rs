@@ -757,6 +757,30 @@ fn bvh_miss_and_no_hit_skip_memory_and_occlude_shadow_rays() {
 }
 
 #[test]
+fn with_program_restores_occlusion_flag_on_exit() {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            OCCLUSION.set(self.0);
+        }
+    }
+    let _reset = Reset(OCCLUSION.replace(false));
+
+    let seen = super::lower::intersect::with_program(b"..CS_RaytraceShadows_test..", || OCCLUSION.get());
+    assert!(seen);
+    assert!(!OCCLUSION.get());
+
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        super::lower::intersect::with_program(b"..CS_RaytraceShadows_test..", || {
+            assert!(OCCLUSION.get());
+            panic!("simulated translation panic");
+        });
+    }));
+    assert!(res.is_err());
+    assert!(!OCCLUSION.get());
+}
+
+#[test]
 fn memory_near_toggles_second_half_fast_path_and_keeps_results_identical() {
     struct NearGuard(Option<bool>);
     impl Drop for NearGuard {

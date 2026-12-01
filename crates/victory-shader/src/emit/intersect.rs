@@ -53,9 +53,17 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
-/// Notes whether `container` traces shadow rays before translation begins.
-pub(in crate::emit) fn note_program(container: &[u8]) {
-    OCCLUSION.set(occlusion_program(container));
+/// Sets thread-local `OCCLUSION` for `container` while running `f`, restoring
+/// its prior value on return or unwind.
+pub(in crate::emit) fn with_program<T>(container: &[u8], f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            OCCLUSION.set(self.0);
+        }
+    }
+    let _reset = Reset(OCCLUSION.replace(occlusion_program(container)));
+    f()
 }
 
 /// Returns whether `container` is a shadow-ray shader (`CS_RaytraceShadows*`).
@@ -82,8 +90,10 @@ const OCCLUDER: u32 = 8;
 /// Hit distance fraction along the ray returned for synthetic shadow occlusion.
 const OCCLUDER_AT: f32 = 0.996;
 
-/// `VICTORY_BVH_NO_HIT=1` (off unless `VICTORY_BVH_BUILDER=1` is unset): node
-/// tests return miss without reading `SLOT_MEMORY` or touching `SLOT_FAULTS`.
+/// `VICTORY_BVH_NO_HIT=1` (disabled when `VICTORY_BVH_BUILDER=1`): node tests
+/// short-circuit without reading `SLOT_MEMORY` or touching `SLOT_FAULTS`
+/// (returning miss, or synthetic occlusion for `CS_RaytraceShadows*` unless
+/// `VICTORY_SHADOW_RAYS_LIT=1`).
 fn no_hit() -> bool {
     #[cfg(test)]
     if TEST_NO_HIT.get() {
