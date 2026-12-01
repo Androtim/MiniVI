@@ -102,7 +102,9 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_HEAP_SYNC_AT_SUBMIT", "1"),
     // Light without the title's ray tracing
     ("VICTORY_AMBIENT", "0.8"),
-    ("VICTORY_AMBIENT_AIR", "1.5"),
+    ("VICTORY_AMBIENT_AIR", "1"),
+    // Rays miss nodes while the structure builder is off (avoids garbage light from unbuilt structures)
+    ("VICTORY_BVH_MISS", "1"),
     // Pixel programs keep the console's early depth test
     ("VICTORY_EARLY_DEPTH", "1"),
     // Left out: the decal heap's defragmentation and the heat-haze pass
@@ -984,18 +986,10 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         s.insert("VICTORY_WARMUP_RESTART".to_owned(), WARMUP_SECONDS.to_string());
         s.insert("VICTORY_WARMUP_MARK".to_owned(), mark.to_string_lossy().into_owned());
     }
-    // Where the menu saves, and how it starts the title again (`--set` is not carried over).
-    let quoted = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "''"));
+    // Where the menu saves, and how it restarts the title preserving launcher flags and `--set`.
     s.insert("VICTORY_MENU_FILE".to_owned(), menu_file.to_string_lossy().into_owned());
     s.insert("VICTORY_MENU_PLAY".to_owned(), program.to_string_lossy().into_owned());
-    s.insert(
-        "VICTORY_MENU_ARGS".to_owned(),
-        format!(
-            "play {}{}",
-            quoted(&exe),
-            if o.framegen_ready && !o.no_framegen_ready { " --framegen-ready" } else { "" }
-        ),
-    );
+    s.insert("VICTORY_MENU_ARGS".to_owned(), restart_args(&exe, o));
     let log = log_file(&home.join("logs"))?;
     let console = if series_s { "series-s" } else { "series-x" };
     let line: Vec<String> = s.iter().map(|(k, v)| format!("{k}={v}")).collect();
@@ -1024,6 +1018,44 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         }
     }
     Ok(Ready { exe, series_s })
+}
+
+/// Builds the PowerShell-quoted `VICTORY_MENU_ARGS` command tail so F1 menu restarts and
+/// warm-up restarts preserve console profile, resolution, DLSS, framegen, FPS, and `--set` overrides.
+fn restart_args(exe: &Path, o: &Play) -> String {
+    let ps_quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
+    let mut parts = vec!["play".to_owned(), ps_quote(&exe.to_string_lossy())];
+    if o.series_s {
+        parts.push("--series-s".to_owned());
+    }
+    if o.res != "1440" {
+        parts.push("--res".to_owned());
+        parts.push(o.res.clone());
+    }
+    if o.dlss != "quality" {
+        parts.push("--dlss".to_owned());
+        parts.push(o.dlss.clone());
+    }
+    if let Some(n) = o.framegen {
+        parts.push("--framegen".to_owned());
+        parts.push(n.to_string());
+    }
+    if o.framegen_ready && !o.no_framegen_ready {
+        parts.push("--framegen-ready".to_owned());
+    }
+    if o.fg_type != "auto" {
+        parts.push("--fg-type".to_owned());
+        parts.push(o.fg_type.clone());
+    }
+    if o.fps != 1000 {
+        parts.push("--fps".to_owned());
+        parts.push(o.fps.to_string());
+    }
+    for entry in &o.more {
+        parts.push("--set".to_owned());
+        parts.push(ps_quote(entry));
+    }
+    parts.join(" ")
 }
 
 /// After a start that went wrong in a window of its own (a double click):
@@ -1334,5 +1366,31 @@ mod tests {
         assert_eq!(s.get("VICTORY_CARD_BUFFERS_MB").map(String::as_str), Some("2048"));
         assert_eq!(s.get("VICTORY_TEXTURE_MIP_DROP").map(String::as_str), Some("0"));
         assert_eq!(s.get("VICTORY_NO_WATCHDOG").map(String::as_str), Some("0"));
+    }
+
+    #[test]
+    fn restart_args_defaults_and_preserves_cli_flags() {
+        let exe = Path::new(r"C:\Game's Dir\game.exe");
+        assert_eq!(
+            restart_args(exe, &options()),
+            "play 'C:\\Game''s Dir\\game.exe'"
+        );
+
+        let mut o = options();
+        o.series_s = true;
+        o.res = "1080to1440".to_owned();
+        o.dlss = "balanced".to_owned();
+        o.framegen = Some(2);
+        o.framegen_ready = true;
+        o.fg_type = "dlss".to_owned();
+        o.fps = 60;
+        o.more = vec![
+            "VICTORY_AMBIENT_AIR=1".to_owned(),
+            r"VICTORY_HOME=C:\dir with space".to_owned(),
+        ];
+        assert_eq!(
+            restart_args(exe, &o),
+            "play 'C:\\Game''s Dir\\game.exe' --series-s --res 1080to1440 --dlss balanced --framegen 2 --framegen-ready --fg-type dlss --fps 60 --set 'VICTORY_AMBIENT_AIR=1' --set 'VICTORY_HOME=C:\\dir with space'"
+        );
     }
 }
