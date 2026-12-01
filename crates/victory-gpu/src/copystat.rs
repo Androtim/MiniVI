@@ -139,9 +139,6 @@ pub(crate) enum C {
     UavOnResources,
     UavFolded,
     UavQuiet,
-    /// Table entries not built afresh and entries skipped via `VICTORY_TABLE_SAME=1`.
-    TableEntries,
-    TableEntriesSame,
 }
 const COUNTERS: usize = 128;
 /// One of some sets of counters, each in lines of the processor's memory of
@@ -1404,12 +1401,6 @@ pub(crate) fn log(frames: f64) {
         c[C::UavFolded as usize],
         c[C::UavQuiet as usize],
         if crate::list::uav_fold() { "on" } else { "off" }
-    );
-    tracing::info!(
-        "  table entries not made afresh, per frame: {:.0}, {:.0} left unchanged (VICTORY_TABLE_SAME {})",
-        c[C::TableEntries as usize],
-        c[C::TableEntriesSame as usize],
-        if crate::draw::table_same() { "on" } else { "off" }
     );
     // What is compared after submissions, largest first, and how much of
     // it shaders had written.

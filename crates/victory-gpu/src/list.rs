@@ -969,12 +969,13 @@ fn wait_needed(this: This) -> bool {
     needed
 }
 
-/// `VICTORY_UAV_FOLD=1`: folds a barrier call's UAV barriers into one global
-/// barrier when one is present (or a buffer barrier requires one), and drops
-/// them when nothing that writes has been recorded since the last full wait.
+/// Folds a barrier call's UAV barriers into one global barrier when one is
+/// present (or a buffer barrier requires one), and drops them when nothing
+/// that writes has been recorded since the last full wait
+/// (`VICTORY_UAV_FOLD=0` disables; on by default).
 pub(crate) fn uav_fold() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_UAV_FOLD").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UAV_FOLD").is_none_or(|v| v != "0"))
 }
 
 /// Keeps non-UAV barriers and only the UAV barriers not already covered by

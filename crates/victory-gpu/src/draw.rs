@@ -158,33 +158,13 @@ thread_local! {
     /// milliseconds and the bytes that run may take, in place of the
     /// pass's own per frame.
     static PASS_BUDGET: std::cell::Cell<Option<(u64, u64, bool)>> = const { std::cell::Cell::new(None) };
-    /// Entries of tables not made afresh that the list of this epoch
-    /// ([`HostList::epoch`]) brought up to date, and whether that read the
-    /// tested depth target ([`table_same`]).
-    static SAME_ENTRIES: std::cell::RefCell<(u64, Vec<(SameEntry, bool)>)> =
-        const { std::cell::RefCell::new((0, Vec::new())) };
 }
-
-/// A table entry as [`SAME_ENTRIES`] knows it: handle, heap pointer,
-/// resource kind, raw descriptor words, and tested depth resource.
-type SameEntry = (u64, usize, ResourceType, [u64; 4], usize);
 
 /// Whether a full wait is omitted when nothing that writes has been recorded
-/// in the host list since the previous full wait (`VICTORY_QUIET_WAITS=1`).
+/// in the host list since the previous full wait (`VICTORY_QUIET_WAITS=0` disables; on by default).
 pub(crate) fn quiet_waits() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_QUIET_WAITS").is_some_and(|v| v == "1"))
-}
-
-/// Whether repeated non-UAV table entries matching handle, descriptor words,
-/// reader depth target, and list epoch are skipped (`VICTORY_TABLE_SAME=1`).
-pub(crate) fn table_same() -> bool {
-    #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("VICTORY_TABLE_SAME") {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_TABLE_SAME"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_QUIET_WAITS").is_none_or(|v| v != "0"))
 }
 
 /// The milliseconds of every frame the pass that uploads textures picked
@@ -4680,35 +4660,6 @@ impl State {
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
             return;
         };
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::TableEntries, 1);
-        let key: Option<SameEntry> = (table_same() && u.kind != ResourceType::Uav).then(|| {
-            // SAFETY: descriptor slot resides in mapped title heap memory.
-            let record = unsafe { (handle as *const [u64; 4]).read_unaligned() };
-            (handle, std::ptr::from_ref(heap) as usize, u.kind, record, TESTED_DEPTH.get().0)
-        });
-        if let Some(key) = &key {
-            let epoch = list.epoch();
-            let known = SAME_ENTRIES.with_borrow_mut(|(at, seen)| {
-                if *at != epoch {
-                    *at = epoch;
-                    seen.clear();
-                }
-                seen.iter().find(|(k, _)| k == key).map(|&(_, depth)| depth)
-            });
-            if let Some(depth) = known {
-                if depth {
-                    TESTED_DEPTH.set((key.4, true));
-                }
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(crate::copystat::C::TableEntriesSame, 1);
-                return;
-            }
-        }
-        let depth_before = TESTED_DEPTH.get();
-        if key.is_some() {
-            TESTED_DEPTH.set((depth_before.0, false));
-        }
         if let Some(view) = host.mirror(index, handle, true) {
             readable(list, u.kind, &view);
             // Up to date by this draw: not the texture pass's to make.
@@ -4717,22 +4668,6 @@ impl State {
             } else {
                 host.slot_tabled(index);
             }
-            if let Some(key) = key {
-                let depth = TESTED_DEPTH.get().1;
-                TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
-                let epoch = list.epoch();
-                SAME_ENTRIES.with_borrow_mut(|(at, seen)| {
-                    if *at != epoch {
-                        *at = epoch;
-                        seen.clear();
-                    }
-                    if seen.len() < 256 {
-                        seen.push((key, depth));
-                    }
-                });
-            }
-        } else if key.is_some() {
-            TESTED_DEPTH.set(depth_before);
         }
     }
 
@@ -5379,10 +5314,8 @@ impl State {
         self.quiet = false;
     }
 
-    /// Whether a full wait recorded now in `list` has anything to wait for,
-    /// or is kept anyway ([`quiet_waits`]).
-    pub(crate) fn wait_needed(&mut self, list: &HostList) -> bool {
-        if list.first_use(Self::QUIET_USE) {
+    fn take_wait(&mut self, first_use: bool, enabled: bool) -> bool {
+        if first_use {
             self.quiet = false;
         }
         let needed = !self.quiet;
@@ -5391,7 +5324,26 @@ impl State {
         if !needed {
             crate::copystat::add(crate::copystat::C::WaitsQuiet, 1);
         }
-        needed || !quiet_waits()
+        needed || !enabled
+    }
+
+    /// Whether a full wait recorded now in `list` has anything to wait for,
+    /// or is kept anyway ([`quiet_waits`]).
+    pub(crate) fn wait_needed(&mut self, list: &HostList) -> bool {
+        self.take_wait(list.first_use(Self::QUIET_USE), quiet_waits())
+    }
+
+    /// Computes whether an indirect clamp pass needs a leading UAV barrier and
+    /// marks `self.quiet = false` because the clamp writes the list's `budget`
+    /// UAV without a trailing barrier (and on failure, no leading barrier ran).
+    fn take_clamp_wait(&mut self, first_use: bool, enabled: bool) -> bool {
+        let wait = self.take_wait(first_use, enabled);
+        self.wrote();
+        wait
+    }
+
+    fn clamp_wait(&mut self, list: &HostList) -> bool {
+        self.take_clamp_wait(list.first_use(Self::QUIET_USE), quiet_waits())
     }
 
     /// Whether anything that writes was recorded in `list` since our last
@@ -5454,12 +5406,8 @@ impl State {
         self.batch = None;
         // What is held back runs before the new batch's pass.
         unsettle_indirect(list);
-        let wait = self.wait_needed(list);
-        let Some((mut table, scratch)) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args), wait)
-        else {
-            self.quiet = false;
-            return None;
-        };
+        let wait = self.clamp_wait(list);
+        let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args), wait)?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         let at = table.place(id, offset, kind)?;
@@ -5628,7 +5576,7 @@ impl State {
                 let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
                 // More than the record asked for: a window clamped ahead,
                 // whose unfilled slots must not spend the list's budget.
-                let wait = self.wait_needed(list);
+                let wait = self.clamp_wait(list);
                 let bounded = if windowed && records > 1 {
                     crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records), wait)
                 } else {
@@ -5636,7 +5584,6 @@ impl State {
                 };
                 let Some(bounded) = bounded else {
                     self.window = None;
-                    self.quiet = false;
                     why("not bounded (no clamp, or arguments not 4-byte aligned)");
                     return false;
                 };
@@ -6363,7 +6310,29 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::staging_budget_per_frame;
+    use super::{State, staging_budget_per_frame};
+
+    #[test]
+    fn quiet_wait_state_machine_orders_consecutive_indirect_clamps() {
+        let mut state = State::default();
+        assert!(state.take_wait(true, true));
+        assert!(state.quiet);
+        assert!(!state.take_wait(false, true));
+        assert!(state.take_wait(false, false));
+
+        state.wrote();
+        assert!(state.take_wait(false, true));
+        assert!(!state.take_wait(false, true));
+
+        // Consecutive indirect clamps with read-only draws between must order `budget` writes.
+        assert!(!state.take_clamp_wait(false, true));
+        assert!(!state.quiet);
+        assert!(state.take_clamp_wait(false, true));
+        assert!(!state.quiet);
+        assert!(state.take_wait(false, true));
+        assert!(state.quiet);
+        assert!(state.take_wait(true, true));
+    }
 
     #[test]
     fn a_frames_pass_runs_share_the_texspk_cap() {
