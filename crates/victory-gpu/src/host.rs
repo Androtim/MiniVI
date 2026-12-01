@@ -764,7 +764,13 @@ fn sweep() {
         crate::list::trim_on_pressure(critical);
     }
     uav_pool::sweep_uav_spare();
-    crate::pool::room(host().and_then(|h| h.video_memory()));
+    let video = host().and_then(|h| {
+        if let Some(adapter) = h.adapter.as_ref() {
+            crate::residency::reserve_vram(adapter);
+        }
+        h.video_memory()
+    });
+    crate::pool::room(video);
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
@@ -1509,6 +1515,9 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        if let Some(adapter) = adapter.as_ref() {
+            crate::residency::reserve_vram(adapter);
+        }
         tracing::info!("host D3D12 device ready");
         crate::upload::reserve_early();
         Ok(Host {
@@ -13451,7 +13460,7 @@ impl Host {
             return;
         };
         tracing::info!(
-            "video memory as the system counts it, {}: the card's own: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved; the PC's shared with the card: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved (the layer reserves none)",
+            "video memory as the system counts it, {}: the card's own: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved; the PC's shared with the card: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved",
             when,
             own[0] >> 20,
             own[1] >> 20,

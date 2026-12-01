@@ -171,13 +171,19 @@ if ($FrameGen -and $DlssMode -ne 'off' -and (Test-Path $slDir)) {
     $envVars.VICTORY_SLOT_EVICT_LOW_PERCENT = '78'
 }
 if ($LowVram -or $PlayParity) {
+    $is4k = ($Res -eq '4k') -and ($Console -ne 'series-s')
     if ($LowVram -and $Console -eq 'series-x') {
         $envVars.VICTORY_TEXTURE_CATCHUP = '0'
         $envVars.VICTORY_TEXTURE_STAGE_MS = '16'
     }
-    $envVars.VICTORY_CARD_BUFFERS_MB = if ($RayTracing) { '512' } else { '1024' }
-    $envVars.VICTORY_CARD_WINDOWS_MB = '256'
-    $envVars.VICTORY_CARD_ROOM_FOR_TARGETS_MB = '512'
+    $envVars.VICTORY_CARD_BUFFERS_MB = if ($is4k) { '384' } elseif ($RayTracing) { '512' } else { '1024' }
+    $envVars.VICTORY_CARD_WINDOWS_MB = if ($is4k) { '128' } else { '256' }
+    $envVars.VICTORY_CARD_ROOM_FOR_TARGETS_MB = if ($is4k) { '2048' } else { '512' }
+    if ($is4k -and -not $FrameGen) {
+        $envVars.VICTORY_TEXTURE_ROOM_PERCENT = '88'
+        $envVars.VICTORY_SLOT_EVICT_PERCENT = '85'
+        $envVars.VICTORY_SLOT_EVICT_LOW_PERCENT = '78'
+    }
     if ($RayTracing) {
         $envVars.VICTORY_RT_MEMORY_MB = '768'
         $envVars.VICTORY_BVH_FAULTS_ALL = '8192'
