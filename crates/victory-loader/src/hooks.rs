@@ -7,9 +7,9 @@
 #[cfg(windows)]
 use crate::frame_rate::Patched;
 
-/// First 16 hex digits of the BLAKE3 of the 1.0.2.1 title executable.
+/// First 16 hex digits of the BLAKE3 of the supported retail title build.
 #[cfg(any(windows, test))]
-const BUILD_1_0_2_1: &str = "b99f876b74d4a77f";
+const SUPPORTED_RETAIL_BUILD: &str = "b99f876b74d4a77f";
 
 /// Environment variable that turns the watchdog hook on.
 #[allow(dead_code)]
@@ -117,7 +117,7 @@ unsafe fn write_site(base: usize, size: usize, site: &PatchSite) -> Patched {
 
 #[cfg(windows)]
 unsafe fn apply_sites(base: usize, size: usize, hash: &blake3::Hash, sites: &[PatchSite]) -> usize {
-    if !hash.to_hex().starts_with(BUILD_1_0_2_1) {
+    if !hash.to_hex().starts_with(SUPPORTED_RETAIL_BUILD) {
         return 0;
     }
     sites
@@ -225,6 +225,6 @@ mod tests {
     #[test]
     fn unknown_build_prefix_does_not_match() {
         let other = blake3::hash(b"other-build");
-        assert!(!other.to_hex().starts_with(BUILD_1_0_2_1));
+        assert!(!other.to_hex().starts_with(SUPPORTED_RETAIL_BUILD));
     }
 }

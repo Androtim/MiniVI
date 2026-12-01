@@ -1,7 +1,7 @@
 # One-click MiniVI launcher (DLSS Super Resolution + DLSS frame generation).
 # PLAY_FRAMEGEN.cmd runs this. What it does, in order:
-#   1. finds the game folder (game_dir.txt in the repository folder, else a search of every drive)
-#   2. backs up the saves (%LOCALAPPDATA%\victory\data\7952987A) and checks every file by SHA-256
+#   1. finds the title folder (game_dir.txt in the repository folder, else a search of every drive)
+#   2. backs up the saves (%LOCALAPPDATA%\victory\data\<TitleId>) and checks every file by SHA-256
 #   3. gets NVIDIA's DLSS files once (scripts\get-nvidia-sdks.ps1, from github.com/NVIDIA-RTX/Streamline)
 #   4. starts scripts\play-foxhound.ps1, which builds the layer the first time (a few minutes)
 # Modes: 1 Series X 1440p + DLSS Quality + frame generation 2x (default)
@@ -17,10 +17,43 @@ param(
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
 
-# A game folder holds the executable and its data (a lone copy of the exe does not count).
+# A title folder holds its manifest / data and resolvable executable (a lone runner exe does not count).
+function Resolve-TitleExe([string]$Dir) {
+    if (-not $Dir -or -not (Test-Path -LiteralPath $Dir -PathType Container)) { return $null }
+    $manifest = Join-Path $Dir 'MicrosoftGame.config'
+    if (Test-Path -LiteralPath $manifest -PathType Leaf) {
+        try {
+            [xml]$xml = Get-Content -LiteralPath $manifest -Raw -Encoding UTF8
+            $nodes = @($xml.Game.ExecutableList.Executable)
+            foreach ($node in $nodes) {
+                $name = [string]$node.Name
+                if (-not [string]::IsNullOrWhiteSpace($name) -and -not [System.IO.Path]::IsPathRooted($name) -and -not ($name -match '(^|[\\/])\.\.($|[\\/])')) {
+                    $candidate = Join-Path $Dir $name
+                    if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+                }
+            }
+        } catch {}
+    }
+    $cands = @(Get-ChildItem -LiteralPath $Dir -Filter '*.exe' -File -ErrorAction SilentlyContinue | Where-Object {
+        $_.Name -notmatch '^(MiniVI|victory)([_-].*)?\.exe$'
+    })
+    if ($cands.Count -eq 1) { return $cands[0].FullName }
+    return $null
+}
+function Get-ManifestTitleId([string]$Dir) {
+    $manifest = Join-Path $Dir 'MicrosoftGame.config'
+    if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) { return $null }
+    try {
+        [xml]$xml = Get-Content -LiteralPath $manifest -Raw -Encoding UTF8
+        $id = ([string]$xml.Game.TitleId).Trim()
+        if ($id -match '^[0-9A-Fa-f]{1,8}$') { return $id.ToUpperInvariant() }
+    } catch {}
+    return $null
+}
 function Test-GameDir([string]$d) {
-    if (-not $d -or -not (Test-Path (Join-Path $d 'game_scarlett_master.exe'))) { return $false }
-    return (Test-Path (Join-Path $d 'shaders.rpf')) -or (Test-Path (Join-Path $d 'MicrosoftGame.config'))
+    if (-not $d) { return $false }
+    if (-not ((Test-Path (Join-Path $d 'MicrosoftGame.config')) -or (Test-Path (Join-Path $d 'shaders.rpf')))) { return $false }
+    return [bool](Resolve-TitleExe $d)
 }
 function Find-GameDir {
     $txt = Join-Path $repo 'game_dir.txt'
@@ -37,11 +70,11 @@ function Find-GameDir {
 }
 
 if (-not $GameDir) { $GameDir = Find-GameDir }
-if (-not (Test-GameDir $GameDir)) {
-    Write-Host 'Game folder not found. Put its full path on the first line of game_dir.txt in this folder.'
+$gameExe = if (Test-GameDir $GameDir) { Resolve-TitleExe $GameDir } else { $null }
+if (-not $gameExe) {
+    Write-Host 'Title folder or executable not found. Put the folder path on the first line of game_dir.txt in this folder.'
     exit 1
 }
-$gameExe = Join-Path $GameDir 'game_scarlett_master.exe'
 
 switch ($Mode) {
     '1' { $opts = @{ FrameGen = $true }; $what = 'Series X 2560x1440, DLSS Quality, frame generation 2x' }
@@ -77,10 +110,11 @@ if (Get-Process victory -ErrorAction SilentlyContinue) { Write-Host 'The game is
 
 # 2. Saves backup, verified file by file.
 if (-not $NoBackup) {
-    $src = Join-Path $env:LOCALAPPDATA 'victory\data\7952987A'
-    if (Test-Path $src) {
+    $titleId = Get-ManifestTitleId $GameDir
+    $src = if ($titleId) { Join-Path $env:LOCALAPPDATA "victory\data\$titleId" } else { $null }
+    if ($src -and (Test-Path $src)) {
         $root = if (Test-Path 'D:\') { 'D:\victory-save-backups' } else { Join-Path $env:USERPROFILE 'victory-save-backups' }
-        $dst = Join-Path $root ('7952987A-{0:yyyyMMdd-HHmmss}-before-nvidia' -f (Get-Date))
+        $dst = Join-Path $root ('{0}-{1:yyyyMMdd-HHmmss}-before-nvidia' -f $titleId, (Get-Date))
         New-Item -ItemType Directory -Force $root | Out-Null
         Copy-Item $src $dst -Recurse -Force
         $files = @(Get-ChildItem $src -Recurse -File)

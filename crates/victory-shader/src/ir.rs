@@ -844,7 +844,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     // the inner mask operation's "no lane") turns for ever. The lowering's bound on a loop's
     // turns then ends the program before what follows the region. Such a skip stays: taken
     // wave-wide ([`crate::emit`]'s `widen`) it is the console's.
-    // Seen in `water_shading:CS_TransmissionVolumetrics_Tiled` (the game, build 1.0.2.1, capture
+    // Seen in `water_shading:CS_TransmissionVolumetrics_Tiled` (reference retail build, capture
     // water4, RTX 4070 SUPER): the skip at 0x2da8 around the loop at 0x2e60, which writes the
     // slices up to the tile's farthest and compares its counter behind the skip at 0x2e6c. A
     // tile none of whose lanes took the long path ended at the bound and its 64 pixels got no

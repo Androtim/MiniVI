@@ -16,7 +16,7 @@ jobs:
             Please attach both logs from the run that went wrong so we can investigate without guessing. Paste `%LOCALAPPDATA%` into the File Explorer address bar to find them:
 
             1. **Play log** in `%LOCALAPPDATA%\victory\logs\`: the newest `.log` from that run (the console prints its path at startup on the `Log: ...` line).
-            2. **Crash log**: `%LOCALAPPDATA%\VIctory\data\7952987A\crashes.log`, and if present, the newest `.crash.log` in `%LOCALAPPDATA%\VIctory\data\7952987A\temp\`.
+            2. **Crash log**: `%LOCALAPPDATA%\victory\data\<TitleId>\crashes.log`, and if present, the newest `.crash.log` in `%LOCALAPPDATA%\victory\data\<TitleId>\temp\`.
 
             Please also include:
             - **GPU & VRAM**, **Windows version** (10 or 11)

@@ -1,7 +1,8 @@
 //! `victory play`, and `victory` started with no command at all (a double
-//! click): the title with the settings this fork plays with, so that the
-//! program alone, put beside the title's `game_scarlett_master.exe`, is all
-//! there is to start. What `scripts\play-foxhound.ps1` does, built in.
+//! click): launches the configured GDK title with this fork's settings, so
+//! that placing this program in a GDK title folder (containing
+//! `MicrosoftGame.config`) is all there is to start. What
+//! `scripts\play-foxhound.ps1` does, built in.
 //!
 //! Nothing is written beside the program or into the title's folder: the
 //! settings the F1 menu saves (`victory-settings.txt`), the logs and NVIDIA's
@@ -34,9 +35,6 @@ use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-
-/// The title's executable, looked for beside this program.
-const GAME: &str = "game_scarlett_master.exe";
 
 /// `scripts\get-nvidia-sdks.ps1`, run by Windows PowerShell.
 const FETCH: &str = include_str!("../../../scripts/get-nvidia-sdks.ps1");
@@ -151,8 +149,9 @@ const S_SIZES: [(&str, &str); 4] = [
 
 #[derive(clap::Args, Clone, Debug)]
 pub(crate) struct Play {
-    /// The title's executable. Without it: `game_scarlett_master.exe` beside
-    /// this program, else in the current folder.
+    /// The title's executable (or GDK title folder). Without it: discovered
+    /// from `MicrosoftGame.config` or a single non-runner `.exe` beside this
+    /// program, in `VICTORY_GAME_DIR`, or in the current folder.
     exe: Option<PathBuf>,
     /// The Series S profile (1280x720 inside: faster, softer).
     #[arg(long)]
@@ -927,14 +926,33 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let program = std::env::current_exe().context("this program's own path")?;
     let here = program.parent().map(Path::to_path_buf).unwrap_or_default();
     let exe = match &o.exe {
+        Some(exe) if exe.is_dir() => crate::run::discover_title_exe(exe, Some(&program))
+            .with_context(|| {
+                format!(
+                    "no GDK title executable found in {}: pass the title executable path explicitly (`MiniVI play <path-to-title.exe>`)",
+                    exe.display()
+                )
+            })?,
         Some(exe) => exe.clone(),
-        None => [here.join(GAME), PathBuf::from(GAME)].into_iter().find(|p| p.is_file()).with_context(|| {
-            format!(
-                "no {GAME} beside this program ({}): put the program into your own dump's folder, \
-                 or name the title's executable (`MiniVI play <path to {GAME}>`)",
-                here.display()
-            )
-        })?,
+        None => {
+            let mut dirs = vec![here.clone()];
+            if let Some(dir) = std::env::var_os("VICTORY_GAME_DIR").filter(|v| !v.is_empty()) {
+                dirs.push(PathBuf::from(dir));
+            }
+            if let Ok(cwd) = std::env::current_dir()
+                && cwd != here
+            {
+                dirs.push(cwd);
+            }
+            dirs.into_iter()
+                .find_map(|dir| crate::run::discover_title_exe(&dir, Some(&program)))
+                .with_context(|| {
+                    format!(
+                        "no GDK title executable found beside this program ({}): place MiniVI in a folder with MicrosoftGame.config, set VICTORY_GAME_DIR, or pass the title executable explicitly (`MiniVI play <path-to-title.exe>`)",
+                        here.display()
+                    )
+                })?
+        }
     };
     anyhow::ensure!(exe.is_file(), "no {}", exe.display());
     let exe = std::fs::canonicalize(&exe).unwrap_or(exe);

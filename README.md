@@ -16,7 +16,7 @@ For everyday users and testers, **[MiniVI-Launcher](https://github.com/Androtim/
 - **One-click sanitized log & bug report export**
 
 ### Manual / CLI (`MiniVI.exe`)
-Download `MiniVI.exe` from [Releases](https://github.com/Androtim/MiniVI/releases) (or build from source below), place it beside your `game_scarlett_master.exe` (or pass the path explicitly):
+Download `MiniVI.exe` from [Releases](https://github.com/Androtim/MiniVI/releases) (or build from source below), place it beside your GDK title executable (in the folder with `MicrosoftGame.config`), or pass the path explicitly:
 
 ```powershell
 # Default (Series X 1440p + DLSS Quality)
@@ -46,7 +46,7 @@ cargo build --locked --release --bin MiniVI
 cargo build --locked --profile diag --features diagnostics --bin MiniVI
 
 # Optional PowerShell launcher wrapper (720p Series S + DLSS Quality):
-.\scripts\play-minivi.ps1 -Exe 'D:\Path\To\YourDump\game_scarlett_master.exe' -Preset balanced-720p -Dlss quality
+.\scripts\play-minivi.ps1 -Exe 'D:\Path\To\YourDump\title.exe' -Preset balanced-720p -Dlss quality
 ```
 
 - Press **`F1`** in-game for `MINIVI SETTINGS` (changes save immediately to `victory-settings.txt` in `VICTORY_HOME` or `%LOCALAPPDATA%\victory`).
@@ -59,7 +59,7 @@ cargo build --locked --profile diag --features diagnostics --bin MiniVI
 
 | Component | Workspace Crate | Status | Implementation Scope |
 |---|---|---|---|
-| PE32+ Image & Relocation Loader | `victory-loader`, `victory-pe` | ✅ Working | Parses `PE32+` headers, resolves delayed/static `imports`, patches `IAT`, sets up `TLS` callbacks, applies relocations, and disarms the 1.0.2.1 hang watchdog (`VICTORY_NO_WATCHDOG=1`) |
+| PE32+ Image & Relocation Loader | `victory-loader`, `victory-pe` | ✅ Working | Parses `PE32+` headers, resolves delayed/static `imports`, patches `IAT`, sets up `TLS` callbacks, applies relocations, and disarms the title hang watchdog (`VICTORY_NO_WATCHDOG=1`) |
 | Console Runtime & OS HLE | `victory-hle` | ✅ Working | Implements `kernelx` virtual/placeholder memory (`XMemVirtualAlloc`), `XGameRuntime`, sync primitives, `GameInput` + focused-window mouse/IME support, and `Bink` video hooks |
 | `d3d12_xs` to Host `D3D12` Backend | `victory-gpu` | ✅ Working | Translates `d3d12_xs` command lists (`VICTORY_THIN=1`, `VICTORY_JOIN_PARTS=8`), bindless heaps, pooled readbacks, `CreateReservedResource` mip tiling, Streamline DLSS / FSR 3 FG, `F1` menu, and `F3` stats overlay |
 | Texture Formats & `BCPack` | `victory-formats` | ✅ Working | Converts console texture swizzles and decodes `BCPack` blocks, paired with GPU memory compare (`VICTORY_WIDE_BACK=1`) |
@@ -106,7 +106,7 @@ Please include:
 
 ## Credits
 
-Built on [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA), which itself builds on [readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound), [Marvisak/VIctory](https://github.com/Marvisak/VIctory), [fxceless/victory-fork](https://github.com/fxceless/victory-fork), [codec-d/cool_fox](https://github.com/codec-d/cool_fox), [avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX), [Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD), and [DexNom/VIctory](https://github.com/DexNom/VIctory).
+Built on `trustno1-coder/VIctory-NVIDIA`, which itself builds on `readmet3xt-lab/foxhound`, `Marvisak/VIctory`, `fxceless/victory-fork`, `codec-d/cool_fox`, `avatarmanz/VIctory-7900XTX`, `Belobug/VIctory-Belobug-AMD`, and `DexNom/VIctory`.
 
 ## License
 

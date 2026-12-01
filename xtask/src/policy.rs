@@ -169,16 +169,78 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     }
     if content.contains(&0) {
         problems.push("binary content (NUL bytes)".to_owned());
-    } else if let Some(run) = longest_encoded_run(content)
-        && run > MAX_ENCODED_RUN
-    {
-        problems.push(format!("{run}-character hex/base64 run (embedded data?)"));
     } else {
-        let digits = longest_hex_literal_run(content);
-        if digits > MAX_ENCODED_RUN {
-            problems.push(format!(
-                "{digits} hex digits in one run of \\x/0x literals (embedded data?)"
-            ));
+        if let Some(run) = longest_encoded_run(content)
+            && run > MAX_ENCODED_RUN
+        {
+            problems.push(format!("{run}-character hex/base64 run (embedded data?)"));
+        } else {
+            let digits = longest_hex_literal_run(content);
+            if digits > MAX_ENCODED_RUN {
+                problems.push(format!(
+                    "{digits} hex digits in one run of \\x/0x literals (embedded data?)"
+                ));
+            }
+        }
+        if let Ok(text) = std::str::from_utf8(content) {
+            problems.extend(clean_room_text_problems(text));
+        }
+    }
+    problems
+}
+
+#[derive(Clone, Copy)]
+enum Boundary {
+    Any,
+    AsciiAlnum,
+    AsciiDigit,
+}
+
+fn contains_bounded(haystack: &str, needle: &str, boundary: Boundary) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let abs = start + pos;
+        let end = abs + needle.len();
+        let before_ok = match boundary {
+            Boundary::Any => true,
+            Boundary::AsciiAlnum => abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric(),
+            Boundary::AsciiDigit => abs == 0 || !bytes[abs - 1].is_ascii_digit(),
+        };
+        let after_ok = match boundary {
+            Boundary::Any => true,
+            Boundary::AsciiAlnum => end >= bytes.len() || !bytes[end].is_ascii_alphanumeric(),
+            Boundary::AsciiDigit => end >= bytes.len() || !bytes[end].is_ascii_digit(),
+        };
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+/// Checks text files for hardcoded retail executable filenames, title IDs,
+/// build versions, or retail title/publisher identifiers.
+fn clean_room_text_problems(text: &str) -> Vec<String> {
+    // Fragments are joined at runtime so this source file never embeds contiguous
+    // retail identifiers itself.
+    const RULES: &[(&[&str], Boundary, &str)] = &[
+        (&["game", "_scarlett_", "master"], Boundary::Any, "hardcoded retail executable filename"),
+        (&["7952", "987a"], Boundary::Any, "hardcoded retail title ID"),
+        (&["grand ", "theft ", "auto"], Boundary::Any, "retail title name"),
+        (&["rockstar", " games"], Boundary::Any, "retail publisher name"),
+        (&["gta", "6"], Boundary::AsciiAlnum, "retail title identifier"),
+        (&["gta", " 6"], Boundary::AsciiAlnum, "retail title identifier"),
+        (&["gta", " vi"], Boundary::AsciiAlnum, "retail title identifier"),
+        (&["1.0.2.", "1"], Boundary::AsciiDigit, "hardcoded retail build version"),
+    ];
+    let lower = text.to_ascii_lowercase();
+    let mut problems = Vec::new();
+    for (parts, boundary, reason) in RULES {
+        let needle: String = parts.concat();
+        if contains_bounded(&lower, &needle, *boundary) {
+            problems.push(format!("clean-room policy violation: {reason}"));
         }
     }
     problems
@@ -297,5 +359,38 @@ mod tests {
             table.join(",\n    ")
         );
         assert!(check("src/table.rs", src.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn rejects_hardcoded_title_identifiers_and_versions() {
+        let exe_sample = ["exe = \"", "game", "_scarlett_", "master", ".exe\""].concat();
+        assert!(!check("src/play.rs", exe_sample.as_bytes()).is_empty());
+
+        let tid_sample = ["data/", "7952", "987A", "/saves"].concat();
+        assert!(!check("README.md", tid_sample.as_bytes()).is_empty());
+
+        let name_sample = ["For ", "Grand ", "Theft ", "Auto"].concat();
+        assert!(!check("README.md", name_sample.as_bytes()).is_empty());
+
+        let pub_sample = ["By ", "Rockstar", " Games"].concat();
+        assert!(!check("README.md", pub_sample.as_bytes()).is_empty());
+
+        for bad in [
+            ["See ", "GTA", "6"].concat(),
+            ["See ", "gta", " 6", "!"].concat(),
+            ["See ", "GTA", " VI", "."].concat(),
+            ["build ", "1.0.2.", "1", " only"].concat(),
+        ] {
+            assert!(!check("docs/note.md", bad.as_bytes()).is_empty(), "expected reject: {bad}");
+        }
+
+        // Bounded checks must allow longer unrelated numbers/words.
+        for ok in [
+            "version 11.0.2.10 supported\n",
+            "symbol digta6x helper\n",
+            "parse MicrosoftGame.config Executable Name\n",
+        ] {
+            assert!(check("docs/note.md", ok.as_bytes()).is_empty(), "unexpected reject: {ok}");
+        }
     }
 }

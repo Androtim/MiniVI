@@ -17,12 +17,39 @@ param(
     [hashtable]$More = @{}
 )
 
-if (-not $Exe -and $env:VICTORY_GAME_DIR) {
-    $candidate = Join-Path $env:VICTORY_GAME_DIR 'game_scarlett_master.exe'
-    if (Test-Path $candidate) { $Exe = $candidate }
+function Resolve-TitleExe([string]$Dir) {
+    if (-not $Dir -or -not (Test-Path -LiteralPath $Dir -PathType Container)) { return $null }
+    $manifest = Join-Path $Dir 'MicrosoftGame.config'
+    if (Test-Path -LiteralPath $manifest -PathType Leaf) {
+        try {
+            [xml]$xml = Get-Content -LiteralPath $manifest -Raw -Encoding UTF8
+            $nodes = @($xml.Game.ExecutableList.Executable)
+            foreach ($node in $nodes) {
+                $name = [string]$node.Name
+                if (-not [string]::IsNullOrWhiteSpace($name) -and -not [System.IO.Path]::IsPathRooted($name) -and -not ($name -match '(^|[\\/])\.\.($|[\\/])')) {
+                    $candidate = Join-Path $Dir $name
+                    if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+                }
+            }
+        } catch {}
+    }
+    $cands = @(Get-ChildItem -LiteralPath $Dir -Filter '*.exe' -File -ErrorAction SilentlyContinue | Where-Object {
+        $_.Name -notmatch '^(MiniVI|victory)([_-].*)?\.exe$'
+    })
+    if ($cands.Count -eq 1) { return $cands[0].FullName }
+    return $null
 }
-if (-not $Exe -or -not (Test-Path $Exe)) {
-    Write-Host "Pass -Exe <path\to\game_scarlett_master.exe> or set `$env:VICTORY_GAME_DIR."
+
+if ($Exe -and (Test-Path -LiteralPath $Exe -PathType Container)) {
+    $resolved = Resolve-TitleExe $Exe
+    if ($resolved) { $Exe = $resolved }
+}
+if (-not $Exe -and $env:VICTORY_GAME_DIR) {
+    $resolved = Resolve-TitleExe $env:VICTORY_GAME_DIR
+    if ($resolved) { $Exe = $resolved }
+}
+if (-not $Exe -or -not (Test-Path -LiteralPath $Exe -PathType Leaf)) {
+    Write-Host "Pass -Exe <path\to\title.exe> or set `$env:VICTORY_GAME_DIR to a GDK title folder containing MicrosoftGame.config."
     exit 1
 }
 

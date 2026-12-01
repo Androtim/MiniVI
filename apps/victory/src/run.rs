@@ -69,37 +69,171 @@ fn changed_copy(exe: &Path) -> String {
             stock.display()
         ),
         None => format!(
-            "{} is not the unchanged retail executable of version 1.0.2.1 (another build, or changed in place, for example by an FPS patch). 1440p output and DLSS need the unchanged file: restore it, or choose the 1080p class or DLSS off.",
+            "{} is not the unchanged retail executable of the supported retail build (another build, or changed in place, for example by an FPS patch). 1440p output and DLSS need the unchanged file: restore it, or choose the 1080p class or DLSS off.",
             exe.display()
         ),
     }
 }
 
-fn title_executable(given: &Path) -> Result<std::path::PathBuf> {
-    if !given.is_dir() {
-        anyhow::ensure!(given.exists(), "{} does not exist: give the title's executable, or the folder it is in", given.display());
-        return Ok(given.to_path_buf());
+fn decode_xml_entities(raw: &str) -> String {
+    [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"), ("&amp;", "&")]
+        .iter()
+        .fold(raw.to_owned(), |acc, (entity, ch)| acc.replace(entity, ch))
+}
+
+/// Extracts the first safe relative `<Executable Name="..."/>` value from a GDK
+/// `MicrosoftGame.config` manifest (ignoring XML comments and rejecting
+/// empty, rooted, or parent-traversing paths).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn manifest_executable(text: &str) -> Option<String> {
+    let mut rest = text;
+    while let Some(open) = rest.find('<') {
+        rest = &rest[open..];
+        if rest.starts_with("<!--") {
+            let end = rest.find("-->")?;
+            rest = &rest[end + 3..];
+            continue;
+        }
+        if rest.starts_with("<![CDATA[") {
+            let end = rest.find("]]>")?;
+            rest = &rest[end + 3..];
+            continue;
+        }
+        let mut quote = None;
+        let mut end = None;
+        for (at, c) in rest.char_indices() {
+            match (quote, c) {
+                (None, '"' | '\'') => quote = Some(c),
+                (Some(q), _) if c == q => quote = None,
+                (None, '>') => {
+                    end = Some(at + 1);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let end = end?;
+        let tag = &rest[1..end - 1];
+        rest = &rest[end..];
+        if tag.starts_with(['!', '?', '/']) {
+            continue;
+        }
+        let tag_body = tag.trim_end_matches('/').trim();
+        let mut parts = tag_body.splitn(2, char::is_whitespace);
+        let name = parts.next().unwrap_or("");
+        if !name.eq_ignore_ascii_case("Executable") {
+            continue;
+        }
+        let attrs = parts.next().unwrap_or("");
+        let mut cursor = attrs;
+        while !cursor.is_empty() {
+            cursor = cursor.trim_start();
+            let Some(eq) = cursor.find('=') else {
+                break;
+            };
+            let attr_name = cursor[..eq].trim();
+            let after_eq = cursor[eq + 1..].trim_start();
+            let Some(q) = after_eq.chars().next().filter(|&c| c == '"' || c == '\'') else {
+                break;
+            };
+            let val_rest = &after_eq[q.len_utf8()..];
+            let Some(val_end) = val_rest.find(q) else {
+                break;
+            };
+            let raw_val = &val_rest[..val_end];
+            cursor = &val_rest[val_end + q.len_utf8()..];
+            if !attr_name.eq_ignore_ascii_case("Name") {
+                continue;
+            }
+            let decoded = decode_xml_entities(raw_val.trim());
+            let rel = decoded.replace('\\', "/");
+            if rel.is_empty() {
+                continue;
+            }
+            let rel_path = Path::new(&rel);
+            let safe = !rel_path.is_absolute()
+                && rel_path.components().all(|c| {
+                    matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir)
+                });
+            if safe {
+                return Some(rel);
+            }
+        }
     }
-    let mut exes: Vec<std::path::PathBuf> = std::fs::read_dir(given)
-        .with_context(|| format!("listing {}", given.display()))?
+    None
+}
+
+fn is_runner_exe(path: &Path, self_exe: Option<&Path>) -> bool {
+    if let Some(self_path) = self_exe {
+        if path == self_path {
+            return true;
+        }
+        if let (Ok(a), Ok(b)) = (std::fs::canonicalize(path), std::fs::canonicalize(self_path))
+            && a == b
+        {
+            return true;
+        }
+        if let (Some(an), Some(bn)) = (path.file_name(), self_path.file_name())
+            && an.to_string_lossy().eq_ignore_ascii_case(&bn.to_string_lossy())
+        {
+            return true;
+        }
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "minivi.exe" | "minivi_sm.exe" | "victory.exe" | "victory_sm.exe"
+    ) || (lower.ends_with(".exe")
+        && (lower.starts_with("victory-") || lower.starts_with("minivi-")))
+}
+
+/// Resolves a GDK title executable inside `dir`: prefers `<Executable Name="..."/>`
+/// in `MicrosoftGame.config`, otherwise falls back to a single non-runner `.exe`.
+pub(crate) fn discover_title_exe(dir: &Path, self_exe: Option<&Path>) -> Option<std::path::PathBuf> {
+    if let Ok(manifest) = std::fs::read_to_string(dir.join("MicrosoftGame.config"))
+        && let Some(rel) = manifest_executable(&manifest)
+    {
+        let candidate = dir.join(&rel);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let mut exes: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .ok()?
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe")))
+        .filter(|p| {
+            p.is_file()
+                && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe"))
+                && !is_runner_exe(p, self_exe)
+        })
         .collect();
     exes.sort();
-    let game = |p: &std::path::PathBuf| {
-        p.file_name().is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().starts_with("game"))
-    };
-    if exes.len() > 1 && exes.iter().filter(|p| game(p)).count() == 1 {
-        exes.retain(game);
+    if exes.len() == 1 {
+        return exes.into_iter().next();
     }
-    match exes.as_slice() {
-        [one] => Ok(one.clone()),
-        [] => anyhow::bail!(
-            "{} is a folder with no executable in it: give the title's executable, or the folder it is in",
+    None
+}
+
+fn title_executable(given: &Path) -> Result<std::path::PathBuf> {
+    if !given.is_dir() {
+        anyhow::ensure!(
+            given.exists(),
+            "{} does not exist: pass the title executable path or a GDK title folder containing MicrosoftGame.config",
             given.display()
-        ),
-        _ => anyhow::bail!("{} is a folder with {} executables in it: give the title's own", given.display(), exes.len()),
+        );
+        return Ok(given.to_path_buf());
     }
+    let self_exe = std::env::current_exe().ok();
+    if let Some(found) = discover_title_exe(given, self_exe.as_deref()) {
+        return Ok(found);
+    }
+    anyhow::bail!(
+        "{} does not uniquely identify a title executable via MicrosoftGame.config or a single executable: pass `-Exe <path>` / the full executable path explicitly",
+        given.display()
+    )
 }
 
 #[cfg(windows)]
@@ -278,7 +412,7 @@ pub fn run(
         );
         println!("missing dlls   {message}");
         // None of their imports can be bound, so the title stops at its first
-        // call into one (the game, build 1.0.2.1, at +0x2237178 during
+        // call into one (supported retail build, at +0x2237178 during
         // System Init, #930) with nothing saying why. Stubs only if asked for.
         if execute && matches!(unimplemented, Unimplemented::Trap) {
             anyhow::bail!(
@@ -748,6 +882,110 @@ mod cpu_check_tests {
     #[test]
     fn skip_env_var_bypasses_missing_avx2() {
         assert!(check_cpu_features_with(false, Some("1")).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::{discover_title_exe, manifest_executable};
+    use std::path::PathBuf;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let mut path = std::env::temp_dir();
+            path.push(format!("minivi_discovery_{name}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn manifest_executable_parses_double_and_single_quotes_and_ignores_comments() {
+        let double_q = r#"<?xml version="1.0" encoding="utf-8"?>
+<Game configVersion="0">
+  <!-- <Executable Name="ignored_comment.exe" /> -->
+  <ExecutableList>
+    <Executable Name="title_app.exe" Id="Title" />
+  </ExecutableList>
+</Game>"#;
+        assert_eq!(manifest_executable(double_q).as_deref(), Some("title_app.exe"));
+
+        let single_q = "<Game><ExecutableList><executable id='a' name='bin\\sample_title.exe'/></ExecutableList></Game>";
+        assert_eq!(
+            manifest_executable(single_q).as_deref(),
+            Some("bin/sample_title.exe")
+        );
+    }
+
+    #[test]
+    fn manifest_executable_rejects_parent_traversal_and_absolute_paths() {
+        assert_eq!(
+            manifest_executable(r#"<Game><Executable Name="../escape.exe"/></Game>"#),
+            None
+        );
+        assert_eq!(
+            manifest_executable(r#"<Game><Executable Name="/abs/title.exe"/></Game>"#),
+            None
+        );
+        assert_eq!(
+            manifest_executable(r#"<Game><Executable Name="C:\abs\title.exe"/></Game>"#),
+            None
+        );
+        assert_eq!(
+            manifest_executable(r#"<Game><Executable Name=""/></Game>"#),
+            None
+        );
+    }
+
+    #[test]
+    fn discover_title_exe_prefers_microsoft_game_config() {
+        let dir = TempDir::new("manifest");
+        std::fs::write(
+            dir.0.join("MicrosoftGame.config"),
+            r#"<Game><ExecutableList><Executable Name="alpha_title.exe"/></ExecutableList></Game>"#,
+        )
+        .unwrap();
+        std::fs::write(dir.0.join("alpha_title.exe"), b"").unwrap();
+        std::fs::write(dir.0.join("crashpad.exe"), b"").unwrap();
+        std::fs::write(dir.0.join("MiniVI.exe"), b"").unwrap();
+
+        let found = discover_title_exe(&dir.0, Some(&dir.0.join("MiniVI.exe")));
+        assert_eq!(found, Some(dir.0.join("alpha_title.exe")));
+    }
+
+    #[test]
+    fn discover_title_exe_falls_back_to_single_non_runner_exe() {
+        let dir = TempDir::new("single_fallback");
+        std::fs::write(dir.0.join("MiniVI.exe"), b"").unwrap();
+        std::fs::write(dir.0.join("victory.exe"), b"").unwrap();
+        std::fs::write(dir.0.join("sample_title.exe"), b"").unwrap();
+
+        let found = discover_title_exe(&dir.0, Some(&dir.0.join("MiniVI.exe")));
+        assert_eq!(found, Some(dir.0.join("sample_title.exe")));
+    }
+
+    #[test]
+    fn discover_title_exe_returns_none_when_ambiguous_or_only_runner() {
+        let dir_only_runner = TempDir::new("only_runner");
+        std::fs::write(dir_only_runner.0.join("MiniVI.exe"), b"").unwrap();
+        assert_eq!(
+            discover_title_exe(&dir_only_runner.0, Some(&dir_only_runner.0.join("MiniVI.exe"))),
+            None
+        );
+
+        let dir_ambiguous = TempDir::new("ambiguous");
+        std::fs::write(dir_ambiguous.0.join("first.exe"), b"").unwrap();
+        std::fs::write(dir_ambiguous.0.join("second.exe"), b"").unwrap();
+        assert_eq!(discover_title_exe(&dir_ambiguous.0, None), None);
     }
 }
 

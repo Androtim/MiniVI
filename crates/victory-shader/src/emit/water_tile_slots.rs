@@ -1,6 +1,6 @@
 //! The water light's tile lists on a host of 32-lane waves: one list slot a lane.
 //!
-//! `water_shading:CS_TransmissionVolumetrics_GenerateTiles` (the title, 1.0.2.1) puts every water
+//! `water_shading:CS_TransmissionVolumetrics_GenerateTiles` (reference retail build) puts every water
 //! tile into one of two lists: tiles without lamps from the front, tiles with lamps from the
 //! back. The console takes the slots for a whole 64-lane wave at once: the wave's first lane
 //! adds the wave's count to the list's counter, and every lane's slot is that lane's rank
