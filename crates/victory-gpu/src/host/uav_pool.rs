@@ -260,7 +260,7 @@ fn account_trimmed(trimmed: Vec<(ID3D12Resource, u64)>) {
     UAV_SPARE_STATS[2].fetch_sub(count, Ordering::Relaxed);
     UAV_SPARE_STATS[3].fetch_sub(bytes, Ordering::Relaxed);
     UAV_SPARE_STATS[4].fetch_add(bytes, Ordering::Relaxed);
-    drop(trimmed);
+    crate::host::drop_aside(trimmed);
 }
 
 #[cfg(test)]

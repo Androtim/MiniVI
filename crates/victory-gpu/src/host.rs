@@ -743,9 +743,10 @@ fn sweep() {
     crate::book::check();
     crate::residency::refresh();
     if crate::residency::pressured() {
-        trim_spare_chunks();
-        crate::shadow::trim_snapshot_pool();
-        crate::list::trim_on_pressure();
+        let critical = crate::residency::critical_commit();
+        trim_spare_chunks_with(critical);
+        crate::shadow::trim_snapshot_pool(critical);
+        crate::list::trim_on_pressure(critical);
     }
     uav_pool::sweep_uav_spare();
     crate::pool::room(host().and_then(|h| h.video_memory()));
@@ -2763,7 +2764,7 @@ pub(crate) struct ReadbackStats {
 
 struct ReadbackPool<T>(Mutex<(Spare<T>, ReadbackStats)>);
 
-impl<T> ReadbackPool<T> {
+impl<T: Send + 'static> ReadbackPool<T> {
     fn new() -> Self {
         Self(Mutex::new((Spare::new(), ReadbackStats::default())))
     }
@@ -2839,7 +2840,7 @@ impl<T> ReadbackPool<T> {
             stats.idle_bytes = idle.bytes;
             (freed, bytes)
         };
-        drop(freed);
+        drop_aside(freed);
         bytes
     }
 }
@@ -3186,23 +3187,43 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
 /// since the start.
 pub(crate) static SPARE_TRIMMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Drops spare scratch chunks, list upload buffers, and idle texture readback
-/// buffers when host memory is pressured.
-fn trim_spare_chunks() {
+/// Drops retired GPU/CPU buffers on a single background thread so periodic
+/// pressure sweeps do not stall the submitting thread on `Release` / `VirtualFree`.
+pub(crate) fn drop_aside<T: Send + 'static>(value: T) {
+    static REAPER: OnceLock<Option<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>> = OnceLock::new();
+    let tx = REAPER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        std::thread::Builder::new()
+            .name("victory-reaper".into())
+            .spawn(move || {
+                for job in rx {
+                    job();
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    });
+    if let Some(tx) = tx {
+        if let Err(std::sync::mpsc::SendError(job)) = tx.send(Box::new(move || drop(value))) {
+            job();
+        }
+    } else {
+        drop(value);
+    }
+}
+
+const SPARE_PRESSURE_FLOOR: u64 = 16 << 20;
+
+/// Drops excess spare scratch chunks, list upload buffers, and idle texture
+/// readback buffers under host memory pressure (retaining a small warm floor
+/// until commit is critically low) asynchronously.
+fn trim_spare_chunks_with(critical: bool) {
     uav_pool::trim_uav_spare_pressure();
-    if let Some(h) = host_made() {
+    if critical && let Some(h) = host_made() {
         h.texture_readbacks.trim();
     }
-    let freed: Vec<(Chunk, u64)> = {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        if spare.kept.is_empty() {
-            Vec::new()
-        } else {
-            spare.bytes = 0;
-            spare.low = 0;
-            std::mem::take(&mut spare.kept)
-        }
-    };
+    let spare_cap = if critical { 0 } else { SPARE_PRESSURE_FLOOR };
+    let freed: Vec<(Chunk, u64)> = SPARE.lock().unwrap_or_else(|e| e.into_inner()).trim_to(spare_cap);
     if !freed.is_empty() {
         let count = freed.len() as u64;
         let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
@@ -3210,21 +3231,23 @@ fn trim_spare_chunks() {
         ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
         ALIVE[3].fetch_sub(count, Ordering::Relaxed);
         ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
-        drop(freed);
+        drop_aside(freed);
     }
+    let list_cap = if critical { 0 } else { LIST_UPLOAD_SPARE_MOST / 8 };
     for shared in [false, true] {
-        let freed_uploads = {
-            let mut spare = spare_list_pool(shared).lock().unwrap_or_else(|e| e.into_inner());
-            if spare.kept.is_empty() {
-                Vec::new()
-            } else {
-                spare.bytes = 0;
-                spare.low = 0;
-                std::mem::take(&mut spare.kept)
-            }
-        };
-        drop(freed_uploads);
+        let freed_uploads = spare_list_pool(shared)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .trim_to(list_cap);
+        if !freed_uploads.is_empty() {
+            drop_aside(freed_uploads);
+        }
     }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn trim_spare_chunks() {
+    trim_spare_chunks_with(true);
 }
 
 const LIST_UPLOAD_MIN: u64 = 64 << 10;
@@ -3297,20 +3320,30 @@ fn take_list_upload(host: &Host, size: u64, shared: bool) -> Option<(Chunk, u64)
     ))
 }
 
+fn list_upload_spare_limit(critical: bool, pressured: bool, limited_ram: bool) -> u64 {
+    if critical {
+        0
+    } else if pressured {
+        LIST_UPLOAD_SPARE_MOST / 8
+    } else if limited_ram {
+        LIST_UPLOAD_SPARE_MOST / 4
+    } else {
+        LIST_UPLOAD_SPARE_MOST
+    }
+}
+
 /// Returns list upload buffers whose fence has completed to the per-kind pool,
-/// dropping oversized or overflowing buffers outside the pool lock.
+/// dropping oversized or overflowing buffers asynchronously off the submitting thread.
 fn give_list_uploads(uploads: Vec<(Chunk, u64, bool)>) {
     if uploads.is_empty() {
         return;
     }
     let mut freed = Vec::new();
-    let limit = if crate::residency::critical_commit() || crate::residency::pressured() {
-        0
-    } else if crate::residency::limited_host_ram() {
-        LIST_UPLOAD_SPARE_MOST / 4
-    } else {
-        LIST_UPLOAD_SPARE_MOST
-    };
+    let limit = list_upload_spare_limit(
+        crate::residency::critical_commit(),
+        crate::residency::pressured(),
+        crate::residency::limited_host_ram(),
+    );
     for (chunk, size, shared) in uploads {
         if scratch_pool() && (LIST_UPLOAD_MIN..=LIST_UPLOAD_MAX).contains(&size) && size.is_power_of_two() {
             let back = spare_list_pool(shared)
@@ -3324,7 +3357,9 @@ fn give_list_uploads(uploads: Vec<(Chunk, u64, bool)>) {
             freed.push(chunk);
         }
     }
-    drop(freed);
+    if !freed.is_empty() {
+        drop_aside(freed);
+    }
 }
 
 /// What the host keeps for copies in the card's own memory
@@ -14110,6 +14145,35 @@ mod list_upload_pool_tests {
         assert!(!resident_later_value(None));
         assert!(!resident_later_value(Some(OsStr::new("0"))));
         assert!(resident_later_value(Some(OsStr::new("1"))));
+    }
+
+    #[test]
+    fn list_upload_spare_limit_keeps_warm_floor_until_critical() {
+        assert_eq!(list_upload_spare_limit(true, true, true), 0);
+        assert_eq!(list_upload_spare_limit(true, false, false), 0);
+        assert_eq!(list_upload_spare_limit(false, true, true), LIST_UPLOAD_SPARE_MOST / 8);
+        assert_eq!(list_upload_spare_limit(false, false, true), LIST_UPLOAD_SPARE_MOST / 4);
+        assert_eq!(list_upload_spare_limit(false, false, false), LIST_UPLOAD_SPARE_MOST);
+    }
+
+    #[test]
+    fn drop_aside_runs_drop_asynchronously() {
+        use std::sync::{Arc, Condvar, Mutex};
+        struct Signal(Arc<(Mutex<bool>, Condvar)>);
+        impl Drop for Signal {
+            fn drop(&mut self) {
+                let mut done = self.0.0.lock().unwrap();
+                *done = true;
+                self.0.1.notify_all();
+            }
+        }
+        let pair = Arc::new((Mutex::new(false), Condvar::new()));
+        drop_aside(Signal(Arc::clone(&pair)));
+        let (done, _) = pair
+            .1
+            .wait_timeout_while(pair.0.lock().unwrap(), std::time::Duration::from_secs(2), |done| !*done)
+            .unwrap();
+        assert!(*done, "background reaper did not drop value within 2s");
     }
 }
 
