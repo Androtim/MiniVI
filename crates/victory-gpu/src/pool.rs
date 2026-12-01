@@ -71,12 +71,23 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
 }
 
 fn spares(memory: Option<[u64; 4]>, keep: bool, pressure: bool) -> usize {
+    const MIN_HEADROOM: u64 = 512 << 20;
     if pressure {
         return 0;
     }
     match memory {
-        Some([budget, used, ..]) if u128::from(used) * 100 >= u128::from(budget) * 90 => 0,
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
+        Some([budget, used, ..]) => {
+            let headroom = budget.saturating_sub(used);
+            if u128::from(used) * 100 >= u128::from(budget) * 90 || headroom < MIN_HEADROOM {
+                0
+            } else if keep && u128::from(used) * 100 < u128::from(budget) * 85 {
+                // Scale spare pool blocks dynamically with live DXGI headroom so 8 GiB cards
+                // keep tight headroom while 16-24+ GiB cards retain full warm block buffers.
+                ((headroom / 4) / BLOCK).clamp(SPARE as u64, SPARE_KEPT as u64) as usize
+            } else {
+                SPARE
+            }
+        }
         _ => SPARE,
     }
 }
@@ -905,28 +916,37 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
     }
 }
 
+fn small_placement_for(value: Option<&std::ffi::OsStr>, is_amd: bool) -> bool {
+    match value.and_then(std::ffi::OsStr::to_str).map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => !is_amd,
+    }
+}
+
 /// Whether textures of 64 KiB and less are placed at multiples of 4 KiB in
-/// their block, where the host allows it (as before; `VICTORY_POOL_SMALL=0`:
-/// at multiples of 64 KiB, as every other texture).
-///
-/// Ported from Belobug/VIctory-Belobug-AMD c278f0d, where 64 KiB multiples
-/// are the default: the two device losses of the night of 2026-11-25 with
-/// the pool in that fork's report (runs steps-ab2 and start-3) faulted in
-/// the same kind of texture: 256x256, block-compressed, 7 levels, placed at
-/// a 4 KiB multiple that is no 64 KiB one (offsets 0x406000 and 0x3fe6000 of
-/// their blocks), never used before, read by the card the moment its slot
-/// was made; the descriptor's base of both lies 0xa000 into the piece, on a
-/// 64 KiB multiple, and its first level of 32 KiB from there ends 0x2000
-/// past the piece. Why the card faulted there is not proven; textures at
-/// 64 KiB multiples have none of that, for some memory (at most 60 KiB a
-/// small texture).
-fn small_placement() -> bool {
+/// their block, where the host allows it: default-on on non-AMD GPUs
+/// (`VICTORY_POOL_SMALL=0` disables) and off by default on AMD drivers where
+/// 4 KiB placed textures have caused GPU page faults (`VICTORY_POOL_SMALL=1`
+/// forces on).
+fn small_placement(device: &ID3D12Device) -> bool {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_POOL_SMALL") {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_SMALL").is_none_or(|v| v != "0"))
+    static ENV: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
+    let env = ENV.get_or_init(|| std::env::var_os("VICTORY_POOL_SMALL"));
+    let amd = crate::indirect::amd(device);
+    let on = small_placement_for(env.as_deref(), amd);
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| {
+        tracing::info!(
+            on,
+            amd,
+            "4 KiB small texture placement in pool blocks (VICTORY_POOL_SMALL=0: 64 KiB only)"
+        );
+    });
+    on
 }
 
 /// Diagnostics: whether the card reads a pooled texture inside the piece it
@@ -1113,7 +1133,8 @@ pub(crate) unsafe fn texture(
     // each otherwise.
     // SAFETY: the caller's description.
     let mut d = unsafe { *desc };
-    d.Alignment = if small_placement() { u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) } else { 0 };
+    let small_on = small_placement(device);
+    d.Alignment = if small_on { u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) } else { 0 };
     // SAFETY: plain queries.
     let mut info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
     if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment {
@@ -1128,9 +1149,9 @@ pub(crate) unsafe fn texture(
     }
     // For the census ([`stats_on`]): what its piece would be at multiples of
     // 4 KiB, if it does not lie at those and the host would have it there.
-    // Skip when `small_placement()` is already true: the probe above already
+    // Skip when `small_placement(device)` is already true: the probe above already
     // queried `D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT` and fell back.
-    let small = if stats_on() && !small_placement() && info.Alignment > u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) {
+    let small = if stats_on() && !small_on && info.Alignment > u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) {
         // SAFETY: the caller's description.
         let mut at = unsafe { *desc };
         at.Alignment = u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT);
@@ -1279,14 +1300,27 @@ mod tests {
 
     #[test]
     fn empty_blocks_stay_while_the_card_has_room() {
-        assert_eq!(spares(Some([100, 84, 0, 0]), true, false), SPARE_KEPT);
-        assert_eq!(spares(Some([100, 85, 0, 0]), true, false), SPARE);
-        assert_eq!(spares(Some([100, 89, 0, 0]), true, false), SPARE);
-        assert_eq!(spares(Some([100, 90, 0, 0]), true, false), 0);
-        assert_eq!(spares(Some([100, 10, 0, 0]), false, false), SPARE);
-        assert_eq!(spares(Some([100, 10, 0, 0]), true, true), 0);
+        const GIB: u64 = 1 << 30;
+        assert_eq!(spares(Some([8 * GIB, (8 * GIB) - (256 << 20), 0, 0]), true, false), 0);
+        assert_eq!(spares(Some([8 * GIB, (8 * GIB) * 80 / 100, 0, 0]), true, false), 6);
+        assert_eq!(spares(Some([16 * GIB, 8 * GIB, 0, 0]), true, false), 32);
+        assert_eq!(spares(Some([32 * GIB, 8 * GIB, 0, 0]), true, false), SPARE_KEPT);
+        assert_eq!(spares(Some([16 * GIB, (16 * GIB * 85).div_ceil(100), 0, 0]), true, false), SPARE);
+        assert_eq!(spares(Some([16 * GIB, (16 * GIB * 89).div_ceil(100), 0, 0]), true, false), SPARE);
+        assert_eq!(spares(Some([16 * GIB, (16 * GIB * 90).div_ceil(100), 0, 0]), true, false), 0);
+        assert_eq!(spares(Some([16 * GIB, 2 * GIB, 0, 0]), false, false), SPARE);
+        assert_eq!(spares(Some([16 * GIB, 2 * GIB, 0, 0]), true, true), 0);
         assert_eq!(spares(None, true, false), SPARE);
         assert_eq!(spares(None, true, true), 0);
+    }
+
+    #[test]
+    fn small_placement_defaults_on_for_non_amd_and_honors_overrides() {
+        use std::ffi::OsStr;
+        assert!(small_placement_for(None, false));
+        assert!(!small_placement_for(None, true));
+        assert!(!small_placement_for(Some(OsStr::new("0")), false));
+        assert!(small_placement_for(Some(OsStr::new("1")), true));
     }
 
     #[test]

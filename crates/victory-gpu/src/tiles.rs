@@ -128,12 +128,17 @@ pub(crate) fn max_dim() -> Option<u32> {
     *MAX.get_or_init(|| parse_max_dim(std::env::var("VICTORY_LEVELS_MAX_DIM").ok().as_deref()))
 }
 
-/// `VICTORY_LEVELS_RECLAIM=1`: unmaps tiles of standard levels that are no
-/// longer held or card-written (`UpdateTileMappings` null) and retires those
-/// tile runs back to the pool once in-flight GPU work finishes (off by default).
+fn reclaim_value(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v != "0")
+}
+
+/// Unmaps tiles of standard levels that are no longer held or card-written
+/// (`UpdateTileMappings` null) and retires those tile runs back to the pool once
+/// in-flight GPU work finishes (on by default when levels-on-demand is active;
+/// `VICTORY_LEVELS_RECLAIM=0` disables).
 pub(crate) fn reclaim() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LEVELS_RECLAIM").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| reclaim_value(std::env::var_os("VICTORY_LEVELS_RECLAIM").as_deref()))
 }
 
 /// Whether full-VRAM uploads may map held mips using already-resident free
@@ -224,6 +229,15 @@ pub(crate) fn floor() -> u64 {
 /// hold (`resource.rs` `room` counts it with the other host copies).
 pub(crate) fn given_total() -> u64 {
     STATS[2].load(Ordering::Relaxed)
+}
+
+fn level_may_grow(can_grow: bool, must_grow: bool, heap_room: bool) -> bool {
+    must_grow || (can_grow && heap_room)
+}
+
+/// Free bytes remaining inside already-allocated tile pool heaps (`heaps - given`).
+pub(crate) fn free_room() -> u64 {
+    STATS[3].load(Ordering::Relaxed).saturating_sub(STATS[2].load(Ordering::Relaxed))
 }
 
 /// One heap of the pool and its free runs of tiles (first tile, tiles), in
@@ -536,7 +550,8 @@ impl Tiled {
         // free holes in `POOL` (zero new heap allocations), tail-first.
         let grow_may = if room { named } else { card };
         let existing_may = if !room && reuse_when_full() { held & !grow_may } else { 0 };
-        let changed = self.give_locked(&mut given, queue, device, texture, named, grow_may, existing_may, reclaim());
+        let changed =
+            self.give_locked(&mut given, queue, device, texture, named, grow_may, existing_may, reclaim(), card);
         let missing = self.without_locked(&given, named) != 0;
         (changed, missing)
     }
@@ -575,6 +590,7 @@ impl Tiled {
             levels,
             0,
             false,
+            levels,
         );
         // Only levels that actually received tiles (or already had them) saw
         // the card's write; a level that got no tiles saw its zeros and write
@@ -668,7 +684,7 @@ impl Tiled {
         may: u32,
     ) -> bool {
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
-        self.give_locked(&mut given, queue, device, texture, named, may, 0, false)
+        self.give_locked(&mut given, queue, device, texture, named, may, 0, false, may)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -682,10 +698,17 @@ impl Tiled {
         may: u32,
         existing_only_may: u32,
         reclaim_unheld: bool,
+        must_may: u32,
     ) -> bool {
         let has = |level: u32| level < 32 && named & (1 << level) != 0;
         let can_grow = |level: u32| level < 32 && named & may & (1 << level) != 0;
+        let must_grow = |level: u32| level < 32 && named & must_may & (1 << level) != 0;
         let can_existing = |level: u32| level < 32 && named & existing_only_may & (1 << level) != 0;
+        let heap_room = if (named & may & !must_may) != 0 {
+            crate::resource::has_block_room(host().and_then(|h| h.video_memory()))
+        } else {
+            false
+        };
         let first_packed = self.standard.len() as u32;
         if reclaim_unheld {
             let mut coords = Vec::new();
@@ -749,16 +772,23 @@ impl Tiled {
         // scarce free tiles on an unshowable mip 0.
         let mut wanted: Vec<(u32, u32, Option<usize>, bool)> = Vec::new();
         let packed_grow = self.packed > 0 && given.packed.is_none() && (first_packed..self.levels).any(can_grow);
+        let packed_must = (first_packed..self.levels).any(must_grow);
+        let packed_allow_new = level_may_grow(packed_grow, packed_must, heap_room);
         let packed_existing =
             self.packed > 0 && given.packed.is_none() && !packed_grow && (first_packed..self.levels).any(can_existing);
         if existing_only_may != 0 {
             if packed_grow || packed_existing {
-                wanted.push((first_packed, self.packed, None, packed_grow));
+                wanted.push((first_packed, self.packed, None, packed_allow_new));
             }
             for level in (0..first_packed).rev() {
                 if given.levels[level as usize].is_none() {
                     if can_grow(level) {
-                        wanted.push((level, self.standard[level as usize], Some(level as usize), true));
+                        wanted.push((
+                            level,
+                            self.standard[level as usize],
+                            Some(level as usize),
+                            level_may_grow(true, must_grow(level), heap_room),
+                        ));
                     } else if can_existing(level) {
                         wanted.push((level, self.standard[level as usize], Some(level as usize), false));
                     }
@@ -767,11 +797,16 @@ impl Tiled {
         } else {
             for level in 0..first_packed {
                 if given.levels[level as usize].is_none() && can_grow(level) {
-                    wanted.push((level, self.standard[level as usize], Some(level as usize), true));
+                    wanted.push((
+                        level,
+                        self.standard[level as usize],
+                        Some(level as usize),
+                        level_may_grow(true, must_grow(level), heap_room),
+                    ));
                 }
             }
             if packed_grow {
-                wanted.push((first_packed, self.packed, None, true));
+                wanted.push((first_packed, self.packed, None, packed_allow_new));
             }
         }
         // Allocate runs for all requested levels first, then batch UpdateTileMappings once per heap.
@@ -1935,7 +1970,7 @@ void look() {
         // Map every level.
         {
             let mut given = tiled.given.lock().unwrap_or_else(|e| e.into_inner());
-            assert!(tiled.give_locked(&mut given, host.queue(), &host.device, &tex, every, every, 0, false));
+            assert!(tiled.give_locked(&mut given, host.queue(), &host.device, &tex, every, every, 0, false, every));
         }
         assert_eq!(tiled.first_shown(), Some(0));
         let full_bytes = tiled.given_bytes();
@@ -1954,6 +1989,7 @@ void look() {
                 kept_held | (1 << 1),
                 0,
                 true,
+                kept_held | (1 << 1),
             );
             assert!(changed);
         }
@@ -2084,10 +2120,27 @@ void look() {
         let reclaim_calls_before = STATS[6].load(Ordering::Relaxed);
         {
             let mut given = tiled.given.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = tiled.give_locked(&mut given, host.queue(), &host.device, &tex, kept, kept, 0, true);
+            let _ = tiled.give_locked(&mut given, host.queue(), &host.device, &tex, kept, kept, 0, true, kept);
         }
         let reclaim_calls_after = STATS[6].load(Ordering::Relaxed);
         assert_eq!(tiled.backed_mask(), kept);
         assert_eq!(reclaim_calls_after, reclaim_calls_before + 1);
+    }
+
+    #[test]
+    fn reclaim_defaults_on_unless_disabled() {
+        use std::ffi::OsStr;
+        assert!(reclaim_value(None));
+        assert!(reclaim_value(Some(OsStr::new("1"))));
+        assert!(!reclaim_value(Some(OsStr::new("0"))));
+    }
+
+    #[test]
+    fn level_may_grow_guarantees_card_levels_and_gates_held_levels() {
+        assert!(level_may_grow(false, true, false));
+        assert!(level_may_grow(true, true, false));
+        assert!(level_may_grow(true, false, true));
+        assert!(!level_may_grow(true, false, false));
+        assert!(!level_may_grow(false, false, true));
     }
 }
