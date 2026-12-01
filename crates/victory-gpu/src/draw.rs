@@ -2613,7 +2613,7 @@ impl State {
                 }
                 if sync.is_some() || origin != this_list {
                     let placed = crate::descriptor::host::placed_texture(&view);
-                    if let Some(&View::Shader(resource, _)) = placed.as_ref().or(Some(&view)) {
+                    if let Some(&View::Shader(resource, _)) = placed.as_deref().or(Some(&view)) {
                         let resource = resource as This;
                         let texture = crate::resource::host_resource(resource);
                         let title_fills = texture.is_some_and(crate::texture::title_written);
@@ -2819,7 +2819,7 @@ impl State {
             let Some((view, key)) = host.prepare_bake_slot(index, handle) else { continue };
             n[1] += 1;
             let placed = crate::descriptor::host::placed_texture(&view);
-            let resource = match placed.as_ref().or(Some(&view)) {
+            let resource = match placed.as_deref().or(Some(&view)) {
                 Some(&View::Shader(resource, _)) => resource as This,
                 _ => continue,
             };
@@ -3448,7 +3448,7 @@ impl State {
             // The view the slot holds now, read once for the looks below.
             let held = rest(1, || heap.handle(index).and_then(crate::descriptor::view));
             if let Some(view) = &held
-                && crate::descriptor::host::placed_relaxed_target(view).is_some()
+                && crate::descriptor::host::is_placed_relaxed_target(view)
             {
                 if let Some(handle) = heap.handle(index) {
                     let _ = host.mirror(index, handle, true);
@@ -3522,8 +3522,8 @@ impl State {
                     && sync.is_none()
                     && !required
                 {
-                    let wanted = held.as_ref().and_then(crate::descriptor::host::placed_texture).or_else(|| held.clone());
-                    if let Some(View::Shader(wanted, _)) = wanted
+                    let placed = held.as_ref().and_then(crate::descriptor::host::placed_texture);
+                    if let Some(&View::Shader(wanted, _)) = placed.as_deref().or(held.as_ref())
                         && crate::resource::title_fills(wanted as This)
                     {
                         let (made, waited) =
@@ -3584,8 +3584,8 @@ impl State {
             // first, before anything of the slot changes. If no block there
             // is has a place for it, it is not made and the slot waits.
             if room && crate::pool::full() && !baking && sync.is_none() && !required {
-                let wanted = held.as_ref().and_then(crate::descriptor::host::placed_texture).or_else(|| held.clone());
-                if let Some(View::Shader(wanted, _)) = wanted
+                let placed = held.as_ref().and_then(crate::descriptor::host::placed_texture);
+                if let Some(&View::Shader(wanted, _)) = placed.as_deref().or(held.as_ref())
                     && crate::resource::title_fills(wanted as This)
                     && let (None, true) = crate::pool::waiting(|| crate::resource::host_resource(wanted as This))
                 {
@@ -3640,7 +3640,7 @@ impl State {
                 served = false;
                 break;
             }
-            let resource = match placed.as_ref().or(view.as_ref()) {
+            let resource = match placed.as_deref().or(view.as_ref()) {
                 Some(&View::Shader(resource, _)) => resource as This,
                 _ => {
                     at_once(true);
@@ -4025,9 +4025,9 @@ impl State {
             // record; its host texture is the one placed_texture names (run
             // final-3: the miss program's depth and most of its textures).
             let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
-            let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
-            let resource = match view {
-                View::Shader(r, _) | View::Unordered(r, ..) => r,
+            let placed = crate::descriptor::host::placed_texture(&view);
+            let resource = match placed.as_deref().unwrap_or(&view) {
+                &View::Shader(r, _) | &View::Unordered(r, ..) => r,
                 _ => return None,
             };
             let start = match self.ambient_tables.iter().find(|m| m.0 == slot) {
@@ -4060,8 +4060,8 @@ impl State {
         // union starts at word 4, so a 2D view's plane is word 6; word 5 is
         // its levels, which run final-3 mistook for the plane.)
         fn stencil_view(view: Option<View>) -> bool {
-            let view = view.map(|v| crate::descriptor::host::placed_texture(&v).unwrap_or(v));
-            match view {
+            let placed = view.as_ref().and_then(crate::descriptor::host::placed_texture);
+            match placed.as_deref().or(view.as_ref()) {
                 Some(View::Shader(_, Some(d))) => {
                     matches!(crate::resource::pc_format(d[0]), 22 | 47) || (d[1] == 4 && d[6] == 1)
                 }
@@ -4175,8 +4175,8 @@ impl State {
                     if stencil_view(Some(view.clone())) {
                         continue;
                     }
-                    let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
-                    let View::Shader(resource, _) = view else { continue };
+                    let placed = crate::descriptor::host::placed_texture(&view);
+                    let &View::Shader(resource, _) = placed.as_deref().unwrap_or(&view) else { continue };
                     let Some(host) = crate::resource::host_resource(resource as This) else { continue };
                     // SAFETY: a live resource.
                     let d = unsafe { host.GetDesc() };
@@ -5903,7 +5903,7 @@ fn records_hash(table: u64, n: u32) -> u64 {
 fn readable(list: &HostList, kind: ResourceType, view: &View) {
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
-    let view = placed.as_ref().unwrap_or(view);
+    let view = placed.as_deref().unwrap_or(view);
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
     if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {

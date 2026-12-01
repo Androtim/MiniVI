@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -402,12 +402,16 @@ pub(crate) static NEW_LATER: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 /// host texture is made here if it is not yet, as [`make`] would.
 fn begun_before(view: &View) -> Option<u64> {
     // (Resolved first: the texture made here, a moment ago, is the case.)
-    let shader = match view {
-        View::Placed(false, resource, _) if resource[0] != 1 => placed_texture(view)?,
-        View::Shader(..) => view.clone(),
+    let placed = match view {
+        View::Placed(false, resource, _) if resource[0] != 1 => placed_texture(view),
+        _ => None,
+    };
+    let shader = match placed.as_ref().map(|p| &p.view) {
+        Some(v) => v,
+        None if matches!(view, View::Shader(..)) => view,
         _ => return None,
     };
-    let View::Shader(resource, _) = shader else {
+    let View::Shader(resource, _) = *shader else {
         return None;
     };
     let texture = crate::resource::host_resource(resource as crate::object::This)?;
@@ -2468,18 +2472,18 @@ fn placed_target_va(view: &View) -> Option<u64> {
     }
 }
 
-/// Returns the underlying host-written target resource when `view` is a placed
-/// texture SRV redirected via D3D12 relaxed format casting.
-pub(crate) fn placed_relaxed_target(view: &View) -> Option<usize> {
+/// Whether `view` is a single-mip placed texture SRV eligible for D3D12
+/// relaxed format casting.
+pub(crate) fn is_placed_relaxed_target(view: &View) -> bool {
     const BUFFER: u32 = 1;
     let View::Placed(false, resource, desc) = view else {
-        return None;
+        return false;
     };
     if resource[0] == BUFFER {
-        return None;
+        return false;
     }
     let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-    crate::resource::relaxed_alias_target(address, resource, desc[0]).map(|r| r as usize)
+    crate::resource::relaxed_alias_target(address, resource, desc[0]).is_some()
 }
 
 thread_local! {
@@ -2502,7 +2506,17 @@ impl Drop for SlotGuard {
     }
 }
 
+/// Flushes deferred placed-target invalidations once outer `self.made` locks are released.
+struct DeferredFlush;
+
+impl Drop for DeferredFlush {
+    fn drop(&mut self) {
+        drain_placed_target_deferred();
+    }
+}
+
 static VIEW_CACHE_EPOCH: AtomicU64 = AtomicU64::new(0);
+static HAS_DEFERRED_TARGET: AtomicBool = AtomicBool::new(false);
 static PLACED_TARGET_DEFERRED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
 #[inline]
@@ -2518,6 +2532,34 @@ pub(crate) fn view_cache_epochs() -> (u64, u64) {
     )
 }
 
+fn take_deferred_target_vas(extra: Option<u64>) -> Vec<u64> {
+    let mut deferred = PLACED_TARGET_DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut vas = std::mem::take(&mut *deferred);
+    HAS_DEFERRED_TARGET.store(false, Ordering::Release);
+    drop(deferred);
+    if let Some(va) = extra {
+        vas.push(va);
+    }
+    vas
+}
+
+fn drain_placed_target_deferred() {
+    if CURRENT_SLOT.get().is_some() || !HAS_DEFERRED_TARGET.load(Ordering::Acquire) {
+        return;
+    }
+    loop {
+        let vas = take_deferred_target_vas(None);
+        if vas.is_empty() {
+            break;
+        }
+        crate::descriptor::for_each_shader_heap(|host| {
+            for &va in &vas {
+                host.invalidate_placed_target_va(va);
+            }
+        });
+    }
+}
+
 /// Invalidates cached `ListViews` / `FreshTable` entries and refreshes persistent
 /// `HostHeap` single-mip placed-texture SRV slots at `target_va` when a live
 /// host-written target enters or leaves `TARGETS_AT`.
@@ -2531,15 +2573,16 @@ pub(crate) fn invalidate_placed_target_va(target_va: u64) {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(target_va);
+        HAS_DEFERRED_TARGET.store(true, Ordering::Release);
         return;
     }
-    let mut vas = std::mem::take(&mut *PLACED_TARGET_DEFERRED.lock().unwrap_or_else(|e| e.into_inner()));
-    vas.push(target_va);
+    let vas = take_deferred_target_vas(Some(target_va));
     crate::descriptor::for_each_shader_heap(|host| {
         for &va in &vas {
             host.invalidate_placed_target_va(va);
         }
     });
+    drain_placed_target_deferred();
 }
 
 struct QueueGuard<'a> {
@@ -3295,12 +3338,15 @@ impl HostHeap {
             && index < self.count
             && !self.texture_slot_made_from(index, handle)
             && let Some(view) = super::view(handle)
-            && let Some(View::Shader(resource, _)) = placed_texture(&view).or(Some(view))
-            && crate::resource::buffer_bytes(resource as crate::object::This).is_none()
-            && crate::resource::host_resource(resource as crate::object::This).is_some_and(crate::pool::fresh)
-            && !crate::texture::ahead::there(resource as crate::object::This)
         {
-            return self.texture_slot_show_after(list, index, handle);
+            let placed = placed_texture(&view);
+            if let Some(&View::Shader(resource, _)) = placed.as_deref().or(Some(&view))
+                && crate::resource::buffer_bytes(resource as crate::object::This).is_none()
+                && crate::resource::host_resource(resource as crate::object::This).is_some_and(crate::pool::fresh)
+                && !crate::texture::ahead::there(resource as crate::object::This)
+            {
+                return self.texture_slot_show_after(list, index, handle);
+            }
         }
         self.mirror(index, handle, true);
     }
@@ -3416,6 +3462,7 @@ impl HostHeap {
         if index >= self.count || key == 0 {
             return false;
         }
+        let _flush_deferred = DeferredFlush;
         let (published, stale) = {
             let _made = self.made.lock(index);
             if self.made.get(index) == Some(key) {
@@ -3473,6 +3520,7 @@ impl HostHeap {
         let mut flipped = 0;
         let mut late_flipped = 0;
         for f in ready {
+            let _flush_deferred = DeferredFlush;
             let _made = self.made.lock(f.index);
             let Some(shown) = self.made.get(f.index) else {
                 continue;
@@ -3681,6 +3729,7 @@ impl HostHeap {
                 .collect()
         };
         let mut refreshed = 0usize;
+        let _flush_deferred = DeferredFlush;
         for slot in candidates {
             let _held = self.made.lock(slot);
             let matches = self
@@ -3714,6 +3763,9 @@ impl HostHeap {
                 self.keep(slot, kept.flatten());
                 self.made.set(slot, prev_made);
                 self.quick_is(slot, prev_made);
+            } else {
+                self.note_placed_target_slot(slot, None);
+                self.make_null(slot);
             }
             refreshed += 1;
         }
@@ -4033,6 +4085,7 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
+        let _flush_deferred = DeferredFlush;
         let kept = {
             let _slot_guard = SlotGuard::enter(index);
             make_twinned(view, self.at(index), self.twin(index))
@@ -4056,6 +4109,7 @@ impl HostHeap {
         if self.sampler {
             return None;
         }
+        let _flush_deferred = DeferredFlush;
         LIST_VIEWS.with(|views| {
             let mut views = views.borrow_mut();
             if views.is_none() {
@@ -4532,6 +4586,7 @@ impl HostHeap {
         {
             return Some(view);
         }
+        let _flush_deferred = DeferredFlush;
         let held = self.made.lock(index);
         let shown = self.made.get(index).unwrap_or(0);
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
@@ -5739,8 +5794,8 @@ fn make_twinned(
             Some(None)
         }
         View::Placed(unordered, resource, desc) => {
-            if let Some(view) = placed_texture(view) {
-                return make(&view, at);
+            if let Some(placed) = placed_texture(view) {
+                return make(&placed, at);
             }
             const BUFFER: u32 = 1;
             if resource[0] != BUFFER {
@@ -6118,9 +6173,23 @@ fn same_placed_texture(a: &View, b: &View) -> bool {
     }
 }
 
+/// Resolved view for a placed texture, pinning any relaxed-cast target alive for
+/// the lifetime of the wrapper.
+pub(crate) struct PlacedView {
+    pub(crate) view: View,
+    _held: Option<crate::resource::Held>,
+}
+
+impl std::ops::Deref for PlacedView {
+    type Target = View;
+    fn deref(&self) -> &View {
+        &self.view
+    }
+}
+
 /// A shader view of a texture the title placed in memory itself, as a view
 /// of the resource made for that memory (on first use).
-pub(crate) fn placed_texture(view: &View) -> Option<View> {
+pub(crate) fn placed_texture(view: &View) -> Option<PlacedView> {
     const BUFFER: u32 = 1;
     let View::Placed(false, resource, desc) = view else {
         return None;
@@ -6129,16 +6198,22 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
         return None;
     }
     let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-    if let Some(source) = crate::resource::relaxed_alias_target(address, resource, desc[0]) {
+    if let Some(held) = crate::resource::relaxed_alias_target(address, resource, desc[0]) {
         let mut srv: [u32; 10] = desc[..10].try_into().ok()?;
         if srv[0] == 0 {
             srv[0] = resource[8];
         }
-        return Some(View::Shader(source as usize, Some(srv)));
+        return Some(PlacedView {
+            view: View::Shader(held.get() as usize, Some(srv)),
+            _held: Some(held),
+        });
     }
     let texture = crate::resource::texture_at(address, resource)?;
     crate::resource::want_level(texture, crate::resource::first_mip(desc));
-    Some(View::Shader(texture as usize, desc[..10].try_into().ok()))
+    Some(PlacedView {
+        view: View::Shader(texture as usize, desc[..10].try_into().ok()),
+        _held: None,
+    })
 }
 
 /// A null view of the kind `view` is, for a slot whose view the host
@@ -8164,13 +8239,14 @@ mod bake_flip_tests {
         view_desc[11] = (addr >> 32) as u32;
         let placed_view = View::Placed(false, src_words, view_desc);
         let redirected = placed_texture(&placed_view).unwrap();
-        match redirected {
+        match &*redirected {
             View::Shader(res, Some(srv)) => {
-                assert_eq!(res, src as usize);
+                assert_eq!(*res, src as usize);
                 assert_eq!(srv[0], 67);
             }
             other => panic!("expected redirected View::Shader, got {other:?}"),
         }
+        drop(redirected);
 
         // SAFETY: plain heap creation on live test device.
         let heap: ID3D12DescriptorHeap = unsafe {
@@ -8197,5 +8273,29 @@ mod bake_flip_tests {
             std::mem::transmute(*vtbl.add(2))
         };
         assert_eq!(release(src), 0);
+    }
+
+    #[test]
+    fn deferred_placed_target_invalidation_drains_on_outer_exit() {
+        let va = 0x5555_1234_0000u64;
+        {
+            let _flush = super::DeferredFlush;
+            let _guard = super::SlotGuard::enter(0);
+            super::invalidate_placed_target_va(va);
+            assert!(super::HAS_DEFERRED_TARGET.load(Ordering::Acquire));
+            assert!(
+                super::PLACED_TARGET_DEFERRED
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(&va)
+            );
+        }
+        assert!(!super::HAS_DEFERRED_TARGET.load(Ordering::Acquire));
+        assert!(
+            !super::PLACED_TARGET_DEFERRED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&va)
+        );
     }
 }

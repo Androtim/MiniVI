@@ -1641,13 +1641,28 @@ fn castable_formats_for(desc: &ResourceDesc) -> &'static [windows::Win32::Graphi
     }
 }
 
-/// For a single-mip placed texture SRV at `address`, returns the live host-written
-/// target resource there if geometry matches and its host copy supports relaxed
-/// casting to `view_format`. Multi-mip targets stay on separate alias copies so
-/// prefilter passes reading mip N while writing mip N+1 keep independent states.
+/// `VICTORY_ALIAS_COPY`: `0` disables format-alias redirection and fallback copies;
+/// `1` restricts them to single-level, single-layer textures.
 #[cfg(windows)]
-pub(crate) fn relaxed_alias_target(address: u64, desc: &[u32; 14], view_format: u32) -> Option<This> {
-    if address == 0 || !relaxed_cast_enabled() || std::env::var_os("VICTORY_ALIAS_COPY").is_some_and(|v| v == "0") {
+fn alias_copy_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_COPY").is_none_or(|v| v != "0"))
+}
+
+#[cfg(windows)]
+fn alias_copy_whole() -> bool {
+    static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WHOLE.get_or_init(|| std::env::var_os("VICTORY_ALIAS_COPY").is_none_or(|v| v != "1"))
+}
+
+/// For a single-mip placed texture SRV at `address`, returns the live pinned
+/// host-written target resource there if geometry matches and its host copy
+/// supports relaxed casting to `view_format`. Multi-mip targets stay on separate
+/// alias copies so prefilter passes reading mip N while writing mip N+1 keep
+/// independent states.
+#[cfg(windows)]
+pub(crate) fn relaxed_alias_target(address: u64, desc: &[u32; 14], view_format: u32) -> Option<Held> {
+    if address == 0 || !relaxed_cast_enabled() || !alias_copy_enabled() {
         return None;
     }
     let host = crate::host::host()?;
@@ -1656,7 +1671,7 @@ pub(crate) fn relaxed_alias_target(address: u64, desc: &[u32; 14], view_format: 
     }
     // SAFETY: `ResourceDesc` is 56 bytes (14 `u32` words).
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    let whole = std::env::var_os("VICTORY_ALIAS_COPY").is_none_or(|v| v != "1");
+    let whole = alias_copy_whole();
     let eligible = |d: &ResourceDesc| {
         d.dimension != BUFFER
             && d.mip_levels == 1
@@ -1668,7 +1683,7 @@ pub(crate) fn relaxed_alias_target(address: u64, desc: &[u32; 14], view_format: 
         return None;
     }
     let fmt = pc_format(if view_format != 0 { view_format } else { d.format });
-    let (other, o_fmt) = {
+    let (held, o_fmt) = {
         const DEPTH: u32 = 0x2;
         let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
         let other = *targets.get(&address)? as This;
@@ -1684,10 +1699,9 @@ pub(crate) fn relaxed_alias_target(address: u64, desc: &[u32; 14], view_format: 
         if !same || !crate::object::add_ref_alive(other) {
             return None;
         }
-        (other, o.desc.format)
+        (Held(other), o.desc.format)
     };
-    let _held = Held(other);
-    let copy = host_copy(other)?;
+    let copy = host_copy(held.get())?;
     if !copy.can_cast(fmt) {
         return None;
     }
@@ -1704,7 +1718,7 @@ pub(crate) fn relaxed_alias_target(address: u64, desc: &[u32; 14], view_format: 
     let mut logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
     if logged.len() < 64 && logged.insert(key) {
         tracing::info!(
-            texture = ?other,
+            texture = ?held.get(),
             width = d.width,
             height = d.height,
             layers = d.depth_or_array_size,
@@ -1714,7 +1728,7 @@ pub(crate) fn relaxed_alias_target(address: u64, desc: &[u32; 14], view_format: 
             "format-aliased view bound directly via D3D12 relaxed format casting"
         );
     }
-    Some(other)
+    Some(held)
 }
 
 /// For `this`, a texture made for a view the title placed in memory
@@ -1761,15 +1775,10 @@ pub(crate) fn is_aliased(this: This) -> bool {
 #[cfg(windows)]
 fn alias_with<R>(this: This, found: impl FnOnce(This) -> R) -> Option<R> {
     use std::sync::atomic::Ordering::Relaxed;
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if this.is_null()
-        || !*ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_COPY").is_none_or(|v| v != "0"))
-    {
+    if this.is_null() || !alias_copy_enabled() {
         return None;
     }
-    static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let whole =
-        *WHOLE.get_or_init(|| std::env::var_os("VICTORY_ALIAS_COPY").is_none_or(|v| v != "1"));
+    let whole = alias_copy_whole();
     let r = resource(this);
     // A level count of 0 asks for a full chain: not counted here.
     let one = |d: &ResourceDesc| {
@@ -6663,9 +6672,9 @@ void main(uint3 id : SV_DispatchThreadID) {
             let placed_desc = ResourceDesc { format: 67, flags: 0, ..texture(64, 64, 42, 1) };
             // SAFETY: `ResourceDesc` is 56 bytes (14 `u32` words).
             let placed_words: [u32; 14] = unsafe { std::mem::transmute(placed_desc) };
-            assert_eq!(relaxed_alias_target(addr, &placed_words, 67), Some(src_res));
-            assert_eq!(relaxed_alias_target(addr, &placed_words, 0), Some(src_res));
-            assert_eq!(relaxed_alias_target(addr, &placed_words, 28), None);
+            assert_eq!(relaxed_alias_target(addr, &placed_words, 67).map(|h| h.get()), Some(src_res));
+            assert_eq!(relaxed_alias_target(addr, &placed_words, 0).map(|h| h.get()), Some(src_res));
+            assert!(relaxed_alias_target(addr, &placed_words, 28).is_none());
         }
         assert_eq!(slot::<Release>(src_res, 0x10)(src_res), 0);
 
@@ -6674,7 +6683,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             let placed_desc = ResourceDesc { format: 67, flags: 0, ..texture(64, 64, 42, 4) };
             // SAFETY: `ResourceDesc` is 56 bytes (14 `u32` words).
             let placed_words: [u32; 14] = unsafe { std::mem::transmute(placed_desc) };
-            assert_eq!(relaxed_alias_target(mip_addr, &placed_words, 67), None);
+            assert!(relaxed_alias_target(mip_addr, &placed_words, 67).is_none());
         }
         assert_eq!(slot::<Release>(mip_res, 0x10)(mip_res), 0);
     }
