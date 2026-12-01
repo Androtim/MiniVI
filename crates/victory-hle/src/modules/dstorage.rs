@@ -29,6 +29,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
 use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent};
 
 use victory_formats::bcpack::{self, Tables};
@@ -45,6 +46,8 @@ const FACTORY: Guid = Guid::new(
     [0xa0, 0xa3, 0xf7, 0x86, 0x2e, 0xa2, 0x43, 0xae],
 );
 const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
+const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
+const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_HANDLE_EOF)`: the source ends early.
 const END_OF_FILE: HRESULT = 0x8007_0026_u32 as i32;
@@ -228,7 +231,12 @@ extern "system" fn create_queue(
     lane.error_event = error_event;
     lanes.lanes.insert(id, lane);
     drop(lanes);
-    let queue = Queue { id, error_event };
+    let queue = Queue {
+        id,
+        error_event,
+        source_type: desc.source_type,
+        priority: desc.priority,
+    };
     put(
         out,
         Instance::create(Object::new("dstorage queue", &QUEUE_VTABLE), queue),
@@ -469,27 +477,38 @@ fn read_direct(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Re
 
 type FileRef = *const Instance<File>;
 
-extern "system" fn file_close(this: FileRef) {
-    release(this.cast_mut());
-}
+/// `IDStorageFile::Close` leaves the COM reference count intact so callers
+/// (such as `ComPtr`) still call `IUnknown::Release` safely and in-flight
+/// worker reads remain valid until the final release.
+extern "system" fn file_close(_this: FileRef) {}
 
-extern "system" fn file_get_handle(this: FileRef, out: *mut *mut c_void) {
+/// `IDStorageFile::GetFileInformation` (`FILE_VTABLE` slot `0x20`).
+extern "system" fn file_get_file_information(
+    this: FileRef,
+    info: *mut BY_HANDLE_FILE_INFORMATION,
+) -> HRESULT {
     use std::os::windows::io::AsRawHandle;
-    if out.is_null() {
-        return;
+    if this.is_null() || info.is_null() {
+        return E_POINTER;
     }
-    // SAFETY: the title holds a reference to this instance.
-    let handle = unsafe { &*this }.state.files.first.as_raw_handle();
-    // SAFETY: caller provided a non-null output pointer.
-    unsafe { out.write(handle) };
+    // SAFETY: the caller holds a live COM reference to `Instance<File>`.
+    let handle = unsafe { &*this }.state.files.first.as_raw_handle() as HANDLE;
+    // SAFETY: `handle` is open for `File` and `info` points to writable `BY_HANDLE_FILE_INFORMATION`.
+    if unsafe { GetFileInformationByHandle(handle, info) } != 0 {
+        return S_OK;
+    }
+    match std::io::Error::last_os_error().raw_os_error() {
+        Some(code) => (0x8007_0000_u32 | (code as u32 & 0xffff)) as i32,
+        None => E_FAIL,
+    }
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
     missing::<0> as *const (),
     add_ref_instance::<File> as *const (),
     release::<File> as *const (),
-    file_close as *const (),      // 0x18
-    file_get_handle as *const (), // 0x20
+    file_close as *const (),                  // 0x18
+    file_get_file_information as *const (),   // 0x20
     missing::<5> as *const (),
     missing::<6> as *const (),
     missing::<7> as *const (),
@@ -545,6 +564,8 @@ static STATUS_VTABLE: Methods<5> = Methods([
 struct Queue {
     id: u64,
     error_event: usize,
+    source_type: u64,
+    priority: i8,
 }
 
 impl Drop for Queue {
@@ -2232,17 +2253,17 @@ struct QueueInfo {
 }
 
 extern "system" fn query(this: QueueRef, info: *mut QueueInfo) {
-    if info.is_null() {
+    if this.is_null() || info.is_null() {
         return;
     }
     // SAFETY: the title holds a reference to this instance.
-    let id = unsafe { &*this }.state.id;
+    let q = unsafe { &(*this).state };
     let (capacity, entries) = scheduler()
         .map(|s| {
             let lanes = s.lock();
             lanes
                 .lanes
-                .get(&id)
+                .get(&q.id)
                 .map_or((0, 0), |l| (l.capacity, l.entries()))
         })
         .unwrap_or((0, 0));
@@ -2252,9 +2273,9 @@ extern "system" fn query(this: QueueRef, info: *mut QueueInfo) {
     // SAFETY: caller provided a non-null output pointer.
     unsafe {
         info.write(QueueInfo {
-            source_type: 0,
+            source_type: q.source_type,
             capacity: capacity as u16,
-            priority: 0,
+            priority: q.priority,
             _pad: [0; 5],
             name: std::ptr::null(),
             empty_slots: empty as u16,
@@ -2308,15 +2329,31 @@ mod tests {
         std::fs::write(&path, b"hello").unwrap();
         let file = open(&path);
 
-        let get_handle: extern "system" fn(*mut c_void, *mut *mut c_void) = call(file, 0x20);
-        get_handle(file, std::ptr::null_mut());
-        let mut raw_handle = std::ptr::null_mut();
-        get_handle(file, &mut raw_handle);
-        assert!(!raw_handle.is_null());
+        let get_info: extern "system" fn(*mut c_void, *mut BY_HANDLE_FILE_INFORMATION) -> HRESULT =
+            call(file, 0x20);
+        assert_eq!(get_info(file, std::ptr::null_mut()), E_POINTER);
+        // SAFETY: zero-initialized Win32 struct filled by GetFileInformationByHandle.
+        let mut file_info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        assert_eq!(get_info(file, &mut file_info), S_OK);
+        assert_eq!(file_info.nFileSizeHigh, 0);
+        assert_eq!(file_info.nFileSizeLow, 5);
+
         let file_close_fn: extern "system" fn(*mut c_void) = call(file, 0x18);
         file_close_fn(file);
+        let release_fn: extern "system" fn(*mut c_void) -> u32 = call(file, 0x10);
+        assert_eq!(release_fn(file), 0);
 
-        let queue = new_queue(0);
+        let create: extern "system" fn(*mut c_void, *const QueueDesc, *const Guid, Out) -> HRESULT =
+            call(factory(), 0x50);
+        let desc = QueueDesc {
+            source_type: 1,
+            capacity: 0x80,
+            priority: 2,
+            name: c"test-mem".as_ptr(),
+            unknown: 1,
+        };
+        let mut queue = std::ptr::null_mut();
+        assert_eq!(create(factory(), &desc, std::ptr::null(), &mut queue), S_OK);
         let query_fn: extern "system" fn(*mut c_void, *mut QueueInfo) = call(queue, 0x58);
         query_fn(queue, std::ptr::null_mut());
         let mut info = QueueInfo {
@@ -2329,6 +2366,8 @@ mod tests {
             auto_submit: 0,
         };
         query_fn(queue, &mut info);
+        assert_eq!(info.source_type, 1);
+        assert_eq!(info.priority, 2);
         assert!(info.capacity > 0);
         assert_eq!(info.empty_slots, info.capacity - 1);
         assert_eq!(info.auto_submit, info.capacity / 2);
