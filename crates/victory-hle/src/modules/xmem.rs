@@ -1822,10 +1822,6 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     if pages.iter().any(|p| p.0 % PAGE != 0 || p.1.is_some_and(|from| from % PAGE != 0)) {
         return one_after_another(ranges);
     }
-    if map_once() {
-        // Defer descriptor remapping notes until the multi-range call finishes.
-        return victory_gpu::title_memory_notes_gathered(|| map_aliases_by_page(&pages));
-    }
     map_aliases_by_page(&pages)
 }
 
@@ -1837,15 +1833,9 @@ fn one_after_another(ranges: &[(u64, u64, u64)]) -> bool {
     ranges.iter().all(|&(to, from, len)| alias(to, from, len))
 }
 
-/// Whether `map_aliases` acquires remapping/physical locks once per call (`VICTORY_MAP_ONCE=1`).
+/// Whether `map_aliases` acquires remapping/physical locks once per call (`VICTORY_MAP_ONCE=0` disables; on by default).
 fn map_once() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_MAP_ONCE").is_some_and(|v| v == "1"));
-    *ON
-}
-
-/// Logs slow `VICTORY_MAP_ONCE=1` batches (`VICTORY_REMAP_TIMING=1`).
-fn remap_timing() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_REMAP_TIMING").is_some_and(|v| v == "1"));
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_MAP_ONCE").is_none_or(|v| v != "0"));
     *ON
 }
 
@@ -1886,31 +1876,17 @@ fn alias_all(ranges: &[(u64, u64, u64)], runs_in_one: bool, lazy: bool) -> bool 
         return true;
     }
     let _busy = Busy::begin();
-    let started = remap_timing().then(std::time::Instant::now);
     let _changing = victory_gpu::title_memory_remapping();
     let mut physical = physical();
-    let held = started.map(|_| std::time::Instant::now());
-    let ok = victory_gpu::title_memory_notes_gathered(|| {
-        aliases.iter().all(|one| match one.constant {
-            true => alias_constant(&mut physical, one.to, one.from, one.len / PAGE, lazy),
-            false => alias_held(&mut physical, one.to, one.from, one.len, runs_in_one, lazy),
+    victory_gpu::title_memory_notes_gathered(|| {
+        aliases.iter().all(|one| {
+            if one.constant {
+                alias_constant(&mut physical, one.to, one.from, one.len / PAGE, lazy)
+            } else {
+                alias_held(&mut physical, one.to, one.from, one.len, runs_in_one, lazy)
+            }
         })
-    });
-    if let (Some(started), Some(held)) = (started, held) {
-        let total = started.elapsed();
-        if total >= std::time::Duration::from_millis(5) {
-            tracing::info!(
-                ranges = ranges.len(),
-                joined = aliases.len(),
-                ok,
-                total_us = total.as_micros() as u64,
-                locks_us = held.duration_since(started).as_micros() as u64,
-                map_us = held.elapsed().as_micros() as u64,
-                "slow page-mapping copy, mapped at once (VICTORY_MAP_ONCE)"
-            );
-        }
-    }
-    ok
+    })
 }
 
 /// Unmaps a contiguous constant-filled destination run once before placing per-page views.
@@ -1969,7 +1945,11 @@ fn map_aliases_by_page(pages: &[(usize, Option<usize>)]) -> bool {
             touched.insert(to);
             ops.push(Op::new(to, slice.flatten()));
         }
-        ok &= change(&mut physical, ops);
+        ok &= if map_once() {
+            victory_gpu::title_memory_notes_gathered(|| change(&mut physical, ops))
+        } else {
+            change(&mut physical, ops)
+        };
     }
     ok
 }

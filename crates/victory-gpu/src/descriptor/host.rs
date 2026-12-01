@@ -1074,13 +1074,19 @@ thread_local! {
 }
 
 /// Runs `f` while buffering per-range `remapped` calls into a single lock
-/// acquisition at completion (`VICTORY_MAP_ONCE=1`).
+/// acquisition at completion (`VICTORY_MAP_ONCE=0` disables; on by default).
 pub(crate) fn remapped_gathered<R>(f: impl FnOnce() -> R) -> R {
-    struct Flush;
-    impl Drop for Flush {
+    remapped_gathered_into(f, remapped_ranges)
+}
+
+fn remapped_gathered_into<R>(f: impl FnOnce() -> R, flush: impl FnOnce(Vec<(usize, usize)>)) -> R {
+    struct Flush<F: FnOnce(Vec<(usize, usize)>)>(Option<F>);
+    impl<F: FnOnce(Vec<(usize, usize)>)> Drop for Flush<F> {
         fn drop(&mut self) {
-            if let Some(kept) = GATHERED.with_borrow_mut(Option::take) {
-                remapped_ranges(kept);
+            if let Some(kept) = GATHERED.with_borrow_mut(Option::take)
+                && let Some(flush) = self.0.take()
+            {
+                flush(kept);
             }
         }
     }
@@ -1088,12 +1094,12 @@ pub(crate) fn remapped_gathered<R>(f: impl FnOnce() -> R) -> R {
         return f();
     }
     GATHERED.with_borrow_mut(|kept| *kept = Some(Vec::new()));
-    let _flush = Flush;
+    let _flush = Flush(Some(flush));
     f()
 }
 
 /// Records `spans` into `REMAPPED` under a single mutex acquisition.
-pub(crate) fn remapped_ranges(spans: impl IntoIterator<Item = (usize, usize)>) {
+fn remapped_ranges(spans: impl IntoIterator<Item = (usize, usize)>) {
     use std::sync::atomic::Ordering::Relaxed;
     let mut ranges = None;
     for (at, len) in spans {
@@ -7144,17 +7150,18 @@ mod tests {
     #[test]
     fn remapped_gathered_batches_notes_until_outer_exit() {
         let at = 0x5000_0000usize;
-        SPANNED[0].fetch_min(at as u64, std::sync::atomic::Ordering::Relaxed);
-        SPANNED[1].fetch_max((at + 0x1_0000) as u64, std::sync::atomic::Ordering::Relaxed);
-        let before = REMAPPED.lock().unwrap_or_else(|e| e.into_inner()).latest;
-        remapped_gathered(|| {
-            remapped(at, 0x1000);
-            remapped_gathered(|| remapped(at + 0x2000, 0x1000));
-            // Inner nested scope must not flush early before the outer call ends.
-            assert_eq!(REMAPPED.lock().unwrap_or_else(|e| e.into_inner()).latest, before);
-        });
-        let after = REMAPPED.lock().unwrap_or_else(|e| e.into_inner()).latest;
-        assert_eq!(after, before + 2);
+        let mut flushed: Vec<Vec<(usize, usize)>> = Vec::new();
+        remapped_gathered_into(
+            || {
+                remapped(at, 0x1000);
+                remapped_gathered(|| remapped(at + 0x2000, 0x1000));
+                // Inner nested scope must not flush early before the outer call ends.
+                assert!(GATHERED.with_borrow(|kept| kept.as_ref().map(Vec::len) == Some(2)));
+            },
+            |spans| flushed.push(spans),
+        );
+        assert_eq!(flushed, vec![vec![(at, 0x1000), (at + 0x2000, 0x1000)]]);
+        assert!(GATHERED.with_borrow(Option::is_none));
     }
 
     /// Memory the runtime maps under a slot's texture makes the slot due
