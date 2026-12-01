@@ -1480,10 +1480,18 @@ fn open_unlocked(block: usize) -> bool {
         unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old) };
         done = false;
     }
-    if done {
-        OPEN_DONE.set(block);
-        note_recent_open(block);
+    if !done {
+        // VirtualProtect(PAGE_READWRITE) did not make the block writable (e.g.
+        // non-RO/RW foreign protection): undo OPENING/TOLD so settle does not
+        // strip guard tracking without changing protection.
+        for &other in &others {
+            TOLD.clear(other);
+        }
+        OPENING.clear(block);
+        return false;
     }
+    OPEN_DONE.set(block);
+    note_recent_open(block);
     #[cfg(feature = "diagnostics")]
     let told = others.len();
     // After the protection: who settles it may let the block be guarded again.
@@ -1491,14 +1499,12 @@ fn open_unlocked(block: usize) -> bool {
     #[cfg(feature = "diagnostics")]
     {
         tally(8, at.elapsed().as_nanos() as u64);
-        if done {
-            let ns = began.elapsed().as_nanos() as u64;
-            FAULTS[3].fetch_add(1, Relaxed);
-            FAULTS[4].fetch_add(ns, Relaxed);
-            crate::faultbook::note(crate::faultbook::What::Unlocked, block, told, ns);
-        }
+        let ns = began.elapsed().as_nanos() as u64;
+        FAULTS[3].fetch_add(1, Relaxed);
+        FAULTS[4].fetch_add(ns, Relaxed);
+        crate::faultbook::note(crate::faultbook::What::Unlocked, block, told, ns);
     }
-    done
+    true
 }
 
 /// Settles one unlocked fault whose block (and any `others`) lie in the single guard `g`.
@@ -2897,6 +2903,21 @@ fn cover_in_shard(
     all
 }
 
+/// Restores `PAGE_READWRITE` on a single guarded block when `open_unlocked`
+/// raced ahead of `VirtualProtect(PAGE_READONLY)`.
+fn restore_rw_block(block: usize) {
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    let mut old = 0;
+    // SAFETY: a block we just made read-only under its guard shard lock.
+    unsafe {
+        if VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) != 0
+            && !matches!(old, PAGE_READONLY | PAGE_READWRITE)
+        {
+            VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old);
+        }
+    }
+}
+
 /// Makes `block` read-only: another view of a page a copy is about to take
 /// through its own, so that a write through this one faults too. It is not
 /// noted clean: the copies of title memory at this view have not taken the
@@ -2947,6 +2968,11 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
         tally(8, started.elapsed().as_nanos() as u64);
     }
     if done && matches!(old, PAGE_READWRITE | PAGE_READONLY) {
+        if OPENING.any(block, block + 1) {
+            restore_rw_block(block);
+            PROTECTED.clear(block);
+            return false;
+        }
         g.protected.insert(block);
         #[cfg(feature = "diagnostics")]
         crate::faultbook::note(crate::faultbook::What::Alias, block, 0, 0);
@@ -3005,7 +3031,18 @@ fn protect_here(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)])
     let any_soft = soft.iter().any(|&(at, n)| at < to * BLOCK && at + n > from * BLOCK);
     let in_books = |block: usize| soft.iter().any(|&(at, n)| at <= block * BLOCK && (block + 1) * BLOCK <= at + n);
     if !any_soft && set(from, to) {
-        note(g, from, to);
+        if !OPENING.any(from, to) {
+            note(g, from, to);
+            return;
+        }
+        for block in from..to {
+            if OPENING.any(block, block + 1) {
+                restore_rw_block(block);
+                PROTECTED.clear(block);
+            } else {
+                note(g, block, block + 1);
+            }
+        }
         return;
     }
     let mut uncommitted_until = from;
@@ -3017,7 +3054,12 @@ fn protect_here(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)])
         }
         // (Not one question a block of a region that is not there.)
         if block >= uncommitted_until && set(block, block + 1) {
-            note(g, block, block + 1);
+            if OPENING.any(block, block + 1) {
+                restore_rw_block(block);
+                PROTECTED.clear(block);
+            } else {
+                note(g, block, block + 1);
+            }
             continue;
         }
         PROTECTED.clear(block);
@@ -6541,5 +6583,81 @@ mod many_askers_tests {
 
         let g1 = super::guard_shard(super::guard_stripe(b1));
         assert!(!g1.clean.contains(b1));
+    }
+
+    #[test]
+    fn protect_here_and_protect_alias_restore_rw_when_opening_races() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
+        };
+
+        struct MappedView {
+            at: usize,
+            section: windows_sys::Win32::Foundation::HANDLE,
+        }
+        impl Drop for MappedView {
+            fn drop(&mut self) {
+                // SAFETY: valid mapped view and section handle created in this test.
+                unsafe {
+                    UnmapViewOfFile(windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS {
+                        Value: self.at as *mut std::ffi::c_void,
+                    });
+                    CloseHandle(self.section);
+                }
+            }
+        }
+
+        let len = 2 * super::BLOCK;
+        // SAFETY: pagefile-backed RW section of 2 blocks.
+        let section = unsafe {
+            CreateFileMappingW(
+                -1isize as _,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                len as u32,
+                std::ptr::null(),
+            )
+        };
+        assert!(!section.is_null());
+        // SAFETY: maps the full section just created.
+        let at = unsafe { MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, len) }.Value as usize;
+        assert_ne!(at, 0);
+        let _view = MappedView { at, section };
+        assert_eq!(at % super::BLOCK, 0);
+
+        let b0 = at / super::BLOCK;
+        let b1 = b0 + 1;
+        assert!(!super::OPENING.swap_on(b0));
+        {
+            let mut g = super::guard_shard(super::guard_stripe(b0));
+            super::protect_here(&mut g, b0, b0 + 2, &[]);
+            assert!(
+                super::writable(b0 * super::BLOCK),
+                "block with OPENING set must be restored to PAGE_READWRITE"
+            );
+            assert!(!g.protected.contains(b0));
+            assert!(!g.clean.contains(b0));
+            assert!(!super::PROTECTED.any(b0, b0 + 1));
+
+            assert!(
+                !super::writable(b1 * super::BLOCK),
+                "sibling block without OPENING must remain guarded PAGE_READONLY"
+            );
+            assert!(g.protected.contains(b1));
+            assert!(g.clean.contains(b1));
+
+            assert!(!super::protect_alias(&mut g, b0));
+            assert!(super::writable(b0 * super::BLOCK));
+            assert!(!g.protected.contains(b0));
+            assert!(!super::PROTECTED.any(b0, b0 + 1));
+
+            g.protected.remove(b1);
+            g.clean.remove(b1);
+            super::restore_rw_block(b1);
+            super::PROTECTED.clear(b1);
+        }
+        super::OPENING.clear(b0);
     }
 }
