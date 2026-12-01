@@ -132,8 +132,18 @@ pub(crate) enum C {
     /// Full title waits skipped when only state bindings occurred since the
     /// prior full wait on the same host list (`VICTORY_WAIT_SHARE`).
     WaitsLeftOut,
+    /// Full waits with nothing that writes recorded since the last one (`VICTORY_QUIET_WAITS`).
+    WaitsQuiet,
+    /// Title UAV barriers per frame (global vs named resource, folded, and quiet).
+    UavGlobals,
+    UavOnResources,
+    UavFolded,
+    UavQuiet,
+    /// Table entries not built afresh and entries skipped via `VICTORY_TABLE_SAME=1`.
+    TableEntries,
+    TableEntriesSame,
 }
-const COUNTERS: usize = 80;
+const COUNTERS: usize = 128;
 /// One of some sets of counters, each in lines of the processor's memory of
 /// its own: a set for all threads had them wait for each other's lines at
 /// every list call (what counts here is summed up for the log alone).
@@ -1378,12 +1388,28 @@ pub(crate) fn log(frames: f64) {
     tracing::info!(
         "  waits for every earlier shader write, per frame: {:.0} for the title's barrier groups, {:.0} \
          for its barriers on buffers; {:.0} indirect commands bounded (a dispatch of ours between two \
-         such waits each); {:.0} title waits left out after one with only bindings since; barrier experiment {}",
+         such waits each); {:.0} title waits left out after one with only bindings since; {:.0} after nothing that writes; barrier experiment {}",
         c[C::WaitsForGroups as usize],
         c[C::WaitsForBuffers as usize],
         c[C::IndirectBounded as usize],
         c[C::WaitsLeftOut as usize],
+        c[C::WaitsQuiet as usize],
         barrier_test()
+    );
+    tracing::info!(
+        "  the title's own unordered access barriers, per frame: {:.0} on every resource, {:.0} on one; \
+         {:.0} covered by another in the same call, {:.0} after nothing that writes (VICTORY_UAV_FOLD {})",
+        c[C::UavGlobals as usize],
+        c[C::UavOnResources as usize],
+        c[C::UavFolded as usize],
+        c[C::UavQuiet as usize],
+        if crate::list::uav_fold() { "on" } else { "off" }
+    );
+    tracing::info!(
+        "  table entries not made afresh, per frame: {:.0}, {:.0} left unchanged (VICTORY_TABLE_SAME {})",
+        c[C::TableEntries as usize],
+        c[C::TableEntriesSame as usize],
+        if crate::draw::table_same() { "on" } else { "off" }
     );
     // What is compared after submissions, largest first, and how much of
     // it shaders had written.
