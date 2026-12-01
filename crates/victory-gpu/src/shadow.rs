@@ -4216,7 +4216,7 @@ impl Shadow {
         // (`VICTORY_WC_NO_BACK`, for ReBAR `GPU_UPLOAD`, two-sided card, and
         // single-sided L0 fallback copies): what shaders write stays on the card.
         if !self.window
-            && wc_no_back_cutoff().is_some_and(|min| self.len >= min)
+            && (self.mapped || wc_no_back_cutoff().is_some_and(|min| self.len >= min))
             && self.write_combined()
         {
             self.written.store(true, Ordering::Relaxed);
@@ -4224,9 +4224,11 @@ impl Shadow {
             return;
         }
         let len = len.min(self.left(address));
-        let (from, to) = self.inside(address as usize, len as usize);
-        if self.quiet.should_skip(from, to) {
-            return;
+        if self.card.is_some() {
+            let (from, to) = self.inside(address as usize, len as usize);
+            if self.quiet.should_skip(from, to) {
+                return;
+            }
         }
         self.written.store(true, Ordering::Relaxed);
         list.defer_gpu_write(self, address as usize, len as usize);
@@ -4239,6 +4241,9 @@ impl Shadow {
 
     /// Notes the result of comparing title-address `[from, to)` after GPU execution.
     pub(crate) fn note_quiet_compared_address(&self, from: usize, to: usize, changed_bytes: usize) {
+        if self.card.is_none() {
+            return;
+        }
         let (local_from, local_to) = self.inside(from, to.saturating_sub(from));
         self.quiet.note_compared(local_from, local_to, changed_bytes);
     }

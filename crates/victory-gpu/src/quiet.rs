@@ -1,16 +1,16 @@
-//! Skip repeating GPU->CPU copyback declarations for copies and windows whose
-//! GPU writes produce zero changed bytes across consecutive submissions
+//! Skip repeating GPU->CPU copyback declarations for copies whose GPU
+//! writes produce zero changed bytes across consecutive submissions
 //! (`VICTORY_QUIET_BACK=0` disables).
 //!
-//! Many buffers and loose windows have wide UAV views bound across them even
-//! though shaders never modify their bytes. After [`QUIET_AFTER`] consecutive
-//! zero-change copyback comparisons covering a copy's sub-range, subsequent
-//! declarations inside that audited extent are skipped, with 1 in
+//! Many buffers have wide UAV views bound across them even though shaders never
+//! modify their bytes. After [`QUIET_AFTER`] consecutive zero-change copyback
+//! comparisons covering a contiguous intersected byte range `[lo, hi)`,
+//! subsequent declarations inside `[lo, hi)` are skipped, with 1 in
 //! [`AUDIT_EVERY`] declarations let through to detect late shader writes.
 
 use std::sync::Mutex;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Consecutive zero-change copyback comparisons required before muting a copy.
 pub(crate) const QUIET_AFTER: u32 = 64;
@@ -29,49 +29,50 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_QUIET_BACK").is_none_or(|v| v != "0"))
 }
 
-/// Per-copy quiet-copyback tracker over copy-local byte offsets `[from, to)`.
-pub(crate) struct Quiet {
-    streak: AtomicU32,
-    audit: AtomicU32,
-    extent: Mutex<(usize, usize)>,
+#[derive(Default)]
+struct State {
+    streak: u32,
+    audit: u32,
+    /// Contiguous byte range `[lo, hi)` where every byte has been compared
+    /// with zero changes in all `streak` consecutive submissions.
+    range: Option<(usize, usize)>,
 }
 
-impl Default for Quiet {
-    fn default() -> Self {
-        Self {
-            streak: AtomicU32::new(0),
-            audit: AtomicU32::new(0),
-            extent: Mutex::new((usize::MAX, 0)),
-        }
-    }
+/// Per-copy quiet-copyback tracker over copy-local byte offsets `[from, to)`.
+#[derive(Default)]
+pub(crate) struct Quiet {
+    /// Lock-free fast-path hint: `true` only while `state.streak >= QUIET_AFTER`.
+    ready: AtomicBool,
+    state: Mutex<State>,
 }
 
 impl Quiet {
     /// Returns `true` if the shader-write declaration `[from, to)` can be
-    /// skipped because this copy has been verified unchanged for [`QUIET_AFTER`]
-    /// consecutive comparisons across an extent covering `[from, to)`.
+    /// skipped because every byte in it was verified unchanged for
+    /// [`QUIET_AFTER`] consecutive comparisons.
     pub(crate) fn should_skip(&self, from: usize, to: usize) -> bool {
         self.should_skip_with(on(), from, to)
     }
 
     fn should_skip_with(&self, enabled: bool, from: usize, to: usize) -> bool {
-        if !enabled || from >= to {
+        if !enabled || from >= to || !self.ready.load(Ordering::Acquire) {
             return false;
         }
-        if self.streak.load(Ordering::Acquire) < QUIET_AFTER {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.streak < QUIET_AFTER {
             return false;
         }
-        let covered = {
-            let ext = self.extent.lock().unwrap_or_else(|e| e.into_inner());
-            ext.0 <= from && to <= ext.1
-        };
+        let covered = state.range.is_some_and(|(lo, hi)| lo <= from && to <= hi);
         if !covered {
-            self.streak.store(0, Ordering::Release);
+            state.streak = 0;
+            state.audit = 0;
+            state.range = None;
+            self.ready.store(false, Ordering::Release);
             WOKEN.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        let n = self.audit.fetch_add(1, Ordering::Relaxed);
-        if (n + 1).is_multiple_of(AUDIT_EVERY) {
+        state.audit = state.audit.wrapping_add(1);
+        if state.audit.is_multiple_of(AUDIT_EVERY) {
             return false;
         }
         SKIPPED_DECLS.fetch_add(1, Ordering::Relaxed);
@@ -88,22 +89,40 @@ impl Quiet {
         if !enabled || from >= to {
             return;
         }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if changed_bytes > 0 {
-            let prev = self.streak.swap(0, Ordering::AcqRel);
-            *self.extent.lock().unwrap_or_else(|e| e.into_inner()) = (usize::MAX, 0);
-            if prev >= QUIET_AFTER {
+            let was_quiet = state.streak >= QUIET_AFTER;
+            state.streak = 0;
+            state.audit = 0;
+            state.range = None;
+            self.ready.store(false, Ordering::Release);
+            if was_quiet {
                 WOKEN.fetch_add(1, Ordering::Relaxed);
             }
             return;
         }
-        {
-            let mut ext = self.extent.lock().unwrap_or_else(|e| e.into_inner());
-            ext.0 = ext.0.min(from);
-            ext.1 = ext.1.max(to);
+        match state.range {
+            None => {
+                state.range = Some((from, to));
+                state.streak = 1;
+            }
+            Some((lo, hi)) if state.streak >= QUIET_AFTER && lo <= from && to <= hi => {
+                // Periodic audit of a covered sub-range on an already-quiet copy: keep proven range.
+            }
+            Some((lo, hi)) => {
+                let (ilo, ihi) = (lo.max(from), hi.min(to));
+                if ilo < ihi {
+                    state.range = Some((ilo, ihi));
+                    state.streak = state.streak.saturating_add(1).min(QUIET_AFTER);
+                } else {
+                    // Disjoint range: never bridge the uncompared gap or inherit the streak.
+                    state.range = Some((from, to));
+                    state.streak = 1;
+                    state.audit = 0;
+                }
+            }
         }
-        let _ = self
-            .streak
-            .fetch_update(Ordering::Release, Ordering::Acquire, |s| Some(s.saturating_add(1).min(QUIET_AFTER)));
+        self.ready.store(state.streak >= QUIET_AFTER, Ordering::Release);
     }
 }
 
@@ -172,5 +191,41 @@ mod tests {
             q.note_compared_with(false, 0, 4096, 0);
         }
         assert!(!q.should_skip_with(false, 0, 4096));
+    }
+
+    #[test]
+    fn disjoint_ranges_do_not_form_bounding_box_or_inherit_streak() {
+        let q = Quiet::default();
+        for _ in 0..QUIET_AFTER - 1 {
+            q.note_compared_with(true, 0, 4096, 0);
+        }
+        let far = 10usize << 20;
+        let gap = 5usize << 20;
+        q.note_compared_with(true, far, far + 4096, 0);
+
+        assert!(!q.should_skip_with(true, 0, 4096));
+        assert!(!q.should_skip_with(true, gap, gap + 4096));
+        assert!(!q.should_skip_with(true, far, far + 4096));
+    }
+
+    #[test]
+    fn expanded_range_does_not_inherit_quiet_streak_for_new_bytes() {
+        let q = Quiet::default();
+        for _ in 0..QUIET_AFTER - 1 {
+            q.note_compared_with(true, 0, 4096, 0);
+        }
+        q.note_compared_with(true, 0, 8192, 0);
+        assert!(q.should_skip_with(true, 0, 4096));
+        assert!(!q.should_skip_with(true, 4096, 8192));
+        assert!(!q.should_skip_with(true, 0, 4096));
+
+        let q2 = Quiet::default();
+        q2.note_compared_with(true, 0, 8192, 0);
+        for _ in 0..QUIET_AFTER - 1 {
+            q2.note_compared_with(true, 0, 4096, 0);
+        }
+        assert!(q2.should_skip_with(true, 0, 4096));
+        assert!(!q2.should_skip_with(true, 4096, 8192));
+        assert!(!q2.should_skip_with(true, 0, 4096));
     }
 }
