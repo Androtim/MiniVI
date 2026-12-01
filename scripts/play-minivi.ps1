@@ -68,7 +68,6 @@ $settings = @{
     VICTORY_TEXTURE_STAGE_MS        = '16'
     VICTORY_PRELUDE_UPLOADS         = '1'
     VICTORY_SHOW_NEW_LATER          = '1'
-    VICTORY_POOL_SMALL              = '0'
     VICTORY_TABLED_REREAD           = '1'
     VICTORY_QUEUE_HOST_TEXTURES     = '0'
     VICTORY_HEAP_SYNC_FIRST         = '1'

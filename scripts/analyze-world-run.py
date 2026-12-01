@@ -38,6 +38,10 @@ ACCOUNTING_RE = re.compile(
     r"of the host copies\s+(\d+)\s+are made level by level and hold\s+(\d+)\s+MB of tiles"
 )
 
+QUEUE_ROOM_RE = re.compile(
+    r"the texture queue's room:\s*(\d+)\s+MB in use.*?of a budget of\s+(\d+)\s+MB\):\s*(room|no room)"
+)
+
 TILES_STATUS_RE = re.compile(
     r"textures with levels on demand:\s+(\d+)\s+alive\s+\((\d+)\s+made so far\),\s*(\d+)\s+MB of the card"
 )
@@ -366,6 +370,7 @@ def analyze_run(
 
     fps_windows: list[dict[str, Any]] = []
     accounting_raw: list[tuple[datetime | None, dict[str, Any]]] = []
+    queue_room_raw: list[tuple[datetime | None, dict[str, Any]]] = []
     tiles_status_raw: list[tuple[datetime | None, int, int, int]] = []
     mapped_samples: list[tuple[datetime | None, int, float, float]] = []
     resident_samples: list[tuple[datetime | None, int, float, float]] = []
@@ -444,6 +449,22 @@ def analyze_run(
                     "unmapped_mips_mb": int(m.group(4)),
                     "by_level_n": int(m.group(5)),
                     "by_level_mb": int(m.group(6)),
+                },
+            ))
+
+        if m := QUEUE_ROOM_RE.search(text):
+            used_mb = int(m.group(1))
+            budget_mb = int(m.group(2))
+            queue_room_raw.append((
+                entry.ts,
+                {
+                    "room": m.group(3) == "room",
+                    "used_mb": used_mb,
+                    "budget_mb": budget_mb,
+                    "over_budget_mb": max(0, used_mb - budget_mb),
+                    "unmapped_mips_mb": 0,
+                    "by_level_n": 0,
+                    "by_level_mb": 0,
                 },
             ))
 
@@ -561,6 +582,11 @@ def analyze_run(
             a for ts, a in accounting_raw
             if first_world_ts is None or ts is None or ts >= first_world_ts
         ]
+        if not in_world_acct and queue_room_raw:
+            in_world_acct = [
+                a for ts, a in queue_room_raw
+                if first_world_ts is None or ts is None or ts >= first_world_ts
+            ]
         in_world_tiles = [
             (alive, made, mb) for ts, alive, made, mb in tiles_status_raw
             if first_world_ts is None or ts is None or ts >= first_world_ts

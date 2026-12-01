@@ -1337,9 +1337,7 @@ struct Hosted {
 #[cfg(windows)]
 pub(crate) fn held_only() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_HELD_LEVELS").is_none_or(|v| v != "0") && !crate::tiles::wanted()
-    })
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HELD_LEVELS").is_none_or(|v| v != "0"))
 }
 
 /// Top levels left out of host copies of placed textures the title fills
@@ -1872,9 +1870,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             }
         }
         // The levels views show ([`held_only`]), combined with any
-        // `VICTORY_TEXTURE_MIP_DROP` floor.
+        // `VICTORY_TEXTURE_MIP_DROP` floor, for non-tiled textures.
         let mut base = dropped;
-        if shape_fits && r.host.placed.load(Relaxed) && (held_only() || dropped > 0) && !is_aliased(this) {
+        if tiled.is_none() && shape_fits && r.host.placed.load(Relaxed) && (held_only() || dropped > 0) && !is_aliased(this) {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
@@ -2009,7 +2007,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, ..]) => {
-            let free = crate::pool::texture_room();
+            let free = crate::pool::texture_room().saturating_add(crate::tiles::free_room());
             let line = room_line(budget);
             let credited = weighed_with(budget, used, free, false) < line;
             // Guard against fragmented free space in texture blocks letting
@@ -2082,7 +2080,12 @@ fn weighed_bytes(budget: u64, used: u64, free: u64, kept: u64, line: u64, room_r
 /// and render targets, and at least [`blocks_full`] when no block may be made.
 #[cfg(windows)]
 fn weighed(budget: u64, used: u64) -> u64 {
-    weighed_with(budget, used, crate::pool::texture_room(), crate::toggled!("VICTORY_ROOM_REAL"))
+    weighed_with(
+        budget,
+        used,
+        crate::pool::texture_room().saturating_add(crate::tiles::free_room()),
+        crate::toggled!("VICTORY_ROOM_REAL"),
+    )
 }
 
 #[cfg(windows)]
@@ -2275,7 +2278,7 @@ pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 9]> {
     let mut terms = [
         budget,
         used,
-        crate::pool::texture_room(),
+        crate::pool::texture_room().saturating_add(crate::tiles::free_room()),
         crate::shadow::card_room_kept(),
         targets_room_kept(Some(budget)),
         room_line(budget),
