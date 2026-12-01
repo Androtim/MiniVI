@@ -495,8 +495,15 @@ fn log_file(logs: &Path) -> Result<PathBuf> {
         .flatten()
         .flatten()
         .map(|e| e.path())
-        // ("play-": the name before 2026-11-27; it sorts first, so goes first.)
-        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(LOG_PREFIX) || n.to_string_lossy().starts_with("play-")))
+        // ("play-": earlier prefix; keep cleaning up old logs too.)
+        .filter(|p| {
+            p.file_name().is_some_and(|n| {
+                let s = n.to_string_lossy();
+                s.starts_with(LOG_PREFIX)
+                    || s.starts_with("victory-nvidia-play-")
+                    || s.starts_with("play-")
+            })
+        })
         .collect();
     old.sort();
     for gone in old.iter().rev().skip(9) {
@@ -506,9 +513,8 @@ fn log_file(logs: &Path) -> Result<PathBuf> {
     Ok(logs.join(format!("{LOG_PREFIX}{}-{}.log", stamp(now), std::process::id())))
 }
 
-/// The start of the built-in launcher's log names (scripts\play-foxhound.ps1's
-/// are `victory-nvidia-<date>-<time>.log`, kept apart from these).
-const LOG_PREFIX: &str = "victory-nvidia-play-";
+/// The start of the built-in launcher's log names.
+const LOG_PREFIX: &str = "minivi-play-";
 
 /// Runs the fetcher: NVIDIA's files from NVIDIA's GitHub into `to`.
 fn fetch(to: &Path) -> Result<()> {
@@ -542,7 +548,7 @@ fn offer_dlss() {
     let Ok(to) = nvidia_home() else { return };
     let declined = to.join("declined");
     if declined.exists() || !std::io::stdin().is_terminal() {
-        println!("No NVIDIA files: running without DLSS and frame generation (`victory get-dlss` fetches them).");
+        println!("No NVIDIA files: running without DLSS and frame generation (`MiniVI get-dlss` fetches them).");
         return;
     }
     println!("NVIDIA's DLSS and frame generation files are not on this PC yet. They are NVIDIA's own,");
@@ -553,8 +559,8 @@ fn offer_dlss() {
     let _ = std::io::stdin().read_line(&mut answer);
     if answer.trim().to_ascii_lowercase().starts_with('n') {
         let _ = std::fs::create_dir_all(&to);
-        let _ = std::fs::write(&declined, "asked once; `victory get-dlss` fetches them\r\n");
-        println!("Not downloaded. `victory get-dlss` does it later; the title runs with its own upscaling.");
+        let _ = std::fs::write(&declined, "asked once; `MiniVI get-dlss` fetches them\r\n");
+        println!("Not downloaded. `MiniVI get-dlss` does it later; the title runs with its own upscaling.");
     } else if let Err(e) = fetch(&to) {
         println!("{e:#}");
     }
@@ -592,7 +598,7 @@ fn offer_fsr(card: &str) {
     let Ok(to) = amd_home() else { return };
     let declined = to.join("declined");
     if declined.exists() || !std::io::stdin().is_terminal() {
-        println!("No AMD FSR 3 files: frame generation stays off on this card (`victory get-fsr` fetches them).");
+        println!("No AMD FSR 3 files: frame generation stays off on this card (`MiniVI get-fsr` fetches them).");
         return;
     }
     if card.is_empty() {
@@ -609,8 +615,8 @@ fn offer_fsr(card: &str) {
     let _ = std::io::stdin().read_line(&mut answer);
     if answer.trim().to_ascii_lowercase().starts_with('n') {
         let _ = std::fs::create_dir_all(&to);
-        let _ = std::fs::write(&declined, "asked once; `victory get-fsr` fetches them\r\n");
-        println!("Not downloaded. `victory get-fsr` does it later; the title runs without frame generation.");
+        let _ = std::fs::write(&declined, "asked once; `MiniVI get-fsr` fetches them\r\n");
+        println!("Not downloaded. `MiniVI get-fsr` does it later; the title runs without frame generation.");
     } else if let Err(e) = fetch_fsr(&to) {
         println!("{e:#}");
     }
@@ -662,7 +668,7 @@ pub(crate) fn get_mfg() -> Result<()> {
     let to = mfg_home()?;
     let _ = std::fs::remove_file(to.join("declined"));
     fetch_mfg(&to)?;
-    println!("Turn it on in the game: F1, MFG UNLOCKER, ON (or `victory play --set VICTORY_MFG_UNLOCKER=1`).");
+    println!("Turn it on in the game: F1, MFG UNLOCKER, ON (or `MiniVI play --set VICTORY_MFG_UNLOCKER=1`).");
     Ok(())
 }
 
@@ -678,7 +684,7 @@ fn offer_mfg(card: &str, menu_file: &Path) -> bool {
     println!("This card ({card}) runs DLSS, but NVIDIA's DLSS frame generation only on RTX 40 and later.");
     println!("MFG Unlocker, someone else's mod (github.com/dashdogy/MFG-Unlocker, MIT licence, about 5 MB),");
     println!("unlocks it on RTX 20 and 30 cards. NVIDIA does not support that, and it was not tested with");
-    println!("this game. On, it is downloaded now and at every start loaded by victory.exe; F1, MFG UNLOCKER");
+    println!("this game. On, it is downloaded now and at every start loaded by MiniVI.exe; F1, MFG UNLOCKER");
     println!("turns it off again. Off, the game uses AMD's FSR 3 frame generation (2x) on this card.");
     print!("Turn MFG Unlocker on? [y/N] ");
     let _ = std::io::stdout().flush();
@@ -756,7 +762,7 @@ fn shader_model() -> Option<(u32, u32)> {
 
 /// Runs the fetcher: Microsoft's D3D12Core.dll from nuget.org into `to`.
 fn fetch_d3d12(to: &Path) -> Result<()> {
-    std::fs::create_dir_all(to).with_context(|| format!("creating {} (beside victory.exe)", to.display()))?;
+    std::fs::create_dir_all(to).with_context(|| format!("creating {} (beside MiniVI.exe)", to.display()))?;
     let script = std::env::temp_dir().join(format!("victory-get-d3d12-{}.ps1", std::process::id()));
     std::fs::write(&script, FETCH_D3D12).with_context(|| format!("writing {}", script.display()))?;
     let status = std::process::Command::new("powershell.exe")
@@ -844,7 +850,7 @@ fn check_shader_model() -> Result<()> {
     }
     if found >= needed {
         println!("Starting with Windows 10's own Direct3D 12: the game may close at the start.");
-        println!("`victory get-d3d12` fetches Microsoft's newer runtime later.");
+        println!("`MiniVI get-d3d12` fetches Microsoft's newer runtime later.");
         return Ok(());
     }
     let now = shader_model().unwrap_or(found);
@@ -854,10 +860,10 @@ fn check_shader_model() -> Result<()> {
         now.0,
         now.1,
         if to.join("D3D12Core.dll").is_file() {
-            "Microsoft's newer runtime is in place (D3D12 beside victory.exe), so it is the graphics \
+            "Microsoft's newer runtime is in place (D3D12 beside MiniVI.exe), so it is the graphics \
              driver: update it, or use Windows 11"
         } else {
-            "`victory get-d3d12` fetches Microsoft's newer runtime into D3D12 beside victory.exe; \
+            "`MiniVI get-d3d12` fetches Microsoft's newer runtime into D3D12 beside MiniVI.exe; \
              or use Windows 11"
         }
     )
@@ -899,7 +905,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         None => [here.join(GAME), PathBuf::from(GAME)].into_iter().find(|p| p.is_file()).with_context(|| {
             format!(
                 "no {GAME} beside this program ({}): put the program into your own dump's folder, \
-                 or name the title's executable (`victory play <path to {GAME}>`)",
+                 or name the title's executable (`MiniVI play <path to {GAME}>`)",
                 here.display()
             )
         })?,
@@ -980,7 +986,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         && let Some(mark) = warmup_mark(&home, &program)
         && !mark.exists()
     {
-        println!("First start of this version of victory.exe: the game restarts by itself {WARMUP_SECONDS} seconds after it");
+        println!("First start of this version of MiniVI.exe: the game restarts by itself {WARMUP_SECONDS} seconds after it");
         println!("loads into the game (press A at the title screen), once (a new version's first run otherwise stays at about 14 fps).");
         s.insert("VICTORY_WARMUP_RESTART".to_owned(), WARMUP_SECONDS.to_string());
         s.insert("VICTORY_WARMUP_MARK".to_owned(), mark.to_string_lossy().into_owned());
@@ -996,7 +1002,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         String::new()
     } else {
         println!("Beside this program, loaded in its place by Windows: {} (a mod, e.g. MFG Unlocker).", mods.join(", "));
-        format!("# beside victory.exe (mods, loaded instead of Windows' own): {}\n", mods.join(" "))
+        format!("# beside MiniVI.exe (mods, loaded instead of Windows' own): {}\n", mods.join(" "))
     };
     std::fs::write(&log, format!("# console={console} build=release switches: {}\n{mods_line}", line.join(" ")))
         .with_context(|| format!("writing {}", log.display()))?;

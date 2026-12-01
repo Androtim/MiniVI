@@ -30,7 +30,7 @@ const GLYPH: (u32, u32) = (5, 7);
 const CELL: (u32, u32) = (6, 9);
 /// Characters in a line, lines, and the box's rim in dots.
 const COLUMNS: u32 = 40;
-const LINES: u32 = 13;
+const LINES: u32 = 14;
 const RIM: u32 = 3;
 
 /// Graphs under the text (FPS, the game's CPU, its memory, the card's
@@ -270,6 +270,9 @@ fn pc_lines(pc: Pc) -> [String; 2] {
     ]
 }
 
+/// The panel's title line.
+const HEADER: &str = "MINIVI STATS (F3)               F1: MENU";
+
 /// The line that names the graphs, top to bottom.
 const LEGEND: &str = "GRAPHS 2 MIN: FPS/60 CPU RAM/PC VRAM";
 
@@ -291,6 +294,7 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, host: &Host
     let fps = 1e3 / ms.max(0.001);
     let [cpu, free] = pc_lines(pc);
     vec![
+        HEADER.to_owned(),
         format!("FPS {fps:.1}  FRAME {ms:.1} MS  LONGEST {worst:.0}"),
         generated(fps, crate::streamline::shown_per_frame()),
         format!("DRAWS {:.0}  DROPPED {:.0}", c[10], c[8]),
@@ -691,12 +695,13 @@ mod tests {
         assert_eq!(cpu_percent((5, 5, 5), (5, 5, 5), 1.0, 4.0), (0.0, 0.0));
     }
 
-    /// The PC's lines and the legend fit the box.
+    /// The header, PC's lines, and the legend fit the box.
     #[test]
     fn the_pc_lines_fit() {
         let pc = Pc { cpu_game: 100.0, cpu_pc: 100.0, free: 127 << 30, total: 128 << 30, commit_left: 199 << 30 };
-        for line in pc_lines(pc).iter().map(String::as_str).chain([LEGEND]) {
+        for line in pc_lines(pc).iter().map(String::as_str).chain([HEADER, LEGEND]) {
             assert!(line.len() <= COLUMNS as usize, "{line}");
+            assert!(line.bytes().all(|c| glyph(c) != glyph(b'#')), "{line}");
         }
     }
 

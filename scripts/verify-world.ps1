@@ -45,9 +45,9 @@ if (-not $Game -or -not (Test-Path $Game)) {
 }
 $Game = (Resolve-Path $Game).Path
 
-$existing = Get-Process victory, victory_sm -ErrorAction SilentlyContinue
+$existing = Get-Process MiniVI, MiniVI_sm, victory, victory_sm -ErrorAction SilentlyContinue
 if ($existing) {
-    Write-Host "FAIL: victory/victory_sm is already running ($($existing.Id -join ', ')). Close it before verifying."
+    Write-Host "FAIL: MiniVI/victory process is already running ($($existing.Id -join ', ')). Close it before verifying."
     exit 1
 }
 
