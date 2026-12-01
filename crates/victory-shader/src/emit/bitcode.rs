@@ -343,6 +343,19 @@ impl Module {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn select_true_float(&self, v: V) -> Option<f32> {
+        let V::Inst(i) = v else { return None };
+        let Op::Select(_, t, _) = self.insts[i as usize].op else {
+            return None;
+        };
+        let V::Const(c) = t else { return None };
+        match self.consts[c as usize].1 {
+            Const::Float(bits) => Some(f32::from_bits(bits)),
+            _ => None,
+        }
+    }
+
     /// Evaluate the integer address arithmetic of a synthetic test shader with known user data.
     #[cfg(test)]
     pub(super) fn address_value(&self, v: V, user: &[u32]) -> Option<u32> {

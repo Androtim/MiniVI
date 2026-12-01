@@ -124,19 +124,22 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.load(c, at))
     }
 
-    /// Holds a pixel float colour output to `[-65024, 65024]` (`VICTORY_HDR_CLAMP`).
+    /// Holds a pixel float colour output to `[-65024, 65024]` and scrubs
+    /// `NaN` to `0.0` (`VICTORY_HDR_CLAMP`).
     /// Prevents >65504 values from becoming `+Inf` in 16-bit float host targets
-    /// (which tonemapping turns into black blobs or glitter).
+    /// (which tonemapping turns into black blobs or glitter) and prevents NaN
+    /// inputs from blowing out to `+65024.0` white spikes.
     pub(super) fn clamp_hdr(&mut self, f: V) -> V {
         if !hdr_clamp() {
             return f;
         }
         let c = self.cur;
+        let zero = self.s.m.f32(0.0f32.to_bits());
         let min = self.s.m.f32((-HDR_MAX).to_bits());
         let max = self.s.m.f32(HDR_MAX.to_bits());
         let lo = self.binary(35, f, min); // FMax
         let hi = self.binary(36, lo, max); // FMin
         let nan = self.is_nan_f32(f);
-        self.s.m.select(c, nan, max, hi)
+        self.s.m.select(c, nan, zero, hi)
     }
 }

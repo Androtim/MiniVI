@@ -470,6 +470,12 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
+/// Whether any shader stage in title pipeline `this` satisfies `pred`.
+#[cfg(windows)]
+pub(crate) fn shaders_any(this: This, mut pred: impl FnMut(&Shader) -> bool) -> bool {
+    !this.is_null() && pipeline(this).shaders.iter().any(|s| pred(s))
+}
+
 /// Host pipelines queued and not made yet.
 #[cfg(windows)]
 pub(crate) fn making() -> u64 {
