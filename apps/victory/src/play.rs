@@ -488,6 +488,18 @@ fn stamp(seconds: u64) -> String {
 /// process id is part of it: two starts in one second (a test beside a
 /// player's own start, 2026-11-26) had the same name, and one of them was
 /// left without a log.
+fn log_order_key(name: &str) -> (&str, bool, &str) {
+    for prefix in [LOG_PREFIX, "victory-nvidia-play-", "play-"] {
+        if let Some(rest) = name.strip_prefix(prefix) {
+            return (rest, prefix == LOG_PREFIX, name);
+        }
+    }
+    (name, false, name)
+}
+
+/// The file a `play` run logs to, under `logs` (`minivi-play-<date>-<time>-<pid>.log`),
+/// keeping the nine newest so repeated starts neither fill the disk nor leave a player
+/// left without a log.
 fn log_file(logs: &Path) -> Result<PathBuf> {
     std::fs::create_dir_all(logs).with_context(|| format!("creating {}", logs.display()))?;
     let mut old: Vec<PathBuf> = std::fs::read_dir(logs)
@@ -505,7 +517,11 @@ fn log_file(logs: &Path) -> Result<PathBuf> {
             })
         })
         .collect();
-    old.sort();
+    old.sort_by(|a, b| {
+        let an = a.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let bn = b.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        log_order_key(an).cmp(&log_order_key(bn))
+    });
     for gone in old.iter().rev().skip(9) {
         let _ = std::fs::remove_file(gone);
     }
@@ -1397,5 +1413,46 @@ mod tests {
             restart_args(exe, &o),
             "play 'C:\\Game''s Dir\\game.exe' --series-s --res 1080to1440 --dlss balanced --framegen 2 --framegen-ready --fg-type dlss --fps 60 --set 'VICTORY_AMBIENT_AIR=1' --set 'VICTORY_HOME=C:\\dir with space'"
         );
+    }
+
+    #[test]
+    fn log_file_prunes_oldest_across_mixed_prefixes() {
+        let dir = std::env::temp_dir().join(format!("victory-log-rotate-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for i in 0..9 {
+            let p = dir.join(format!("victory-nvidia-play-20261128-00000{i}-1.log"));
+            std::fs::write(p, b"old").unwrap();
+        }
+        for i in 0..3 {
+            let p = dir.join(format!("minivi-play-20261201-00000{i}-1.log"));
+            std::fs::write(p, b"new").unwrap();
+        }
+
+        let created = log_file(&dir).unwrap();
+        assert!(created.file_name().unwrap().to_string_lossy().starts_with(LOG_PREFIX));
+
+        for i in 0..3 {
+            assert!(!dir.join(format!("victory-nvidia-play-20261128-00000{i}-1.log")).exists());
+            assert!(dir.join(format!("minivi-play-20261201-00000{i}-1.log")).exists());
+        }
+        for i in 3..9 {
+            assert!(dir.join(format!("victory-nvidia-play-20261128-00000{i}-1.log")).exists());
+        }
+
+        for i in 0..2 {
+            let p = dir.join(format!("play-20261127-00000{i}-1.log"));
+            std::fs::write(p, b"legacy").unwrap();
+        }
+        let _ = log_file(&dir).unwrap();
+        for i in 0..2 {
+            assert!(!dir.join(format!("play-20261127-00000{i}-1.log")).exists());
+        }
+        for i in 0..3 {
+            assert!(dir.join(format!("minivi-play-20261201-00000{i}-1.log")).exists());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
