@@ -420,8 +420,6 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             continue;
         }
         if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= idle_most() {
-            // Its submission has run: its prelude serves another list.
-            host.give_prelude();
             continue;
         }
         // As the title's reset does: what the list kept for its commands
@@ -845,7 +843,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.gate.clear();
     }
     #[cfg(windows)]
-    with_state(this, |host, state| {
+    with_state_on(host_list_held(this), this, |host, state| {
         host.reset();
         state.reset(pipeline);
     });
@@ -2797,5 +2795,27 @@ mod tests {
         assert_eq!(super::pressure_idle_cap(512, false), 256);
         assert_eq!(super::pressure_idle_cap(512, true), 64);
         assert_eq!(super::pressure_idle_cap(32, false), 32);
+    }
+
+    #[test]
+    fn fresh_open_fast_path_hits_when_uncalled_and_closes_when_called() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Ok(list) = host.new_list() else {
+            return;
+        };
+        list.leave_open();
+        let kept_before = crate::host::fresh_open_counts()[1];
+        list.reset();
+        let kept_after = crate::host::fresh_open_counts()[1];
+        assert_eq!(kept_after, kept_before + 1, "uncalled reset must hit still_left_open()");
+
+        list.leave_open();
+        list.title_call();
+        let closed_before = crate::host::fresh_open_counts()[2];
+        list.reset();
+        let closed_after = crate::host::fresh_open_counts()[2];
+        assert_eq!(closed_after, closed_before + 1, "called reset must close dirty list");
     }
 }

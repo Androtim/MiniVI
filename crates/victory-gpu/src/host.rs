@@ -1703,11 +1703,8 @@ pub(crate) struct HostList {
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
-    /// The list that runs those transitions just before this one: taken
-    /// from [`PRELUDES`] when a submission of the list first needs one, given
-    /// back when the list is reset (every submission of it has run).
-    /// With it, when its allocator was made ([`allocator_trim`]).
-    prelude: Mutex<Option<(Prelude, u64)>>,
+    /// The list that runs those transitions has one shared allocator per submission
+    /// ([`prelude::SubmissionPreludes`]); kept on `HostList` no longer.
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// What its indirect executions ran, for the report of a removed device.
@@ -1764,24 +1761,14 @@ pub(crate) struct HostList {
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
 }
 
-/// A list's prelude: an allocator and a closed list.
-type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
+/// A pair of command allocator and closed command list used by card/upcheck helpers.
+pub(super) type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 
-/// Preludes no list holds. Each host list kept its own from its first
-/// submission that needed one until the list went: 1,140 alive in a
-/// 25-minute run (leak3), beside 1,526 lists, each pair of an allocator and
-/// a list costing the driver about 2.9 MB of the PC's memory at creation. A
-/// prelude is used only while its list's submission runs, so a list takes
-/// one then and gives it back at its reset; the lists in the air hold
-/// theirs. `VICTORY_PRELUDE_POOL=0`: each list keeps its own, as before.
-/// (Each with when its allocator was made, for [`allocator_trim`].)
-static PRELUDES: Mutex<Vec<(Prelude, u64)>> = Mutex::new(Vec::new());
+#[cfg(feature = "diagnostics")]
+pub(crate) use prelude::PRELUDES_ALIVE;
 
 impl Drop for HostList {
     fn drop(&mut self) {
-        if self.prelude.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
-            PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
-        }
         let mut uavs = Vec::new();
         if let Some(card) = self.card_budget.take().flatten() {
             uavs.push((card, uav_pool::CARD_BUDGET_BYTES));
@@ -1795,17 +1782,6 @@ impl Drop for HostList {
     }
 }
 
-/// The most preludes [`PRELUDES`] keeps.
-const PRELUDES_KEPT: usize = 256;
-
-fn prelude_pool() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PRELUDE_POOL").is_none_or(|v| v != "0"))
-}
-
-/// Preludes alive (held by a list or kept), for the memory line.
-pub(crate) static PRELUDES_ALIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 /// Whether the new host list each of the title's lists gets when it is
 /// submitted is left open for the title's next reset ([`HostList::leave_open`];
 /// `VICTORY_FRESH_OPEN=0`: closed at once and reset again, as before). What
@@ -1815,10 +1791,12 @@ fn fresh_open() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_FRESH_OPEN").is_none_or(|v| v != "0"))
 }
 
-/// Since the last frame line: host lists left open ([`fresh_open`]), the
-/// title's resets that found one so and did nothing to it, and those closed
-/// after all (submitted again without a reset, or recorded into before it).
 static FRESH_OPEN: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+#[cfg(test)]
+pub(crate) fn fresh_open_counts() -> [u64; 3] {
+    [0, 1, 2].map(|i| FRESH_OPEN[i].load(Ordering::Relaxed))
+}
 
 /// [`FRESH_OPEN`], for the frame-rate line.
 fn fresh_open_line(frames: f64) {
@@ -1829,17 +1807,6 @@ fn fresh_open_line(frames: f64) {
              {kept:.1} resets of the title found them so and had nothing to undo, {closed:.2} closed after all"
         );
     }
-}
-
-/// Whether a host list's prelude is made when the list first needs one. A
-/// prelude runs the texture transitions and twin copies a list needs before
-/// it; lists that name no texture never have one, and every host list was
-/// made with one all the same: twice the host objects per list, for the
-/// title's 630 lists and for every list made anew.
-/// `VICTORY_LAZY_PRELUDE=0`: made with the list, as before.
-fn lazy_prelude() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_PRELUDE").is_none_or(|v| v != "0"))
 }
 
 // Allocator trim: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),
@@ -4311,6 +4278,8 @@ struct Sent {
     back: Vec<Declared>,
     /// What was taken off it to be done on the card.
     own: Option<card_steps::Taken>,
+    /// Shared prelude allocator and closed prelude command lists for this submission.
+    preludes: Option<prelude::SubmissionPreludes>,
     /// Title-memory ranges written when its shader textures are copied back.
     texture_back_ranges: Vec<(usize, usize)>,
     /// Its bottom-of-pipe writes.
@@ -4454,6 +4423,8 @@ struct Flight {
     back: Vec<Declared>,
     /// The list of ours that ran ahead of them ([`card_steps`]).
     own: Option<card_steps::Taken>,
+    /// Shared prelude allocator and closed prelude lists kept live across the flight.
+    preludes: Option<prelude::SubmissionPreludes>,
     texture_back_ranges: Vec<(usize, usize)>,
 }
 
@@ -5625,6 +5596,7 @@ mod font;
 mod menu;
 mod panel;
 mod place;
+mod prelude;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
@@ -6002,8 +5974,8 @@ impl Host {
         list
     }
 
-    /// An allocator and a closed list for a prelude.
-    fn make_prelude(&self) -> Option<Prelude> {
+    /// An allocator and a closed list for card/upcheck helper submissions.
+    pub(super) fn make_prelude(&self) -> Option<Prelude> {
         // SAFETY: plain object creation.
         let made: windows::core::Result<Prelude> = unsafe {
             (|| {
@@ -6016,14 +5988,10 @@ impl Host {
                 Ok((allocator, list))
             })()
         };
-        LISTS[1].fetch_add(1, Ordering::Relaxed);
         match made {
-            Ok(prelude) => {
-                PRELUDES_ALIVE.fetch_add(1, Ordering::Relaxed);
-                Some(prelude)
-            }
+            Ok(prelude) => Some(prelude),
             Err(e) => {
-                tracing::warn!(error = %e, "no host list for a prelude");
+                tracing::warn!(error = %e, "no host list for a helper command list");
                 None
             }
         }
@@ -6041,10 +6009,6 @@ impl Host {
                 &allocator,
                 None,
             )?;
-            let prelude = Mutex::new(None);
-            if !lazy_prelude() {
-                *prelude.lock().unwrap_or_else(|e| e.into_inner()) = self.make_prelude().map(|p| (p, now_ms()));
-            }
             #[cfg(feature = "diagnostics")]
             let notes = std::sync::Arc::<Mutex<Vec<Note>>>::default();
             let pipelines = std::sync::Arc::<Mutex<std::collections::BTreeSet<String>>>::default();
@@ -6075,7 +6039,6 @@ impl Host {
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
-                prelude,
                 pipelines,
                 #[cfg(feature = "diagnostics")]
                 indirects,
@@ -7495,6 +7458,7 @@ impl Host {
                 card: sent.card,
                 back: sent.back,
                 own: sent.own,
+                preludes: sent.preludes,
                 texture_back_ranges: sent.texture_back_ranges,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
@@ -7565,6 +7529,7 @@ impl Host {
                 card: sent.card,
                 back: sent.back,
                 own: sent.own,
+                preludes: sent.preludes,
                 texture_back_ranges: sent.texture_back_ranges,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
@@ -8057,12 +8022,13 @@ impl Host {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         stage.next("submit: the lists' steps");
+        let mut sub_preludes = prelude::SubmissionPreludes::new();
         for list in runs {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
             let uploads = list.prelude_uploads(&mut batch);
-            if let Some(prelude) = list.prelude(&uploads) {
+            if let Some(prelude) = list.prelude(&self.device, &uploads, &mut batch.prelude_scratch, &mut sub_preludes) {
                 lists.push(Some(prelude));
             }
             lists.push(list.list.cast().ok());
@@ -8157,6 +8123,7 @@ impl Host {
                 card: None,
                 back,
                 own,
+                preludes: (!sub_preludes.is_empty()).then_some(sub_preludes),
                 texture_back_ranges,
                 writes,
                 handoff: Some(Box::new(handoff)),
@@ -8234,6 +8201,7 @@ impl Host {
                 card,
                 back,
                 own,
+                preludes: (!sub_preludes.is_empty()).then_some(sub_preludes),
                 texture_back_ranges,
                 writes,
                 handoff: None,
@@ -8867,25 +8835,6 @@ impl HostList {
         false
     }
 
-    /// Its prelude to [`PRELUDES`] (or gone, past [`PRELUDES_KEPT`]). Only
-    /// after the list's last submission finished.
-    pub(crate) fn give_prelude(&self) {
-        if !prelude_pool() {
-            return;
-        }
-        let Some(prelude) = self.prelude.lock().unwrap_or_else(|e| e.into_inner()).take() else {
-            return;
-        };
-        let mut kept = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
-        if kept.len() < PRELUDES_KEPT {
-            kept.push(prelude);
-        } else {
-            drop(kept);
-            drop(prelude);
-            PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
-        }
-    }
-
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
@@ -8918,8 +8867,6 @@ impl HostList {
                 give_chunks(std::mem::take(&mut scratch.chunks));
             }
         }
-        // Nor runs its prelude: the next submission to need one takes it.
-        self.give_prelude();
         // Open and empty since it was made or last reset: the allocator holds
         // nothing, the list nothing recorded (`HostList::leave_open`).
         if left_open {
@@ -9278,21 +9225,25 @@ impl HostList {
     /// `crate::texture::prelude_uploads`) are copied into their host copies
     /// here, right before the list runs (Belobug/VIctory-Belobug-AMD
     /// 5d6bd84).
-    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)]) -> Option<ID3D12CommandList> {
+    fn prelude(
+        &self,
+        device: &ID3D12Device,
+        uploads: &[(crate::texture::PreludeUpload, bool)],
+        scratch: &mut prelude::PreludeScratch,
+        sub_preludes: &mut prelude::SubmissionPreludes,
+    ) -> Option<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
+        scratch.clear();
         let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        // The copies (depth texture, twin, whether into the twin); the
-        // sides are then as this list leaves them.
-        let mut syncs = Vec::new();
         let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         for u in twins.values() {
             let real = u.twin.behind.load(Ordering::Relaxed);
             let mut behind = [real & 1 != 0, real & 2 != 0];
             for side in [0, 1] {
                 if u.needs[side] && behind[side] {
-                    syncs.push((u.depth.clone(), u.twin.clone(), side == 1));
+                    scratch.syncs.push((u.depth.clone(), u.twin.clone(), side == 1));
                     behind = [false; 2];
                 }
             }
@@ -9301,13 +9252,7 @@ impl HostList {
             u.twin.behind.store(left, Ordering::Relaxed);
         }
         drop(twins);
-        // A copy runs with its textures in the copy states: each moves
-        // there from its real state, and from there to the state the list
-        // starts with (back to its real state if the list does not use it).
-        let mut to_copy = Vec::new();
-        let mut barriers = Vec::new();
-        let mut copying = std::collections::HashMap::new();
-        for (depth, twin, colour) in &syncs {
+        for (depth, twin, colour) in &scratch.syncs {
             let (from, to) = if *colour {
                 (depth, &twin.colour)
             } else {
@@ -9316,15 +9261,15 @@ impl HostList {
             for (texture, state) in [(from, COPY_SOURCE), (to, COPY_DEST)] {
                 let key = std::sync::Arc::as_ptr(texture) as usize;
                 let real = texture.state.load(Ordering::Relaxed);
-                copying.insert(key, state);
+                scratch.copying.insert(key, state);
                 if real != state {
-                    to_copy.push(transition(
+                    scratch.to_copy.push(transition(
                         &texture.texture,
                         host_state(real),
                         host_state(state),
                     ));
                     if !states.contains_key(&key) {
-                        barriers.push(transition(
+                        scratch.barriers.push(transition(
                             &texture.texture,
                             host_state(state),
                             host_state(real),
@@ -9333,10 +9278,6 @@ impl HostList {
                 }
             }
         }
-        // The uploads decided at submission: each host copy to the copy
-        // destination state, and from there to the state the list starts
-        // with (back to its real state if the list does not use it).
-        let mut aliasing = Vec::new();
         for (upload, first_upload) in uploads {
             let copy = &upload.copy;
             let key = std::sync::Arc::as_ptr(copy) as usize;
@@ -9344,7 +9285,7 @@ impl HostList {
             // card holds of that one is done with before the first upload
             // into this one.
             if crate::pool::on() && *first_upload {
-                aliasing.push(D3D12_RESOURCE_BARRIER {
+                scratch.aliasing.push(D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
                     Anonymous: D3D12_RESOURCE_BARRIER_0 {
@@ -9356,64 +9297,33 @@ impl HostList {
                     },
                 });
             }
-            let real = copying.get(&key).copied().unwrap_or_else(|| copy.state.load(Ordering::Relaxed));
+            let real = scratch
+                .copying
+                .get(&key)
+                .copied()
+                .unwrap_or_else(|| copy.state.load(Ordering::Relaxed));
             if real != COPY_DEST {
-                to_copy.push(transition(&copy.texture, host_state(real), host_state(COPY_DEST)));
+                scratch.to_copy.push(transition(&copy.texture, host_state(real), host_state(COPY_DEST)));
                 if !states.contains_key(&key) {
-                    barriers.push(transition(&copy.texture, host_state(COPY_DEST), host_state(real)));
+                    scratch.barriers.push(transition(&copy.texture, host_state(COPY_DEST), host_state(real)));
                 }
             }
-            copying.insert(key, COPY_DEST);
+            scratch.copying.insert(key, COPY_DEST);
         }
-        barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
+        scratch.barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
             let real = copy.state.swap(*last, Ordering::Relaxed);
-            let real = copying.get(key).copied().unwrap_or(real);
+            let real = scratch.copying.get(key).copied().unwrap_or(real);
             (real != *first)
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
         }));
-        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
+        drop(states);
+        if scratch.barriers.is_empty() && scratch.syncs.is_empty() && uploads.is_empty() {
+            scratch.clear();
             return None;
         }
-        let mut held = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
-        if held.is_none() {
-            let kept = if prelude_pool() { PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).pop() } else { None };
-            *held = kept.or_else(|| host().and_then(|h| h.make_prelude()).map(|p| (p, now_ms())));
-        }
-        let Some(((allocator, list), made)) = held.as_mut() else {
-            fail(format_args!("no host list for a state prelude"));
-        };
-        // (`VICTORY_ALLOCATOR_TRIM=1`: an old allocator is taken anew here,
-        // before the prelude records again; memory stack by skornuta,
-        // skornuta/victory-memory-stack 57fb136, GPL-3.0.)
-        let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[1]);
-        let (allocator, list) = (&*allocator, &*list);
-        // SAFETY: the prelude is not executing (every submission is waited
-        // for); the textures are live. A fresh allocator is new and empty.
-        let recorded = unsafe {
-            (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
-                list.Reset(allocator, None)?;
-                if !aliasing.is_empty() {
-                    list.ResourceBarrier(&aliasing);
-                }
-                if !to_copy.is_empty() {
-                    list.ResourceBarrier(&to_copy);
-                }
-                for (depth, twin, colour) in &syncs {
-                    record_twin_copy(list, &depth.texture, twin, *colour);
-                }
-                for (upload, _) in uploads {
-                    upload.record(list);
-                }
-                if !barriers.is_empty() {
-                    list.ResourceBarrier(&barriers);
-                }
-                list.Close()
-            })
-        };
-        if let Err(e) = recorded {
-            fail(format_args!("a host state prelude did not record ({e})"));
-        }
-        list.cast().ok()
+        let cmd = sub_preludes.record(device, scratch, uploads);
+        scratch.clear();
+        cmd
     }
 
     /// Notes what the command about to be recorded does, as a marker
@@ -10565,6 +10475,7 @@ struct Batch {
     /// [`Batch::refresh_front`]'s walk over the steps.
     ranges: Vec<(usize, usize)>,
     touches: Vec<Touch>,
+    prelude_scratch: prelude::PreludeScratch,
 }
 
 thread_local! {
@@ -11128,6 +11039,7 @@ impl Batch {
         self.spans_at.clear();
         self.ranges.clear();
         self.touches.clear();
+        self.prelude_scratch.clamp();
         SPARE_BATCH.set(Some(self));
     }
 

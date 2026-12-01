@@ -516,15 +516,26 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
     Ok(shadow)
 }
 
-/// What the steps of `runs` do, and which step each is (its list by address,
-/// its place in it). `written`: what flights may write.
-fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(usize, usize)>) {
+/// Metadata recorded once per step emitted by [`does_of`], avoiding repeat locks of
+/// `list.deferred()` in [`Host::take_steps`].
+struct StepEntry {
+    list: usize,
+    index: usize,
+    fill: Option<(usize, Option<FillTo>)>,
+}
+
+/// What the steps of `runs` do, and per-step metadata (`StepEntry`). `written`:
+/// what flights may write. When `capture_fills` is true, each `Step::Fill` also
+/// snapshots its destination address and [`FillTo`] in the same lock acquisition.
+fn does_of(written: &[(usize, usize)], runs: &[&HostList], capture_fills: bool) -> (Vec<Does>, Vec<StepEntry>) {
     let mut does = Vec::new();
     // Which step each is. One list's lock at a time: a submission may
     // name a list twice.
-    let mut steps = Vec::new();
+    let mut entries = Vec::new();
     for list in runs {
+        let list_ptr = std::ptr::from_ref::<HostList>(list) as usize;
         for (i, step) in list.deferred().steps().iter().enumerate() {
+            let mut fill = None;
             does.push(match step {
                 &Step::Copy(dst, src, len) => Does::Copy {
                     dst,
@@ -532,12 +543,17 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                     len,
                     asked: copy_blocked(written, dst, src, len).is_some(),
                 },
-                Step::Fill(_, src, len, to) => Does::Fill {
-                    src: *src,
-                    len: *len,
-                    asked: read_blocked(written, *src, *len),
-                    to: to.is_some(),
-                },
+                Step::Fill(dst, src, len, to) => {
+                    if capture_fills {
+                        fill = Some((*dst, to.clone()));
+                    }
+                    Does::Fill {
+                        src: *src,
+                        len: *len,
+                        asked: read_blocked(written, *src, *len),
+                        to: to.is_some(),
+                    }
+                }
                 Step::Texture(staging) | Step::GpuTexture(staging, _) => {
                     let (at, len) = staging.memory();
                     Does::Read {
@@ -561,10 +577,14 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                 Step::Placed(p) => Does::Placed { dst: p.dst, src: p.src, len: p.len },
                 Step::GpuWrite(..) | Step::Host(..) => continue,
             });
-            steps.push((std::ptr::from_ref::<HostList>(list) as usize, i));
+            entries.push(StepEntry {
+                list: list_ptr,
+                index: i,
+                fill,
+            });
         }
     }
-    (does, steps)
+    (does, entries)
 }
 
 /// With flights in the air: before which of `runs` the submission is cut so
@@ -582,13 +602,13 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     }
     let written = line().written.clone();
     blocked_by(&written, runs, false)?;
-    let (does, steps) = does_of(&written, runs);
+    let (does, entries) = does_of(&written, runs, false);
     let mut behind = None;
     if plan(&does, stage(), true, &mut behind) != Err(BEHIND_PLACED) {
         return None;
     }
     let (placed, reader) = behind?;
-    let place = |i: usize| runs.iter().position(|l| std::ptr::from_ref::<HostList>(l) as usize == steps[i].0);
+    let place = |i: usize| runs.iter().position(|l| std::ptr::from_ref::<HostList>(l) as usize == entries[i].list);
     let cut = place(placed)? + 1;
     (place(reader)? >= cut).then_some(cut)
 }
@@ -612,16 +632,6 @@ fn mapped(from: usize, to: usize, known: &mut HashMap<usize, ()>) -> bool {
 
 /// A table by addresses and numbers of ours.
 type HashMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<AddressHash>>;
-
-/// Where the bytes of the fill that is `step` (its list by address, its place
-/// in it) go.
-fn fill_to(runs: &[&HostList], step: (usize, usize)) -> Option<FillTo> {
-    let list = runs.iter().find(|l| std::ptr::from_ref::<HostList>(l) as usize == step.0)?;
-    match list.deferred().steps().get(step.1)? {
-        Step::Fill(_, _, _, to) => to.clone(),
-        _ => None,
-    }
-}
 
 /// A step done on the card.
 struct Op {
@@ -1149,7 +1159,7 @@ impl Host {
 
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList], later: bool) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
-        let (mut does, steps) = does_of(written, runs);
+        let (mut does, mut entries) = does_of(written, runs, true);
         let by_source = placed_reads() && read_behind_placed(&mut does, written) > 0;
         if by_source && placed_read_on_cpu(&does, written) {
             return Err(PLACED_READER);
@@ -1239,7 +1249,7 @@ impl Host {
                     held.clear();
                     To::Copy(to, dst)
                 }
-                _ => match fill_to(runs, steps[i]) {
+                _ => match entries[i].fill.as_mut().and_then(|(_, to)| to.take()) {
                     Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
                     Some(FillTo::Buffer(buffer)) => To::Buffer(buffer),
                     None => continue,
@@ -1351,20 +1361,24 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         noted(&ops);
         spent.end();
-        let steps: std::collections::HashSet<(usize, usize), std::hash::BuildHasherDefault<AddressHash>> =
-            chosen.iter().map(|&(i, _)| steps[i]).collect();
+        let mut taken_flags = vec![false; entries.len()];
+        let steps: std::collections::HashSet<(usize, usize), std::hash::BuildHasherDefault<AddressHash>> = chosen
+            .iter()
+            .map(|&(i, _)| {
+                taken_flags[i] = true;
+                (entries[i].list, entries[i].index)
+            })
+            .collect();
         // The fills left to the CPU: done when the submission is prepared,
         // now, into upload memory that holds them until its lists are reset.
         let mut cpu = Vec::new();
         if late::on() {
-            for list in runs {
-                let at = std::ptr::from_ref::<HostList>(list) as usize;
-                for (i, step) in list.deferred().steps().iter().enumerate() {
-                    if let &Step::Fill(dst, src, len, _) = step
-                        && !steps.contains(&(at, i))
-                    {
-                        cpu.push((dst, src, len));
-                    }
+            for (i, entry) in entries.iter().enumerate() {
+                if !taken_flags[i]
+                    && let Some((dst, _)) = &entry.fill
+                    && let Does::Fill { src, len, .. } = does[i]
+                {
+                    cpu.push((*dst, src, len));
                 }
             }
         }
@@ -1985,5 +1999,35 @@ mod tests {
         eprintln!("{done} of 48 copies were done on the card, {} submissions waited", DONE[3].load(Ordering::Relaxed));
         eprintln!("settles for title memory under shader writes: {}", LATE_STATS[WHY_STALE].load(Ordering::Relaxed));
         assert!(done >= 20, "only {done} copies were done on the card");
+    }
+
+    #[test]
+    fn does_of_captures_fills_in_single_pass() {
+        let Some(host) = super::host() else {
+            return;
+        };
+        let Ok(list) = host.new_list() else {
+            return;
+        };
+        let Some((dst_buf, _)) = host.shared_buffer(256) else {
+            return;
+        };
+        let src_data = [0xABu8; 64];
+        let mut out_slot = [0u8; 64];
+        list.deferred().steps().push(Step::Fill(
+            out_slot.as_mut_ptr() as usize,
+            src_data.as_ptr() as usize,
+            64,
+            Some(FillTo::Buffer(dst_buf)),
+        ));
+
+        let (does, mut entries) = does_of(&[], &[&list], true);
+        assert_eq!(does.len(), 1);
+        assert!(matches!(does[0], Does::Fill { len: 64, to: true, .. }));
+        let (dst, to) = entries[0].fill.take().expect("captured fill metadata");
+        assert_eq!(dst, out_slot.as_ptr() as usize);
+        assert!(matches!(to, Some(FillTo::Buffer(_))));
+        list.close();
+        list.reset();
     }
 }
