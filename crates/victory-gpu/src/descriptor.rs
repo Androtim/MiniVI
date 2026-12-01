@@ -1944,6 +1944,7 @@ pub(crate) fn evictable_slots(
     raws: &crate::host::ByCopy<usize>,
     frame: u64,
     cutoff: u64,
+    allow_bindless: bool,
 ) -> (crate::host::ByCopy<Vec<(usize, u32)>>, u64, u64) {
     type RawSet = std::collections::HashSet<usize, std::hash::BuildHasherDefault<crate::host::AddressHash>>;
     let mut by_texture = crate::host::ByCopy::<Vec<(usize, u32)>>::default();
@@ -1957,7 +1958,7 @@ pub(crate) fn evictable_slots(
             let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() else {
                 continue;
             };
-            for (index, raw, ok, lately) in host.slots_showing(raws, frame, cutoff) {
+            for (index, raw, ok, lately) in host.slots_showing(raws, frame, cutoff, allow_bindless) {
                 if lately {
                     seen.insert(raw);
                 }
@@ -2007,6 +2008,27 @@ pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32)]) -> u64 {
         }
     }
     n
+}
+
+/// Resets already-filtered title slots (`index < count`) for completely unmapped
+/// host textures without adding them to `WAITING`.
+#[cfg(windows)]
+pub(crate) fn evict_unmapped_resource_slots(slots: &[(usize, u32)]) -> u64 {
+    let mut evicted = 0u64;
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(at, index) in slots {
+        if !heaps.iter().any(|&(_, _, h)| h == at) {
+            continue;
+        }
+        // SAFETY: registered heap remains live while `SHADER_HEAPS` read lock is held.
+        let heap = unsafe { &*(at as *const Heap) };
+        if let Some(Some(host)) = heap.host.get()
+            && host.texture_slot_evicted(index)
+        {
+            evicted += 1;
+        }
+    }
+    evicted
 }
 
 fn record(handle: u64, view: View) {

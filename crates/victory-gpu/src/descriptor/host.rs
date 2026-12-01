@@ -1722,7 +1722,7 @@ impl TextureQueue {
     }
 
     /// The card has room again at `frame`: the slots held back for lack of
-    /// it are due now, as if they had never been held. Returns how many.
+    /// it are due now. Returns how many were held back.
     fn room(&mut self, frame: u64) -> usize {
         let held = std::mem::take(&mut self.held);
         self.sync_has_held();
@@ -3570,6 +3570,8 @@ impl HostHeap {
     /// never asks for its host copy again, so its last use says nothing of
     /// that.
     /// Scans `kept_raw` lock-free to avoid per-slot mutex acquisition in `slot_evict`.
+    /// `(index, raw, evictable, seen_recently, is_bindless)` for slots showing any
+    /// texture in `raws`.
     fn slots_showing_from_raws(
         kept_raw: &[std::sync::atomic::AtomicUsize],
         count: u32,
@@ -3577,7 +3579,7 @@ impl HostHeap {
         raws: &crate::host::ByCopy<usize>,
         frame: u64,
         cutoff: u64,
-        tabled_lately: impl Fn(u32) -> bool,
+        allow_bindless: bool,
         tabled_stamp: impl Fn(u32) -> u32,
     ) -> Vec<(u32, usize, bool, bool)> {
         if raws.is_empty() {
@@ -3592,8 +3594,9 @@ impl HostHeap {
                     return None;
                 }
                 let i = i as u32;
-                let ok = i < count && !sampler && tabled_lately(i);
-                Some((i, raw, ok, seen_since(tabled_stamp(i), cutoff, frame)))
+                let stamp = tabled_stamp(i);
+                let ok = i < count && !sampler && (stamp != 0 || allow_bindless);
+                Some((i, raw, ok, seen_since(stamp, cutoff, frame)))
             })
             .collect()
     }
@@ -3603,6 +3606,7 @@ impl HostHeap {
         raws: &crate::host::ByCopy<usize>,
         frame: u64,
         cutoff: u64,
+        allow_bindless: bool,
     ) -> Vec<(u32, usize, bool, bool)> {
         Self::slots_showing_from_raws(
             &self.kept_raw,
@@ -3611,7 +3615,7 @@ impl HostHeap {
             raws,
             frame,
             cutoff,
-            |i| self.tabled_lately(i, frame),
+            allow_bindless,
             |i| self.tabled_stamp(i),
         )
     }
@@ -8268,24 +8272,68 @@ mod bake_flip_tests {
             AtomicUsize::new(0x1000),
         ];
         let mut raws = crate::host::ByCopy::default();
-        assert!(HostHeap::slots_showing_from_raws(&kept_raw, 3, false, &raws, 100, 90, |_| true, |_| 95).is_empty());
+        assert!(HostHeap::slots_showing_from_raws(&kept_raw, 3, false, &raws, 100, 90, true, |_| 95).is_empty());
 
         raws.insert(0x1000, 1);
-        // Slot 1: title slot (`< 3`), `tabled_lately=true`, stamp=95 (> cutoff 90 -> seen=true).
-        // Slot 3: dynamic slot (`>= 3`), -> `ok=false`, stamp=80 (< cutoff 90 -> seen=false).
-        let got = HostHeap::slots_showing_from_raws(
+        // Slot 0: title slot (`< 3`), stamp=95 (tabled, recent -> seen=true).
+        // Slot 1: title slot (`< 3`), stamp=2 (tabled, idle -> ok=true, seen=false).
+        // Slot 2: title slot (`< 3`), stamp=0 (bindless -> ok only when allow_bindless=true).
+        // Slot 3: dynamic slot (`>= 3`), -> ok=false regardless of allow_bindless.
+        let got_tabled = HostHeap::slots_showing_from_raws(
             &kept_raw,
             3,
             false,
             &raws,
             100,
             90,
-            |i| i == 1 || i == 3,
-            |i| if i == 1 { 95 } else { 80 },
+            false,
+            |i| match i {
+                0 => 95,
+                1 => 2,
+                2 => 0,
+                _ => 80,
+            },
         );
-        assert_eq!(got, vec![(1, 0x1000, true, true), (3, 0x1000, false, false)]);
+        assert_eq!(
+            got_tabled,
+            vec![
+                (1, 0x1000, true, false),
+                (3, 0x1000, false, false),
+            ]
+        );
 
-        let sampler_got = HostHeap::slots_showing_from_raws(&kept_raw, 3, true, &raws, 100, 90, |_| true, |_| 95);
+        let kept_raw_bindless = [
+            std::sync::atomic::AtomicUsize::new(0x1000),
+            std::sync::atomic::AtomicUsize::new(0x1000),
+            std::sync::atomic::AtomicUsize::new(0x1000),
+            std::sync::atomic::AtomicUsize::new(0x1000),
+        ];
+        let got_bindless = HostHeap::slots_showing_from_raws(
+            &kept_raw_bindless,
+            3,
+            false,
+            &raws,
+            100,
+            90,
+            true,
+            |i| match i {
+                0 => 95,
+                1 => 2,
+                2 => 0,
+                _ => 80,
+            },
+        );
+        assert_eq!(
+            got_bindless,
+            vec![
+                (0, 0x1000, true, true),
+                (1, 0x1000, true, false),
+                (2, 0x1000, true, false),
+                (3, 0x1000, false, false),
+            ]
+        );
+
+        let sampler_got = HostHeap::slots_showing_from_raws(&kept_raw, 3, true, &raws, 100, 90, true, |_| 95);
         assert_eq!(sampler_got, vec![(1, 0x1000, false, true), (3, 0x1000, false, true)]);
     }
 
@@ -8323,10 +8371,10 @@ mod bake_flip_tests {
         let mut raws = crate::host::ByCopy::default();
         raws.insert(raw, 42);
 
-        assert!(heap.slots_showing(&raws, 10, 5).is_empty());
+        assert!(heap.slots_showing(&raws, 10, 5, false).is_empty());
         heap.keep_ref(2, Some(&res));
-        assert_eq!(heap.slots_showing(&raws, 10, 5), vec![(2, raw, false, false)]);
+        assert_eq!(heap.slots_showing(&raws, 10, 5, false), vec![(2, raw, false, false)]);
         heap.keep_ref(2, None);
-        assert!(heap.slots_showing(&raws, 10, 5).is_empty());
+        assert!(heap.slots_showing(&raws, 10, 5, false).is_empty());
     }
 }

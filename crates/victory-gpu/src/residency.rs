@@ -158,6 +158,70 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
     }
 }
 
+fn parse_vram_reserve(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_none_or(|v| v != "0")
+}
+
+/// Whether the process reserves the local VRAM segment Windows offers via
+/// `IDXGIAdapter3::SetVideoMemoryReservation` (`VICTORY_VRAM_RESERVE=0` disables).
+pub(crate) fn vram_reserve_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_vram_reserve(std::env::var_os("VICTORY_VRAM_RESERVE").as_deref()))
+}
+
+/// Target local VRAM reservation in bytes, or `None` when the current
+/// reservation is already within 64 MiB of `available` and does not exceed it.
+fn reservation_target(available: u64, current: u64) -> Option<u64> {
+    if available == 0 {
+        return None;
+    }
+    if current == 0 || current > available || available.abs_diff(current) >= 64 * MIB {
+        Some(available)
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+static RESERVED_VRAM: AtomicU64 = AtomicU64::new(0);
+
+/// Reserves up to `AvailableForReservation` on the local DXGI VRAM segment so WDDM
+/// prioritizes this process's active working set (`VICTORY_VRAM_RESERVE=0` disables).
+#[cfg(windows)]
+pub(crate) fn reserve_vram(adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter3) -> Option<u64> {
+    if !vram_reserve_on() {
+        return None;
+    }
+    use windows::Win32::Graphics::Dxgi::{DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO};
+    let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+    // SAFETY: plain DXGI query on a live adapter.
+    unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.ok()?;
+    let Some(want) = reservation_target(info.AvailableForReservation, info.CurrentReservation) else {
+        return Some(info.CurrentReservation);
+    };
+    // SAFETY: `want <= info.AvailableForReservation` on a live adapter.
+    match unsafe { adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, want) } {
+        Ok(()) => {
+            let prev = RESERVED_VRAM.swap(want, Ordering::Relaxed);
+            if prev == 0 || prev.abs_diff(want) >= 256 * MIB {
+                tracing::info!(
+                    reserved_mb = want >> 20,
+                    budget_mb = info.Budget >> 20,
+                    "reserved local video memory (VICTORY_VRAM_RESERVE)"
+                );
+            }
+            Some(want)
+        }
+        Err(e) => {
+            static WARNED: OnceLock<()> = OnceLock::new();
+            WARNED.get_or_init(|| {
+                tracing::warn!(error = %e, want_mb = want >> 20, "could not reserve local video memory");
+            });
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,5 +261,19 @@ mod tests {
         assert_eq!(prefetch_limit(512 << 20, true, false, false, 0), 64 << 20);
         assert_eq!(prefetch_limit(512 << 20, true, true, false, 0), 16 << 20);
         assert_eq!(prefetch_limit(192 << 20, false, false, false, 0), 192 << 20);
+    }
+
+    #[test]
+    fn vram_reserve_defaults_on_and_tracks_delta() {
+        use std::ffi::OsStr;
+        assert!(parse_vram_reserve(None));
+        assert!(parse_vram_reserve(Some(OsStr::new("1"))));
+        assert!(!parse_vram_reserve(Some(OsStr::new("0"))));
+
+        assert_eq!(reservation_target(0, 0), None);
+        assert_eq!(reservation_target(4096 * MIB, 0), Some(4096 * MIB));
+        assert_eq!(reservation_target(4096 * MIB, 4050 * MIB), None);
+        assert_eq!(reservation_target(4096 * MIB, 4200 * MIB), Some(4096 * MIB));
+        assert_eq!(reservation_target(4096 * MIB, 3900 * MIB), Some(4096 * MIB));
     }
 }
