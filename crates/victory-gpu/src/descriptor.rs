@@ -1001,6 +1001,79 @@ pub(crate) fn constant_slot(
     }
 }
 
+/// Buckets `(heap, index, gpu, size)` constant-slot writes across `parts` workers by
+/// `(index / 4) % parts`, preserving submission order per slot and hoisting heap lookups.
+#[cfg(windows)]
+pub(crate) fn constant_slots(
+    buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    base_gpu: u64,
+    ops: &[(usize, u32, u64, u32)],
+    parts: usize,
+    view_pool: bool,
+) {
+    if ops.is_empty() {
+        return;
+    }
+    crate::host::settle();
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let parts = parts.max(1);
+    let mut resolved: Vec<(usize, &host::HostHeap)> = Vec::new();
+    let buckets = bucket_constant_ops(ops, parts, |heap| {
+        if let Some(pos) = resolved.iter().position(|&(h, _)| h == heap) {
+            Some(pos)
+        } else if heaps.iter().any(|&(_, _, h)| h == heap)
+            // SAFETY: registered heaps remain live while `SHADER_HEAPS` read lock is held.
+            && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        {
+            resolved.push((heap, host));
+            Some(resolved.len() - 1)
+        } else {
+            None
+        }
+    });
+    if resolved.is_empty() {
+        return;
+    }
+    if parts == 1 {
+        for &(host_idx, index, gpu, size) in &buckets[0] {
+            resolved[host_idx]
+                .1
+                .constant_at_settled(index, buffer, base_gpu, gpu, size);
+        }
+        return;
+    }
+    let write_part = |part: usize| {
+        for &(host_idx, index, gpu, size) in &buckets[part] {
+            resolved[host_idx]
+                .1
+                .constant_at_settled(index, buffer, base_gpu, gpu, size);
+        }
+    };
+    if view_pool {
+        crate::land::each_view(true, parts, &write_part);
+    } else {
+        crate::land::each_under(parts, &write_part);
+    }
+}
+
+/// Distributes resolved `(heap, index, gpu, size)` ops into `parts` buckets by `(index / 4) % parts`,
+/// preserving relative order for every slot while filtering out unresolved heaps.
+#[cfg(any(windows, test))]
+fn bucket_constant_ops(
+    ops: &[(usize, u32, u64, u32)],
+    parts: usize,
+    mut resolve: impl FnMut(usize) -> Option<usize>,
+) -> Vec<Vec<(usize, u32, u64, u32)>> {
+    let parts = parts.max(1);
+    let mut buckets: Vec<Vec<(usize, u32, u64, u32)>> = (0..parts).map(|_| Vec::new()).collect();
+    for &(heap, index, gpu, size) in ops {
+        if let Some(host_idx) = resolve(heap) {
+            buckets[(index as usize / 4) % parts].push((host_idx, index, gpu, size));
+        }
+    }
+    buckets
+}
+
 #[cfg(windows)]
 impl Drop for Heap {
     fn drop(&mut self) {
@@ -2941,5 +3014,29 @@ mod tests {
                 Some(View::Constant(0x1000 + i * 0x100, 256))
             );
         }
+    }
+
+    #[test]
+    fn bucket_constant_ops_preserves_slot_order_and_skips_missing_heaps() {
+        let ops = [
+            (10usize, 8u32, 0x1000u64, 64u32),
+            (99usize, 8u32, 0x9999u64, 64u32),
+            (10usize, 9u32, 0x2000u64, 128u32),
+            (20usize, 8u32, 0x3000u64, 256u32),
+            (20usize, 12u32, 0x4000u64, 64u32),
+        ];
+        let buckets = bucket_constant_ops(&ops, 4, |h| match h {
+            10 => Some(0),
+            20 => Some(1),
+            _ => None,
+        });
+        assert_eq!(buckets.len(), 4);
+        assert!(buckets[0].is_empty());
+        assert!(buckets[1].is_empty());
+        assert_eq!(
+            buckets[2],
+            vec![(0, 8, 0x1000, 64), (0, 9, 0x2000, 128), (1, 8, 0x3000, 256)]
+        );
+        assert_eq!(buckets[3], vec![(1, 12, 0x4000, 64)]);
     }
 }

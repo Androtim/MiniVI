@@ -301,7 +301,7 @@ pub(super) fn copied_read(copies: &[Writer], runs: &[&HostList]) -> bool {
         return false;
     }
     runs.iter().any(|list| {
-        list.deferred().copies.iter().any(|step| match step {
+        list.deferred().steps().iter().any(|step| match step {
             Step::Refresh(shadow, at, len) => copies
                 .iter()
                 .any(|w| w.from < *at + *len && *at < w.to && w.shadow.as_ref().is_none_or(|s| !Arc::ptr_eq(s, shadow))),
@@ -524,7 +524,7 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
     // name a list twice.
     let mut steps = Vec::new();
     for list in runs {
-        for (i, step) in list.deferred().copies.iter().enumerate() {
+        for (i, step) in list.deferred().steps().iter().enumerate() {
             does.push(match step {
                 &Step::Copy(dst, src, len) => Does::Copy {
                     dst,
@@ -576,7 +576,7 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
         return None;
     }
     // (Most submissions have none.)
-    let first = runs.iter().position(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Placed(_))))?;
+    let first = runs.iter().position(|l| l.deferred().steps().iter().any(|s| matches!(s, Step::Placed(_))))?;
     if first + 1 == runs.len() {
         return None;
     }
@@ -617,7 +617,7 @@ type HashMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefau
 /// in it) go.
 fn fill_to(runs: &[&HostList], step: (usize, usize)) -> Option<FillTo> {
     let list = runs.iter().find(|l| std::ptr::from_ref::<HostList>(l) as usize == step.0)?;
-    match list.deferred().copies.get(step.1)? {
+    match list.deferred().steps().get(step.1)? {
         Step::Fill(_, _, _, to) => to.clone(),
         _ => None,
     }
@@ -640,6 +640,182 @@ enum To {
     Slot(usize, u32),
     /// A buffer's beginning.
     Buffer(ID3D12Resource),
+}
+
+/// Whether reads from the dominant host copy into `between` use a single
+/// compute gather dispatch instead of per-range `CopyBufferRegion` calls
+/// (`VICTORY_STEPS_GATHER=0` disables).
+fn gather() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STEPS_GATHER").is_none_or(|v| v != "0"))
+}
+
+const GATHER_LEAST: usize = 16;
+
+const GATHER_CS: &str = r#"
+#define RS "RootConstants(num32BitConstants=2, b0), SRV(t0), SRV(t1), UAV(u0)"
+cbuffer C : register(b0) { uint count; uint first; };
+ByteAddressBuffer src : register(t0);
+ByteAddressBuffer records : register(t1);
+RWByteAddressBuffer dst : register(u0);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 g : SV_GroupID, uint3 t : SV_GroupThreadID) {
+    uint r = first + g.x;
+    if (r >= count) return;
+    uint3 rec = records.Load3(r * 12);
+    for (uint i = t.x * 4; i < rec.z; i += 256) dst.Store(rec.y + i, src.Load(rec.x + i));
+}
+"#;
+
+fn gather_pipeline() -> Option<&'static (ID3D12RootSignature, ID3D12PipelineState)> {
+    static MADE: OnceLock<Option<(ID3D12RootSignature, ID3D12PipelineState)>> = OnceLock::new();
+    MADE.get_or_init(|| {
+        let host = host()?;
+        let code = super::compile(GATHER_CS, windows::core::s!("main"), windows::core::s!("cs_5_1")).ok()?;
+        // SAFETY: compiled DXBC bytecode embeds the root signature; all inputs live through creation.
+        unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).ok()?;
+            let pso: ID3D12PipelineState = host
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                })
+                .ok()?;
+            Some((root, pso))
+        }
+    })
+    .as_ref()
+}
+
+/// `[gathered_reads, dispatches]` emitted since the last metrics read.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(super) static GATHERED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                pResource: std::mem::ManuallyDrop::new(None),
+            }),
+        },
+    }
+}
+
+/// Emits one level of card-side reads/writes, gathering the dominant source
+/// buffer's aligned reads in a single compute dispatch when eligible.
+fn record_gathered(
+    first: bool,
+    list: &HostList,
+    between: &ID3D12Resource,
+    reads: &[(&ID3D12Resource, u64, u64, u64)],
+    writes: &[(&ID3D12Resource, u64, u64, u64)],
+) {
+    let picked = if gather() && reads.len() >= GATHER_LEAST {
+        let mut counts: Vec<(usize, usize)> = Vec::new();
+        for r in reads {
+            let key = r.0.as_raw() as usize;
+            match counts.iter_mut().find(|c| c.0 == key) {
+                Some(c) => c.1 += 1,
+                None => counts.push((key, 1)),
+            }
+        }
+        counts
+            .into_iter()
+            .max_by_key(|c| c.1)
+            .filter(|c| c.1 >= GATHER_LEAST)
+            .map(|c| c.0)
+            .filter(|&key| {
+                reads.iter().filter(|r| r.0.as_raw() as usize == key).all(|&(_, offset, at, len)| {
+                    (offset | at | len) % 4 == 0
+                        && len <= u64::from(u32::MAX) - 256
+                        && offset + len <= u64::from(u32::MAX)
+                        && at + len <= u64::from(u32::MAX)
+                })
+            })
+    } else {
+        None
+    };
+    let (Some(key), Some((root, pso))) = (picked, picked.and_then(|_| gather_pipeline())) else {
+        record(first, &list.list, between, reads, writes);
+        return;
+    };
+    let gathered: Vec<&(&ID3D12Resource, u64, u64, u64)> = reads.iter().filter(|r| r.0.as_raw() as usize == key).collect();
+    let n = gathered.len();
+    let Some((_, records_gpu, to)) = list.scratch_held(n as u64 * 12) else {
+        record(first, &list.list, between, reads, writes);
+        return;
+    };
+    // SAFETY: `to` points to `n * 12` bytes of this list's exclusive upload scratch buffer.
+    unsafe {
+        let out = to.cast::<u32>();
+        for (i, &&(_, offset, at, len)) in gathered.iter().enumerate() {
+            out.add(i * 3).write_unaligned(offset as u32);
+            out.add(i * 3 + 1).write_unaligned(at as u32);
+            out.add(i * 3 + 2).write_unaligned(len as u32);
+        }
+    }
+    let source = gathered[0].0;
+    let l = &list.list;
+    let common = D3D12_RESOURCE_STATE_COMMON;
+    let srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    let constants = D3D12_RESOURCE_STATE_COPY_SOURCE | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+    // SAFETY: `l` is open, `between` starts in `COMMON` (if `first`) or `constants`,
+    // `source` starts in `COMMON`, and both return to `constants` / `COMMON`.
+    unsafe {
+        if first {
+            l.ResourceBarrier(&[uav_barrier()]);
+        }
+        l.ResourceBarrier(&[transition(between, if first { common } else { constants }, uav), transition(source, common, srv)]);
+        l.SetComputeRootSignature(root);
+        l.SetPipelineState(pso);
+        l.SetComputeRootShaderResourceView(1, source.GetGPUVirtualAddress());
+        l.SetComputeRootShaderResourceView(2, records_gpu);
+        l.SetComputeRootUnorderedAccessView(3, between.GetGPUVirtualAddress());
+        let mut done = 0u32;
+        while (done as usize) < n {
+            let groups = (n as u32 - done).min(65_535);
+            l.SetComputeRoot32BitConstants(0, 2, [n as u32, done].as_ptr().cast(), 0);
+            l.Dispatch(groups, 1, 1);
+            done += groups;
+        }
+        l.ResourceBarrier(&[transition(between, uav, constants), transition(source, srv, common)]);
+    }
+    GATHERED[0].fetch_add(n as u64, Ordering::Relaxed);
+    GATHERED[1].fetch_add(1, Ordering::Relaxed);
+    let rest: Vec<(&ID3D12Resource, u64, u64, u64)> = reads.iter().filter(|r| r.0.as_raw() as usize != key).copied().collect();
+    if !rest.is_empty() {
+        record(false, &list.list, between, &rest, writes);
+    } else if !writes.is_empty() {
+        let mut dests: Vec<&ID3D12Resource> = Vec::new();
+        for &(buffer, ..) in writes {
+            if !dests.iter().any(|d| d.as_raw() == buffer.as_raw()) {
+                dests.push(buffer);
+            }
+        }
+        let done: Vec<D3D12_RESOURCE_BARRIER> = dests
+            .iter()
+            .map(|b| transition(b, D3D12_RESOURCE_STATE_COPY_DEST, common))
+            .collect();
+        // SAFETY: `between` is already in `constants` (`COPY_SOURCE | VERTEX_AND_CONSTANT_BUFFER`),
+        // and destination buffers start in `COMMON` and promote to `COPY_DEST` on first write.
+        unsafe {
+            for &(buffer, offset, at, len) in writes {
+                l.CopyBufferRegion(buffer, offset, between, at, len);
+            }
+            if !done.is_empty() {
+                l.ResourceBarrier(&done);
+            }
+        }
+    }
 }
 
 /// Records a level of what [`stage`] describes into `list` (open): `reads`
@@ -745,6 +921,7 @@ pub(super) struct Taken {
 pub(super) struct Slots {
     ops: Vec<(usize, u32, u64, u32)>,
     between: ID3D12Resource,
+    base_gpu: u64,
     parts: usize,
 }
 
@@ -756,21 +933,13 @@ impl Slots {
     /// (already idle after heap sync) so the submitting thread avoids slot-write
     /// contention while preparing the next submission.
     pub(super) fn write(self) {
-        let Slots { ops, between, parts } = self;
-        if ops.is_empty() {
-            return;
-        }
-        crate::land::each_view(true, parts, &|part| {
-            for &(heap, index, gpu, len) in &ops {
-                if slot_part(index, parts) == part {
-                    // (A heap that is gone: nothing can read the slot.)
-                    crate::descriptor::constant_slot(heap, index, &between, gpu, len);
-                }
-            }
-        });
+        let Slots { ops, between, base_gpu, parts } = self;
+        crate::descriptor::constant_slots(&between, base_gpu, &ops, parts, true);
     }
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 #[inline]
 fn slot_part(index: u32, parts: usize) -> usize {
     index as usize / 4 % parts
@@ -1132,7 +1301,7 @@ impl Host {
                     To::Slot(..) => {}
                 }
             }
-            record(level == 0, &own.list.list, &own.between, &reads, &writes);
+            record_gathered(level == 0, &own.list, &own.between, &reads, &writes);
         }
         // What the fills read, read back ([`late`]): each place once, and
         // where its bytes are in the buffer between.
@@ -1156,31 +1325,23 @@ impl Host {
         // (11,000 slots a frame in a street, two descriptors each: on
         // several threads, a slot always on the same one, in the steps'
         // order.)
-        let parts = if ops.len() < 256 { 1 } else { 8 };
+        let slot_ops: Vec<(usize, u32, u64, u32)> = ops
+            .iter()
+            .filter_map(|op| match op.to {
+                To::Slot(heap, index) => Some((heap, index, gpu + op.at, op.len as u32)),
+                _ => None,
+            })
+            .collect();
+        let parts = if slot_ops.len() < 256 { 1 } else { 8 };
         let slots = if later {
-            let slot_ops: Vec<(usize, u32, u64, u32)> = ops
-                .iter()
-                .filter_map(|op| match op.to {
-                    To::Slot(heap, index) => Some((heap, index, gpu + op.at, op.len as u32)),
-                    _ => None,
-                })
-                .collect();
             (!slot_ops.is_empty()).then(|| Slots {
                 ops: slot_ops,
                 between: own.between.clone(),
+                base_gpu: gpu,
                 parts,
             })
         } else {
-            crate::land::each_under(parts, &|part| {
-                for op in &ops {
-                    if let To::Slot(heap, index) = &op.to
-                        && slot_part(*index, parts) == part
-                    {
-                        // (A heap that is gone: nothing can read the slot.)
-                        crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
-                    }
-                }
-            });
+            crate::descriptor::constant_slots(&own.between, gpu, &slot_ops, parts, false);
             None
         };
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
@@ -1198,7 +1359,7 @@ impl Host {
         if late::on() {
             for list in runs {
                 let at = std::ptr::from_ref::<HostList>(list) as usize;
-                for (i, step) in list.deferred().copies.iter().enumerate() {
+                for (i, step) in list.deferred().steps().iter().enumerate() {
                     if let &Step::Fill(dst, src, len, _) = step
                         && !steps.contains(&(at, i))
                     {

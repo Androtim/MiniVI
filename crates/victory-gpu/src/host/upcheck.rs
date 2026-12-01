@@ -346,7 +346,7 @@ pub(super) fn reads(runs: &[&HostList]) {
     }
     let mut crossed = CROSSED.lock().unwrap_or_else(|e| e.into_inner());
     for list in runs {
-        for step in &list.deferred().copies {
+        for step in list.deferred().steps().iter() {
             let Step::Refresh(shadow, at, len) = step else {
                 continue;
             };
@@ -393,7 +393,7 @@ pub(super) fn order(runs: &[&HostList]) {
     let meets = |all: &[(usize, usize)], from: usize, to: usize| all.iter().rev().find(|r| r.0 < to && from < r.1).copied();
     let mut misplaced = MISPLACED.lock().unwrap_or_else(|e| e.into_inner());
     for list in runs {
-        for step in &list.deferred().copies {
+        for step in list.deferred().steps().iter() {
             match step {
                 Step::Refresh(_, at, len) => read.push((*at, *at + *len)),
                 Step::GpuWrite(_, at, len) => written.push((*at, *at + *len)),
