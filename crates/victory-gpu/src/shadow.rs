@@ -3060,23 +3060,22 @@ fn update_gpu_ro_bounds(all: &[(u64, u64)]) {
         (Some(&(first, _)), Some(&(_, last))) => (first, last),
         _ => (0, 0),
     };
-    GPU_READONLY_BOUNDS[0].store(lo, Ordering::Relaxed);
-    GPU_READONLY_BOUNDS[1].store(hi, Ordering::Relaxed);
+    GPU_READONLY_BOUNDS[0].store(lo, Ordering::Release);
+    GPU_READONLY_BOUNDS[1].store(hi, Ordering::Release);
 }
 
 /// Whether shader UAV write declarations exclude GPU-read-only sub-ranges
-/// (`VICTORY_GPU_RO_SKIP=0` disables; `VICTORY_GPU_RO_CHECK=1` also leaves full
-/// ranges declared so compares verify zero writes land there). On by default.
+/// (`VICTORY_GPU_RO_SKIP=0` disables). On by default.
 pub(crate) fn gpu_ro_skip() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !gpu_ro_check() && crate::toggled!("VICTORY_GPU_RO_SKIP"))
 }
 
-/// Verification mode (`VICTORY_GPU_RO_CHECK=1`, off by default): keeps full UAV
-/// ranges declared and warns if any compared 64 KiB piece inside a GPU-read-only
-/// interval changes on the card.
+/// Diagnostics verification mode (`VICTORY_GPU_RO_CHECK=1`, off by default):
+/// keeps full UAV ranges declared and warns if any compared 64 KiB piece
+/// inside a GPU-read-only interval changes on the card.
 pub(crate) fn gpu_ro_check() -> bool {
-    crate::asked_for!("VICTORY_GPU_RO_CHECK")
+    cfg!(feature = "diagnostics") && crate::asked_for!("VICTORY_GPU_RO_CHECK")
 }
 
 /// Bytes of shader UAV write declarations clipped away as GPU-read-only since the
@@ -3131,8 +3130,8 @@ pub fn title_memory_gpu_writable(at: usize, len: usize) {
     }
     let start = at as u64;
     let end = start.saturating_add(len as u64);
-    let hi = GPU_READONLY_BOUNDS[1].load(Ordering::Relaxed);
-    if hi <= start || GPU_READONLY_BOUNDS[0].load(Ordering::Relaxed) >= end {
+    let hi = GPU_READONLY_BOUNDS[1].load(Ordering::Acquire);
+    if hi <= start || GPU_READONLY_BOUNDS[0].load(Ordering::Acquire) >= end {
         return;
     }
     let mut all = GPU_READONLY.write().unwrap_or_else(|e| e.into_inner());
@@ -3155,13 +3154,13 @@ pub fn title_memory_gpu_writable(at: usize, len: usize) {
 
 /// Lock-free check whether any GPU-read-only interval extends past `at`.
 pub(crate) fn has_gpu_readonly_from(at: usize) -> bool {
-    GPU_READONLY_BOUNDS[1].load(Ordering::Relaxed) > at as u64
+    GPU_READONLY_BOUNDS[1].load(Ordering::Acquire) > at as u64
 }
 
 /// Forgets GPU-read-only intervals in `[at, at + len)` (`len == 0`: entries starting at `at`).
 pub(crate) fn gpu_readonly_freed(at: usize, len: usize) {
     let start = at as u64;
-    if GPU_READONLY_BOUNDS[1].load(Ordering::Relaxed) <= start {
+    if GPU_READONLY_BOUNDS[1].load(Ordering::Acquire) <= start {
         return;
     }
     if len != 0 {
@@ -3177,11 +3176,11 @@ pub(crate) fn gpu_readonly_freed(at: usize, len: usize) {
 }
 
 /// Whether `[start, start + len)` overlaps any GPU-read-only interval.
-pub(crate) fn overlaps_gpu_readonly(start: u64, len: u64) -> bool {
+pub fn overlaps_gpu_readonly(start: u64, len: u64) -> bool {
     let end = start.saturating_add(len);
     if len == 0
-        || GPU_READONLY_BOUNDS[1].load(Ordering::Relaxed) <= start
-        || GPU_READONLY_BOUNDS[0].load(Ordering::Relaxed) >= end
+        || GPU_READONLY_BOUNDS[1].load(Ordering::Acquire) <= start
+        || GPU_READONLY_BOUNDS[0].load(Ordering::Acquire) >= end
     {
         return false;
     }
@@ -3195,8 +3194,8 @@ pub(crate) fn overlaps_gpu_readonly(start: u64, len: u64) -> bool {
 fn writable_subranges(start: u64, len: u64) -> Option<Vec<(u64, u64)>> {
     let end = start.saturating_add(len);
     if len == 0
-        || GPU_READONLY_BOUNDS[1].load(Ordering::Relaxed) <= start
-        || GPU_READONLY_BOUNDS[0].load(Ordering::Relaxed) >= end
+        || GPU_READONLY_BOUNDS[1].load(Ordering::Acquire) <= start
+        || GPU_READONLY_BOUNDS[0].load(Ordering::Acquire) >= end
     {
         return None;
     }
@@ -4472,11 +4471,13 @@ impl Shadow {
             let kept: u64 = ranges.iter().map(|&(a, b)| b - a).sum();
             let clipped = len - kept;
             GPU_RO_LEFT.fetch_add(clipped, Ordering::Relaxed);
-            {
+            static LOGGED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if LOGGED_COUNT.load(Ordering::Relaxed) < 64 {
                 static LOGGED: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
                 let mut seen = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
                 let set = seen.get_or_insert_with(Default::default);
                 if set.len() < 64 && set.insert((address, len)) {
+                    LOGGED_COUNT.store(set.len(), Ordering::Relaxed);
                     let kept_desc: Vec<String> = ranges.iter().map(|&(a, b)| format!("{a:#x}..{b:#x}")).collect();
                     tracing::info!(
                         declared = format_args!("{address:#x}..{:#x}", address + len),

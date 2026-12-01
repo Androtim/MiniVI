@@ -3141,12 +3141,17 @@ extern "system" fn title_virtual_query(address: *const c_void, out: *mut MEMORY_
     unsafe { VirtualQuery(address, out, size) }
 }
 
-/// The title's own `VirtualProtect`, as [`title_virtual_query`].
+/// The title's own `VirtualProtect`: masks console-only protection bits before
+/// calling Windows `VirtualProtect` and updates GPU-read-only range tracking.
 extern "system" fn title_virtual_protect(address: *const c_void, size: usize, protect: u32, old: *mut u32) -> BOOL {
     use windows_sys::Win32::System::Memory::VirtualProtect;
     materialize_for(address as usize, size, Touch::TitleCall);
-    // SAFETY: the title's own arguments.
-    let ok = unsafe { VirtualProtect(address, size, protect, old) };
+    let host_protect = match protect & HOST_PROTECTION {
+        0 => PAGE_NOACCESS,
+        p => p,
+    };
+    // SAFETY: the title's own arguments, cleaned of console bits.
+    let ok = unsafe { VirtualProtect(address, size, host_protect, old) };
     if ok != 0 {
         note_gpu_protection(address as usize, size, protect);
     }
@@ -3157,15 +3162,13 @@ pub(crate) fn module() -> HleModule {
     // (Asked of the environment here, not of [`soft_views`], which says what
     // it does to a log that is not open yet.)
     let soft = std::env::var_os("VICTORY_SOFT_VIEWS").is_some_and(|v| v != "0");
-    let asks = [
-        crate::HleExport { name: "VirtualQuery", address: title_virtual_query as *const () as usize },
-        crate::HleExport { name: "VirtualProtect", address: title_virtual_protect as *const () as usize },
-    ];
+    let asks = [crate::HleExport { name: "VirtualQuery", address: title_virtual_query as *const () as usize }];
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],
         exports: soft.then_some(asks).into_iter().flatten().chain([
             crate::HleExport { name: "VirtualFree", address: title_virtual_free as *const () as usize },
+            crate::HleExport { name: "VirtualProtect", address: title_virtual_protect as *const () as usize },
             hle_export!(XMemAlloc),
             hle_export!(XMemFree),
             hle_export!(XMemAllocDefault),
@@ -3186,7 +3189,13 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod gpu_protection_tests {
-    use super::page_aligned_range;
+    use super::{
+        HOST_PAGE, PAGE_GRAPHICS_EXECUTE_READ, PAGE_GRAPHICS_READONLY, PAGE_GRAPHICS_READWRITE,
+        page_aligned_range, title_virtual_protect,
+    };
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
 
     #[test]
     fn gpu_protection_page_alignment() {
@@ -3196,6 +3205,40 @@ mod gpu_protection_tests {
         assert_eq!(page_aligned_range(0x1_0123, 1), Some((0x1_0000, 0x1000)));
         assert_eq!(page_aligned_range(0x1_0f00, 0x200), Some((0x1_0000, 0x2000)));
         assert_eq!(page_aligned_range(usize::MAX - 0x10, 0x100), None);
+    }
+
+    #[test]
+    fn virtual_protect_masks_console_bits_and_tracks_ro_rw_transitions() {
+        // SAFETY: allocates a private 4 KiB page for the test and frees it before returning.
+        let ptr = unsafe { VirtualAlloc(std::ptr::null(), HOST_PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!ptr.is_null());
+        let addr = ptr as u64;
+        let mut old = 0u32;
+
+        // RW -> RO (console PAGE_GRAPHICS_READONLY bit is masked before host VirtualProtect)
+        assert_ne!(
+            title_virtual_protect(ptr, HOST_PAGE, PAGE_READONLY | PAGE_GRAPHICS_READONLY, &mut old),
+            0
+        );
+        assert!(victory_gpu::overlaps_gpu_readonly(addr, HOST_PAGE as u64));
+
+        // RO -> RW clears the tracked interval
+        assert_ne!(
+            title_virtual_protect(ptr, HOST_PAGE, PAGE_READWRITE | PAGE_GRAPHICS_READWRITE, &mut old),
+            0
+        );
+        assert!(!victory_gpu::overlaps_gpu_readonly(addr, HOST_PAGE as u64));
+
+        // RW -> RO (PAGE_GRAPHICS_EXECUTE_READ) tracks again
+        assert_ne!(
+            title_virtual_protect(ptr, HOST_PAGE, PAGE_READONLY | PAGE_GRAPHICS_EXECUTE_READ, &mut old),
+            0
+        );
+        assert!(victory_gpu::overlaps_gpu_readonly(addr, HOST_PAGE as u64));
+
+        victory_gpu::title_memory_gpu_writable(ptr as usize, HOST_PAGE);
+        // SAFETY: matching allocation freed once.
+        assert_ne!(unsafe { VirtualFree(ptr, 0, MEM_RELEASE) }, 0);
     }
 }
 
