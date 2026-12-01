@@ -3743,6 +3743,13 @@ impl State {
                 }
                 rest(0, || host.texture_slot_here(index));
                 there = Some(mapped);
+                // Hold the descriptor one frame while an active decompression request writes
+                // into its title memory so we upload completed bytes instead of stale pages.
+                if crate::ds_hold::holds(index, write, address, len) {
+                    outcome(slot_outcome::HELD);
+                    tells.tell(index, write, Told::Held(frame + 1));
+                    continue;
+                }
                 if mapped < len {
                     if mapped <= rest(0, || host.texture_slot_mapped(index)) {
                         HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);

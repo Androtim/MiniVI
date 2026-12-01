@@ -284,7 +284,7 @@ impl HostList {
     }
 
     /// A buffer on the card for this recording alone.
-    pub(super) fn between(&self, host: &Host, len: u64) -> Option<ID3D12Resource> {
+    pub(crate) fn between(&self, host: &Host, len: u64) -> Option<ID3D12Resource> {
         let size = uav_pool::uav_bucket_size(len);
         let buffer = uav_pool::take_uav(host, size)?;
         name(&buffer, || "bytes between copies".into());
