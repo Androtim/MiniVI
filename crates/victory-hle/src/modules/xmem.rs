@@ -142,7 +142,7 @@ static TITLE_SPARE: Mutex<usize> = Mutex::new(0);
 
 /// Reserves [`TITLE_SPARE`] (address space only); call at process startup.
 pub fn reserve_title_spare() {
-    const MEM_TOP_DOWN: u32 = 0x10_0000;
+    reserve_low_spare();
     let mb = std::env::var("VICTORY_TITLE_SPARE_MB")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
@@ -150,11 +150,38 @@ pub fn reserve_title_spare() {
     if mb == 0 {
         return;
     }
-    reserve_title_spare_mb(mb, MEM_TOP_DOWN);
+    reserve_title_spare_mb(mb);
 }
 
-fn reserve_title_spare_mb(mb: usize, flags_top_down: u32) {
+fn reserve_title_spare_mb(mb: usize) {
     let (lowest, highest) = address_range(0);
+    reserve_window_spare(&TITLE_SPARE, mb, lowest, highest, "title spare");
+}
+
+/// Address space below 4 GiB kept for the title's 32-bit reservations
+/// (`VICTORY_LOW_SPARE_MB`, 512 by default; `0` disables). Taken top-down so
+/// early DLL and runtime loads do not fragment the 32-bit region before the
+/// title's own reservations; released on allocation refusal.
+static LOW_SPARE: Mutex<usize> = Mutex::new(0);
+
+/// Reserves [`LOW_SPARE`]; called by [`reserve_title_spare`].
+fn reserve_low_spare() {
+    let mb = std::env::var("VICTORY_LOW_SPARE_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(512);
+    if mb == 0 {
+        return;
+    }
+    reserve_low_spare_mb(mb);
+}
+
+fn reserve_low_spare_mb(mb: usize) {
+    reserve_window_spare(&LOW_SPARE, mb, 0x1_0000, u32::MAX as usize, "low 4 GiB spare");
+}
+
+fn reserve_window_spare(slot: &Mutex<usize>, mb: usize, lowest: usize, highest: usize, label: &str) {
+    const MEM_TOP_DOWN: u32 = 0x10_0000;
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
         HighestEndingAddress: highest as *mut c_void,
@@ -169,27 +196,30 @@ fn reserve_title_spare_mb(mb: usize, flags_top_down: u32) {
             GetCurrentProcess(),
             std::ptr::null(),
             mb << 20,
-            MEM_RESERVE | flags_top_down,
+            MEM_RESERVE | MEM_TOP_DOWN,
             PAGE_NOACCESS,
             &mut parameter,
             1,
         )
     };
     if at.is_null() {
-        tracing::warn!(mb, error = %std::io::Error::last_os_error(), "title spare not reserved");
+        tracing::warn!(
+            mb,
+            error = %std::io::Error::last_os_error(),
+            "address space spare not reserved ({label})"
+        );
         return;
     }
-    *TITLE_SPARE.lock().unwrap_or_else(|e| e.into_inner()) = at as usize;
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = at as usize;
     tracing::info!(
         mb,
         at = format_args!("{at:p}"),
-        "address space kept for the title (VICTORY_TITLE_SPARE_MB)"
+        "address space kept for the title ({label})"
     );
 }
 
-/// Releases [`TITLE_SPARE`], returning whether a reservation was held.
-fn release_title_spare() -> bool {
-    let mut spare = TITLE_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+fn release_spare_slot(slot: &Mutex<usize>) -> bool {
+    let mut spare = slot.lock().unwrap_or_else(|e| e.into_inner());
     if *spare == 0 {
         return false;
     }
@@ -197,6 +227,16 @@ fn release_title_spare() -> bool {
     let freed = unsafe { VirtualFree(*spare as *mut c_void, 0, MEM_RELEASE) } != 0;
     *spare = 0;
     freed
+}
+
+/// Releases the startup spare belonging to `flags`' address window
+/// (`ADDRESS_32BIT` -> [`LOW_SPARE`], otherwise [`TITLE_SPARE`]).
+fn release_spare_for(flags: u64) -> bool {
+    if flags & ADDRESS_32BIT != 0 {
+        release_spare_slot(&LOW_SPARE)
+    } else {
+        release_spare_slot(&TITLE_SPARE)
+    }
 }
 
 /// Returns `(largest_free_bytes, free_region_count)` in `[lowest, highest)`.
@@ -339,7 +379,7 @@ pub extern "system" fn XMemVirtualAlloc(
     if at.is_null() && constrained {
         let error = std::io::Error::last_os_error();
         let (gap, runs) = largest_free_gap(lowest, highest);
-        let spare = release_title_spare();
+        let spare = release_spare_for(flags);
         if spare {
             at = allocate(kind);
         }
@@ -4275,16 +4315,53 @@ mod tests {
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
     }
 
+    static SPARE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn title_spare_reserves_and_releases_within_title_window() {
-        const MEM_TOP_DOWN: u32 = 0x10_0000;
+        let _guard = SPARE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (lowest, highest) = address_range(0);
         let (gap, runs) = largest_free_gap(lowest, highest);
         assert!(gap > 0 && runs > 0);
         // Reserve a small test spare window and verify release frees it cleanly.
-        assert!(!release_title_spare());
-        reserve_title_spare_mb(16, MEM_TOP_DOWN);
-        assert!(release_title_spare());
-        assert!(!release_title_spare());
+        assert!(!release_spare_for(0));
+        reserve_title_spare_mb(16);
+        assert!(release_spare_for(0));
+        assert!(!release_spare_for(0));
+    }
+
+    #[test]
+    fn low_spare_reserves_below_4gib_and_releases_cleanly() {
+        let _guard = SPARE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!release_spare_for(ADDRESS_32BIT));
+        reserve_low_spare_mb(16);
+        let addr = *LOW_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            (0x1_0000..=(u32::MAX as usize)).contains(&addr),
+            "expected low spare below 4 GiB, got {addr:#x}"
+        );
+        assert!(release_spare_for(ADDRESS_32BIT));
+        assert_eq!(*LOW_SPARE.lock().unwrap_or_else(|e| e.into_inner()), 0);
+        assert!(!release_spare_for(ADDRESS_32BIT));
+    }
+
+    #[test]
+    fn releasing_one_window_spare_leaves_other_intact() {
+        let _guard = SPARE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = release_spare_for(0);
+        let _ = release_spare_for(ADDRESS_32BIT);
+
+        reserve_title_spare_mb(16);
+        reserve_low_spare_mb(16);
+
+        assert!(release_spare_for(ADDRESS_32BIT));
+        assert_eq!(*LOW_SPARE.lock().unwrap_or_else(|e| e.into_inner()), 0);
+        assert_ne!(*TITLE_SPARE.lock().unwrap_or_else(|e| e.into_inner()), 0);
+        assert!(!release_spare_for(ADDRESS_32BIT));
+        assert_ne!(*TITLE_SPARE.lock().unwrap_or_else(|e| e.into_inner()), 0);
+
+        assert!(release_spare_for(0));
+        assert_eq!(*TITLE_SPARE.lock().unwrap_or_else(|e| e.into_inner()), 0);
+        assert!(!release_spare_for(0));
     }
 }
