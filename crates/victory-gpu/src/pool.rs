@@ -12,9 +12,9 @@
 //!
 //! Texture heaps are segregated into three size classes to curb external
 //! fragmentation: small (`<= 64 KiB`) in `8 MiB` blocks, medium
-//! (`64 KiB..=1 MiB`) in `16 MiB` blocks, and large (`> 1 MiB`) in `32 MiB`
-//! blocks. Staging buffers use `16 MiB` blocks capped at two idle spares
-//! (`32 MiB`).
+//! Upload staging blocks (`STAGING_BLOCK = 16 MiB`, kept at `STAGING_KEPT = 4`
+//! -> `64 MiB` idle) stay decoupled from VRAM headroom so texture uploads keep
+//! flowing smoothly unless host commit hits pressure or critical limits.
 //!
 //! A piece given back is tagged with the host submission queue's fence
 //! horizon so it becomes reusable as soon as that submission finishes (with
@@ -44,12 +44,16 @@ const TEXTURE_BLOCKS: [u64; 3] = [8 << 20, 16 << 20, 32 << 20];
 const STAGING_BLOCK: u64 = 16 << 20;
 /// Empty texture blocks kept per class under pressure.
 const SPARE: usize = 1;
+/// Empty texture blocks kept per class on `<= 32 GiB` hosts while the card has room.
+const LIMITED_SPARE: usize = 2;
 /// Empty texture blocks kept per class while the card has room ([`room`]).
-const SPARE_KEPT: usize = 2;
-/// Empty blocks of staging buffers kept (`2 * 16 MiB = 32 MiB`).
-const STAGING_KEPT: usize = 2;
-/// How many are kept now.
+const SPARE_KEPT: usize = 4;
+/// Empty blocks of staging buffers kept (`4 * 16 MiB = 64 MiB`).
+const STAGING_KEPT: usize = 4;
+/// How many empty texture blocks per class are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
+/// How many empty host-RAM staging blocks are kept now (decoupled from VRAM line).
+static STAGING_SPARES: AtomicUsize = AtomicUsize::new(STAGING_KEPT);
 
 /// Selects the texture pool size class (`0` = small, `1` = medium, `2` = large).
 #[inline]
@@ -76,9 +80,8 @@ fn normalize_block_used(used: u64, block_size: u64) -> u64 {
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
     let keep = crate::host::keep_freed() && !pressure;
-    let limit = spares(memory, keep, pressure);
     let texture_limit = texture_spares(memory, keep, pressure, crate::residency::limited_host_ram());
-    // Store the texture limit so `Ripe::now()` and `Pool::rested()` agree with `room()`.
+    // Store the texture limit so `Ripe::now()` and `TEXTURES` `rested()` agree with `room()`.
     SPARES.store(texture_limit, Ordering::Relaxed);
     let tick = now();
     let finished_sub = crate::host::submissions().1;
@@ -91,14 +94,15 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     }
     drop(dropped_heaps);
     let mut dropped_uploads: Vec<Upload> = Vec::new();
+    let staging_limit = if crate::residency::critical_commit() {
+        0
+    } else if pressure {
+        1
+    } else {
+        STAGING_KEPT
+    };
+    STAGING_SPARES.store(staging_limit, Ordering::Relaxed);
     if let Ok(mut pool) = STAGING.try_lock() {
-        let staging_limit = if crate::residency::critical_commit() {
-            0
-        } else if pressure {
-            1
-        } else {
-            limit
-        };
         pool.reclaim(tick, finished_sub, staging_limit, true, &mut dropped_uploads);
     }
     drop(dropped_uploads);
@@ -123,7 +127,7 @@ fn spares(memory: Option<[u64; 4]>, keep: bool, pressure: bool) -> usize {
 
 fn texture_spares(memory: Option<[u64; 4]>, keep: bool, pressure: bool, limited_host_ram: bool) -> usize {
     let limit = spares(memory, keep, pressure);
-    if limited_host_ram { limit.min(SPARE) } else { limit }
+    if limited_host_ram { limit.min(LIMITED_SPARE) } else { limit }
 }
 
 /// Milliseconds until a piece given back is used again. (It was three
@@ -302,7 +306,7 @@ pub(crate) fn fill() -> [u64; 11] {
 /// no such lists: pieces are cut from those first.
 fn ahead() -> usize {
     static AHEAD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *AHEAD.get_or_init(|| std::env::var("VICTORY_RIPE_BLOCKS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2))
+    *AHEAD.get_or_init(|| std::env::var("VICTORY_RIPE_BLOCKS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4))
 }
 
 /// Submissions begun and finished ([`crate::host::submissions`]), and how
@@ -435,8 +439,9 @@ struct Pool<B> {
     /// Highest non-sentinel submission tag scheduled in [`resting`], keeping
     /// front-ordered reclamation monotonic.
     last_tag: u64,
-    /// The empty blocks it was last told to keep, and the most it keeps.
+    /// The empty blocks it was last told to keep, the source cap, and the most it keeps.
     spare: usize,
+    spare_cap: &'static AtomicUsize,
     most: usize,
     retry_growth_at: u64,
     /// The smallest piece (bytes, alignment) that fitted no block since a
@@ -455,11 +460,17 @@ impl<B: Clone> Pool<B> {
             resting: VecDeque::new(),
             last_tag: 0,
             spare: 0,
+            spare_cap: &SPARES,
             most,
             retry_growth_at: 0,
             no_fit: None,
             given: 0,
         }
+    }
+
+    const fn with_spares(mut self, spare_cap: &'static AtomicUsize) -> Self {
+        self.spare_cap = spare_cap;
+        self
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -648,9 +659,9 @@ impl<B: Clone> Pool<B> {
     }
 
     /// Makes the pieces whose fence horizon or fallback wall-clock rest has
-    /// elapsed free, and collects empty blocks past [`SPARE`] into `dropped`.
+    /// elapsed free, and collects empty blocks past [`Self::spare_cap`] into `dropped`.
     fn rested(&mut self, now: u64, finished_sub: u64, dropped: &mut Vec<B>) {
-        self.reclaim(now, finished_sub, SPARES.load(Ordering::Relaxed), false, dropped);
+        self.reclaim(now, finished_sub, self.spare_cap.load(Ordering::Relaxed), false, dropped);
     }
 
     fn reclaim(&mut self, now: u64, finished_sub: u64, limit: usize, sweep: bool, dropped: &mut Vec<B>) {
@@ -744,7 +755,7 @@ static TEXTURES: [Mutex<Pool<ID3D12Heap>>; 3] = [
     Mutex::new(Pool::new(TEXTURE_BLOCKS[1], 1, SPARE_KEPT)),
     Mutex::new(Pool::new(TEXTURE_BLOCKS[2], 2, SPARE_KEPT)),
 ];
-static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_BLOCK, 0, STAGING_KEPT));
+static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_BLOCK, 0, STAGING_KEPT).with_spares(&STAGING_SPARES));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -1477,10 +1488,10 @@ mod tests {
         }
         pool.reclaim(0, 0, SPARE_KEPT, true, &mut dropped);
         assert_eq!(pool.blocks(), STAGING_KEPT + 1);
-        assert_eq!(dropped.len(), 10);
+        assert_eq!(dropped.len(), 12 - STAGING_KEPT);
         pool.reclaim(REST - 1, 0, SPARE, true, &mut dropped);
         assert_eq!(pool.blocks(), SPARE + 1);
-        assert_eq!(dropped.len(), 11);
+        assert_eq!(dropped.len(), 12 - SPARE);
         assert_eq!(pool.resting.len(), 1);
         pool.reclaim(REST, 0, 0, true, &mut dropped);
         assert_eq!(pool.blocks(), 1);
@@ -1805,8 +1816,9 @@ mod tests {
         assert_eq!(texture_class((1 << 20) + 1), 2);
         assert_eq!(TEXTURE_BLOCKS, [8 << 20, 16 << 20, 32 << 20]);
         assert_eq!(STAGING_BLOCK, 16 << 20);
-        assert_eq!(STAGING_KEPT, 2);
-        assert_eq!(SPARE_KEPT, 2);
+        assert_eq!(STAGING_KEPT, 4);
+        assert_eq!(SPARE_KEPT, 4);
+        assert_eq!(LIMITED_SPARE, 2);
     }
 
     #[test]
@@ -1852,13 +1864,14 @@ mod tests {
 
     #[test]
     fn limited_host_ram_spare_limit_does_not_oscillate_with_room_and_ahead() {
-        assert_eq!(texture_spares(Some([100, 50, 0, 0]), true, false, true), SPARE);
+        assert_eq!(texture_spares(Some([100, 50, 0, 0]), true, false, true), LIMITED_SPARE);
         assert_eq!(texture_spares(Some([100, 50, 0, 0]), true, false, false), SPARE_KEPT);
         assert_eq!(texture_spares(Some([100, 95, 0, 0]), true, false, true), 0);
         assert_eq!(texture_spares(Some([100, 50, 0, 0]), true, true, true), 0);
 
+        static TEST_SPARES: AtomicUsize = AtomicUsize::new(LIMITED_SPARE);
         let block_size = TEXTURE_BLOCKS[0];
-        let mut pool: Pool<u64> = Pool::new(block_size, 0, SPARE_KEPT);
+        let mut pool: Pool<u64> = Pool::new(block_size, 0, SPARE_KEPT).with_spares(&TEST_SPARES);
         let mut dropped = Vec::new();
         let made = std::cell::Cell::new(0u64);
         let mut make = || {
@@ -1866,14 +1879,15 @@ mod tests {
             Some(made.get())
         };
         let texture_limit = texture_spares(Some([100, 50, 0, 0]), true, false, true);
-        let ripe = Ripe { ahead: 2usize.min(texture_limit), ..Ripe::ALL };
+        TEST_SPARES.store(texture_limit, Ordering::Relaxed);
+        let ripe = Ripe { ahead: 4usize.min(texture_limit), ..Ripe::ALL };
         for tick in 1..=5 {
             let _ = pool.take_ripe(4096, 4096, tick, 0, ripe, &mut dropped, &mut make).unwrap();
             pool.reclaim(tick, 0, texture_limit, true, &mut dropped);
         }
         assert_eq!(pool.given, 0);
         assert!(dropped.is_empty());
-        assert_eq!(made.get(), 2);
-        assert_eq!(pool.blocks(), 2);
+        assert_eq!(made.get(), 3);
+        assert_eq!(pool.blocks(), 3);
     }
 }
