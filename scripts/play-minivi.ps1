@@ -159,14 +159,21 @@ if ($Adapter) { $settings.VICTORY_ADAPTER = $Adapter }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 
 $targetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repoRoot 'target' }
-$victory = Join-Path $targetRoot "$Build\victory.exe"
-if (-not (Test-Path $victory)) {
-    Write-Host "Missing $victory. Build first with: cargo build --locked --profile $Build -p victory"
+$minivi = Join-Path $targetRoot "$Build\MiniVI.exe"
+$legacy = Join-Path $targetRoot "$Build\victory.exe"
+if (Test-Path $minivi) {
+    $victory = $minivi
+    $smName = 'MiniVI_sm.exe'
+} elseif (Test-Path $legacy) {
+    $victory = $legacy
+    $smName = 'victory_sm.exe'
+} else {
+    Write-Host "Missing $minivi (or $legacy). Build first with: cargo build --locked --profile $Build -p victory"
     exit 1
 }
 
 if (-not $NoSmoothMotion -and $fgTimes -eq 0) {
-    $sm = Join-Path (Split-Path $victory) 'victory_sm.exe'
+    $sm = Join-Path (Split-Path $victory) $smName
     if (-not (Test-Path $sm) -or (Get-Item $sm).LastWriteTime -lt (Get-Item $victory).LastWriteTime) {
         Copy-Item $victory $sm -Force
     }

@@ -1,0 +1,132 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Policy check
+        run: cargo xtask policy
+
+      - name: Build plain release MiniVI.exe
+        run: cargo build --release --locked --bin MiniVI
+
+      - name: Verify PE32+ exports, standard Windows imports, and SHA-256
+        shell: pwsh
+        run: |
+          python -c @'
+          import hashlib, pathlib, struct, sys
+
+          path = pathlib.Path("target/release/MiniVI.exe")
+          data = path.read_bytes()
+          pe = struct.unpack_from("<I", data, 0x3C)[0]
+          assert data[pe:pe + 4] == b"PE\0\0", "invalid PE signature"
+          num_sections = struct.unpack_from("<H", data, pe + 6)[0]
+          opt_size = struct.unpack_from("<H", data, pe + 20)[0]
+          opt = pe + 24
+          assert struct.unpack_from("<H", data, opt)[0] == 0x20B, "expected PE32+"
+          sec_table = opt + opt_size
+
+          def rva_to_off(rva: int) -> int:
+              for i in range(num_sections):
+                  s = sec_table + i * 40
+                  vsize, vaddr, rsize, roff = struct.unpack_from("<IIII", data, s + 8)
+                  if vaddr <= rva < vaddr + max(vsize, rsize):
+                      return rva - vaddr + roff
+              raise RuntimeError(f"unmapped RVA 0x{rva:x}")
+
+          def read_cstr(off: int) -> str:
+              end = data.index(0, off)
+              return data[off:end].decode("ascii", errors="strict")
+
+          exp_rva, exp_size = struct.unpack_from("<II", data, opt + 112)
+          assert exp_rva != 0 and exp_size != 0, "missing export directory"
+          exp_off = rva_to_off(exp_rva)
+          num_names = struct.unpack_from("<I", data, exp_off + 24)[0]
+          names_rva = struct.unpack_from("<I", data, exp_off + 32)[0]
+          names_off = rva_to_off(names_rva)
+          exports = {
+              read_cstr(rva_to_off(struct.unpack_from("<I", data, names_off + 4 * i)[0]))
+              for i in range(num_names)
+          }
+          for req in ("D3D12SDKVersion", "D3D12SDKPath"):
+              assert req in exports, f"missing required export {req}: {sorted(exports)}"
+
+          imp_rva, imp_size = struct.unpack_from("<II", data, opt + 120)
+          assert imp_rva != 0 and imp_size != 0, "missing import directory"
+          imp_off = rva_to_off(imp_rva)
+          allowed = {
+              "advapi32.dll", "bcrypt.dll", "bcryptprimitives.dll", "d3d12.dll",
+              "d3dcompiler_47.dll", "dbghelp.dll", "dxgi.dll", "gdi32.dll",
+              "hid.dll", "kernel32.dll", "msvcrt.dll", "ntdll.dll",
+              "ole32.dll", "oleaut32.dll", "psapi.dll", "rpcrt4.dll",
+              "secur32.dll", "setupapi.dll", "shell32.dll", "shlwapi.dll",
+              "synchronization.dll", "ucrtbase.dll", "user32.dll",
+              "winmm.dll", "wintrust.dll", "ws2_32.dll", "xinput1_4.dll",
+          }
+          imports = []
+          cursor = imp_off
+          while True:
+              orig_ft, _ts, _fwd, name_rva, ft = struct.unpack_from("<IIIII", data, cursor)
+              if orig_ft == 0 and name_rva == 0 and ft == 0:
+                  break
+              dll = read_cstr(rva_to_off(name_rva)).lower()
+              imports.append(dll)
+              ok = dll in allowed or dll.startswith("api-ms-win-") or dll.startswith("vcruntime140")
+              assert ok, f"unexpected non-system DLL import: {dll}"
+              cursor += 20
+
+          digest = hashlib.sha256(data).hexdigest()
+          pathlib.Path("MiniVI.exe.sha256").write_text(f"{digest}  MiniVI.exe\n", encoding="utf-8")
+          print(f"Verified MiniVI.exe ({len(data)} bytes) SHA-256: {digest}")
+          print(f"Exports: {sorted(exports)}")
+          print(f"Imports ({len(imports)}): {sorted(set(imports))}")
+          '@
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $notes = @"
+          ### MiniVI $tag
+
+          Recommended GUI launcher: **[MiniVI-Launcher](https://github.com/Androtim/MiniVI-Launcher)** (one-click updates, GPU/VRAM-aware defaults, guided dependency setup, and log export).
+
+          #### CLI Usage (`MiniVI.exe`)
+          ``````powershell
+          # Community Lab Spec (1440p internal -> 4K output, DLSS Quality, FG off, RT off)
+          .\MiniVI.exe play --res 4k --dlss quality
+
+          # Default Series X 1440p + DLSS Quality
+          .\MiniVI.exe play
+          ``````
+
+          Licensed under **GPL-3.0-or-later**. Contains no game executables or assets. See `MiniVI.exe.sha256` for checksum verification.
+          "@
+          gh release create $tag target/release/MiniVI.exe MiniVI.exe.sha256 `
+            --title "MiniVI $tag" `
+            --notes $notes `
+            --generate-notes
