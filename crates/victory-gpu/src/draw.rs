@@ -353,6 +353,17 @@ pub(crate) const BAKE_PIXEL_SHADERS: [&str; 7] = [
 /// permutations beyond `BAKE_PIXEL_SHADERS`.
 const BAKE_GEOMETRY_SHADERS: [&str; 2] = ["089d6271be6650ef", "d4111a6e6ea49d91"];
 
+/// Whether drawing with title `pipeline` is a decoration bake whose queued
+/// list translation must flush prior lists and run inline in submission order.
+#[cfg(windows)]
+pub(crate) fn bake_pipeline(pipeline: This) -> bool {
+    early_budgets().1 > 0
+        && crate::pipeline::shaders_any(pipeline, |s| {
+            let h = s.hash.as_str();
+            BAKE_PIXEL_SHADERS.contains(&h) || BAKE_GEOMETRY_SHADERS.contains(&h)
+        })
+}
+
 /// Since the start: early runs of the texture pass, and those of them
 /// made for a bake draw.
 pub(crate) static EARLY_TEXTURE_PASSES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];

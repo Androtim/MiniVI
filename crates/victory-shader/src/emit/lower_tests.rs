@@ -990,3 +990,63 @@ fn global_load_adds_the_root_view_index_and_computed_vgpr_offset() {
     assert_eq!(lowered.root_srvs, [0]);
     assert!(INSPECT_OFFSETS.get().is_none());
 }
+
+#[test]
+fn pixel_hdr_clamp_scrubs_nan_to_zero() {
+    use super::super::container::SigElement;
+    // Pixel shader exporting v0 to MRT0.
+    let words = [
+        0xF800_180Fu32,
+        0x0000_0000, // exp mrt0, v0, v0, v0, v0 done vm
+        S_ENDPGM,
+    ];
+    let native = NativeProgram {
+        stage: HwStage::Ps,
+        wave64: false,
+        vgprs: 1,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Ps {
+            inputs: vec![],
+            input_addr: 0,
+            db_shader_control: 0,
+            patches: vec![],
+        },
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    INSPECT_OFFSETS.set(Some(|m| {
+        let nan_branches: Vec<_> = m
+            .call_args("dx.op.storeOutput.f32")
+            .map(|args| m.select_true_float(args[4]))
+            .collect();
+        assert_eq!(nan_branches, [Some(0.0); 4]);
+    }));
+    let parts = Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        }],
+        prims: vec![],
+        mesh_stride: 0,
+    };
+    lower(&parts).unwrap();
+    assert!(INSPECT_OFFSETS.get().is_none());
+}
