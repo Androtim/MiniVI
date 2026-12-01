@@ -281,6 +281,21 @@ fn mirror_range(dst: u64, count: u32, step: u64) {
     }
 }
 
+/// Calls `f` on every initialized host descriptor heap in shader-visible view heaps.
+#[cfg(windows)]
+pub(super) fn for_each_shader_heap(mut f: impl FnMut(&host::HostHeap)) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps remain live until `Heap::drop`, which acquires `SHADER_HEAPS` write lock.
+        let heap = unsafe { &*(at as *const Heap) };
+        if !heap.samplers()
+            && let Some(Some(host)) = heap.host.get()
+        {
+            f(host);
+        }
+    }
+}
+
 /// Whether [`sync_heaps`] is done (`VICTORY_HEAP_SYNC=0`: not).
 #[cfg(windows)]
 fn sync_on() -> bool {

@@ -3447,6 +3447,15 @@ impl State {
             let mut there = None;
             // The view the slot holds now, read once for the looks below.
             let held = rest(1, || heap.handle(index).and_then(crate::descriptor::view));
+            if let Some(view) = &held
+                && crate::descriptor::host::placed_relaxed_target(view).is_some()
+            {
+                if let Some(handle) = heap.handle(index) {
+                    let _ = host.mirror(index, handle, true);
+                }
+                tells.tell(index, write, Told::Done(None));
+                continue;
+            }
             if let Some(View::Placed(false, resource, desc)) = &held {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let first = crate::resource::first_mip(desc);
@@ -4760,6 +4769,7 @@ impl State {
             let key = (table, n, records_hash(table, n));
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
+            let view_epochs = crate::descriptor::host::view_cache_epochs();
             // The title's own slots of this table, if the host has them.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
             // A longer copy of this table made in this list, whose records
@@ -4771,7 +4781,10 @@ impl State {
                 && longest > n
                 && records_hash(table, longest) == hashed
             {
-                self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new(), told: [0; 3] });
+                self.fresh_tables.insert(
+                    key,
+                    FreshTable { first, epoch: 0, view_epochs: (0, 0), ready: Vec::new(), told: [0; 3] },
+                );
                 if let Some(title) = title_first {
                     for k in (0..n).filter(|&k| n <= 64 || group.entry(k).is_some()) {
                         host.slot_tabled(title + k);
@@ -4785,6 +4798,7 @@ impl State {
                 let once = ready_once() && selected.is_empty() && !group.has_uav;
                 if once
                     && known.epoch == list.epoch()
+                    && known.view_epochs == view_epochs
                     && let Some((_, depth)) = known.ready.iter().find(|(r, _)| *r == reader)
                 {
                     if *depth {
@@ -4835,8 +4849,9 @@ impl State {
                     // (The epoch as it is now: what this changed itself it
                     // need not do again.)
                     let epoch = list.epoch();
-                    if known.epoch != epoch {
+                    if known.epoch != epoch || known.view_epochs != view_epochs {
                         known.epoch = epoch;
+                        known.view_epochs = view_epochs;
                         known.ready.clear();
                     }
                     if known.ready.len() < 16 {
@@ -4855,7 +4870,10 @@ impl State {
                 made.push((slot, u32::MAX));
                 continue;
             };
-            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new(), told: [reader.0, 0, 0] });
+            self.fresh_tables.insert(
+                key,
+                FreshTable { first, epoch: 0, view_epochs, ready: Vec::new(), told: [reader.0, 0, 0] },
+            );
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
             if !matches!(self.fresh_longest.get(&table), Some(&(longest, ..)) if longest > n) {
@@ -5841,6 +5859,8 @@ struct FreshTable {
     /// tested depth target) read were brought up to date, and whether that read the
     /// tested depth target.
     epoch: u64,
+    /// Descriptor view cache epochs at which `ready` was recorded.
+    view_epochs: (u64, u64),
     ready: Vec<((usize, usize, bool, usize), bool)>,
 }
 
