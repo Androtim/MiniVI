@@ -4544,6 +4544,13 @@ impl HostHeap {
         self.made.get(index).unwrap_or(0) == 0
     }
 
+    /// Whether slot `index` is backed by the record key stored in `quick`.
+    pub(crate) fn quick_key(&self, index: u32) -> u64 {
+        self.quick
+            .get(index as usize)
+            .map_or(0, |k| k.load(std::sync::atomic::Ordering::Acquire))
+    }
+
     /// Slot `index` is made from record `key` and stays so (0: not). Under
     /// the lock of `made`.
     fn quick_is(&self, index: u32, key: u64) {

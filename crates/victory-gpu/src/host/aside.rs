@@ -6,9 +6,10 @@
 //!
 //! What it finds are refreshes of host copies, which are steps of the list
 //! for its submission, and what it makes are descriptors, which the card
-//! reads when the list runs: both are there when the list is closed
-//! (`HostList::close` waits), and the refreshes stand at the place in the
-//! list's steps where the pass was begun.
+//! reads when the list runs: both are gathered by submission time
+//! ([`crate::host::Host::execute_parts`] / [`crate::host::Host::submit`],
+//! leaving `HostList::close` unblocked on the recording threads), and the
+//! refreshes stand at the place in the list's steps where the pass was begun.
 
 use super::*;
 
@@ -18,14 +19,14 @@ pub(crate) type Refresh = (std::sync::Arc<crate::shadow::Shadow>, u64, u64);
 /// What is being found, until it is.
 pub(crate) struct Coming(Mutex<Option<Vec<Refresh>>>, std::sync::Condvar);
 
-/// Since the last frame line: microseconds lists waited at their close.
+/// Since the last frame line: microseconds submissions waited for aside views.
 pub(crate) static WAITED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl Coming {
     /// What was found.
     pub(crate) fn wait(&self) -> Vec<Refresh> {
         let began = std::time::Instant::now();
-        let _waiting = crate::timeline::span("a list's close waits for the heap's views");
+        let _waiting = crate::timeline::span("submit waits for the heap's views");
         let mut found = self.0.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(found) = found.take() {
@@ -104,5 +105,27 @@ mod tests {
         assert!(coming.wait().is_empty());
         assert!(begin(|| panic!("a panic of the work")).wait().is_empty());
         assert!(begin(Vec::new).wait().is_empty());
+    }
+
+    #[test]
+    fn close_does_not_wait_for_coming_and_take_coming_is_idempotent() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Ok(list) = host.new_list() else {
+            return;
+        };
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        list.refreshes_coming(move || {
+            let _ = wait.recv();
+            Vec::new()
+        });
+        assert!(list.has_recorded_work(), "pending aside refreshes must count as recorded work");
+        // Must return immediately even while the aside worker is blocked on `wait`.
+        list.close();
+        go.send(()).unwrap();
+        list.take_coming();
+        list.take_coming();
+        list.reset();
     }
 }
