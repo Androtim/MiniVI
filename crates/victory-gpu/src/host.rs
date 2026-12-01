@@ -763,6 +763,7 @@ fn sweep() {
         crate::shadow::trim_snapshot_pool(critical);
         crate::list::trim_on_pressure(critical);
     }
+    crate::list::trim_stale_idle();
     uav_pool::sweep_uav_spare();
     let video = host().and_then(|h| {
         if let Some(adapter) = h.adapter.as_ref() {
@@ -1946,31 +1947,27 @@ fn lazy_prelude() -> bool {
 // Allocator trim: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),
 // patches 13 and 17.
 
-/// Whether host command allocators are taken anew now and then
-/// (`VICTORY_ALLOCATOR_TRIM=1`; off by default), and after how many
-/// seconds. A D3D12 command allocator never gives back the memory of the
-/// most its list ever recorded into it: a list that once took a loading
-/// frame's commands keeps that for the run, and upstream 1,600 of them
-/// (host lists and their preludes) held about 2.3 GB of private memory
-/// beside the card's own. With the switch a list's reset (and a prelude's,
-/// before it records again: the only moments its allocator holds nothing
-/// that runs) takes a new allocator when the one it has is
-/// `VICTORY_ALLOCATOR_TRIM_S` seconds old (30, 5 to 3600), and the old one
-/// goes behind the submissions still running ([`retire`]). Idle pooled
-/// lists not taken for that long go too (`crate::list`), and every ten
-/// seconds the spare scratch chunks nobody took all that while
-/// ([`Spare::trim`]). A title list executed again without a reset keeps
-/// its allocator: only resets swap.
+/// Parses `VICTORY_ALLOCATOR_TRIM` / `VICTORY_ALLOCATOR_TRIM_S` (default on at
+/// `30 s`, clamped `5..=3600`; `VICTORY_ALLOCATOR_TRIM=0` disables).
+fn parse_allocator_trim(toggle: Option<&str>, secs: Option<&str>) -> Option<u64> {
+    if toggle.is_some_and(|v| v.trim() == "0") {
+        return None;
+    }
+    Some(secs.and_then(|v| v.trim().parse().ok()).unwrap_or(30u64).clamp(5, 3600))
+}
+
+/// Whether host command allocators are rotated periodically (default on at `30 s`;
+/// `VICTORY_ALLOCATOR_TRIM=0` disables), and after how many seconds. A D3D12 command
+/// allocator retains peak recording memory for its lifetime, so rotating idle/reset
+/// allocators (`VICTORY_ALLOCATOR_TRIM_S`, `5..=3600`, default `30`) bounds private
+/// commit growth across long sessions and scene loads.
 pub(crate) fn allocator_trim() -> Option<u64> {
     static S: OnceLock<Option<u64>> = OnceLock::new();
     *S.get_or_init(|| {
-        std::env::var_os("VICTORY_ALLOCATOR_TRIM").is_some_and(|v| v == "1").then(|| {
-            std::env::var("VICTORY_ALLOCATOR_TRIM_S")
-                .ok()
-                .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(30u64)
-                .clamp(5, 3600)
-        })
+        parse_allocator_trim(
+            std::env::var("VICTORY_ALLOCATOR_TRIM").ok().as_deref(),
+            std::env::var("VICTORY_ALLOCATOR_TRIM_S").ok().as_deref(),
+        )
     })
 }
 
@@ -2789,6 +2786,7 @@ impl<T> Spare<T> {
     /// fewest bytes kept since the last trim (none of those was asked for in
     /// all that time), to be freed. The first trim knows no window yet and
     /// takes nothing.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn trim(&mut self) -> Vec<(T, u64)> {
         self.trim_above(0)
     }
@@ -3233,23 +3231,38 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     })
 }
 
+fn spare_chunk_limit(critical: bool, pressured: bool, limited_ram: bool, keep: bool) -> u64 {
+    if critical {
+        SPARE_CRITICAL_FLOOR
+    } else if pressured {
+        SPARE_PRESSURE_FLOOR
+    } else if limited_ram {
+        SPARE_MOST / 2
+    } else if keep {
+        SPARE_KEPT
+    } else {
+        SPARE_MOST
+    }
+}
+
 /// A list is done with `chunks` (it was reset after its submissions ran,
-/// or dropped): kept for the next list, or freed past [`SPARE_MOST`] and
-/// without the pool.
+/// or dropped): kept for the next list, or freed past the host-RAM-aware limit
+/// and without the pool.
 fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     if chunks.is_empty() {
         return;
     }
+    let limit = spare_chunk_limit(
+        crate::residency::critical_commit(),
+        crate::residency::pressured(),
+        crate::residency::limited_host_ram(),
+        keep_freed(),
+    );
     let mut freed = Vec::new();
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
-                let limit = if keep_freed() && !crate::residency::limited_host_ram() {
-                    SPARE_KEPT
-                } else {
-                    SPARE_MOST
-                };
                 spare.give(chunk, size, limit)
             } else {
                 Some(chunk)
@@ -3267,15 +3280,20 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
             }
         }
     }
-    // With `VICTORY_ALLOCATOR_TRIM=1`, every ten seconds: the chunks kept all
-    // that while and never taken go too (memory stack by skornuta,
-    // skornuta/victory-memory-stack 57fb136, GPL-3.0). No list holds them.
+    // Every ten seconds while allocator trim is active, free scratch chunks
+    // left untouched across the interval (`Spare::trim_above`), keeping the warm
+    // floor unless commit is critically low.
     if allocator_trim().is_some() {
         static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let now = now_ms();
         let last = LAST.load(Ordering::Relaxed);
         if now >= last + 10_000 && LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-            let trimmed = SPARE.lock().unwrap_or_else(|e| e.into_inner()).trim();
+            let trim_floor = if crate::residency::critical_commit() {
+                SPARE_CRITICAL_FLOOR
+            } else {
+                SPARE_PRESSURE_FLOOR
+            };
+            let trimmed = SPARE.lock().unwrap_or_else(|e| e.into_inner()).trim_above(trim_floor);
             for (chunk, size) in trimmed {
                 ALIVE[3].fetch_sub(1, Ordering::Relaxed);
                 ALIVE[4].fetch_sub(size, Ordering::Relaxed);
@@ -3286,20 +3304,38 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
             }
         }
     }
-    // Freed outside the lock.
-    drop(freed);
+    // Freed off the submitting thread once the pool lock is dropped.
+    if !freed.is_empty() {
+        drop_aside(freed);
+    }
 }
 
 /// Bytes of spare scratch chunks freed by the trim ([`allocator_trim`])
 /// since the start.
 pub(crate) static SPARE_TRIMMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+const DEFAULT_REAPER_LIMIT: usize = 256;
+
+fn parse_reaper_limit(raw: Option<&str>) -> usize {
+    match raw.map(str::trim) {
+        Some("0") => 0,
+        Some(v) => v.parse::<usize>().ok().unwrap_or(DEFAULT_REAPER_LIMIT).clamp(1, 4096),
+        None => DEFAULT_REAPER_LIMIT,
+    }
+}
+
 /// Drops retired GPU/CPU buffers on a single background thread so periodic
 /// pressure sweeps do not stall the submitting thread on `Release` / `VirtualFree`.
+/// Uses a bounded queue (`VICTORY_REAPER_LIMIT`, default `256`) so queued frees
+/// cannot accumulate unboundedly during eviction waves.
 pub(crate) fn drop_aside<T: Send + 'static>(value: T) {
-    static REAPER: OnceLock<Option<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>> = OnceLock::new();
+    static REAPER: OnceLock<Option<std::sync::mpsc::SyncSender<Box<dyn FnOnce() + Send>>>> = OnceLock::new();
     let tx = REAPER.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        let limit = parse_reaper_limit(std::env::var("VICTORY_REAPER_LIMIT").ok().as_deref());
+        if limit == 0 {
+            return None;
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Box<dyn FnOnce() + Send>>(limit);
         std::thread::Builder::new()
             .name("victory-reaper".into())
             .spawn(move || {
@@ -3311,25 +3347,28 @@ pub(crate) fn drop_aside<T: Send + 'static>(value: T) {
             .map(|_| tx)
     });
     if let Some(tx) = tx {
-        if let Err(std::sync::mpsc::SendError(job)) = tx.send(Box::new(move || drop(value))) {
-            job();
+        match tx.try_send(Box::new(move || drop(value))) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::TrySendError::Full(job))
+            | Err(std::sync::mpsc::TrySendError::Disconnected(job)) => job(),
         }
     } else {
         drop(value);
     }
 }
 
-const SPARE_PRESSURE_FLOOR: u64 = 16 << 20;
+const SPARE_PRESSURE_FLOOR: u64 = 32 << 20;
+const SPARE_CRITICAL_FLOOR: u64 = 8 << 20;
 
 /// Drops excess spare scratch chunks, list upload buffers, and idle texture
 /// readback buffers under host memory pressure (retaining a small warm floor
-/// until commit is critically low) asynchronously.
+/// even under critical commit so scratch reuse does not stall) asynchronously.
 fn trim_spare_chunks_with(critical: bool) {
     uav_pool::trim_uav_spare_pressure();
     if critical && let Some(h) = host_made() {
         h.texture_readbacks.trim();
     }
-    let spare_cap = if critical { 0 } else { SPARE_PRESSURE_FLOOR };
+    let spare_cap = if critical { SPARE_CRITICAL_FLOOR } else { SPARE_PRESSURE_FLOOR };
     let freed: Vec<(Chunk, u64)> = SPARE.lock().unwrap_or_else(|e| e.into_inner()).trim_to(spare_cap);
     if !freed.is_empty() {
         let count = freed.len() as u64;
@@ -3469,6 +3508,51 @@ fn give_list_uploads(uploads: Vec<(Chunk, u64, bool)>) {
     }
 }
 
+const FETCH_SHRINK_NORMAL_FLOOR: u64 = 16 << 20;
+const FETCH_SHRINK_PRESSURE_FLOOR: u64 = 4 << 20;
+const FETCH_SHRINK_NORMAL_WINDOW_MS: u64 = 2_000;
+const FETCH_SHRINK_PRESSURE_WINDOW_MS: u64 = 500;
+
+/// Tracks recent peak fetch demand so an oversized fetch buffer from a transient
+/// spike shrinks once steady demand stays well below capacity.
+#[derive(Default)]
+struct FetchWatermark {
+    peak_bytes: u64,
+    window_start_ms: u64,
+}
+
+impl FetchWatermark {
+    fn reset(&mut self, now_ms: u64) {
+        self.peak_bytes = 0;
+        self.window_start_ms = now_ms;
+    }
+
+    fn should_shrink(&mut self, capacity: u64, needed: u64, now_ms: u64, pressured: bool) -> bool {
+        if self.window_start_ms == 0 {
+            self.window_start_ms = now_ms;
+        }
+        self.peak_bytes = self.peak_bytes.max(needed);
+        let floor = if pressured {
+            FETCH_SHRINK_PRESSURE_FLOOR
+        } else {
+            FETCH_SHRINK_NORMAL_FLOOR
+        };
+        let window = if pressured {
+            FETCH_SHRINK_PRESSURE_WINDOW_MS
+        } else {
+            FETCH_SHRINK_NORMAL_WINDOW_MS
+        };
+        if now_ms.saturating_sub(self.window_start_ms) < window {
+            return false;
+        }
+        let target = self.peak_bytes.max(floor);
+        let divisor = if pressured { 2 } else { 4 };
+        let shrink = capacity > floor && capacity >= target.saturating_mul(divisor);
+        self.reset(now_ms);
+        shrink
+    }
+}
+
 /// What the host keeps for copies in the card's own memory
 /// ([`crate::shadow::cards`]): three lists of ours and the compare.
 struct CardWork {
@@ -3498,6 +3582,7 @@ struct CardWork {
     differs: (ID3D12Resource, usize, u64),
     /// Where the pieces that differ are fetched to: PC memory, mapped.
     fetched: Option<(ID3D12Resource, usize, u64)>,
+    fetch_watermark: FetchWatermark,
     /// The dwords of `differs` taken by plans whose results were not read
     /// yet.
     taken: u32,
@@ -5425,6 +5510,7 @@ struct RelayFetch {
     sent: u64,
     /// Buffer, mapping, bytes.
     buffer: Option<(ID3D12Resource, usize, u64)>,
+    watermark: FetchWatermark,
     /// Pieces caught while a later flight was writing them.
     suspects: torn::Suspects,
     /// What earlier fetches brought of flights not landed yet.
@@ -6338,6 +6424,7 @@ impl Host {
                 jobs_taken: 0,
                 differs: (differs, data as usize, RESULTS),
                 fetched: None,
+                fetch_watermark: FetchWatermark::default(),
                 taken: 0,
                 out: 0,
             })
@@ -6896,6 +6983,7 @@ impl Host {
                 event,
                 sent: 0,
                 buffer: None,
+                watermark: FetchWatermark::default(),
                 suspects: torn::Suspects::default(),
                 had: crate::land::Had::default(),
             })
@@ -7033,11 +7121,18 @@ impl Host {
         let Some(f) = fetch.as_mut() else {
             fail(format_args!("no list, fence or event to fetch what shaders wrote to the card's memory (VICTORY_RELAY=1)"));
         };
-        if f.buffer.as_ref().is_none_or(|b| b.2 < total) {
-            // The old one, too small, is let go first: its memory may be
-            // what the new one needs (the last fetch on it was waited for).
+        let now = now_ms();
+        let pressured = crate::residency::pressured();
+        let shrink = f
+            .buffer
+            .as_ref()
+            .is_some_and(|b| f.watermark.should_shrink(b.2, total, now, pressured));
+        if f.buffer.as_ref().is_none_or(|b| b.2 < total) || shrink {
+            // The old one, too small or oversized, is let go first: its memory may
+            // be what the new one needs (the last fetch on it was waited for).
             f.buffer = None;
             f.buffer = self.fetch_buffer(total);
+            f.watermark.reset(now);
         }
         let Some((buffer, data, _)) = f.buffer.clone() else {
             if !crate::fetchmem::on() {
@@ -7428,9 +7523,16 @@ impl Host {
         }
         let mut written = vec![0usize; plan.ranges.len()];
         if !pieces.is_empty() {
-            if work.fetched.as_ref().is_none_or(|f| f.2 < total) {
+            let now = now_ms();
+            let pressured = crate::residency::pressured();
+            let shrink = work
+                .fetched
+                .as_ref()
+                .is_some_and(|f| work.fetch_watermark.should_shrink(f.2, total, now, pressured));
+            if work.fetched.as_ref().is_none_or(|f| f.2 < total) || shrink {
                 work.fetched = None;
                 work.fetched = self.fetch_buffer(total);
+                work.fetch_watermark.reset(now);
             }
             let Some((fetched, data, _)) = &work.fetched else {
                 if !crate::fetchmem::on() {
@@ -14383,6 +14485,54 @@ mod list_upload_pool_tests {
             .wait_timeout_while(pair.0.lock().unwrap(), std::time::Duration::from_secs(2), |done| !*done)
             .unwrap();
         assert!(*done, "background reaper did not drop value within 2s");
+    }
+
+    #[test]
+    fn allocator_trim_defaults_on_and_honors_kill_switch_and_seconds() {
+        assert_eq!(parse_allocator_trim(None, None), Some(30));
+        assert_eq!(parse_allocator_trim(Some("1"), Some("45")), Some(45));
+        assert_eq!(parse_allocator_trim(Some("1"), Some("1")), Some(5));
+        assert_eq!(parse_allocator_trim(Some("1"), Some("9999")), Some(3600));
+        assert_eq!(parse_allocator_trim(Some("0"), None), None);
+        assert_eq!(parse_allocator_trim(Some("0"), Some("60")), None);
+    }
+
+    #[test]
+    fn spare_chunk_limit_scales_with_host_ram_and_pressure() {
+        assert_eq!(spare_chunk_limit(true, true, true, true), SPARE_CRITICAL_FLOOR);
+        assert_eq!(spare_chunk_limit(false, true, true, true), SPARE_PRESSURE_FLOOR);
+        assert_eq!(spare_chunk_limit(false, false, true, true), SPARE_MOST / 2);
+        assert_eq!(spare_chunk_limit(false, false, false, true), SPARE_KEPT);
+        assert_eq!(spare_chunk_limit(false, false, false, false), SPARE_MOST);
+    }
+
+    #[test]
+    fn reaper_limit_parses_default_zero_and_clamps() {
+        assert_eq!(parse_reaper_limit(None), DEFAULT_REAPER_LIMIT);
+        assert_eq!(parse_reaper_limit(Some("0")), 0);
+        assert_eq!(parse_reaper_limit(Some("128")), 128);
+        assert_eq!(parse_reaper_limit(Some("99999")), 4096);
+        assert_eq!(parse_reaper_limit(Some("bad")), DEFAULT_REAPER_LIMIT);
+    }
+
+    #[test]
+    fn fetch_watermark_shrinks_oversized_buffer_after_quiet_window_or_pressure() {
+        let mut w = FetchWatermark::default();
+        w.reset(1_000);
+        let mib = 1 << 20;
+        // Within window: never shrinks.
+        assert!(!w.should_shrink(64 * mib, 4 * mib, 2_500, false));
+        // Past 2s window with 4 MiB peak (target 16 MiB * 4 == 64 MiB): shrinks.
+        assert!(w.should_shrink(64 * mib, 4 * mib, 3_000, false));
+
+        // Unpressured 16 MiB floor never self-churns.
+        w.reset(4_000);
+        assert!(!w.should_shrink(16 * mib, 2 * mib, 7_000, false));
+
+        // Under pressure: 16 MiB shrinks when peak stays <= 4 MiB across the 500 ms window.
+        w.reset(8_000);
+        assert!(!w.should_shrink(16 * mib, 2 * mib, 8_200, true));
+        assert!(w.should_shrink(16 * mib, 2 * mib, 8_500, true));
     }
 }
 

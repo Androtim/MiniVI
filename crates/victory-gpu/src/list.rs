@@ -311,6 +311,10 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
+fn default_idle_most(limited_ram: bool) -> usize {
+    if limited_ram { 384 } else { 512 }
+}
+
 #[cfg(windows)]
 fn idle_most() -> usize {
     static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -319,16 +323,19 @@ fn idle_most() -> usize {
             .ok()
             .or_else(|| std::env::var("VICTORY_LIST_POOL_MOST").ok())
             .and_then(|v| v.trim().parse().ok());
-        set.map_or(IDLE_MOST.0, |n: usize| n.clamp(16, 4096))
+        set.map_or_else(
+            || default_idle_most(crate::residency::limited_host_ram()),
+            |n: usize| n.clamp(16, 4096),
+        )
     })
 }
 
 fn pressure_idle_cap(idle_most: usize, critical: bool) -> usize {
-    (if critical { 64 } else { 256 }).min(idle_most)
+    (if critical { 128 } else { 256 }).min(idle_most)
 }
 
 /// Drops excess idle host lists under host RAM pressure (retaining a frame's
-/// working set until commit is critically low) and retires them asynchronously.
+/// working set until commit is critically low) and retires them off-thread.
 #[cfg(windows)]
 pub(crate) fn trim_on_pressure(critical: bool) {
     let keep = pressure_idle_cap(idle_most(), critical);
@@ -343,6 +350,30 @@ pub(crate) fn trim_on_pressure(critical: bool) {
     }
     if !dropped.is_empty() {
         crate::host::drop_aside(dropped);
+    }
+}
+
+/// Retires idle host lists older than `idle_trim()` so peak command allocator
+/// commit from load spikes is returned promptly even during quiet frames.
+#[cfg(windows)]
+pub(crate) fn trim_stale_idle() {
+    let Some(secs) = idle_trim() else {
+        return;
+    };
+    let now = crate::host::now_ms();
+    let gone: Vec<Idle> = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let n = stale(idle.0.iter().map(|i| i.2), now, secs * 1000);
+        if n == 0 {
+            return;
+        }
+        let gone: Vec<Idle> = idle.0.drain(..n).collect();
+        idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
+        TRIMMED_LISTS.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+        gone
+    };
+    if !gone.is_empty() {
+        crate::host::drop_aside(gone);
     }
 }
 
@@ -443,7 +474,9 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
                 TRIMMED_LISTS.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
                 drop(idle);
-                drop(gone);
+                if !gone.is_empty() {
+                    crate::host::drop_aside(gone);
+                }
             }
         }
     }
@@ -2978,9 +3011,11 @@ mod tests {
 
     #[test]
     fn pressure_idle_cap_preserves_frame_working_set_until_critical() {
+        assert_eq!(super::default_idle_most(false), 512);
+        assert_eq!(super::default_idle_most(true), 384);
         assert_eq!(super::pressure_idle_cap(512, false), 256);
-        assert_eq!(super::pressure_idle_cap(512, true), 64);
-        assert_eq!(super::pressure_idle_cap(32, false), 32);
+        assert_eq!(super::pressure_idle_cap(512, true), 128);
+        assert_eq!(super::pressure_idle_cap(12, false), 12);
     }
 
     #[test]
