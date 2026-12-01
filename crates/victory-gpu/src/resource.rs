@@ -2111,16 +2111,23 @@ fn blocks_full(line: u64, free: u64) -> u64 {
 #[cfg(any(windows, test))]
 const POOL_BLOCK: u64 = 64 << 20;
 
-/// Whether the card has room for one more block of textures (`crate::pool::gate`).
+/// Whether the card has room for one more 64 MiB texture block/heap,
+/// without mutating `crate::pool`'s full flag.
 #[cfg(windows)]
-pub(crate) fn block_room(memory: Option<[u64; 4]>) -> bool {
+pub(crate) fn has_block_room(memory: Option<[u64; 4]>) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     let Some([budget, used, ..]) = memory else {
         return true;
     };
     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
-    let room = filled < texture_floor_bytes(Some(budget))
-        || block_fits(used, crate::shadow::card_room_kept() + targets_to_come(Some(budget)), room_line(budget));
+    filled < texture_floor_bytes(Some(budget))
+        || block_fits(used, crate::shadow::card_room_kept() + targets_to_come(Some(budget)), room_line(budget))
+}
+
+/// Whether the card has room for one more block of textures (`crate::pool::gate`).
+#[cfg(windows)]
+pub(crate) fn block_room(memory: Option<[u64; 4]>) -> bool {
+    let room = has_block_room(memory);
     crate::pool::note_full(!room);
     room
 }
