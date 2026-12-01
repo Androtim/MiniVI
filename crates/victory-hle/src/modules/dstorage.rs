@@ -1643,6 +1643,16 @@ extern "system" fn error_record(this: QueueRef, out: *mut ErrorRecord) {
     unsafe { out.write_unaligned(record) };
 }
 
+/// Title address ranges `(address, bytes)` written by `request`.
+fn pending_ranges(request: &Request, size: usize) -> Vec<(usize, usize)> {
+    if request.options & PAGE_DESTINATION == 0 {
+        return vec![(request.destination as usize, size)];
+    }
+    let offset = (request.page_offset & 0xffff) as usize;
+    let pages = read_list(request.destination.cast(), offset, size);
+    super::xmem::shown_at(&pages, offset, size)
+}
+
 /// Reads, inflates and/or unpacks, and writes one request.
 fn execute(request: &Request) -> Result<(), HRESULT> {
     let options = request.options;
@@ -1668,6 +1678,11 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     }
     let bc = ((options & BCPACK) >> 1) as u8;
     let size = request.destination_size as usize;
+    // Track destination title memory while reading/unpacking/writing so concurrent
+    // GPU texture uploads wait until this request lands its bytes.
+    let _pending = victory_gpu::ds_hold_enabled()
+        .then(|| pending_ranges(request, size))
+        .and_then(|ranges| victory_gpu::title_memory_write_pending(&ranges));
     if options & (ZLIB | BCPACK) == 0 {
         if request.source_size > request.destination_size {
             return Err(fail(E_INVALIDARG, "source larger than destination"));

@@ -671,12 +671,15 @@ impl Lane {
             return;
         }
         let mut x = self.x;
-        if x < LOW && self.latch >= 0 {
+        let refill = if x < LOW && self.latch >= 0 {
             let b = self.latch as u32;
             self.latch = NONE;
             self.left = self.left.wrapping_sub(1);
             x = (x << 8) | b;
-        }
+            true
+        } else {
+            false
+        };
         self.need = self.left != 0 && self.latch < 0;
         if x > LOW {
             let model = &t.models[usize::from(self.model & 127)];
@@ -687,12 +690,18 @@ impl Lane {
             // At exactly 2^24 the lane neither reads nor decodes again; only a
             // lane that has delivered its symbols may end up there.
             self.x = x;
+        } else if refill && x < LOW {
+            // A final payload byte leaving `x` below 2^24 stays in payload
+            // phase for one drain step before requesting the next header.
+            self.x = x;
         } else {
-            // The fragment ends; a byte read in this step does not reach the carried state.
+            // The fragment ends; preserve any carried refill unless reset is set.
             self.state &= 0x30; // phase = 0
             self.need = self.latch < 0;
             if self.state & 0x10 != 0 {
                 self.x = 0;
+            } else {
+                self.x = x;
             }
         }
     }
@@ -700,6 +709,8 @@ impl Lane {
 
 /// Decodes one strip of `records.len()` blocks into `records`, advancing `lanes`
 /// and `src_pos` in place so state carries seamlessly across strips.
+/// `last_strip` is `true` for the final strip of the texture so completed lanes
+/// do not pull header bytes past their last symbol from slower peers.
 fn lanes_strip<const LANES: usize, const PER: usize, const STRIDE: usize>(
     t: &Tables,
     widths: &[u8; LANES],
@@ -707,6 +718,7 @@ fn lanes_strip<const LANES: usize, const PER: usize, const STRIDE: usize>(
     src: &[u8],
     src_pos: &mut usize,
     records: &mut [[u8; STRIDE]],
+    last_strip: bool,
 ) -> Result<(), Error> {
     debug_assert!(PER == 1 || PER == 2);
     debug_assert_eq!(STRIDE, LANES * PER);
@@ -828,12 +840,19 @@ fn lanes_strip<const LANES: usize, const PER: usize, const STRIDE: usize>(
         let rec = &mut records[block_idx];
         let mut taken = 0usize;
         let mut moved = false;
+        let final_symbol =
+            last_strip && block_idx + 1 == strip_blocks && (PER == 1 || sub + 1 == PER);
         for j in 0..LANES {
             let lane = &mut lanes[j];
             let bit = 1u32 << j;
             let before = taken;
             if !lane.stalled {
                 lane.step_slow(widths[j], t);
+            }
+            // A lane that has delivered its final symbol and exhausted its
+            // payload must not pull a trailing header byte meant for a peer.
+            if final_symbol && (done & bit) != 0 && lane.left == 0 {
+                continue;
             }
             let waiting = lane.out >= 0 && (done & bit) != 0;
             if lane.need && !waiting && taken < ROUND_BYTES && *src_pos < src.len() {
@@ -1017,10 +1036,19 @@ fn decode_bc1(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
     let rank1 = &t.rank1_quad;
     let mut block_base = 0usize;
 
+    let total_blocks = dst.len() / 8;
     for out_strip in dst.chunks_mut(STRIP * 8) {
         let n = out_strip.len() / 8;
         let recs = &mut strip_buf[..n];
-        lanes_strip::<12, 1, 12>(t, &BC1_WIDTHS, &mut lanes, src, &mut src_pos, recs)?;
+        lanes_strip::<12, 1, 12>(
+            t,
+            &BC1_WIDTHS,
+            &mut lanes,
+            src,
+            &mut src_pos,
+            recs,
+            block_base + n == total_blocks,
+        )?;
         for (k, (s, out)) in recs.iter().zip(out_strip.chunks_exact_mut(8)).enumerate() {
             let i = block_base + k;
             let (ep_ref, ix_ref) = references_unpaired(s);
@@ -1055,10 +1083,19 @@ fn decode_bc3(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
     let rank3c = &t.rank3c_quad;
     let mut block_base = 0usize;
 
+    let total_blocks = dst.len() / 16;
     for out_strip in dst.chunks_mut(STRIP * 16) {
         let n = out_strip.len() / 16;
         let recs = &mut strip_buf[..n];
-        lanes_strip::<12, 2, 24>(t, &BC3_WIDTHS, &mut lanes, src, &mut src_pos, recs)?;
+        lanes_strip::<12, 2, 24>(
+            t,
+            &BC3_WIDTHS,
+            &mut lanes,
+            src,
+            &mut src_pos,
+            recs,
+            block_base + n == total_blocks,
+        )?;
         for (k, (s, out)) in recs.iter().zip(out_strip.chunks_exact_mut(16)).enumerate() {
             let i = block_base + k;
             let (ep_ref, ix_ref) = references_paired(s);
@@ -1097,10 +1134,19 @@ fn decode_bc4(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
     let rank4 = &t.rank4_pair;
     let mut block_base = 0usize;
 
+    let total_blocks = dst.len() / 8;
     for out_strip in dst.chunks_mut(STRIP * 8) {
         let n = out_strip.len() / 8;
         let recs = &mut strip_buf[..n];
-        lanes_strip::<12, 1, 12>(t, &BC4_WIDTHS, &mut lanes, src, &mut src_pos, recs)?;
+        lanes_strip::<12, 1, 12>(
+            t,
+            &BC4_WIDTHS,
+            &mut lanes,
+            src,
+            &mut src_pos,
+            recs,
+            block_base + n == total_blocks,
+        )?;
         for (k, (s, out)) in recs.iter().zip(out_strip.chunks_exact_mut(8)).enumerate() {
             let i = block_base + k;
             let (ep_ref, ix_ref) = references_unpaired(s);
@@ -1130,10 +1176,19 @@ fn decode_bc5(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
     let rank5 = &t.rank5_pair;
     let mut block_base = 0usize;
 
+    let total_blocks = dst.len() / 16;
     for out_strip in dst.chunks_mut(STRIP * 16) {
         let n = out_strip.len() / 16;
         let recs = &mut strip_buf[..n];
-        lanes_strip::<12, 2, 24>(t, &BC5_WIDTHS, &mut lanes, src, &mut src_pos, recs)?;
+        lanes_strip::<12, 2, 24>(
+            t,
+            &BC5_WIDTHS,
+            &mut lanes,
+            src,
+            &mut src_pos,
+            recs,
+            block_base + n == total_blocks,
+        )?;
         for (k, (s, out)) in recs.iter().zip(out_strip.chunks_exact_mut(16)).enumerate() {
             let i = block_base + k;
             let (ep_ref, ix_ref) = references_paired(s);
@@ -1324,10 +1379,19 @@ fn decode_bc7(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
     let ctrl7_meta = &t.ctrl7_meta;
     let mut block_base = 0usize;
 
+    let total_blocks = dst.len() / 16;
     for out_strip in dst.chunks_mut(STRIP * 16) {
         let n = out_strip.len() / 16;
         let recs = &mut strip_buf[..n];
-        lanes_strip::<16, 2, 32>(t, &BC7_WIDTHS, &mut lanes, src, &mut src_pos, recs)?;
+        lanes_strip::<16, 2, 32>(
+            t,
+            &BC7_WIDTHS,
+            &mut lanes,
+            src,
+            &mut src_pos,
+            recs,
+            block_base + n == total_blocks,
+        )?;
         for (k, (s, block)) in recs.iter().zip(out_strip.chunks_exact_mut(16)).enumerate() {
             let i = block_base + k;
             let (ep_ref, ix_ref) = references_paired(s);
@@ -1683,10 +1747,19 @@ fn decode_bc6(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
     let z = |v: u16| (v >> 1) ^ (v & 1).wrapping_neg();
     let mut block_base = 0usize;
 
+    let total_blocks = dst.len() / 16;
     for out_strip in dst.chunks_mut(STRIP * 16) {
         let n = out_strip.len() / 16;
         let recs = &mut strip_buf[..n];
-        lanes_strip::<16, 2, 32>(t, &BC6_WIDTHS, &mut lanes, src, &mut src_pos, recs)?;
+        lanes_strip::<16, 2, 32>(
+            t,
+            &BC6_WIDTHS,
+            &mut lanes,
+            src,
+            &mut src_pos,
+            recs,
+            block_base + n == total_blocks,
+        )?;
         for (k, (s, block)) in recs.iter().zip(out_strip.chunks_exact_mut(16)).enumerate() {
             let i = block_base + k;
             let (ep_ref, ix_ref) = references_paired(s);
@@ -2013,12 +2086,15 @@ mod tests {
                     return Ok(());
                 }
                 let mut x = self.x;
-                if x < LOW
+                let refill = if x < LOW
                     && let Some(b) = self.latch.take()
                 {
                     self.left = self.left.wrapping_sub(1);
                     x = x << 8 | u32::from(b);
-                }
+                    true
+                } else {
+                    false
+                };
                 self.need = self.left != 0 && self.latch.is_none();
                 if x > LOW {
                     let freq = &t.freq[usize::from(self.model)];
@@ -2037,11 +2113,15 @@ mod tests {
                     self.out = Some(sym as u8);
                 } else if self.left != 0 {
                     self.x = x;
+                } else if refill && x < LOW {
+                    self.x = x;
                 } else {
                     self.phase = 0;
                     self.need = self.latch.is_none();
                     if self.reset {
                         self.x = 0;
+                    } else {
+                        self.x = x;
                     }
                 }
                 Ok(())
@@ -2077,11 +2157,15 @@ mod tests {
             let mut at = 0;
             while pos < blocks * per {
                 let (mut taken, mut moved) = (0, false);
+                let final_symbol = pos + 1 == blocks * per;
                 for (j, lane) in lanes.iter_mut().enumerate() {
                     let bit = 1 << j;
                     let before = taken;
                     if !lane.stalled {
                         lane.step(t)?;
+                    }
+                    if final_symbol && (done & bit) != 0 && lane.left == 0 {
+                        continue;
                     }
                     let waiting = lane.out.is_some() && done & bit != 0;
                     if lane.need
@@ -2891,7 +2975,16 @@ mod tests {
         let mut got = vec![[0u8; 12]; records.len()];
         let mut lanes = [Lane::new(); 12];
         let mut src_pos = 0;
-        lanes_strip::<12, 1, 12>(&t, &BC4_LANES, &mut lanes, &src, &mut src_pos, &mut got).unwrap();
+        lanes_strip::<12, 1, 12>(
+            &t,
+            &BC4_LANES,
+            &mut lanes,
+            &src,
+            &mut src_pos,
+            &mut got,
+            true,
+        )
+        .unwrap();
         assert_eq!(got.as_flattened(), records.concat());
     }
 
@@ -3293,7 +3386,9 @@ mod tests {
                     let mut got = vec![[0u8; $S]; blocks];
                     let mut lanes = [Lane::new(); $L];
                     let mut src_pos = 0;
+                    let mut base = 0usize;
                     for chunk in got.chunks_mut(STRIP) {
+                        let last = base + chunk.len() == blocks;
                         lanes_strip::<$L, $P, $S>(
                             &t,
                             &$widths,
@@ -3301,8 +3396,10 @@ mod tests {
                             &src,
                             &mut src_pos,
                             chunk,
+                            last,
                         )
                         .unwrap();
+                        base += chunk.len();
                     }
                     assert_eq!(
                         got.as_flattened(),
@@ -3712,5 +3809,147 @@ mod tests {
             let ok = ix.bits[1] == 0 && (k == 0 || ix.ix[0][0] == widths);
             assert!(ok, "entry {k}: {:?}", ix.ix);
         }
+    }
+
+    #[test]
+    fn fragment_end_refill_below_low_is_kept_and_drained() {
+        let t = Tables::parse(&tables()).unwrap();
+        // A final payload refill leaving `x < LOW` stays in payload phase for
+        // one drain step before transitioning to phase 0, preserving `x`.
+        let mut lane = Lane {
+            x: 0x0000_2345,
+            left: 1,
+            latch: 0x67,
+            out: NONE,
+            model: 0,
+            need: true,
+            stalled: false,
+            state: 3, // phase = 3, reset = 0
+        };
+        lane.step_slow(4, &t);
+        assert_eq!(lane.phase(), 3);
+        assert_eq!(lane.x, 0x0023_4567);
+        assert_eq!(lane.left, 0);
+        assert!(!lane.need);
+        assert_eq!(lane.out, NONE);
+
+        lane.step_slow(4, &t);
+        assert_eq!(lane.phase(), 0);
+        assert_eq!(lane.x, 0x0023_4567);
+        assert!(lane.need);
+
+        // When `reset` is set, transitioning to phase 0 clears `x` to 0.
+        let mut reset_lane = Lane {
+            x: LOW,
+            left: 0,
+            latch: NONE,
+            out: NONE,
+            model: 0,
+            need: false,
+            stalled: false,
+            state: 0x13, // phase = 3, reset = 1
+        };
+        reset_lane.step_slow(4, &t);
+        assert_eq!(reset_lane.phase(), 0);
+        assert_eq!(reset_lane.x, 0);
+        assert!(reset_lane.need);
+
+        // When `!reset` and `x == LOW` at fragment end, `x` is preserved.
+        let mut keep_exact_low = Lane {
+            x: 0x0001_0000,
+            left: 1,
+            latch: 0x00,
+            out: NONE,
+            model: 0,
+            need: true,
+            stalled: false,
+            state: 3,
+        };
+        keep_exact_low.step_slow(4, &t);
+        assert_eq!(keep_exact_low.phase(), 0);
+        assert_eq!(keep_exact_low.x, LOW);
+        assert!(keep_exact_low.need);
+    }
+
+    #[test]
+    fn finished_lane_with_empty_payload_does_not_steal_peer_byte_on_final_symbol() {
+        let raw = tables();
+        let t = Tables::parse(&raw).unwrap();
+        let rt = ref_oracle::RefTables::parse(&raw).unwrap();
+        let records = random_records(&BC1_WIDTHS, 1, 1, false);
+        let full = stream(&rt, &BC1_WIDTHS, 1, &records);
+
+        // Find the exact prefix needed by setting up a 1-block state where lanes 0..11
+        // already decoded vs haven't, OR simulate the exact final-symbol slow round:
+        // lane 0 has already delivered its symbol with left == 0 (need=true in phase 0),
+        // while lane 11 still has one refill byte in `src` needed to emit its final symbol.
+        let mut got = vec![[0u8; 12]; 1];
+        let mut lanes = [Lane::new(); 12];
+        let mut src_pos = 0;
+        lanes_strip::<12, 1, 12>(&t, &BC1_WIDTHS, &mut lanes, &full, &mut src_pos, &mut got, true)
+            .unwrap();
+        assert_eq!(got[0], records[0].as_slice());
+
+        // Now place lane 0 in finished-payload state at fragment end (`left = 0`,
+        // `phase = 0`, `need = true`) right after delivering block 0, and verify it
+        // does not consume the single remaining byte needed by lane 1 during the final
+        // symbol round (`src` truncated to just enough for lane 1).
+        let mut slow_lanes = [Lane::new(); 12];
+        // Pre-populate lanes 0..=11 so all have phase=3 and enough state to emit 1 symbol,
+        // except lane 0 emits immediately and hits left=0 with phase=0 on step 1, while
+        // lane 1 needs 1 byte from `tiny_src` to cross LOW and emit.
+        for j in 0..12 {
+            slow_lanes[j] = Lane {
+                x: LOW + 1,
+                left: 0,
+                latch: NONE,
+                out: NONE,
+                model: 0,
+                need: false,
+                stalled: false,
+                state: 3,
+            };
+        }
+        // Make lane 1 need a refill byte from `tiny_src` (x = 0x0001_0001, left = 1 -> 0x0100_0100 > LOW).
+        slow_lanes[1].x = 0x0001_0001;
+        slow_lanes[1].left = 1;
+        slow_lanes[1].need = true;
+        // On round 1: lanes 0 and 2..11 emit immediately (with left=0 -> phase=0 on round 2),
+        // and lane 1 latches 0xff as the ONLY byte in tiny_src if ROUND_BYTES isn't exhausted.
+        // Instead, put lane 0..10 in `phase=0, need=true, left=0` already with `done` set for 0..=10
+        // isn't possible across calls, so give tiny_src 1 byte AFTER 4 phantom slots?
+        // Actually in round 1: lanes 0..=11 all step first; lanes 0,2..=11 emit (`done` gets them!),
+        // lane 1 takes the ONLY byte `0x80` on round 1 -> if lane 0 weren't skipped on round 2, no;
+        // trigger lane 1 needing 2 bytes across two rounds while lanes 0..11 except 1 have `done` set:
+        // lane 1 stays at `x = 0x0000_0101, left = 2`: needs 2 bytes (2 rounds).
+        slow_lanes[1].x = 0x0000_0101;
+        slow_lanes[1].left = 2;
+        slow_lanes[1].need = true;
+        // Notice: make ONLY lane 0, 2, 3, 4 already at x = LOW + 1 (they emit in round 1 -> round 2
+        // they have done=true, left=0, phase=0, need=true!). In round 2, lanes 0, 2, 3, 4, and 5..=11
+        // all want a byte! Without skipping finished lanes (done & bit != 0 && left == 0),
+        // lanes 0, 2, 3, 4 would consume the 4 bytes of ROUND_BYTES in round 2 BEFORE lane 1?
+        // Better yet: give lanes 0,2,3,4 DONE via round 1, and ONLY 1 byte for lane 1 on round 2!
+        // `tiny_src` = [byte1_for_lane1, byte2_for_lane1] (len = 2).
+        // Round 1: lanes 0,2..=11 emit (`done` skips 1), lane 1 latches tiny_src[0] (`taken=1`).
+        // Round 2: lanes 0,2..=11 step into phase=0 (`need=true`, `left=0`, `done & bit != 0`),
+        //          lane 1 shifts tiny_src[0] (now `x=0x01_01_ff < LOW`, `left=1`, `need=true`).
+        //          Without the fix, lane 0 (`j=0 < j=1`) would steal `tiny_src[1]` as a header,
+        //          leaving `tiny_src` empty for lane 1 and returning Err(stream ends early)!
+        //          With the fix, lane 0 is skipped so lane 1 latches `tiny_src[1]` and succeeds!
+        let tiny_src = [0xffu8, 0xffu8];
+        let mut pos = 0usize;
+        let mut out_rec = [[0u8; 12]; 1];
+        lanes_strip::<12, 1, 12>(
+            &t,
+            &BC1_WIDTHS,
+            &mut slow_lanes,
+            &tiny_src,
+            &mut pos,
+            &mut out_rec,
+            true,
+        )
+        .unwrap();
+        assert_eq!(pos, tiny_src.len(), "peer lane consumed only its own bytes");
     }
 }

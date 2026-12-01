@@ -37,6 +37,7 @@ mod detile;
 pub mod device;
 #[cfg(windows)]
 mod draw;
+mod ds_hold;
 pub mod dxgi;
 #[cfg(windows)]
 pub mod ending;
@@ -119,6 +120,7 @@ mod watch;
 #[cfg(windows)]
 mod texback;
 
+pub use ds_hold::{PendingWrite as PendingTitleWrite, enabled as ds_hold_enabled, register as title_memory_write_pending};
 #[cfg(windows)]
 pub use host::on_failure;
 /// Reserves the address space for memory shaders read by address; call it
