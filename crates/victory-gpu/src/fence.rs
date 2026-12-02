@@ -217,6 +217,8 @@ pub(crate) fn written(at: usize, bytes: usize) {
     // SAFETY: a live fence: one being dropped is taken off the list first,
     // under the lock held here.
     let fence = unsafe { &*(fence as *const Fence) };
+    #[cfg(windows)]
+    let addr = (&raw const fence.value).cast();
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     let value = fence.value.load(Ordering::Acquire);
     waiters.retain(|&(wanted, event)| {
@@ -226,6 +228,14 @@ pub(crate) fn written(at: usize, bytes: usize) {
         }
         !reached
     });
+    drop(waiters);
+    drop(live);
+    #[cfg(windows)]
+    // SAFETY: wake any thread blocked in WaitOnAddress on the fence's GPU VA;
+    // WakeByAddressAll uses the address as a key without dereferencing it.
+    unsafe {
+        windows_sys::Win32::System::Threading::WakeByAddressAll(addr);
+    }
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     let _called = crate::timeline::span("a fence set");
@@ -368,6 +378,36 @@ mod tests {
             // SAFETY: ours.
             unsafe { CloseHandle(e) };
         }
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_write_at_the_fence_address_wakes_wait_on_address() {
+        use windows_sys::Win32::System::Threading::WaitOnAddress;
+
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 0, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        let at = slot::<extern "system" fn(This) -> u64>(f, 0x60)(f) as usize;
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            crate::queue::Written::Value(42).write(at as *mut u8, 8);
+        });
+        let undesired = 0u64;
+        let start = std::time::Instant::now();
+        // SAFETY: `at` points to the live fence's 8-byte atomic value.
+        let woke = unsafe {
+            WaitOnAddress(
+                at as *const c_void,
+                (&raw const undesired).cast(),
+                size_of::<u64>(),
+                5000,
+            )
+        };
+        assert_ne!(woke, 0, "WaitOnAddress must wake on fence::written instead of timing out");
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(completed(f), 42);
+        writer.join().unwrap();
         assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
     }
 
