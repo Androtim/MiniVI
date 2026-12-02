@@ -130,6 +130,7 @@ const KEPT: &[&str] = &[
     "VICTORY_LOG",
     "VICTORY_INPUT_RECORD",
     "VICTORY_INPUT_PLAY",
+    "VICTORY_AUTO_PRELOAD",
 ];
 
 const FG_TYPES: [&str; 3] = ["auto", "dlss", "fsr"];
@@ -193,6 +194,109 @@ pub(crate) struct Play {
     /// F1 menu's "PRELOAD SHADERS" does): a while, maybe long.
     #[arg(long)]
     pub(crate) preload: bool,
+    /// Skip automatic first-run shader warmup before launching.
+    #[arg(long)]
+    pub(crate) no_preload: bool,
+}
+
+const PRELOAD_STAMP_FILE: &str = "preload-stamp.txt";
+
+/// Whether launching should run explicit preload, automatic cold-cache warmup, or neither.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PreloadAction {
+    Skip,
+    Explicit,
+    Auto,
+}
+
+pub(crate) fn decide_preload(
+    explicit: bool,
+    no_preload: bool,
+    auto_env: Option<&std::ffi::OsStr>,
+    cache_warm: bool,
+) -> PreloadAction {
+    if explicit {
+        PreloadAction::Explicit
+    } else if no_preload || auto_env.is_some_and(|v| v == "0") {
+        PreloadAction::Skip
+    } else if !cache_warm {
+        PreloadAction::Auto
+    } else {
+        PreloadAction::Skip
+    }
+}
+
+fn compute_preload_stamp(translation: [u8; 32], adapter_driver: [u8; 32], title_folder: &Path) -> String {
+    let canonical = std::fs::canonicalize(title_folder).unwrap_or_else(|_| title_folder.to_path_buf());
+    let norm = canonical.to_string_lossy().trim_start_matches(r"\\?\").to_lowercase();
+    let mut h = blake3::Hasher::new();
+    h.update(b"minivi-preload-v1\0");
+    h.update(&translation);
+    h.update(&adapter_driver);
+    h.update(norm.as_bytes());
+    h.finalize().to_hex()[..32].to_owned()
+}
+
+pub(crate) fn current_preload_stamp(title_folder: &Path) -> String {
+    let translation = victory_hle::shader_cache::translation_settings_stamp();
+    let adapter_driver = victory_hle::streamline::adapter_driver_stamp().unwrap_or([0u8; 32]);
+    compute_preload_stamp(translation, adapter_driver, title_folder)
+}
+
+fn has_shader_cache_entries(shaders_dir: &Path) -> bool {
+    shaders_dir.is_dir()
+        && walkdir::WalkDir::new(shaders_dir)
+            .max_depth(3)
+            .into_iter()
+            .filter_map(Result::ok)
+            .any(|e| e.file_type().is_file() && e.metadata().is_ok_and(|m| m.len() > 0))
+}
+
+fn is_cache_warm_in(cache_dir: &Path, expected_stamp: &str) -> bool {
+    let Ok(recorded) = std::fs::read_to_string(cache_dir.join(PRELOAD_STAMP_FILE)) else {
+        return false;
+    };
+    recorded.trim() == expected_stamp && has_shader_cache_entries(&cache_dir.join("shaders"))
+}
+
+pub(crate) fn cache_is_warm(exe: &Path) -> bool {
+    let Ok(cfg) = victory_core::Config::load() else {
+        return false;
+    };
+    let folder = exe.parent().map(Path::to_path_buf).unwrap_or_default();
+    let expected = current_preload_stamp(&folder);
+    is_cache_warm_in(&cfg.cache_dir, &expected)
+}
+
+fn write_preload_stamp_in(cache_dir: &Path, stamp: &str) {
+    if !has_shader_cache_entries(&cache_dir.join("shaders")) {
+        return;
+    }
+    let _ = std::fs::create_dir_all(cache_dir);
+    let tmp = cache_dir.join(format!("{PRELOAD_STAMP_FILE}.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, format!("{stamp}\r\n")).is_ok() {
+        let dest = cache_dir.join(PRELOAD_STAMP_FILE);
+        if std::fs::rename(&tmp, &dest).is_err() {
+            let _ = std::fs::write(&dest, format!("{stamp}\r\n"));
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+pub(crate) fn write_preload_stamp(title_folder: &Path) {
+    let Ok(cfg) = victory_core::Config::load() else {
+        return;
+    };
+    let stamp = current_preload_stamp(title_folder);
+    write_preload_stamp_in(&cfg.cache_dir, &stamp);
+}
+
+/// Notice shown before automatic first-run shader warmup begins.
+pub(crate) fn explain_auto_preload() {
+    println!();
+    println!("First-time setup: warming shaders so gameplay runs smoothly (one-time)...");
+    println!("(Progress is saved automatically; skip with --no-preload or VICTORY_AUTO_PRELOAD=0.)");
+    println!();
 }
 
 /// What a preload is, said before it begins.
@@ -209,21 +313,28 @@ pub(crate) fn explain_preload() {
 
 /// Runs `victory preload` over the title's folder with this start's settings
 /// (the translations depend on them), then lets the start go on, whatever came of it.
-pub(crate) fn preload(exe: &Path) {
+pub(crate) fn preload(exe: &Path, auto: bool) {
     let folder = exe.parent().map(Path::to_path_buf).unwrap_or_default();
     let began = std::time::Instant::now();
     let done = std::env::current_exe().and_then(|program| {
-        std::process::Command::new(program)
-            .arg("preload")
-            .arg(&folder)
+        let mut cmd = std::process::Command::new(program);
+        cmd.arg("preload");
+        if auto {
+            cmd.arg("--auto");
+        }
+        cmd.arg(&folder)
             // Its own lines in this window; the start's log is the title's.
             .env_remove("VICTORY_LOG_FILE")
             .status()
     });
-    let minutes = began.elapsed().as_secs_f64() / 60.0;
+    let secs = began.elapsed().as_secs_f64();
     match done {
-        Ok(s) if s.success() => println!("Shaders preloaded in {minutes:.1} min. Starting the game."),
-        Ok(s) => println!("The preload stopped ({s}) after {minutes:.1} min; what it did is kept. Starting the game."),
+        Ok(s) if s.success() && secs < 60.0 => println!("Shaders warmed in {secs:.1} s. Starting the game."),
+        Ok(s) if s.success() => println!("Shaders preloaded in {:.1} min. Starting the game.", secs / 60.0),
+        Ok(s) => println!(
+            "The preload stopped ({s}) after {:.1} min; what it did is kept. Starting the game.",
+            secs / 60.0
+        ),
         Err(e) => println!("The preload did not start ({e}). Starting the game."),
     }
 }
@@ -1102,6 +1213,9 @@ fn restart_args(exe: &Path, o: &Play) -> String {
         parts.push("--fps".to_owned());
         parts.push(o.fps.to_string());
     }
+    if o.no_preload {
+        parts.push("--no-preload".to_owned());
+    }
     for entry in &o.more {
         parts.push("--set".to_owned());
         parts.push(ps_quote(entry));
@@ -1136,6 +1250,7 @@ mod tests {
             fps: 1000,
             more: Vec::new(),
             preload: false,
+            no_preload: false,
         }
     }
 
@@ -1512,5 +1627,56 @@ mod tests {
     fn kept_preserves_input_script_env_vars() {
         assert!(KEPT.contains(&"VICTORY_INPUT_RECORD"));
         assert!(KEPT.contains(&"VICTORY_INPUT_PLAY"));
+    }
+
+    #[test]
+    fn decide_preload_respects_explicit_opt_outs_and_cache_warmth() {
+        use std::ffi::OsStr;
+        assert_eq!(decide_preload(true, false, None, true), PreloadAction::Explicit);
+        assert_eq!(decide_preload(true, true, Some(OsStr::new("0")), true), PreloadAction::Explicit);
+        assert_eq!(decide_preload(false, true, None, false), PreloadAction::Skip);
+        assert_eq!(decide_preload(false, false, Some(OsStr::new("0")), false), PreloadAction::Skip);
+        assert_eq!(decide_preload(false, false, Some(OsStr::new("1")), false), PreloadAction::Auto);
+        assert_eq!(decide_preload(false, false, None, false), PreloadAction::Auto);
+        assert_eq!(decide_preload(false, false, None, true), PreloadAction::Skip);
+    }
+
+    #[test]
+    fn preload_stamp_validity_and_invariance() {
+        let dir = std::env::temp_dir().join(format!("victory-preload-stamp-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("shaders")).unwrap();
+
+        let stamp = compute_preload_stamp([1u8; 32], [2u8; 32], Path::new(r"C:\Titles\Sample"));
+        assert_eq!(stamp, compute_preload_stamp([1u8; 32], [2u8; 32], Path::new(r"C:\Titles\Sample")));
+        assert_ne!(stamp, compute_preload_stamp([9u8; 32], [2u8; 32], Path::new(r"C:\Titles\Sample")));
+        assert_ne!(stamp, compute_preload_stamp([1u8; 32], [8u8; 32], Path::new(r"C:\Titles\Sample")));
+        assert_ne!(stamp, compute_preload_stamp([1u8; 32], [2u8; 32], Path::new(r"C:\Titles\Other")));
+
+        assert!(!is_cache_warm_in(&dir, &stamp));
+
+        // Stamp file alone without cached shader blobs is still cold.
+        std::fs::write(dir.join(PRELOAD_STAMP_FILE), format!("{stamp}\r\n")).unwrap();
+        assert!(!is_cache_warm_in(&dir, &stamp));
+
+        // Adding a cached shader blob makes it warm for matching stamps, cold on mismatch.
+        std::fs::write(dir.join("shaders").join("entry.dxil"), b"cached").unwrap();
+        assert!(is_cache_warm_in(&dir, &stamp));
+        assert!(!is_cache_warm_in(&dir, "stale-stamp"));
+
+        let new_stamp = compute_preload_stamp([3u8; 32], [4u8; 32], Path::new(r"C:\Titles\Sample"));
+        write_preload_stamp_in(&dir, &new_stamp);
+        assert!(is_cache_warm_in(&dir, &new_stamp));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restart_args_and_kept_preserve_no_preload_and_auto_env() {
+        assert!(KEPT.contains(&"VICTORY_AUTO_PRELOAD"));
+        let mut o = options();
+        o.no_preload = true;
+        let args = restart_args(Path::new(r"C:\Game\game.exe"), &o);
+        assert!(args.contains("--no-preload"), "{args}");
     }
 }

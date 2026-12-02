@@ -283,7 +283,9 @@ pub fn keys(dir: &Path) -> Result<Vec<String>> {
 pub fn fingerprint() -> String {
     let mut h = blake3::Hasher::new();
     h.update(&crate::shader_cache::translation());
-    if let Some(host) = crate::host::host() {
+    if let Some(stamp) = crate::streamline::adapter_driver_stamp() {
+        h.update(&stamp);
+    } else if let Some(host) = crate::host::host() {
         h.update(&host.driver().to_le_bytes());
     }
     h.update(&super::samplers::order());

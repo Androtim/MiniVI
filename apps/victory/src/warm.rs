@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -20,6 +20,15 @@ const LONGEST: Duration = Duration::from_secs(180);
 
 /// As the runs count one that takes long.
 const SLOW_MS: f64 = 1000.0;
+
+fn warm_progress_line(done: usize, total: usize, secs: f64, suffix: &str) -> String {
+    let pct = if total == 0 {
+        100.0
+    } else {
+        done as f64 * 100.0 / total as f64
+    };
+    format!("{done} of {total} ({pct:.0}%){suffix}, {secs:.0} s")
+}
 
 fn folder() -> Result<PathBuf> {
     let cfg = victory_core::Config::load()?;
@@ -83,6 +92,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     }
     let chunks: Vec<&[usize]> = all.chunks(AT_ONCE).collect();
     let next = AtomicUsize::new(0);
+    let last_report_sec = AtomicU64::new(0);
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
@@ -102,10 +112,22 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                             state.0.push(ms);
                             state.1 += usize::from(!there);
                             let count = state.0.len();
-                            if count % 1000 == 0 {
-                                println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
-                            }
                             drop(state);
+                            let secs = began.elapsed().as_secs();
+                            let last = last_report_sec.load(Ordering::Relaxed);
+                            let time_due = secs >= last.saturating_add(3)
+                                && last_report_sec
+                                    .compare_exchange(last, secs, Ordering::Relaxed, Ordering::Relaxed)
+                                    .is_ok();
+                            if count.is_multiple_of(250) || time_due {
+                                if count.is_multiple_of(250) {
+                                    last_report_sec.store(secs, Ordering::Relaxed);
+                                }
+                                println!(
+                                    "{}",
+                                    warm_progress_line(count, all.len(), began.elapsed().as_secs_f64(), "")
+                                );
+                            }
                             let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
                         });
                         rest = &rest[made.min(rest.len())..];
@@ -180,8 +202,16 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
                     let Some((_, there)) = came else { return };
                     made.fetch_add(usize::from(there), Ordering::Relaxed);
                     let n = count.fetch_add(1, Ordering::Relaxed) + 1;
-                    if n.is_multiple_of(500) {
-                        println!("{n} of {total} in the library, {:.0} s", began.elapsed().as_secs_f64());
+                    if n.is_multiple_of(250) {
+                        println!(
+                            "{}",
+                            warm_progress_line(
+                                n,
+                                total,
+                                began.elapsed().as_secs_f64(),
+                                " in the pipeline library",
+                            )
+                        );
                     }
                 });
             });
@@ -281,4 +311,16 @@ fn make(dir: &Path, these: &str) -> Result<()> {
     // Without what a run's end does (nothing to save, the host's threads).
     let _ = out.flush();
     std::process::exit(0)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn warm_progress_line_formats_percentage_and_elapsed() {
+        assert_eq!(super::warm_progress_line(250, 1000, 12.4, ""), "250 of 1000 (25%), 12 s");
+        assert_eq!(
+            super::warm_progress_line(0, 0, 0.0, " in the pipeline library"),
+            "0 of 0 (100%) in the pipeline library, 0 s"
+        );
+    }
 }

@@ -632,6 +632,29 @@ pub fn adapter_vram_mb() -> Option<u64> {
     default_adapter_desc().map(|a| a.2)
 }
 
+/// Stable 256-bit stamp of the default DXGI adapter identity and graphics
+/// driver version, queried via DXGI without creating a D3D12 device.
+pub fn adapter_driver_stamp() -> Option<[u8; 32]> {
+    let adapter: IDXGIAdapter1 = if let Some((adapter, _, _)) = victory_shader::emit::host::hardware_adapter() {
+        adapter
+    } else {
+        // SAFETY: plain DXGI enumeration.
+        unsafe { CreateDXGIFactory1::<IDXGIFactory1>().ok()?.EnumAdapters1(0).ok()? }
+    };
+    // SAFETY: plain DXGI adapter metadata and UMD driver version query.
+    let desc = unsafe { adapter.GetDesc1() }.ok()?;
+    // SAFETY: plain DXGI interface version query.
+    let driver = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0);
+    let mut h = blake3::Hasher::new();
+    h.update(b"adapter-driver-v1\0");
+    h.update(&desc.VendorId.to_le_bytes());
+    h.update(&desc.DeviceId.to_le_bytes());
+    h.update(&desc.SubSysId.to_le_bytes());
+    h.update(&desc.Revision.to_le_bytes());
+    h.update(&driver.to_le_bytes());
+    Some(*h.finalize().as_bytes())
+}
+
 /// Whether a card of this name runs DLSS Frame Generation: a GeForce RTX of
 /// the 40 or 50 series ("NVIDIA GeForce RTX 4070 SUPER", "... RTX 5090 Laptop GPU").
 pub fn dlss_framegen_card(name: &str) -> bool {
@@ -2322,5 +2345,10 @@ mod tests {
         assert!(dlssg_inputs_ready(ok, ok));
         assert!(!dlssg_inputs_ready(rejected, ok));
         assert!(!dlssg_inputs_ready(ok, rejected));
+    }
+
+    #[test]
+    fn adapter_driver_stamp_is_deterministic_when_available() {
+        assert_eq!(adapter_driver_stamp(), adapter_driver_stamp());
     }
 }
