@@ -1913,10 +1913,31 @@ static FG_WANTED: AtomicU32 = AtomicU32::new(u32::MAX);
 static FG_PER: AtomicU32 = AtomicU32::new(1);
 
 fn framegen_wanted() -> u32 {
+    if framegen_off_by_phase() {
+        return 0;
+    }
     match FG_WANTED.load(Relaxed) {
         u32::MAX => framegen_times(),
         n => n,
     }
+}
+
+/// `VICTORY_FRAMEGEN_OFF` named in `VICTORY_AB`: frame generation (DLSS's or
+/// FSR 3's) off while that switch's phases are on, and as asked in the
+/// others, so that one run measures what it costs the frames rendered, place
+/// for place. Nothing outside `VICTORY_AB` (diagnostics builds). Measured
+/// with it: DLSS frame generation 4x cost the rendered frame 1.35 +-
+/// 0.58 ms of 58 at the median (46 phases of 10 s, RTX 5090).
+#[cfg(feature = "diagnostics")]
+fn framegen_off_by_phase() -> bool {
+    static BIT: OnceLock<Option<u32>> = OnceLock::new();
+    BIT.get_or_init(|| crate::ab::bit("VICTORY_FRAMEGEN_OFF")).is_some_and(crate::ab::on)
+}
+
+/// Without diagnostics there are no phases: as asked.
+#[cfg(not(feature = "diagnostics"))]
+fn framegen_off_by_phase() -> bool {
+    false
 }
 
 /// Whether frame generation can be switched and changed while the title runs: it was planned
