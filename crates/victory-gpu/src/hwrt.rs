@@ -2854,7 +2854,6 @@ fn execute_op(list: &HostList, op: HwRtOp) -> bool {
 
 /// Returns the host DXR TLAS GPU VA for `console_tlas_va` (keeping its buffer alive
 /// on `list`), or the empty dummy TLAS if absent.
-#[allow(dead_code)]
 pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64) -> u64 {
     let Some(mgr) = manager() else { return 0 };
     if console_tlas_va != 0 {
@@ -2873,7 +2872,6 @@ pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64) -> u64 {
 }
 
 /// Returns `(host_tlas_gpu_va, kept_resource)` for a host descriptor heap SRV.
-#[allow(dead_code)]
 pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Resource)> {
     let mgr = manager()?;
     if console_tlas_va != 0 {
@@ -2929,11 +2927,64 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
     }
 }
 
-/// Logs periodic hardware RT build, cache, memory-budget, and input-sanitization telemetry.
-pub(crate) fn report_line(_frames: f64) {
+/// Compute programs with BVH traversal loops seen: `[all lifted, partly lifted, fell back]`.
+static PROGRAMS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Dispatches of those compute programs since the last report line.
+static DISPATCHES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// `0` if every loop lifted, `1` if partly lifted, `2` if none; `None` if no traversal loops.
+fn lift_class(q: &victory_shader::emit::RayQueries) -> Option<usize> {
+    let (found, lifted) = (q.found(), q.lifted());
+    (found > 0).then_some(if lifted == found {
+        0
+    } else if lifted > 0 {
+        1
+    } else {
+        2
+    })
+}
+
+/// Records `RayQuery` traversal-loop lifting outcomes when a compute shader finishes translation.
+pub(crate) fn note_program(container: &[u8], q: &victory_shader::emit::RayQueries) {
     if !requested() {
         return;
     }
+    let Some(class) = lift_class(q) else { return };
+    PROGRAMS[class].fetch_add(1, Ordering::Relaxed);
+    tracing::info!(
+        program = format_args!("{:08x}", victory_shader::emit::program_key(container)),
+        "ray queries lifted {} of {} (bvh64 {}/{}, bvh32 {}/{}), fell back: {}",
+        q.lifted(),
+        q.found(),
+        q.lifted[0],
+        q.found[0],
+        q.lifted[1],
+        q.found[1],
+        q.why.as_deref().unwrap_or("none")
+    );
+}
+
+/// Records a dispatch of a compute shader that contains BVH traversal loops.
+pub(crate) fn note_dispatch(q: &victory_shader::emit::RayQueries) {
+    if let Some(class) = lift_class(q) {
+        DISPATCHES[class].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Logs periodic hardware RT build, cache, memory-budget, and input-sanitization telemetry.
+pub(crate) fn report_line(frames: f64) {
+    if !requested() {
+        return;
+    }
+    let [whole, partly, none] = PROGRAMS.each_ref().map(|c| c.load(Ordering::Relaxed));
+    let denom = frames.max(1.0);
+    let [dw, dp, dn] = DISPATCHES
+        .each_ref()
+        .map(|c| c.swap(0, Ordering::Relaxed) as f64 / denom);
+    tracing::info!(
+        "ray queries: lifted shaders {whole}, partly {partly}, fell back {none} (software); \
+         per frame {dw:.1} dispatches all lifted, {dp:.1} partly, {dn:.1} none"
+    );
     let Some(mgr) = manager() else {
         tracing::info!("hardware RT: DXR 1.1 manager inactive (card lacks tier 1.1 / SM 6.5 or init failed)");
         return;
@@ -3084,5 +3135,19 @@ mod tests {
             LRU[0].load(Ordering::Relaxed),
             LEDGER.alive.load(Ordering::Relaxed),
         );
+    }
+
+    #[test]
+    fn ray_query_lift_classification_matches_counts() {
+        use victory_shader::emit::RayQueries;
+        let q = |found: [u16; 2], lifted: [u16; 2]| RayQueries {
+            found,
+            lifted,
+            ..Default::default()
+        };
+        assert_eq!(lift_class(&RayQueries::default()), None);
+        assert_eq!(lift_class(&q([2, 1], [2, 1])), Some(0));
+        assert_eq!(lift_class(&q([2, 1], [2, 0])), Some(1));
+        assert_eq!(lift_class(&q([1, 1], [0, 0])), Some(2));
     }
 }

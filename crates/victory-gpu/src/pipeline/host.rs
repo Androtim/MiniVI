@@ -369,6 +369,9 @@ pub(crate) struct Stage {
     /// GPU virtual address of this stage's constant table
     /// (`victory_shader::emit::SLOT_CODE_TABLE`), or 0 when none.
     pub(crate) code_table: u64,
+    /// Root `RaytracingAccelerationStructure` SRVs for native DXR 1.1 `RayQuery`:
+    /// `(tlas_slot, root_param_index, table_root_slot, table_dword)`.
+    pub(crate) tlas_srvs: Vec<(u8, u32, u8, u32)>,
 }
 
 /// Host copies of translated shaders' constant tables
@@ -526,6 +529,7 @@ impl HostPipeline {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 code_table: 0,
+                tlas_srvs: Vec::new(),
             };
             if !t.code_table.is_empty() {
                 stage.code_table = code_table_address(host, &t.code_table)?;
@@ -621,6 +625,22 @@ impl HostPipeline {
                         ShaderVisibility: visibility,
                     });
                 }
+            }
+            for &(tlas_slot, table_root_slot, table_dword) in &t.ray_queries.tlas_srvs {
+                stage
+                    .tlas_srvs
+                    .push((tlas_slot, params.len() as u32, table_root_slot, table_dword));
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                            ShaderRegister: u32::from(tlas_slot),
+                            RegisterSpace: ROOT_CBV_SPACE,
+                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
             }
             super::samplers::know(&t.static_samplers);
             for (n, s) in t.static_samplers.iter().enumerate() {

@@ -252,6 +252,9 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         None => Vec::new(),
     };
     let mut host = crate::shader_cache::host_shader(container)?;
+    if programs.iter().any(|p| p.stage == HwStage::Cs) {
+        crate::hwrt::note_program(container, &host.ray_queries);
+    }
     let dxil: Arc<[u8]> = std::mem::take(&mut host.dxil).into();
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {

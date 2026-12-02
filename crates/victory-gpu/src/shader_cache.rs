@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use victory_pipeline::{Cache, Converter};
-use victory_shader::emit::{HostShader, StaticSampler, UserData};
+use victory_shader::emit::{HostShader, RayQueries, StaticSampler, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
@@ -305,10 +305,32 @@ fn encode(s: &HostShader) -> Vec<u8> {
         }
     }
     // Last, and only when non-empty: entries written before it existed still read.
-    if !s.code_table.is_empty() {
+    if !s.code_table.is_empty() || s.ray_queries != RayQueries::default() {
         word(&mut out, s.code_table.len() as u32);
         for &v in &s.code_table {
             word(&mut out, v);
+        }
+        if s.ray_queries != RayQueries::default() {
+            let rq = &s.ray_queries;
+            word(&mut out, rq.tlas_srvs.len() as u32);
+            for &(tlas_slot, table_root, table_dword) in &rq.tlas_srvs {
+                word(&mut out, u32::from(tlas_slot));
+                word(&mut out, u32::from(table_root));
+                word(&mut out, table_dword);
+            }
+            for &v in &rq.found {
+                word(&mut out, u32::from(v));
+            }
+            for &v in &rq.lifted {
+                word(&mut out, u32::from(v));
+            }
+            match &rq.why {
+                Some(why) => {
+                    word(&mut out, why.len() as u32);
+                    out.extend_from_slice(why.as_bytes());
+                }
+                None => word(&mut out, 0),
+            }
         }
     }
     out
@@ -387,6 +409,31 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             code_table.push(r.word()?);
         }
     }
+    let mut ray_queries = RayQueries::default();
+    if !r.0.is_empty() {
+        let n = r.word()? as usize;
+        ray_queries.tlas_srvs.reserve(n.min(256));
+        for _ in 0..n {
+            ray_queries.tlas_srvs.push((
+                u8::try_from(r.word()?).ok()?,
+                u8::try_from(r.word()?).ok()?,
+                r.word()?,
+            ));
+        }
+        ray_queries.found = [
+            u16::try_from(r.word()?).ok()?,
+            u16::try_from(r.word()?).ok()?,
+        ];
+        ray_queries.lifted = [
+            u16::try_from(r.word()?).ok()?,
+            u16::try_from(r.word()?).ok()?,
+        ];
+        let why_len = r.word()? as usize;
+        if why_len > 0 {
+            let bytes = r.take(why_len)?;
+            ray_queries.why = Some(String::from_utf8(bytes.to_vec()).ok()?);
+        }
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -398,7 +445,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_uavs,
         root_indexed_views,
         code_table,
-        ray_queries: Default::default(),
+        ray_queries,
     })
 }
 
@@ -496,5 +543,17 @@ mod tests {
         legacy.code_table.clear();
         let legacy_bytes = encode(&legacy);
         assert_eq!(decode(&legacy_bytes), Some(legacy));
+
+        let mut with_rq = shader();
+        with_rq.code_table.clear();
+        with_rq.ray_queries = RayQueries {
+            tlas_srvs: vec![(230, 1, 4), (231, 2, 0)],
+            found: [2, 1],
+            lifted: [2, 0],
+            why: Some("bvh32: skipped".to_owned()),
+        };
+        let rq_bytes = encode(&with_rq);
+        assert_eq!(decode(&rq_bytes), Some(with_rq));
+        assert_eq!(decode(&rq_bytes[..rq_bytes.len() - 1]), None);
     }
 }

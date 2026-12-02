@@ -4189,8 +4189,10 @@ impl HostHeap {
             if !views.made.contains_key(&words) {
                 let view = super::view_at(words[1], words[2])?;
                 let at = 2 * views.made.len() as u32;
-                // (A constant buffer's bytes are copied for each draw.)
-                if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
+                // (Constant buffers copy bytes per draw; TLAS views can rebuild across frames.)
+                let structure = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+                let is_tlas = matches!(view, View::Shader(_, Some(d)) if d[1] == structure);
+                if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) || is_tlas {
                     return None;
                 }
                 let twin = twinned(&view);
@@ -5786,6 +5788,29 @@ fn make_twinned(
             Some(Some(shadow.buffer.clone()))
         }
         View::Shader(resource, desc) => {
+            const STRUCTURE: u32 =
+                D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+            if let Some(d) = desc
+                && d[1] == STRUCTURE
+            {
+                let console_va = u64::from(d[4]) | (u64::from(d[5]) << 32);
+                return crate::hwrt::tlas_for_descriptor(console_va).map(|(location, kept)| {
+                    let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                        Format: DXGI_FORMAT_UNKNOWN,
+                        ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            RaytracingAccelerationStructure:
+                                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV {
+                                    Location: location,
+                                },
+                        },
+                    };
+                    // SAFETY: `at` is a slot of our CBV/SRV/UAV heap; TLAS SRVs pass `None` resource.
+                    unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&srv), at) };
+                    Some(kept)
+                });
+            }
             let resource = *resource as crate::object::This;
             if let Some(copy) = crate::resource::host_copy(resource) {
                 let texture = &copy.texture;

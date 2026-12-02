@@ -2491,6 +2491,30 @@ impl State {
                     }
                 }
             }
+            for &(_tlas_slot, param, table_root_slot, table_dword) in &stage.tlas_srvs {
+                let console_tlas_va = match self.roots_ref(compute).get(usize::from(table_root_slot)) {
+                    Some(&Root::Table(table)) => {
+                        let handle = table + u64::from(table_dword) * 4;
+                        crate::descriptor::view(handle)
+                            .and_then(|v| crate::descriptor::host::view_address(&v))
+                            .unwrap_or(0)
+                    }
+                    _ => 0,
+                };
+                let host_gpu_va = crate::hwrt::tlas_gpu_va(list, console_tlas_va);
+                if host_gpu_va == 0 {
+                    once!("a RayQuery dispatch without a host DXR TLAS manager");
+                    return false;
+                }
+                // SAFETY: an open list; `tlas_gpu_va` kept the acceleration structure alive on `list`.
+                unsafe {
+                    if compute {
+                        l.SetComputeRootShaderResourceView(param, host_gpu_va);
+                    } else {
+                        l.SetGraphicsRootShaderResourceView(param, host_gpu_va);
+                    }
+                }
+            }
             for &(slot, param) in &stage.root_uavs {
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
@@ -4254,6 +4278,9 @@ impl State {
         unsafe { list.list.Dispatch(x, y, z) };
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        if let Some(stage) = p.stages.first() {
+            crate::hwrt::note_dispatch(&stage.translated().host.ray_queries);
+        }
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
             && self.ambient(list, p, role)
@@ -6007,6 +6034,9 @@ impl State {
         // back (`crate::indirect`).
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            if let Some(stage) = p.stages.first() {
+                crate::hwrt::note_dispatch(&stage.translated().host.ray_queries);
+            }
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
