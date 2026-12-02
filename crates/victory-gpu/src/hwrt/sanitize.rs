@@ -356,7 +356,7 @@ pub(super) fn told_size(host: u64) -> u64 {
 /// How a title postbuild info query is fulfilled on the host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PostbuildAnswer {
-    /// Written via `WriteBufferImmediate` as a constant byte size.
+    /// Written via compute UAV shader (`write_postbuild`) as a constant byte size.
     Size(u64),
     /// Emitted natively by `EmitRaytracingAccelerationStructurePostbuildInfo`.
     Host(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_TYPE, u64),
@@ -452,6 +452,34 @@ void copy_vb(uint3 tid : SV_DispatchThreadID) {
         p = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
     }
     g_dst.Store3(v * 12, p);
+}
+"#;
+
+/// 1-thread compute shader that writes an 8-byte size (`mode == 0`) or copies
+/// `mode` dwords from `g_pb` into a shadow buffer UAV so `Shadow::buffer` stays
+/// implicitly promoted from `COMMON`.
+pub(super) const POSTBUILD_HLSL: &str = r#"
+#define RS "RootConstants(num32BitConstants=4, b0), UAV(u0), UAV(u1)"
+
+cbuffer Params : register(b0) {
+    uint lo;
+    uint hi;
+    uint dst_bias;
+    uint mode;
+};
+RWByteAddressBuffer g_dst : register(u0);
+RWByteAddressBuffer g_pb : register(u1);
+
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void write_postbuild() {
+    if (mode == 0u) {
+        g_dst.Store2(dst_bias, uint2(lo, hi));
+    } else {
+        for (uint i = 0u; i < mode; ++i) {
+            g_dst.Store(dst_bias + i * 4u, g_pb.Load(i * 4u));
+        }
+    }
 }
 "#;
 
@@ -571,6 +599,12 @@ mod tests {
             let code = crate::host::compile(SANITIZE_HLSL, entry, windows::core::s!("cs_5_1"));
             assert!(code.is_ok_and(|c| !c.is_empty()), "SANITIZE_HLSL compiles");
         }
+        let pb_code = crate::host::compile(
+            POSTBUILD_HLSL,
+            windows::core::s!("write_postbuild"),
+            windows::core::s!("cs_5_1"),
+        );
+        assert!(pb_code.is_ok_and(|c| !c.is_empty()), "POSTBUILD_HLSL compiles");
     }
 
     #[test]

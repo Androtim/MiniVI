@@ -4033,8 +4033,6 @@ struct Deferred {
     retired_uavs: Vec<(ID3D12Resource, u64)>,
     /// Arbitrary payloads kept until this list resets (after its GPU work runs).
     held: Vec<Box<dyn std::any::Any + Send>>,
-    /// Tracked states of [`crate::shadow::Shadow::buffer`] on this list (`COMMON` when absent).
-    shadow_states: std::collections::HashMap<usize, (D3D12_RESOURCE_STATES, ID3D12Resource), std::hash::BuildHasherDefault<AddressHash>>,
 }
 
 impl Deferred {
@@ -4170,10 +4168,6 @@ impl Deferred {
         }
         self.budget_zeroed = false;
         self.indirect_readable = 0;
-        self.shadow_states.clear();
-        if self.shadow_states.capacity() > 1024 {
-            self.shadow_states.shrink_to(256);
-        }
         clamp_vec(&mut self.held, 1024, 256);
     }
 }
@@ -9191,7 +9185,6 @@ impl HostList {
         }
         self.batches_common();
         self.between_common();
-        self.shadows_common();
         self.card_budget_out();
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
