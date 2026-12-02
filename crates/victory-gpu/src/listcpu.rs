@@ -74,8 +74,8 @@ const SHARDS: usize = 16;
 const WHOLE: usize = SHARDS;
 
 /// [`ReadMostly`]s there may be ([`ReadMostly::new`]'s `id`): 0 the views,
-/// 1 and 2 the host copies of title memory, 3 a test's.
-const READ_MOSTLY: usize = 4;
+/// 1 and 2 the host copies of title memory, 3 and 4 tests'.
+const READ_MOSTLY: usize = 5;
 
 /// A lock on a cache line of its own (and its neighbour's: the processor
 /// fetches lines in pairs).
@@ -91,12 +91,21 @@ fn shard() -> usize {
     MINE.with(|m| *m)
 }
 
+/// The read lock a thread holds on a [`ReadMostly`] for all the read guards
+/// of it the thread holds: taken by the first of them, let go when the last
+/// goes (in whatever order they go), and never taken again meanwhile.
+struct Held {
+    /// The [`ReadMostly`] (its address: its `id` is one by agreement only).
+    of: usize,
+    /// Its read guards this thread holds.
+    guards: u32,
+    _lock: std::sync::RwLockReadGuard<'static, ()>,
+}
+
 thread_local! {
-    /// By [`ReadMostly`] (its `id`): how many of its read guards this thread
-    /// holds, and the lock the first of them took, which the others take
-    /// too.
-    static HELD: [std::cell::Cell<(u32, usize)>; READ_MOSTLY] =
-        const { [const { std::cell::Cell::new((0, 0)) }; READ_MOSTLY] };
+    /// By [`ReadMostly`] (its `id`): the read lock this thread holds on it.
+    static HELD: std::cell::RefCell<[Option<Held>; READ_MOSTLY]> =
+        const { std::cell::RefCell::new([const { None }; READ_MOSTLY]) };
 }
 
 /// Something read far more often than written, by many threads at once.
@@ -105,9 +114,14 @@ thread_local! {
 /// [`SHARDS`], each on lines of its own: readers on different processors
 /// then write no line another reads. A writer takes every lock in order, so
 /// that it is alone whichever lock the readers took. A thread that reads
-/// again while it reads takes the lock it took first (a writer waiting
-/// between two different ones would wait for it forever). Readers and
-/// writers exclude each other exactly as with one `RwLock`.
+/// again while it reads takes no lock again: the one its first read took
+/// stays held until its last read guard goes, and keeps writers out.
+/// (Taking a read lock it holds already would wait behind a writer waiting
+/// for that lock, who waits for it: `std`'s `RwLock` lets no new reader
+/// past a waiting writer. And a writer waiting between two different
+/// locks would wait forever.) Readers and writers exclude each other
+/// exactly as with one `RwLock`; unlike it, a thread may read while it
+/// reads.
 pub(crate) struct ReadMostly<T> {
     locks: [Padded; SHARDS + 1],
     data: std::cell::UnsafeCell<T>,
@@ -133,45 +147,64 @@ impl<T> ReadMostly<T> {
         }
     }
 
-    /// The lock this thread reads under now, and how many read guards of
-    /// this one it holds already.
-    fn reader(&self) -> (u32, usize) {
-        let id = self.id;
-        // (A thread past its locals reads under the whole's lock.)
-        HELD.try_with(|held| {
-            let (depth, first) = held[id].get();
-            let at = if depth > 0 {
-                first
-            } else if (self.sharded)() {
-                shard()
-            } else {
-                WHOLE
-            };
-            (depth, at)
+    /// Shared access (a lock that excludes writers only). A thread that
+    /// holds a read guard of it already is given another at once.
+    pub(crate) fn read(&'static self) -> ReadGuard<'static, T> {
+        self.reading(|lock| Some(lock.read().unwrap_or_else(|e| e.into_inner())))
+            .expect("a read that waits is always given its lock")
+    }
+
+    /// [`Self::read`] if no writer holds or waits for the lock it would take
+    /// (or this thread holds a read guard of it already).
+    pub(crate) fn try_read(&'static self) -> Option<ReadGuard<'static, T>> {
+        self.reading(|lock| match lock.try_read() {
+            Ok(held) => Some(held),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
         })
-        .unwrap_or((0, WHOLE))
     }
 
-    /// Shared access (a lock that excludes writers only).
-    pub(crate) fn read(&self) -> ReadGuard<'_, T> {
-        let (depth, at) = self.reader();
-        let held = self.locks[at].0.read().unwrap_or_else(|e| e.into_inner());
-        let _ = HELD.try_with(|h| h[self.id].set((depth + 1, at)));
-        // SAFETY: a read lock is held that every writer takes for writing.
-        ReadGuard { _held: held, id: self.id, data: unsafe { &*self.data.get() } }
-    }
-
-    /// [`Self::read`] if no writer holds or waits for the lock it would take.
-    pub(crate) fn try_read(&self) -> Option<ReadGuard<'_, T>> {
-        let (depth, at) = self.reader();
-        let held = match self.locks[at].0.try_read() {
-            Ok(held) => held,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return None,
-        };
-        let _ = HELD.try_with(|h| h[self.id].set((depth + 1, at)));
-        // SAFETY: as in `read`.
-        Some(ReadGuard { _held: held, id: self.id, data: unsafe { &*self.data.get() } })
+    /// A read guard: one more of the read this thread holds, or one with
+    /// the lock `take` takes, the thread's own (`sharded`) or the whole's,
+    /// kept in [`HELD`] for the reads to come while it is held.
+    fn reading(
+        &'static self,
+        take: impl FnOnce(&'static std::sync::RwLock<()>) -> Option<std::sync::RwLockReadGuard<'static, ()>>,
+    ) -> Option<ReadGuard<'static, T>> {
+        let me = std::ptr::from_ref(self).addr();
+        let id = self.id;
+        // Some(true): this thread holds a read of it (one guard more);
+        // Some(false): none. None: the thread's locals are gone (it is
+        // ending) or another table has this `id`: the guard keeps a lock of
+        // its own.
+        let mine = HELD
+            .try_with(|held| match &mut held.borrow_mut()[id] {
+                Some(h) if h.of == me => {
+                    h.guards += 1;
+                    Some(true)
+                }
+                Some(_) => None,
+                None => Some(false),
+            })
+            .ok()
+            .flatten();
+        // SAFETY (the data of both guards below): a read lock is held, by
+        // this thread's table or by the guard, that every writer takes for
+        // writing, until the guard goes.
+        if mine == Some(true) {
+            return Some(ReadGuard { own: None, id, data: unsafe { &*self.data.get() } });
+        }
+        let at = if (self.sharded)() { shard() } else { WHOLE };
+        let mut own = Some(take(&self.locks[at].0)?);
+        if mine == Some(false) {
+            let _ = HELD.try_with(|held| {
+                let mut held = held.borrow_mut();
+                if held[id].is_none() {
+                    held[id] = own.take().map(|lock| Held { of: me, guards: 1, _lock: lock });
+                }
+            });
+        }
+        Some(ReadGuard { own, id, data: unsafe { &*self.data.get() } })
     }
 
     /// Sole access.
@@ -183,36 +216,56 @@ impl<T> ReadMostly<T> {
 
     /// [`Self::write`] if no reader or writer holds any of the locks now.
     pub(crate) fn try_write(&self) -> Option<WriteGuard<'_, T>> {
-        let mut held = Vec::with_capacity(SHARDS + 1);
-        for lock in &self.locks {
-            match lock.0.try_write() {
-                Ok(guard) => held.push(guard),
-                Err(std::sync::TryLockError::Poisoned(e)) => held.push(e.into_inner()),
-                // (Those taken are let go as `held` drops.)
-                Err(std::sync::TryLockError::WouldBlock) => return None,
+        let mut blocked = false;
+        let held: [Option<std::sync::RwLockWriteGuard<'_, ()>>; SHARDS + 1] = std::array::from_fn(|i| {
+            if blocked {
+                return None;
             }
+            match self.locks[i].0.try_write() {
+                Ok(guard) => Some(guard),
+                Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    blocked = true;
+                    None
+                }
+            }
+        });
+        if blocked {
+            // (Those taken are let go as `held` drops.)
+            return None;
         }
-        let locks: [std::sync::RwLockWriteGuard<'_, ()>; SHARDS + 1] = held.try_into().ok()?;
+        let locks = held.map(|guard| guard.expect("every lock was taken"));
         // SAFETY: as in `write`.
         Some(WriteGuard { _locks: locks, data: unsafe { &mut *self.data.get() } })
     }
 }
 
-/// [`ReadMostly::read`]'s guard.
+/// [`ReadMostly::read`]'s guard (never sent to another thread: it may be
+/// one of the guards its thread's table holds the lock for).
 pub(crate) struct ReadGuard<'a, T> {
-    _held: std::sync::RwLockReadGuard<'a, ()>,
+    /// The lock, when the guard holds one of its own (else [`HELD`] does).
+    own: Option<std::sync::RwLockReadGuard<'a, ()>>,
     id: usize,
     data: &'a T,
 }
 
 impl<T> Drop for ReadGuard<'_, T> {
     fn drop(&mut self) {
+        if self.own.is_some() {
+            // (Its lock goes with it.)
+            return;
+        }
         let id = self.id;
-        // (While the thread ends its locals may go after this table.)
-        let _ = HELD.try_with(|held| {
-            let (depth, first) = held[id].get();
-            held[id].set((depth.saturating_sub(1), first));
+        // The thread's last guard of it lets the lock go, once the table is
+        // let be. (While the thread ends its table may be gone already, and
+        // the lock with it.)
+        let last = HELD.try_with(|held| {
+            let mut held = held.borrow_mut();
+            let h = held[id].as_mut()?;
+            h.guards -= 1;
+            if h.guards == 0 { held[id].take() } else { None }
         });
+        drop(last);
     }
 }
 
@@ -341,7 +394,8 @@ mod tests {
                     while !stop.load(Relaxed) {
                         let pair = PAIR.read();
                         assert_eq!(pair.0, pair.1, "a write seen half done");
-                        // Read again while reading: the same lock, no wait.
+                        // Read again while reading: no lock taken again, so
+                        // no wait behind a writer waiting for the one held.
                         let again = PAIR.read();
                         assert_eq!(again.0, pair.0);
                         looks += 1;
@@ -379,5 +433,35 @@ mod tests {
         assert!(std::thread::scope(|s| s.spawn(|| PAIR.try_read().is_none()).join().unwrap()), "a writer holds it");
         drop(pair);
         assert_eq!(*PAIR.try_read().expect("nobody holds it"), (2 * WRITES + 1, 2 * WRITES + 1));
+    }
+
+    /// A thread that reads again while it reads, with a writer waiting for
+    /// the lock it holds, reads at once (taking that lock again would wait
+    /// behind the writer, who waits for the thread); its guards let go in
+    /// either order, the writer then writes. The threads are not scoped: if
+    /// the read waited they would never end, and the test must.
+    #[test]
+    fn a_thread_reads_again_past_a_writer_waiting_for_it() {
+        fn whole() -> bool {
+            false
+        }
+        static ONE: ReadMostly<u64> = ReadMostly::new(0, whole, 4);
+        let (said, heard) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let first = ONE.read();
+            let writer = std::thread::spawn(|| *ONE.write() += 1);
+            // (Time for the writer to come to the lock held and wait.)
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let again = ONE.read();
+            let _ = said.send(*again == *first && ONE.try_read().is_some());
+            drop(first);
+            assert_eq!(*again, 0, "no write while a guard is held");
+            drop(again);
+            writer.join().unwrap();
+            let _ = said.send(*ONE.read() == 1);
+        });
+        let wait = std::time::Duration::from_secs(20);
+        assert_eq!(heard.recv_timeout(wait), Ok(true), "the second read waited behind the writer");
+        assert_eq!(heard.recv_timeout(wait), Ok(true), "the writer did not write once the reads were done");
     }
 }
