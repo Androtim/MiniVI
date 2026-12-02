@@ -51,6 +51,23 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     // A busy allocator observes the new limit on its next allocation or tick.
     if let Ok(mut pool) = TEXTURES.try_lock() {
         pool.reclaim(tick, limit, true);
+        if compact_on() {
+            if tick < BURST_UNTIL.load(Ordering::Relaxed) {
+                pool.call_off_drains(tick);
+            } else {
+                pool.choose_compact(tick, memory);
+            }
+            static COMPACT_LINE: AtomicU64 = AtomicU64::new(0);
+            let draining = pool.blocks.iter().flatten().filter(|b| b.draining != 0).count();
+            if (draining > 0
+                || DRAIN[D_CHOSEN].load(Ordering::Relaxed) > 0
+                || DRAIN[D_EMPTIED].load(Ordering::Relaxed) > 0)
+                && tick >= COMPACT_LINE.load(Ordering::Relaxed)
+            {
+                COMPACT_LINE.store(tick + 5_000, Ordering::Relaxed);
+                compact_line(&pool, memory, draining);
+            }
+        }
     }
     if let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = if crate::residency::critical_commit() {
@@ -126,6 +143,184 @@ fn fullest() -> bool {
 fn best_fit() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_BEST_FIT").is_some_and(|v| v == "1"))
+}
+
+/// Default-on sparse texture pool compaction (`VICTORY_POOL_COMPACT=0` disables):
+/// drains under-utilized 64 MiB heaps when headroom/utilization justifies reclaiming
+/// sparse blocks to curb VRAM overshoot and Shared GPU spillover.
+pub(crate) fn compact_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_COMPACT").is_none_or(|v| v != "0"))
+}
+
+const COMPACT_AT_ONCE: usize = 16;
+const COMPACT_HOLD_MS: u64 = 10_000;
+const DRAIN_YOUNG_MS: u64 = 10_000;
+const DRAIN_GIVE_UP_MS: u64 = 30_000;
+const DRAIN_AGAIN_MS: u64 = 120_000;
+const DRAIN_BASE_BYTES: u64 = 32 << 20;
+const BURST_HOLD_MS: u64 = 2_000;
+
+static BURST_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+/// Pauses sparse pool drain and cancels active draining blocks during a streaming burst
+/// so their free holes remain immediately available for incoming world textures.
+pub(crate) fn note_load_burst(now_ms: u64) {
+    BURST_UNTIL.fetch_max(now_ms.saturating_add(BURST_HOLD_MS), Ordering::Relaxed);
+    if compact_on()
+        && let Ok(mut pool) = TEXTURES.try_lock()
+    {
+        pool.call_off_drains(now_ms);
+    }
+}
+
+/// Whether a recent texture streaming burst is holding off compaction moves.
+pub(crate) fn load_burst_active() -> bool {
+    now() < BURST_UNTIL.load(Ordering::Relaxed)
+}
+
+/// Dynamic free headroom target inside retained pool blocks, reactive to live DXGI
+/// budget pressure so 8 GiB cards compact tightly while 16-24+ GiB cards keep warm slack.
+fn compact_headroom(memory: Option<[u64; 4]>) -> u64 {
+    match memory {
+        Some([budget, used, ..]) => {
+            let avail = budget.saturating_sub(used);
+            let pct = u128::from(used) * 100;
+            let b = u128::from(budget);
+            if pct >= b * 90 || avail < (512 << 20) {
+                BLOCK
+            } else if pct >= b * 85 || avail < (768 << 20) {
+                2 * BLOCK
+            } else {
+                (avail / 4).clamp(512 << 20, 1024 << 20)
+            }
+        }
+        None => 2 * BLOCK,
+    }
+}
+
+/// Byte budget per second for relocating live textures out of draining blocks.
+pub(crate) fn move_budget(memory: Option<[u64; 4]>) -> u64 {
+    match memory {
+        Some([budget, used, ..]) => {
+            if used > budget {
+                DRAIN_BASE_BYTES.saturating_mul((2 + (used - budget) / (256 << 20)).min(4))
+            } else if u128::from(used) * 100 >= u128::from(budget) * 90
+                || budget.saturating_sub(used) < (512 << 20)
+            {
+                DRAIN_BASE_BYTES * 2
+            } else {
+                DRAIN_BASE_BYTES
+            }
+        }
+        None => DRAIN_BASE_BYTES,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CompactFill {
+    live: u64,
+    room: u64,
+    resting: u64,
+    largest: u64,
+    longest: u64,
+    draining: bool,
+    may: bool,
+}
+
+fn compact_choice(fills: &[Option<CompactFill>], headroom: u64, most: usize) -> Vec<usize> {
+    let mut free: u64 = fills
+        .iter()
+        .flatten()
+        .filter(|f| !f.draining)
+        .map(|f| f.room + f.resting)
+        .sum();
+    let mut moving: u64 = fills.iter().flatten().filter(|f| f.draining).map(|f| f.live).sum();
+    let mut candidates: Vec<(u64, usize)> = fills
+        .iter()
+        .enumerate()
+        .filter_map(|(i, f)| {
+            let f = (*f)?;
+            (f.may && !f.draining && f.live > 0).then_some((f.live, i))
+        })
+        .collect();
+    candidates.sort_unstable();
+    let mut chosen = Vec::new();
+    for (live, i) in candidates {
+        if chosen.len() >= most {
+            break;
+        }
+        let Some(f) = fills[i] else { continue };
+        let rest = free.saturating_sub(f.room + f.resting);
+        if rest < moving + live + headroom {
+            break;
+        }
+        let fits = fills.iter().enumerate().any(|(j, g)| {
+            j != i && !chosen.contains(&j) && g.is_some_and(|g| !g.draining && g.longest >= f.largest)
+        });
+        if !fits {
+            continue;
+        }
+        free = rest;
+        moving += live;
+        chosen.push(i);
+    }
+    chosen
+}
+
+pub(crate) static DRAIN: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+const D_CHOSEN: usize = 0;
+const D_EMPTIED: usize = 1;
+const D_GIVEN_UP: usize = 2;
+const D_MOVED: usize = 3;
+const D_MOVED_BYTES: usize = 4;
+const D_WROTE: usize = 5;
+const D_SLOTS: usize = 6;
+
+pub(crate) fn note_moves(moved: u64, bytes: u64, wrote: u64, slots: u64) {
+    for (i, v) in [
+        (D_MOVED, moved),
+        (D_MOVED_BYTES, bytes),
+        (D_WROTE, wrote),
+        (D_SLOTS, slots),
+    ] {
+        DRAIN[i].fetch_add(v, Ordering::Relaxed);
+    }
+}
+
+/// Raw `ID3D12Resource` pointers currently placed in texture blocks marked to drain.
+pub(crate) fn draining_textures() -> std::collections::HashSet<usize> {
+    if !compact_on() {
+        return std::collections::HashSet::new();
+    }
+    lock(&TEXTURES).draining_textures()
+}
+
+fn compact_line(pool: &Pool<ID3D12Heap>, memory: Option<[u64; 4]>, draining_now: usize) {
+    let mb = |b: u64| b >> 20;
+    let c = pool.census();
+    let [budget, used] = memory.map_or([0, 0], |[b, u, ..]| [b, u]);
+    tracing::info!(
+        blocks = c.blocks,
+        reserved_mb = mb(c.blocks * BLOCK),
+        live_mb = mb(HELD.load(Ordering::Relaxed)),
+        free_mb = mb(c.free),
+        resting_mb = mb(c.resting),
+        headroom_mb = mb(pool.headroom),
+        draining_now,
+        chosen = DRAIN[D_CHOSEN].load(Ordering::Relaxed),
+        emptied = DRAIN[D_EMPTIED].load(Ordering::Relaxed),
+        given_up = DRAIN[D_GIVEN_UP].load(Ordering::Relaxed),
+        given_back_total = pool.given,
+        moved = DRAIN[D_MOVED].load(Ordering::Relaxed),
+        moved_mb = mb(DRAIN[D_MOVED_BYTES].load(Ordering::Relaxed)),
+        wrote_skipped = DRAIN[D_WROTE].load(Ordering::Relaxed),
+        slots_due = DRAIN[D_SLOTS].load(Ordering::Relaxed),
+        move_budget_mb_s = mb(move_budget(memory)),
+        vram_used_mb = mb(used),
+        vram_budget_mb = mb(budget),
+        "texture pool compaction (VICTORY_POOL_COMPACT=0 disables)"
+    );
 }
 
 /// What had no place: `known` if a piece of `len` bytes at `align` would
@@ -383,8 +578,11 @@ struct Block<B> {
     /// The newest submission begun when it was made ([`Ripe`]).
     made: u64,
     /// When that was (ms).
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     since: u64,
+    /// When (`now` ms) this block began draining (`0` when active).
+    draining: u64,
+    /// Earliest timestamp (`now` ms) this block may be chosen to drain again.
+    again_at: u64,
 }
 
 struct Pool<B> {
@@ -401,11 +599,25 @@ struct Pool<B> {
     no_fit: Option<(u64, u64)>,
     /// Blocks given back since the start.
     given: u64,
+    /// Live placed textures tracked by raw `ID3D12Resource` pointer -> `(block, len)`.
+    live: BTreeMap<usize, (usize, u64)>,
+    /// Last computed free headroom target (bytes) for compaction telemetry.
+    headroom: u64,
 }
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0, no_fit: None, given: 0 }
+        Pool {
+            blocks: Vec::new(),
+            resting: VecDeque::new(),
+            spare: 0,
+            most,
+            retry_growth_at: 0,
+            no_fit: None,
+            given: 0,
+            live: BTreeMap::new(),
+            headroom: 0,
+        }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -436,7 +648,9 @@ impl<B: Clone> Pool<B> {
         } else if ripe.best_fit {
             found = self.cut_best_ripe(len, align, ripe);
         } else if ripe.fullest {
-            let fits = |b: &&Block<B>| ripe.is(b) && b.room >= len && !b.no_fit.is_some_and(|(l, a)| len >= l && align >= a);
+            let fits = |b: &&Block<B>| {
+                b.draining == 0 && ripe.is(b) && b.room >= len && !b.no_fit.is_some_and(|(l, a)| len >= l && align >= a)
+            };
             let mut order: Vec<(u64, usize)> =
                 self.blocks.iter().enumerate().filter_map(|(i, b)| b.as_ref().filter(fits).map(|b| (b.room, i))).collect();
             order.sort_unstable();
@@ -451,6 +665,7 @@ impl<B: Clone> Pool<B> {
         } else {
             for (i, block) in self.blocks.iter_mut().enumerate() {
                 if let Some(block) = block
+                    && block.draining == 0
                     && ripe.is(block)
                     && let Some(start) = block.free.take(len, align)
                 {
@@ -461,8 +676,12 @@ impl<B: Clone> Pool<B> {
         }
         if found.is_none() && !known && ripe.ahead > 0 {
             // The one that has been there the longest.
-            let mut unripe: Vec<(u64, usize)> =
-                self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
+            let mut unripe: Vec<(u64, usize)> = self
+                .blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| b.as_ref().filter(|b| b.draining == 0).map(|b| (b.made, i)))
+                .collect();
             unripe.sort_unstable();
             found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
         }
@@ -494,7 +713,12 @@ impl<B: Clone> Pool<B> {
                     tracing::info!("textures cut from blocks made while lists ran that still run: {n}");
                 }
             }
-            let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count();
+            let empty = self
+                .blocks
+                .iter()
+                .flatten()
+                .filter(|b| b.draining == 0 && b.free.whole(BLOCK))
+                .count();
             // (None ahead without room on the card: [`gate`].)
             if empty < ripe.ahead
                 && ripe.grow == Grow::Yes
@@ -514,7 +738,7 @@ impl<B: Clone> Pool<B> {
         let mut ceiling = BLOCK;
         'blocks: for (i, block) in self.blocks.iter().enumerate() {
             let Some(block) = block else { continue };
-            if !ripe.is(block) || block.room < len || block.no_fit.is_some_and(|(l, a)| len >= l && align >= a) {
+            if block.draining != 0 || !ripe.is(block) || block.room < len || block.no_fit.is_some_and(|(l, a)| len >= l && align >= a) {
                 continue;
             }
             for (&start, &size) in &block.free.0 {
@@ -566,6 +790,8 @@ impl<B: Clone> Pool<B> {
             used_to: 0,
             made,
             since: crate::host::now_ms(),
+            draining: 0,
+            again_at: 0,
         });
         self.no_fit = None;
         i
@@ -602,6 +828,12 @@ impl<B: Clone> Pool<B> {
             let mut spare = 0;
             for block in &mut self.blocks {
                 if block.as_ref().is_some_and(|b| b.free.whole(BLOCK)) {
+                    if block.as_ref().is_some_and(|b| b.draining != 0) {
+                        *block = None;
+                        self.given += 1;
+                        DRAIN[D_EMPTIED].fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
                     spare += 1;
                     if spare > most {
                         *block = None;
@@ -610,6 +842,87 @@ impl<B: Clone> Pool<B> {
                 }
             }
         }
+    }
+
+    fn call_off_drains(&mut self, now: u64) -> usize {
+        let mut called_off = 0;
+        for block in self.blocks.iter_mut().flatten() {
+            if block.draining != 0 {
+                block.draining = 0;
+                block.again_at = now;
+                called_off += 1;
+            }
+        }
+        if called_off > 0 {
+            self.no_fit = None;
+        }
+        called_off
+    }
+
+    fn choose_compact(&mut self, now: u64, memory: Option<[u64; 4]>) {
+        let mut resting = vec![0u64; self.blocks.len()];
+        for (_, piece) in &self.resting {
+            if let Some(r) = resting.get_mut(piece.block) {
+                *r += piece.len;
+            }
+        }
+        for block in self.blocks.iter_mut().flatten() {
+            if block.draining != 0 && now >= block.draining + DRAIN_GIVE_UP_MS {
+                block.draining = 0;
+                block.again_at = now + DRAIN_AGAIN_MS;
+                DRAIN[D_GIVEN_UP].fetch_add(1, Ordering::Relaxed);
+                self.no_fit = None;
+            }
+        }
+        let headroom = compact_headroom(memory);
+        self.headroom = headroom;
+        let newest = self.blocks.iter().flatten().map(|b| b.since).max().unwrap_or(0);
+        if newest + COMPACT_HOLD_MS > now {
+            return;
+        }
+        let mut largest = vec![0u64; self.blocks.len()];
+        for &(block, len) in self.live.values() {
+            if let Some(l) = largest.get_mut(block) {
+                *l = (*l).max(len);
+            }
+        }
+        let fills: Vec<Option<CompactFill>> = self
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                let b = b.as_ref()?;
+                Some(CompactFill {
+                    live: BLOCK.saturating_sub(b.room + resting[i]),
+                    room: b.room,
+                    resting: resting[i],
+                    largest: largest[i],
+                    longest: b.free.0.values().copied().max().unwrap_or(0),
+                    draining: b.draining != 0,
+                    may: b.again_at <= now && b.since + DRAIN_YOUNG_MS <= now,
+                })
+            })
+            .collect();
+        let draining = self.blocks.iter().flatten().filter(|b| b.draining != 0).count();
+        for i in compact_choice(&fills, headroom, COMPACT_AT_ONCE.saturating_sub(draining)) {
+            if let Some(b) = self.blocks[i].as_mut() {
+                b.draining = now.max(1);
+                DRAIN[D_CHOSEN].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn draining_textures(&self) -> std::collections::HashSet<usize> {
+        let mut out = std::collections::HashSet::new();
+        if !self.blocks.iter().flatten().any(|b| b.draining != 0) {
+            return out;
+        }
+        for (&raw, &(block, _)) in &self.live {
+            if self.blocks.get(block).and_then(Option::as_ref).is_some_and(|b| b.draining != 0) {
+                out.insert(raw);
+            }
+        }
+        out
     }
 
     fn blocks(&self) -> usize {
@@ -831,12 +1144,9 @@ struct Reclaim {
     piece: Piece,
     /// What [`counted`] was told of it.
     small: u64,
-    /// Raw texture pointer recorded in [`LIVE_BLOCKS`] while alive.
+    /// Raw texture pointer recorded in [`Pool::live`] while alive.
     raw: usize,
 }
-
-static LIVE_BLOCKS: std::sync::LazyLock<Mutex<std::collections::HashMap<usize, usize>>> =
-    std::sync::LazyLock::new(Default::default);
 
 const RECLAIM_KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
 
@@ -858,15 +1168,10 @@ pub(crate) fn block_used_bytes(raws: &[usize]) -> std::collections::HashMap<usiz
     if raws.is_empty() {
         return std::collections::HashMap::new();
     }
-    // Never hold `LIVE_BLOCKS` while locking `TEXTURES`.
-    let pairs: Vec<(usize, usize)> = {
-        let live = lock(&LIVE_BLOCKS);
-        raws.iter().filter_map(|&raw| live.get(&raw).map(|&b| (raw, b))).collect()
-    };
     let pool = lock(&TEXTURES);
-    pairs
-        .into_iter()
-        .filter_map(|(raw, idx)| {
+    raws.iter()
+        .filter_map(|&raw| {
+            let &(idx, _) = pool.live.get(&raw)?;
             let block = pool.blocks.get(idx).and_then(Option::as_ref)?;
             Some((raw, BLOCK.saturating_sub(block.room)))
         })
@@ -909,8 +1214,11 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
             HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
             counted(gone.piece, gone.small, false);
-            lock(&LIVE_BLOCKS).remove(&gone.raw);
-            lock(&TEXTURES).give(gone.piece, now());
+            let mut pool = lock(&TEXTURES);
+            if pool.live.get(&gone.raw).map(|&(b, _)| b) == Some(gone.piece.block) {
+                pool.live.remove(&gone.raw);
+            }
+            pool.give(gone.piece, now());
         }
         left
     }
@@ -1088,7 +1396,7 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
 }
 
 /// Makes `texture` give `piece` back when the last reference to it goes.
-fn give_back_with(texture: &ID3D12Resource, piece: Piece, small: u64) {
+fn give_back_with(texture: &ID3D12Resource, piece: Piece, small: u64) -> bool {
     let raw = texture.as_raw() as usize;
     let made = Box::into_raw(Box::new(Reclaim {
         methods: &RECLAIM.0,
@@ -1105,8 +1413,9 @@ fn give_back_with(texture: &ID3D12Resource, piece: Piece, small: u64) {
             // Never given back: the piece stays taken, nothing is reused
             // under a texture that may be alive.
             std::mem::forget(object);
+            false
         } else {
-            lock(&LIVE_BLOCKS).insert(raw, piece.block);
+            true
         }
     }
 }
@@ -1225,7 +1534,9 @@ pub(crate) unsafe fn texture(
         (Ok(()), Some(made)) => {
             HELD.fetch_add(piece.len, Ordering::Relaxed);
             counted(piece, small, true);
-            give_back_with(&made, piece, small);
+            if give_back_with(&made, piece, small) {
+                lock(&TEXTURES).live.insert(made.as_raw() as usize, (piece.block, piece.len));
+            }
             made_now(&made);
             #[cfg(feature = "diagnostics")]
             {
@@ -1648,5 +1959,142 @@ mod tests {
         let ripe = Ripe { grow: Grow::No, best_fit: true, ..Ripe::ALL };
         assert!(pool.take_ripe(8192, 4096, 0, ripe, make).is_none());
         assert_eq!(creates.get(), 1);
+    }
+
+    #[test]
+    fn compact_choice_picks_emptiest_blocks_within_headroom_and_largest_fit() {
+        let mb = 1u64 << 20;
+        let f = |live: u64| {
+            Some(CompactFill {
+                live: live * mb,
+                room: (64 - live) * mb,
+                resting: 0,
+                largest: 64 << 10,
+                longest: 2 * mb,
+                draining: false,
+                may: true,
+            })
+        };
+        let fills = vec![f(60), f(4), f(13), None, f(8), f(40), f(13), f(50), f(58), f(62), f(64)];
+        assert_eq!(compact_choice(&fills, 64 * mb, 16), vec![1, 4, 2]);
+        assert!(compact_choice(&fills, 256 * mb, 16).is_empty());
+        assert_eq!(compact_choice(&fills, 64 * mb, 1), vec![1]);
+
+        let mut large = fills.clone();
+        large[1] = Some(CompactFill { largest: 4 * mb, ..large[1].unwrap() });
+        assert_eq!(compact_choice(&large, 64 * mb, 16), vec![4, 2, 6]);
+    }
+
+    #[test]
+    fn compact_headroom_and_move_budget_react_dynamically_to_vram_pressure() {
+        let mb = 1u64 << 20;
+        let gib = 1u64 << 30;
+        assert_eq!(compact_headroom(Some([8 * gib, (8 * gib) * 86 / 100, 0, 0])), 2 * BLOCK);
+        assert_eq!(compact_headroom(Some([7000 * mb, 6400 * mb, 0, 0])), BLOCK);
+        assert_eq!(compact_headroom(Some([7000 * mb, 7100 * mb, 0, 0])), BLOCK);
+        assert_eq!(compact_headroom(Some([16 * gib, 8 * gib, 0, 0])), 1024 * mb);
+        assert_eq!(compact_headroom(None), 2 * BLOCK);
+
+        assert_eq!(move_budget(Some([7000 * mb, 6000 * mb, 0, 0])), DRAIN_BASE_BYTES);
+        assert_eq!(move_budget(Some([7000 * mb, 6400 * mb, 0, 0])), 2 * DRAIN_BASE_BYTES);
+        assert_eq!(move_budget(Some([7000 * mb, 7100 * mb, 0, 0])), 2 * DRAIN_BASE_BYTES);
+        assert_eq!(move_budget(Some([7000 * mb, 7400 * mb, 0, 0])), 3 * DRAIN_BASE_BYTES);
+        assert_eq!(move_budget(Some([7000 * mb, 8400 * mb, 0, 0])), 4 * DRAIN_BASE_BYTES);
+        assert_eq!(move_budget(None), DRAIN_BASE_BYTES);
+    }
+
+    #[test]
+    fn compacted_block_takes_no_new_pieces_and_returns_immediately_when_emptied() {
+        let mut pool: Pool<u64> = Pool::new(SPARE_KEPT);
+        let made = std::cell::Cell::new(0);
+        let make = || {
+            made.set(made.get() + 1);
+            Some(made.get())
+        };
+        let piece = BLOCK / 16;
+        let pieces: Vec<Piece> = (0..64).map(|_| pool.take(piece, 65536, 0, make).unwrap().0).collect();
+        pool.add(99, 0);
+
+        let keep = |p: &Piece| match p.block {
+            0 => p.start == 0,
+            1 => p.start < 2 * piece,
+            2 => p.start < 12 * piece,
+            _ => true,
+        };
+        let mut live = Vec::new();
+        for p in &pieces {
+            if keep(p) {
+                live.push(*p);
+                pool.live.insert(0x1000 + live.len(), (p.block, p.len));
+            } else {
+                pool.give(*p, 0);
+            }
+        }
+        pool.reclaim(REST, SPARE_KEPT, true);
+        assert_eq!(pool.blocks(), 5);
+
+        let newest = pool.blocks.iter().flatten().map(|b| b.since).max().unwrap();
+        let over = Some([1000 * (1 << 20), 1200 * (1 << 20), 0, 0]);
+        pool.choose_compact(newest + COMPACT_HOLD_MS - 1, over);
+        assert!(pool.blocks.iter().flatten().all(|b| b.draining == 0));
+
+        let t_compact = newest + COMPACT_HOLD_MS + DRAIN_YOUNG_MS;
+        pool.choose_compact(t_compact, over);
+        let draining: Vec<usize> = pool
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| b.as_ref().filter(|b| b.draining != 0).map(|_| i))
+            .collect();
+        assert_eq!(draining, [0, 1]);
+        assert!(!pool.draining_textures().is_empty());
+
+        for _ in 0..20 {
+            let p = pool.take(piece, 65536, t_compact, make).unwrap().0;
+            assert!(!draining.contains(&p.block));
+            live.push(p);
+        }
+
+        let old: Vec<Piece> = live.into_iter().filter(|p| p.block < 2).collect();
+        assert_eq!(old.len(), 3);
+        let given_before = pool.given;
+        for p in old {
+            pool.give(p, t_compact);
+        }
+        pool.rested(t_compact + REST);
+        assert!(pool.blocks[0].is_none());
+        assert!(pool.blocks[1].is_none());
+        assert_eq!(pool.given, given_before + 2);
+    }
+
+    #[test]
+    fn draining_block_gives_up_after_timeout_and_burst_calls_off_drains() {
+        let mut pool: Pool<u64> = Pool::new(SPARE_KEPT);
+        let made = std::cell::Cell::new(0);
+        let make = || {
+            made.set(made.get() + 1);
+            Some(made.get())
+        };
+        let piece = BLOCK / 8;
+        let pieces: Vec<Piece> = (0..17).map(|_| pool.take(piece, 65536, 0, make).unwrap().0).collect();
+        for p in pieces.iter().filter(|p| p.block < 2).skip(2).take(12) {
+            pool.give(*p, 0);
+        }
+        pool.reclaim(REST, SPARE_KEPT, true);
+        let t = pool.blocks.iter().flatten().map(|b| b.since).max().unwrap() + COMPACT_HOLD_MS + DRAIN_YOUNG_MS;
+        let over = Some([1000 << 20, 1200 << 20, 0, 0]);
+        pool.choose_compact(t, over);
+        assert!(pool.blocks[2].as_ref().unwrap().draining != 0);
+
+        assert_eq!(pool.call_off_drains(t + 10), 1);
+        assert_eq!(pool.blocks[2].as_ref().unwrap().draining, 0);
+        assert_eq!(pool.blocks[2].as_ref().unwrap().again_at, t + 10);
+
+        pool.choose_compact(t + 20, over);
+        assert!(pool.blocks[2].as_ref().unwrap().draining != 0);
+        pool.choose_compact(t + 20 + DRAIN_GIVE_UP_MS, over);
+        let b = pool.blocks[2].as_ref().unwrap();
+        assert_eq!(b.draining, 0);
+        assert_eq!(b.again_at, t + 20 + DRAIN_GIVE_UP_MS + DRAIN_AGAIN_MS);
     }
 }

@@ -3618,6 +3618,9 @@ impl State {
         // before a bake) within `VICTORY_TEXSPK_PASS_MS` together
         // ([`texspk_pass_ms`]).
         let frame_pass = !required && !baking && sync.is_none();
+        if frame_pass && room && on_time >= 1024 {
+            crate::pool::note_load_burst(now);
+        }
         let vram_budget = memory.map(|[budget, ..]| budget);
         let span = match texspk_pass_ms() {
             Some(cap) if frame_pass => {
@@ -3858,22 +3861,28 @@ impl State {
                 served = false;
                 break;
             }
-            // The card has no room for a new block of textures
-            // (`crate::pool::gate`): the host copy this slot wants is made
-            // first, before anything of the slot changes. If no block there
-            // is has a place for it, it is not made and the slot waits.
-            if room && crate::pool::full() && !baking && sync.is_none() && !required {
+            // The card has no room for a new block of textures (`crate::pool::gate`)
+            // or is out of room (`!room` for relocating drained copies): require an
+            // existing block hole before modifying any slot or risking `Grow::Must`.
+            if !baking && sync.is_none() && !required && (!room || crate::pool::full()) {
                 let wanted = held.as_ref().and_then(crate::descriptor::host::placed_texture).or_else(|| held.clone());
                 if let Some(View::Shader(wanted, _)) = wanted
                     && crate::resource::title_fills(wanted as This)
-                    && let (None, true) = crate::pool::waiting(|| crate::resource::host_resource(wanted as This))
+                    && crate::resource::made_copy(wanted as This).is_none()
                 {
-                    for count in &HEAP_TEXTURES_NO_PLACE {
-                        count.fetch_add(1, Ordering::Relaxed);
+                    let made = if !room {
+                        crate::pool::existing_only(|| crate::resource::host_resource(wanted as This))
+                    } else {
+                        crate::pool::waiting(|| crate::resource::host_resource(wanted as This))
+                    };
+                    if let (None, true) = made {
+                        for count in &HEAP_TEXTURES_NO_PLACE {
+                            count.fetch_add(1, Ordering::Relaxed);
+                        }
+                        outcome(slot_outcome::HELD);
+                        tells.tell(index, write, Told::Later(frame, most));
+                        continue;
                     }
-                    outcome(slot_outcome::HELD);
-                    tells.tell(index, write, Told::Later(frame, most));
-                    continue;
                 }
             }
             // A slot that shows the texture by an earlier view of it (one
@@ -4129,6 +4138,13 @@ impl State {
         }
         // Told before anything after the loop looks at the queue.
         tells.flush();
+        if frame_pass && crate::pool::compact_on() && (!room || on_time < 512) && !crate::pool::load_burst_active() {
+            let starts = crate::resource::drain_moves();
+            if !starts.is_empty() {
+                let due = host.texture_slots_regrow(&starts, frame);
+                crate::pool::note_moves(0, 0, 0, due as u64);
+            }
+        }
         if sync.is_none() && baking && served {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
         }

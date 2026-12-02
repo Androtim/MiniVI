@@ -2924,6 +2924,87 @@ pub(crate) fn let_go_idle() {
 // Slot eviction: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),
 // patches 06 and 07 and the slot eviction of their base.
 
+/// `VICTORY_SLOT_EVICT=1` (`crate::resource::slot_evict`).
+///
+/// Moves live placed textures out of pool blocks marked to drain (at most
+/// once per second, bounded by `crate::pool::move_budget`) so sparse 64 MiB
+/// blocks empty and return to D3D12 while slots keep displaying the old copy
+/// until the relocated copy finishes uploading.
+#[cfg(windows)]
+pub(crate) fn drain_moves() -> Vec<u64> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !crate::pool::compact_on() {
+        return Vec::new();
+    }
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let next = NEXT.load(Relaxed);
+    if now < next || NEXT.compare_exchange(next, now + 1000, Relaxed, Relaxed).is_err() {
+        return Vec::new();
+    }
+    // Acquire pool/residency info before `textures()` to preserve lock ordering.
+    let draining = crate::pool::draining_textures();
+    if draining.is_empty() {
+        return Vec::new();
+    }
+    let memory = crate::host::host().and_then(|h| h.video_memory());
+    let budget = crate::pool::move_budget(memory);
+    let mut picks = Vec::new();
+    let mut wrote = 0u64;
+    let (mut out, mut bytes) = (Vec::new(), 0u64);
+    {
+        let all = textures();
+        for &at in all.iter() {
+            // SAFETY: registered while `textures()` is held.
+            let r = unsafe { &*(at as *const Resource) };
+            if !fills(&r.desc) || !r.host.placed.load(Relaxed) {
+                continue;
+            }
+            let in_draining = {
+                let Ok(made) = r.host.made.try_lock() else { continue };
+                let Some((host, twin)) = made.as_ref() else { continue };
+                if twin.is_some() || host.tiled.is_some() {
+                    continue;
+                }
+                use windows::core::Interface;
+                draining.contains(&(host.texture.as_raw() as usize))
+            };
+            if !in_draining {
+                continue;
+            }
+            if crate::texture::host_wrote(at) {
+                wrote += 1;
+                continue;
+            }
+            picks.push(at);
+        }
+        for at in picks {
+            if bytes >= budget {
+                break;
+            }
+            // SAFETY: registered while `textures()` is held.
+            let r = unsafe { &*(at as *const Resource) };
+            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            let still = made.as_ref().is_some_and(|(host, twin)| {
+                use windows::core::Interface;
+                twin.is_none() && host.tiled.is_none() && draining.contains(&(host.texture.as_raw() as usize))
+            });
+            if !still {
+                continue;
+            }
+            crate::texture::unstage(at as This);
+            r.host.grown.store(true, Relaxed);
+            if let Some(old) = made.take() {
+                bytes += old.0.bytes;
+                REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
+            }
+            out.push(r.data() as u64);
+        }
+    }
+    crate::pool::note_moves(out.len() as u64, bytes, wrote, 0);
+    out
+}
+
 /// Counts of [`slot_evict`]: textures let go though slots showed them,
 /// their bytes, slots put back to waiting, textures made again since, of
 /// them those back within [`FAST_BACK_MS`] (bad victims), the summed

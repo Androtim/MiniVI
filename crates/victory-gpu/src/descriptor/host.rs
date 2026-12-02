@@ -3203,6 +3203,26 @@ impl HostHeap {
         slots.len()
     }
 
+    /// Marks placed descriptor slots whose texture starts at `starts` due for
+    /// re-upload from `frame` on (e.g., when compacting a sparse pool block).
+    pub(crate) fn texture_slots_regrow(&self, starts: &[u64], frame: u64) -> usize {
+        if self.sampler || starts.is_empty() {
+            return 0;
+        }
+        let mut slots: Vec<u32> = {
+            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            starts.iter().flat_map(|&start| placed.slots_at(start)).collect()
+        };
+        slots.sort_unstable();
+        slots.dedup();
+        slots.retain(|&slot| !self.tabled_lately(slot, frame));
+        let mut textures = self.queue(super::queue_site::MADE_DUE);
+        for &slot in &slots {
+            textures.changed(slot, frame, frame);
+        }
+        slots.len()
+    }
+
     /// Textures a pass asks again for their levels
     /// ([`HostHeap::texture_slots_waiting`]): the first ones given tiles
     /// may take the room the others were asked for, and an upload that
