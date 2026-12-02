@@ -548,6 +548,14 @@ enum BvhVariant {
     UnrecognizedCallbackCommit,
     BlocksMergeEdges,
     BlocksNonDominatingMaskBail,
+    BlocksExecMaskedCommit,
+    OpaqueOnlyTriMergeMove,
+    AmbiguousTriMergeGuardedMove,
+    BlocksWithParamArmAndDeadMaskPhi,
+    MutatedOriginBackedge,
+    NonCallbackOpacityCullExecGuard,
+    BlocksInconsistentMergePhi,
+    InlineUnbracketedInnerExec,
 }
 
 fn emit_branch_rel(w: &mut Vec<u32>, op: u32, target_word: usize) {
@@ -585,6 +593,7 @@ fn bvh64_variant_program(variant: BvhVariant) -> Vec<u32> {
     w.push(vop1(0x01, 32, c_int(3))); // v32 = v_state = 3 (traverse)
     w.push(vop1(0x01, 33, c_int(0))); // v33 = committed hit sentinel = 0
     w.push(vop1(0x01, 38, c_int(0))); // v38 = committed inst sentinel = 0
+    w.push(vop1(0x01, 39, c_int(0))); // v39 = user callback accumulator = 0
     w.push(s_mov_b32(24, 128));
     w.push(0xBE99_0B81); // s_brev_b32 s25, 1
     w.push(s_mov_b32(26, 193)); // -1
@@ -758,6 +767,152 @@ fn bvh64_variant_program(variant: BvhVariant) -> Vec<u32> {
             patch_branch_rel(&mut w, br_end_then, 0x02, merge_word);
             w.push(vop1(0x01, 3, vgpr(3)));
         }
+        BvhVariant::BlocksExecMaskedCommit => {
+            let br_skip_hit = w.len();
+            w.push(0); // s_cbranch_vccz -> B_latch
+            br_to_latch = Some(br_skip_hit);
+            w.extend(vop3(0x371, 34, vgpr(24), c_int(1), c_int(0)));
+            w.push(sop1(0x03, 18, 126)); // s_mov_b32 s18, exec_lo
+            w.push(vopc(0xD5, c_int(1), 34)); // v_cmpx_ne_u32 exec_lo, 1, v34
+            let br_merge = w.len();
+            w.push(0); // s_cbranch_execz -> B_merge
+            // B_cb_entry (Blocks): inner EXEC mask around direct v_mov_b32 commit!
+            w.push(vopc(0xC5, c_int(0), 36)); // v_cmp_ne_u32 vcc_lo, 0, v36
+            w.push(sop1(0x3C, 19, 106)); // s_and_saveexec_b32 s19, vcc_lo
+            w.push(vop1(0x01, 3, vgpr(28))); // Pattern C direct move under EXEC mask!
+            w.push(sop1(0x03, 126, 19)); // s_mov_b32 exec_lo, s19
+            // B_merge:
+            let merge_word = w.len();
+            patch_branch_rel(&mut w, br_merge, 0x08, merge_word);
+            w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+            w.push(vop1(0x01, 3, vgpr(3)));
+        }
+        BvhVariant::OpaqueOnlyTriMergeMove => {
+            let br_skip_hit = w.len();
+            w.push(0); // s_cbranch_vccz -> B_latch
+            br_to_latch = Some(br_skip_hit);
+            w.extend(vop3(0x371, 34, vgpr(24), c_int(1), c_int(0)));
+            w.push(sop1(0x03, 18, 126)); // s_mov_b32 s18, exec_lo
+            w.push(vopc(0xD5, c_int(1), 34)); // v_cmpx_ne_u32 exec_lo, 1, v34 (nonop = v34 != 1)
+            // Non-opaque inline callback does nothing (Never commits!)
+            w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18 (`end` of inline cb -> tri_merge_block)
+            // Opaque-only guarded commit in tri_merge_block (`v34 == 1`, disjoint from `nonop`!)
+            w.push(vopc(0xC2, c_int(1), 34)); // v_cmp_eq_u32 vcc_lo, 1, v34
+            w.push(sop1(0x3C, 19, 106)); // s_and_saveexec_b32 s19, vcc_lo
+            w.push(vop1(0x01, 3, vgpr(28))); // opaque-only tmax commit
+            w.push(vop1(0x01, 33, vgpr(36))); // opaque-only cur_tri commit
+            w.push(sop1(0x03, 126, 19)); // s_mov_b32 exec_lo, s19
+        }
+        BvhVariant::AmbiguousTriMergeGuardedMove => {
+            let br_skip_hit = w.len();
+            w.push(0); // s_cbranch_vccz -> B_latch
+            br_to_latch = Some(br_skip_hit);
+            w.extend(vop3(0x371, 34, vgpr(24), c_int(1), c_int(0)));
+            w.push(sop1(0x03, 18, 126)); // s_mov_b32 s18, exec_lo
+            w.push(vopc(0xD5, c_int(1), 34)); // v_cmpx_ne_u32 exec_lo, 1, v34
+            w.push(sop1(0x03, 126, 18)); // end of inline cb -> tri_merge_block
+            // Ambiguous condition computed AFTER callback (`cur_tri != 0`) mixing opaque + non-opaque:
+            w.push(vopc(0xC5, c_int(0), 36));
+            w.push(sop1(0x3C, 19, 106)); // s_and_saveexec_b32 s19, vcc_lo
+            w.push(vop1(0x01, 3, vgpr(28)));
+            w.push(sop1(0x03, 126, 19));
+        }
+        BvhVariant::BlocksWithParamArmAndDeadMaskPhi => {
+            let br_skip_hit = w.len();
+            w.push(0); // s_cbranch_vccz -> B_latch
+            br_to_latch = Some(br_skip_hit);
+            w.extend(vop3(0x371, 34, vgpr(24), c_int(1), c_int(0)));
+            w.push(sop1(0x03, 18, 126));
+            w.push(vopc(0xD5, c_int(1), 34)); // v_cmpx_ne_u32 exec_lo, 1, v34
+            let br_merge = w.len();
+            w.push(0); // s_cbranch_execz -> B_merge
+            // B_cb_entry: compare cur_tri vs 0 -> branch to B_cb_skip vs B_cb_commit
+            w.push(vopc(0xC5, c_int(0), 36));
+            let br_skip = w.len();
+            w.push(0); // s_cbranch_vccz -> B_cb_skip
+            // B_cb_commit: update v3 = v28, v39 = s0 (lazy param!), and set vcc_lo dead mask arm!
+            w.push(vop1(0x01, 3, vgpr(28)));
+            w.push(vop1(0x01, 39, 0)); // v_mov_b32 v39, s0 (`self.params` arm!)
+            w.push(vopc(0xC5, c_int(0), 36)); // dead vcc_lo in B_cb_commit
+            let br_end_commit = w.len();
+            w.push(0);
+            // B_cb_skip: v3 = v3, v39 = v39, dead vcc_lo arm in B_cb_skip
+            let skip_word = w.len();
+            patch_branch_rel(&mut w, br_skip, 0x06, skip_word);
+            w.push(vop1(0x01, 3, vgpr(3)));
+            w.push(vop1(0x01, 39, vgpr(39)));
+            w.push(vopc(0xC2, c_int(0), 36)); // dead vcc_lo in B_cb_skip -> merge_block has unread vcc_lo PHI!
+            // B_merge:
+            let merge_word = w.len();
+            patch_branch_rel(&mut w, br_merge, 0x08, merge_word);
+            patch_branch_rel(&mut w, br_end_commit, 0x02, merge_word);
+            w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+            w.push(vop1(0x01, 3, vgpr(3)));
+            w.push(vop1(0x01, 39, vgpr(39)));
+        }
+        BvhVariant::MutatedOriginBackedge => {
+            // Mutate v4 (`origin.x`) in loop body (B1/search_blk outside hit_and_cb_blocks) via v_add + v_cndmask!
+            w.push(vop2(0x03, 44, c_int(128 + 1), 4)); // v_add_f32 v44, 1.0(const/int 1), v4
+            w.push(vop2(0x01, 45, vgpr(4), 44)); // v_cndmask_b32 v45, v4, v44, vcc_lo
+            w.push(vop2(0x01, 3, vgpr(3), 28)); // normal tmax commit
+            w.push(vop2(0x01, 33, vgpr(33), 36));
+        }
+        BvhVariant::NonCallbackOpacityCullExecGuard => {
+            // In search_blk (`nonop_idx == None`): opacity cull branch via `v_and_or_b32` + `s_cbranch_vccnz skip`,
+            // PLUS `s_and_saveexec` commit guard (`st.guards[search_blk][ci] = Some(...)`) around tmax & sentinel!
+            w.extend(vop3(0x371, 34, vgpr(24), c_int(1), c_int(0)));
+            w.push(vopc(0xC2, c_int(1), 34)); // v_cmp_eq_u32 vcc_lo, 1, v34
+            let br_skip = w.len();
+            w.push(0); // s_cbranch_vccnz -> skip_commit (falls through on op != 1 -> CULL_OPAQUE!)
+            w.push(vopc(0x01, vgpr(28), 3)); // v_cmp_lt_f32 vcc_lo, v28, v3
+            w.push(sop1(0x3C, 18, 106)); // s_and_saveexec_b32 s18, vcc_lo -> inst_guard Some(...)!
+            w.push(vop1(0x01, 3, vgpr(28))); // committed under BOTH reach & inst_guard!
+            w.push(vop1(0x01, 33, vgpr(36)));
+            w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+            let skip_word = w.len();
+            patch_branch_rel(&mut w, br_skip, 0x07, skip_word); // s_cbranch_vccnz
+        }
+        BvhVariant::BlocksInconsistentMergePhi => {
+            let br_skip_hit = w.len();
+            w.push(0); // s_cbranch_vccz -> B_latch
+            br_to_latch = Some(br_skip_hit);
+            w.extend(vop3(0x371, 34, vgpr(24), c_int(1), c_int(0)));
+            w.push(sop1(0x03, 18, 126));
+            w.push(vopc(0xD5, c_int(1), 34));
+            let br_merge = w.len();
+            w.push(0); // s_cbranch_execz -> B_merge
+            w.push(vopc(0xC5, c_int(0), 36));
+            let br_commit = w.len();
+            w.push(0); // s_cbranch_vccnz -> B_cb_commit
+            // B_cb_skip (pred 0): passes bogus constant 99 instead of old tmax (triggers `invalid = true` first!)
+            w.push(vop1(0x01, 3, c_int(128 + 10)));
+            let br_end_skip = w.len();
+            w.push(0);
+            // B_cb_commit (pred 1): passes v28 (`cand_t`, populates `commits` after pred 0!)
+            let commit_word = w.len();
+            patch_branch_rel(&mut w, br_commit, 0x07, commit_word);
+            w.push(vop1(0x01, 3, vgpr(28)));
+            // B_merge:
+            let merge_word = w.len();
+            patch_branch_rel(&mut w, br_merge, 0x08, merge_word);
+            patch_branch_rel(&mut w, br_end_skip, 0x02, merge_word);
+            w.push(sop1(0x03, 126, 18));
+            w.push(vop1(0x01, 3, vgpr(3)));
+        }
+        BvhVariant::InlineUnbracketedInnerExec => {
+            let br_skip = w.len();
+            w.push(0); // s_cbranch_vccz -> B_latch
+            br_to_latch = Some(br_skip);
+            // Missing `s_mov_b32 s18, exec_lo` before `v_cmpx_ne_u32` -> `saved_exec` is `None`!
+            w.extend(vop3(0x371, 34, vgpr(24), c_int(1), c_int(0)));
+            w.push(vopc(0xD5, c_int(1), 34)); // v_cmpx_ne_u32 exec_lo, 1, v34
+            // Inner save via plain `s_mov_b32` + restore `s_mov_b32 exec_lo, s19`:
+            w.push(sop1(0x03, 19, 126));
+            w.push(vopc(0xD2, c_int(0), 36));
+            w.push(sop1(0x03, 126, 19)); // Must NOT truncate callback here when `saved_exec` is None!
+            w.push(vop1(0x01, 3, vgpr(28)));
+            w.push(sop1(0x03, 126, 18));
+        }
         _ => {
             // Normal cndmask commits (skipped for Shadow/InvariantTMax on v3!)
             if !matches!(variant, BvhVariant::InvariantTMax { .. }) {
@@ -781,6 +936,10 @@ fn bvh64_variant_program(variant: BvhVariant) -> Vec<u32> {
     if matches!(variant, BvhVariant::LiveOutOriginDir) {
         w.push(vop1(0x01, 4, vgpr(4))); // origin.x header PHI
         w.push(vop1(0x01, 7, vgpr(7))); // dir.x header PHI
+    } else if matches!(variant, BvhVariant::MutatedOriginBackedge) {
+        w.push(vop1(0x01, 4, vgpr(45))); // mutated origin.x back-edge!
+    } else if matches!(variant, BvhVariant::BlocksWithParamArmAndDeadMaskPhi) {
+        w.push(vop1(0x01, 39, vgpr(39))); // accumulator back-edge!
     }
     if matches!(
         variant,
@@ -808,6 +967,17 @@ fn bvh64_variant_program(variant: BvhVariant) -> Vec<u32> {
             w.extend(buffer_store_dword(3, 12));
             w.extend(buffer_store_dword(4, 12)); // live-out origin.x
             w.extend(buffer_store_dword(7, 12)); // live-out dir.x
+        }
+        BvhVariant::MutatedOriginBackedge => {
+            w.extend(buffer_store_dword(3, 12));
+            w.extend(buffer_store_dword(45, 12)); // live-out mutated origin.x back-edge value
+        }
+        BvhVariant::BlocksWithParamArmAndDeadMaskPhi => {
+            w.extend(buffer_store_dword(3, 12));
+            w.extend(buffer_store_dword(39, 12)); // live-out accumulator using `s0` param arm
+        }
+        BvhVariant::OpaqueOnlyTriMergeMove | BvhVariant::NonCallbackOpacityCullExecGuard => {
+            w.extend(buffer_store_dword(33, 12));
         }
         BvhVariant::PostLoopAttrLoad => {
             // Committed attribute load: `tlas_lo + ((hit_inst_phi >> 3) << 6) + 48` (`AttrKind::InstanceId`).
@@ -853,6 +1023,101 @@ fn callback_blocks_non_dominating_mask_bails_cleanly() {
     assert_eq!(rq.lifted, [0, 0], "non-dominating callback mask must bail cleanly");
     assert!(rq.why.is_some());
     assert!(!dxil.is_empty());
+}
+
+#[test]
+fn pattern_c_blocks_exec_mask_opaque_only_and_ambiguous_tri_merge_validate_with_dxil() {
+    let _g = HwRt::on(true);
+
+    // 1. CallbackKind::Blocks with inner EXEC mask emits GuardBool (not Always) and validates.
+    let w_exec = bvh64_variant_program(BvhVariant::BlocksExecMaskedCommit);
+    let n_exec = NativeProgram { vgprs: 48, ..native(&w_exec) };
+    let plan = analyze_native(&n_exec);
+    assert_eq!(plan.lifted, [1, 0], "BlocksExecMaskedCommit: {:?}", plan.counts().why);
+    assert!(matches!(
+        plan.query_list[0].callback.as_ref().unwrap().commit_decision,
+        CommitDecision::GuardBool(_)
+    ));
+    let (dxil, rq) = lowered_native(&n_exec);
+    assert_eq!(rq.lifted, [1, 0]);
+    assert_dxil_valid(&dxil);
+
+    // 2. Opaque-only guarded move in tri_merge_block must NOT promote to Always non-opaque commit.
+    let w_op = bvh64_variant_program(BvhVariant::OpaqueOnlyTriMergeMove);
+    let n_op = NativeProgram { vgprs: 48, ..native(&w_op) };
+    let plan_op = analyze_native(&n_op);
+    assert_eq!(plan_op.lifted, [1, 0], "OpaqueOnlyTriMergeMove: {:?}", plan_op.counts().why);
+    assert!(matches!(
+        plan_op.query_list[0].callback.as_ref().unwrap().commit_decision,
+        CommitDecision::Never
+    ));
+    let (dxil_op, rq_op) = lowered_native(&n_op);
+    assert_eq!(rq_op.lifted, [1, 0]);
+    assert_dxil_valid(&dxil_op);
+
+    // 3. Ambiguous guarded move in tri_merge_block bails cleanly to software BVH.
+    let w_amb = bvh64_variant_program(BvhVariant::AmbiguousTriMergeGuardedMove);
+    let n_amb = NativeProgram { vgprs: 48, ..native(&w_amb) };
+    let (dxil_amb, rq_amb) = lowered_native(&n_amb);
+    assert_eq!(rq_amb.lifted, [0, 0]);
+    assert!(rq_amb.why.is_some());
+    assert!(!dxil_amb.is_empty());
+}
+
+#[test]
+fn callback_blocks_param_phi_arm_and_unread_mask_phi_lower_and_validate() {
+    let words = bvh64_variant_program(BvhVariant::BlocksWithParamArmAndDeadMaskPhi);
+    let n = NativeProgram { vgprs: 48, ..native(&words) };
+    let _g = HwRt::on(true);
+    let (dxil, rq) = lowered_native(&n);
+    assert_eq!(rq.lifted, [1, 0], "BlocksWithParamArmAndDeadMaskPhi: {:?}", rq.why);
+    assert_eq!(rq.why, None);
+    assert_dxil_valid(&dxil);
+}
+
+#[test]
+fn mutated_origin_backedge_is_not_zeroed_as_bvh_scratch() {
+    let words = bvh64_variant_program(BvhVariant::MutatedOriginBackedge);
+    let n = NativeProgram { vgprs: 48, ..native(&words) };
+    let _g = HwRt::on(true);
+    let (dxil, rq) = lowered_native(&n);
+    assert_eq!(rq.lifted, [0, 0], "mutated origin back-edge must never become DeadZero");
+    assert!(rq.why.is_some());
+    assert!(!dxil.is_empty());
+}
+
+#[test]
+fn non_callback_opacity_cull_with_exec_guard_lifts_and_validates() {
+    let words = bvh64_variant_program(BvhVariant::NonCallbackOpacityCullExecGuard);
+    let n = NativeProgram { vgprs: 48, ..native(&words) };
+    let _g = HwRt::on(true);
+    let plan = analyze_native(&n);
+    assert_eq!(plan.lifted, [1, 0], "NonCallbackOpacityCullExecGuard: {:?}", plan.counts().why);
+    let flags = plan.query_list[0].const_ray_flags;
+    assert_ne!(flags & ray_flag::CULL_OPAQUE, 0, "expected CULL_OPAQUE, got {flags:#x}");
+    assert_eq!(flags & ray_flag::CULL_NON_OPAQUE, 0, "unexpected CULL_NON_OPAQUE: {flags:#x}");
+    let (dxil, rq) = lowered_native(&n);
+    assert_eq!(rq.lifted, [1, 0]);
+    assert_dxil_valid(&dxil);
+}
+
+#[test]
+fn pattern_a_inconsistent_merge_phi_and_unbracketed_inline_cb_bail_cleanly() {
+    let _g = HwRt::on(true);
+
+    let w_phi = bvh64_variant_program(BvhVariant::BlocksInconsistentMergePhi);
+    let n_phi = NativeProgram { vgprs: 48, ..native(&w_phi) };
+    let (dxil_phi, rq_phi) = lowered_native(&n_phi);
+    assert_eq!(rq_phi.lifted, [0, 0]);
+    assert!(rq_phi.why.is_some());
+    assert!(!dxil_phi.is_empty());
+
+    let w_unb = bvh64_variant_program(BvhVariant::InlineUnbracketedInnerExec);
+    let n_unb = NativeProgram { vgprs: 48, ..native(&w_unb) };
+    let (dxil_unb, rq_unb) = lowered_native(&n_unb);
+    assert_eq!(rq_unb.lifted, [0, 0]);
+    assert!(rq_unb.why.is_some());
+    assert!(!dxil_unb.is_empty());
 }
 
 #[test]

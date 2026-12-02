@@ -371,7 +371,7 @@ impl<'a> Lower<'a> {
                             .preds
                             .iter()
                             .any(|&pr| cb_set.contains(&pr) && self.rpo[b] <= self.rpo[pr]);
-                        if is_hdr {
+                        if is_hdr && !self.counters.contains_key(&b) {
                             let blk = self.block[b].expect("reachable");
                             let phi = self.s.m.phi(blk, self.s.t.i32);
                             self.counters.insert(b, (phi, Vec::new()));
@@ -466,6 +466,9 @@ impl<'a> Lower<'a> {
                     }
                     self.pending_masks.extend(outer_pending);
 
+                    let needed_rq_vals =
+                        self.collect_rq_needed_vals(p, st, &q, &cb.commit_decision, &cb_set, *merge_block);
+
                     let cb_data_phis: Vec<_> = self.data_phis.drain(dp_start..).collect();
                     for (v, b, i) in cb_data_phis {
                         if !cb_set.contains(&b) {
@@ -474,13 +477,27 @@ impl<'a> Lower<'a> {
                         }
                         let phi = &p.blocks[b].phis[i];
                         let bit = phi.reg == Reg::Scc;
-                        let numbers = !bit
+                        let needed =
+                            self.read_phis.contains(&phi.value) || needed_rq_vals.contains(&phi.value);
+                        if needed {
+                            for (n, &q_pred) in p.blocks[b].preds.iter().enumerate() {
+                                if self.tail[q_pred].is_some() {
+                                    self.resolve_lazy_rq_phi_input(phi.args[n], offset)?;
+                                }
+                            }
+                        }
+                        let numbers = needed
+                            && !bit
                             && !st.masks.contains_key(&phi.value)
                             && !st.highs.contains_key(&phi.value)
                             && phi
                                 .args
                                 .iter()
-                                .any(|a| matches!(self.vals.get(a), Some(Val::I32(_))));
+                                .enumerate()
+                                .any(|(n, a)| {
+                                    self.tail[p.blocks[b].preds[n]].is_some()
+                                        && matches!(self.vals.get(a), Some(Val::I32(_)))
+                                });
                         let mut incoming = Vec::new();
                         for (n, &q_pred) in p.blocks[b].preds.iter().enumerate() {
                             let Some(qb) = self.tail[q_pred] else {
@@ -488,30 +505,40 @@ impl<'a> Lower<'a> {
                             };
                             let qb = self.edges.get(&(q_pred, b)).copied().unwrap_or(qb);
                             let arg = phi.args[n];
-                            let x = match (self.vals.get(&arg).copied(), bit) {
-                                (Some(Val::I32(x)), false) | (Some(Val::Bit(x)), true) => x,
-                                (Some(Val::Missing(_)) | None, false) if numbers => {
-                                    self.s.m.i32(0)
-                                }
-                                (Some(Val::Missing(w)), _) => return Err(fail(w)),
-                                (None, _) => return Err(fail("callback phi missing incoming value")),
-                                (Some(_), _) => {
-                                    return Err(fail("callback phi kind mismatch"));
-                                }
+                            let x = if needed {
+                                self.resolve_rq_phi_arm(arg, bit, numbers, offset)?
+                            } else if let (Some(Val::I32(x)), false) | (Some(Val::Bit(x)), true) =
+                                (self.vals.get(&arg).copied(), bit)
+                            {
+                                x
+                            } else if bit {
+                                self.s.m.bool(false)
+                            } else {
+                                self.s.m.i32(0)
                             };
                             incoming.push((x, qb));
                         }
                         self.s.m.set_phi(v, incoming);
                     }
 
-                    // Materialize `merge_block` data PHIs in `cb_commit_blk` (only from
-                    // predecessors in `cb_set`) so `acc.next_val` and `CommitDecision`
-                    // dominate `cb_commit_blk` without leaking dead branch arms.
+                    // Materialize only live/needed `merge_block` data PHIs in `cb_commit_blk`
+                    // (from predecessors in `cb_set`) so `acc.next_val` and `CommitDecision`
+                    // dominate `cb_commit_blk` without aborting on unread masks/SCC or zeroing live arms.
                     for phi in &p.blocks[*merge_block].phis {
                         if matches!(phi.reg, Reg::S(c) if c == EXEC || c == EXEC + 1) {
                             continue;
                         }
+                        if !needed_rq_vals.contains(&phi.value)
+                            && !self.read_phis.contains(&phi.value)
+                        {
+                            continue;
+                        }
                         let bit = phi.reg == Reg::Scc;
+                        for (n, &q_pred) in p.blocks[*merge_block].preds.iter().enumerate() {
+                            if cb_set.contains(&q_pred) && self.tail[q_pred].is_some() {
+                                self.resolve_lazy_rq_phi_input(phi.args[n], offset)?;
+                            }
+                        }
                         let numbers = !bit
                             && !st.masks.contains_key(&phi.value)
                             && !st.highs.contains_key(&phi.value)
@@ -520,7 +547,9 @@ impl<'a> Lower<'a> {
                                 .iter()
                                 .enumerate()
                                 .any(|(n, a)| {
-                                    cb_set.contains(&p.blocks[*merge_block].preds[n])
+                                    let pred = p.blocks[*merge_block].preds[n];
+                                    cb_set.contains(&pred)
+                                        && self.tail[pred].is_some()
                                         && matches!(self.vals.get(a), Some(Val::I32(_)))
                                 });
                         let mut incoming = Vec::new();
@@ -537,21 +566,11 @@ impl<'a> Lower<'a> {
                                 .copied()
                                 .unwrap_or(qb);
                             let arg = phi.args[n];
-                            let x = match (self.vals.get(&arg).copied(), bit) {
-                                (Some(Val::I32(x)), false) | (Some(Val::Bit(x)), true) => x,
-                                (Some(Val::Missing(_)) | None, false) if numbers => {
-                                    self.s.m.i32(0)
-                                }
-                                (Some(Val::Missing(w)), _) => return Err(fail(w)),
-                                (None, _) => {
-                                    return Err(fail("merge phi missing callback arm value"));
-                                }
-                                (Some(_), _) => return Err(fail("merge phi kind mismatch")),
-                            };
+                            let x = self.resolve_rq_phi_arm(arg, bit, numbers, offset)?;
                             incoming.push((x, qb));
                         }
                         if incoming.is_empty() {
-                            continue;
+                            return Err(fail("merge phi has no reachable callback edge"));
                         }
                         let val = if incoming.len() == 1 {
                             if bit {
@@ -1102,6 +1121,137 @@ impl<'a> Lower<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Collects all IR values in callback/merge PHIs transitively needed by live accumulators or
+    /// callback commit predicates so dead/unread PHIs and lane masks are never forced.
+    fn collect_rq_needed_vals(
+        &self,
+        p: &crate::ir::Program,
+        st: &crate::structure::Structured,
+        q: &Query,
+        decision: &CommitDecision,
+        cb_set: &HashSet<usize>,
+        merge_block: usize,
+    ) -> HashSet<Value> {
+        let mut needed = HashSet::new();
+        let mut work = Vec::new();
+        for acc in &q.accumulators {
+            if needed.insert(acc.next_val) {
+                work.push(acc.next_val);
+            }
+        }
+        if let CommitDecision::Mask { mask_val, .. } = decision
+            && needed.insert(*mask_val)
+        {
+            work.push(*mask_val);
+        }
+        let mut push_bool = |b: crate::structure::Bool| {
+            for atom in st.bools.support(b) {
+                match atom {
+                    crate::structure::Atom::Lane(v)
+                    | crate::structure::Atom::Opaque(v)
+                    | crate::structure::Atom::Uniform(v)
+                    | crate::structure::Atom::Phi(v) => {
+                        if needed.insert(v) {
+                            work.push(v);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        };
+        match decision {
+            CommitDecision::GuardBool(b) => push_bool(*b),
+            CommitDecision::Mask { mask_val, .. } => {
+                if let Some(&b) = st.masks.get(mask_val) {
+                    push_bool(b);
+                }
+            }
+            CommitDecision::Always | CommitDecision::Never | CommitDecision::MergeEdges { .. } => {}
+        }
+
+        let mut phi_args: HashMap<Value, Vec<Value>> = HashMap::new();
+        for &b in cb_set.iter().chain(std::iter::once(&merge_block)) {
+            for phi in &p.blocks[b].phis {
+                if matches!(phi.reg, Reg::S(c) if c == EXEC || c == EXEC + 1) {
+                    continue;
+                }
+                let args = if b == merge_block {
+                    phi.args
+                        .iter()
+                        .enumerate()
+                        .filter(|&(n, _)| cb_set.contains(&p.blocks[merge_block].preds[n]))
+                        .map(|(_, &a)| a)
+                        .collect()
+                } else {
+                    phi.args.clone()
+                };
+                phi_args.insert(phi.value, args);
+            }
+        }
+        while let Some(v) = work.pop() {
+            if let Some(args) = phi_args.get(&v) {
+                for &a in args {
+                    if needed.insert(a) {
+                        work.push(a);
+                    }
+                }
+            }
+        }
+        needed
+    }
+
+    /// Materializes lazy barycentric or kernel parameter inputs on demand for live callback PHIs.
+    fn resolve_lazy_rq_phi_input(&mut self, arg: Value, offset: usize) -> Result<(), Stop> {
+        let fail = |w: Why| Stop::Fail(crate::ShaderError::Unsupported { offset, what: w });
+        if !self.vals.contains_key(&arg) {
+            if let Some(res) = self.lazy_barycentric(arg) {
+                res.map_err(fail)?;
+            } else if let Some(&(param, dword)) = self.params.get(&arg) {
+                let u = self.user(param, dword);
+                self.vals.insert(arg, u);
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolves one incoming arm of a live callback/merge PHI, bailing cleanly on live missing arms.
+    fn resolve_rq_phi_arm(
+        &mut self,
+        arg: Value,
+        bit: bool,
+        numbers: bool,
+        offset: usize,
+    ) -> Result<V, Stop> {
+        let fail = |w: Why| Stop::Fail(crate::ShaderError::Unsupported { offset, what: w });
+        match (self.vals.get(&arg).copied(), bit) {
+            (Some(Val::I32(x)), false) | (Some(Val::Bit(x)), true) => Ok(x),
+            (Some(Val::Missing(_)) | None, false) if numbers && self.dead(arg, &mut Vec::new()) => {
+                Ok(self.s.m.i32(0))
+            }
+            (Some(Val::Missing(_)) | None, false)
+                if self.mask_ok
+                    && self
+                        .x
+                        .st
+                        .masks
+                        .contains_key(&self.x.st.highs.get(&arg).copied().unwrap_or(arg)) =>
+            {
+                self.mask_dword(arg).map_err(fail)
+            }
+            (Some(Val::Missing(_)) | None, true)
+                if self.mask_ok && self.x.st.scc_some.contains_key(&arg) =>
+            {
+                self.scc_some(arg).map_err(fail)
+            }
+            (Some(Val::Missing(_)) | None, true) if self.dead(arg, &mut Vec::new()) => {
+                Ok(self.s.m.bool(false))
+            }
+            (Some(Val::Missing(w)), _) => Err(fail(w)),
+            (None, _) => Err(fail("rayquery callback phi missing incoming value")),
+            (Some(_), _) => Err(fail("rayquery callback phi kind mismatch")),
+        }
     }
 }
 
