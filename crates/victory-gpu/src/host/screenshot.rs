@@ -13,12 +13,12 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 use windows_sys::Win32::Foundation::SYSTEMTIME;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F12};
@@ -299,55 +299,139 @@ impl Drop for EventHandle {
     }
 }
 
-fn wait_for_fence(fence: &ID3D12Fence, target: u64, event: Option<&EventHandle>) -> bool {
+const FENCE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+const FENCE_WAIT_SLICE: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitOutcome {
+    Signaled,
+    TimedOut,
+    Failed(u32),
+}
+
+trait FenceWaitOps {
+    fn completed(&self) -> u64;
+    fn reset_event(&self);
+    fn set_event_on_completion(&self, target: u64) -> Result<(), String>;
+    fn wait_event(&self, timeout_ms: u32) -> WaitOutcome;
+}
+
+struct D3d12FenceWait<'a> {
+    fence: &'a ID3D12Fence,
+    event: Option<&'a EventHandle>,
+}
+
+impl FenceWaitOps for D3d12FenceWait<'_> {
+    fn completed(&self) -> u64 {
+        // SAFETY: `GetCompletedValue` is thread-safe on `ID3D12Fence`.
+        unsafe { self.fence.GetCompletedValue() }
+    }
+
+    fn reset_event(&self) {
+        if let Some(event) = self.event {
+            // SAFETY: `event.0` is a valid Win32 event handle owned by the worker.
+            unsafe {
+                let _ = ResetEvent(event.0);
+            }
+        }
+    }
+
+    fn set_event_on_completion(&self, target: u64) -> Result<(), String> {
+        let Some(event) = self.event else {
+            return Ok(());
+        };
+        // SAFETY: `SetEventOnCompletion` is thread-safe on `ID3D12Fence` and `event.0` outlives the wait.
+        unsafe { self.fence.SetEventOnCompletion(target, event.0) }.map_err(|e| e.to_string())
+    }
+
+    fn wait_event(&self, timeout_ms: u32) -> WaitOutcome {
+        let Some(event) = self.event else {
+            return WaitOutcome::TimedOut;
+        };
+        // SAFETY: `event.0` is a valid Win32 event handle.
+        match unsafe { WaitForSingleObject(event.0, timeout_ms) } {
+            WAIT_OBJECT_0 => WaitOutcome::Signaled,
+            WAIT_TIMEOUT => WaitOutcome::TimedOut,
+            other => WaitOutcome::Failed(other.0),
+        }
+    }
+}
+
+fn wait_for_fence_with(
+    ops: &impl FenceWaitOps,
+    target: u64,
+    has_event: bool,
+    timeout: Duration,
+    slice: Duration,
+) -> bool {
     if target == 0 {
         return true;
     }
-    // SAFETY: `GetCompletedValue` and `SetEventOnCompletion` are thread-safe on `ID3D12Fence`.
-    unsafe {
-        let completed = fence.GetCompletedValue();
-        if completed == u64::MAX {
-            tracing::warn!("screenshot aborted: GPU device removed");
-            return false;
-        }
-        if completed >= target {
-            return true;
-        }
-        let Some(event) = event else {
-            while fence.GetCompletedValue() < target {
-                if fence.GetCompletedValue() == u64::MAX {
-                    return false;
-                }
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            return true;
-        };
-        if let Err(err) = fence.SetEventOnCompletion(target, event.0) {
-            tracing::warn!(error = %err, "screenshot wait failed on SetEventOnCompletion");
-            return false;
-        }
-        for _ in 0..6 {
-            match WaitForSingleObject(event.0, 5_000) {
-                WAIT_OBJECT_0 => return fence.GetCompletedValue() != u64::MAX,
-                WAIT_TIMEOUT => {
-                    let now = fence.GetCompletedValue();
-                    if now == u64::MAX {
-                        tracing::warn!("screenshot aborted: GPU device removed while waiting");
-                        return false;
-                    }
-                    if now >= target {
-                        return true;
-                    }
-                }
-                other => {
-                    tracing::warn!(status = other.0, "screenshot wait failed");
-                    return false;
-                }
-            }
-        }
-        tracing::warn!(target, "screenshot timed out waiting for GPU fence");
-        false
+    let completed = ops.completed();
+    if completed == u64::MAX {
+        tracing::warn!("screenshot aborted: GPU device removed");
+        return false;
     }
+    if completed >= target {
+        return true;
+    }
+
+    let deadline = Instant::now() + timeout;
+    if !has_event {
+        loop {
+            let now = ops.completed();
+            if now == u64::MAX {
+                tracing::warn!("screenshot aborted: GPU device removed");
+                return false;
+            }
+            if now >= target {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                tracing::warn!(target, "screenshot timed out waiting for GPU fence");
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    // Clear any leftover signal from an earlier timed-out job, then arm `target`
+    // and loop until `completed() >= target` so a late stale wakeup on the reused
+    // auto-reset event cannot trick us into mapping an unfinished readback buffer.
+    ops.reset_event();
+    if let Err(err) = ops.set_event_on_completion(target) {
+        tracing::warn!(error = %err, "screenshot wait failed on SetEventOnCompletion");
+        return false;
+    }
+
+    loop {
+        let now = ops.completed();
+        if now == u64::MAX {
+            tracing::warn!("screenshot aborted: GPU device removed while waiting");
+            return false;
+        }
+        if now >= target {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            tracing::warn!(target, "screenshot timed out waiting for GPU fence");
+            return false;
+        }
+        let slice_ms = remaining.min(slice).as_millis().clamp(1, u128::from(u32::MAX)) as u32;
+        match ops.wait_event(slice_ms) {
+            WaitOutcome::Signaled | WaitOutcome::TimedOut => {}
+            WaitOutcome::Failed(status) => {
+                tracing::warn!(status, "screenshot wait failed");
+                return false;
+            }
+        }
+    }
+}
+
+fn wait_for_fence(fence: &ID3D12Fence, target: u64, event: Option<&EventHandle>) -> bool {
+    let ops = D3d12FenceWait { fence, event };
+    wait_for_fence_with(&ops, target, event.is_some(), FENCE_WAIT_TIMEOUT, FENCE_WAIT_SLICE)
 }
 
 fn worker_loop(rx: &mpsc::Receiver<Job>) {
@@ -859,5 +943,195 @@ mod tests {
     #[test]
     fn crc_matches_png_iend_check_value() {
         assert_eq!(crc32(b"IEND"), 0xae42_6082);
+    }
+
+    struct FakeFence {
+        completed: std::sync::atomic::AtomicU64,
+        waiters: Mutex<Vec<(u64, usize)>>,
+        set_calls: std::sync::atomic::AtomicUsize,
+        event: Option<EventHandle>,
+    }
+
+    // SAFETY: Win32 event handles are thread-safe kernel objects and all other fields are Sync.
+    unsafe impl Send for FakeFence {}
+    // SAFETY: Win32 event handles are thread-safe kernel objects and all other fields are Sync.
+    unsafe impl Sync for FakeFence {}
+
+    impl FakeFence {
+        fn new(initial: u64, with_event: bool) -> Self {
+            Self {
+                completed: std::sync::atomic::AtomicU64::new(initial),
+                waiters: Mutex::new(Vec::new()),
+                set_calls: std::sync::atomic::AtomicUsize::new(0),
+                event: if with_event { EventHandle::new() } else { None },
+            }
+        }
+
+        fn advance_to(&self, value: u64) {
+            self.completed.store(value, Ordering::SeqCst);
+            let mut waiters = self.waiters.lock().unwrap();
+            let mut i = 0;
+            while i < waiters.len() {
+                if waiters[i].0 <= value {
+                    let (_, handle) = waiters.swap_remove(i);
+                    // SAFETY: `handle` comes from `self.event`, which lives for `&self`.
+                    unsafe {
+                        let _ = windows::Win32::System::Threading::SetEvent(HANDLE(
+                            handle as *mut std::ffi::c_void,
+                        ));
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    impl FenceWaitOps for FakeFence {
+        fn completed(&self) -> u64 {
+            self.completed.load(Ordering::SeqCst)
+        }
+
+        fn reset_event(&self) {
+            if let Some(ref event) = self.event {
+                // SAFETY: valid owned event handle.
+                unsafe {
+                    let _ = ResetEvent(event.0);
+                }
+            }
+        }
+
+        fn set_event_on_completion(&self, target: u64) -> Result<(), String> {
+            self.set_calls.fetch_add(1, Ordering::SeqCst);
+            let Some(ref event) = self.event else {
+                return Ok(());
+            };
+            if self.completed() >= target {
+                // SAFETY: valid owned event handle.
+                unsafe {
+                    let _ = windows::Win32::System::Threading::SetEvent(event.0);
+                }
+            } else {
+                self.waiters.lock().unwrap().push((target, event.0.0 as usize));
+            }
+            Ok(())
+        }
+
+        fn wait_event(&self, timeout_ms: u32) -> WaitOutcome {
+            let Some(ref event) = self.event else {
+                return WaitOutcome::TimedOut;
+            };
+            // SAFETY: valid owned event handle.
+            match unsafe { WaitForSingleObject(event.0, timeout_ms) } {
+                WAIT_OBJECT_0 => WaitOutcome::Signaled,
+                WAIT_TIMEOUT => WaitOutcome::TimedOut,
+                other => WaitOutcome::Failed(other.0),
+            }
+        }
+    }
+
+    #[test]
+    fn fence_wait_ignores_stale_event_signals_until_target_completes() {
+        // Reproduce #282 #12:
+        // 1) Job 1 (target 10) times out on the shared auto-reset event while completed=5.
+        // 2) After timeout, target 10 finishes and leaves the event signaled.
+        // 3) Job 1b (target 15) was also armed and completes *after* Job 2 starts waiting for 20.
+        // Job 2 must ignore both stale WAIT_OBJECT_0 wakeups and only succeed once completed >= 20.
+        let fence = std::sync::Arc::new(FakeFence::new(5, true));
+        assert!(!wait_for_fence_with(
+            fence.as_ref(),
+            10,
+            true,
+            Duration::from_millis(15),
+            Duration::from_millis(5),
+        ));
+
+        // Leave a stale signal on the shared event, plus another pending waiter at 15.
+        fence.advance_to(10);
+        assert!(fence.set_event_on_completion(15).is_ok());
+
+        let bg = std::sync::Arc::clone(&fence);
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            bg.advance_to(15); // triggers stale WAIT_OBJECT_0 while still < 20
+            std::thread::sleep(Duration::from_millis(15));
+            bg.advance_to(20); // finally reaches Job 2's target
+        });
+
+        let ok = wait_for_fence_with(
+            fence.as_ref(),
+            20,
+            true,
+            Duration::from_millis(500),
+            Duration::from_millis(50),
+        );
+        worker.join().unwrap();
+        assert!(ok);
+        assert_eq!(fence.completed(), 20);
+    }
+
+    #[test]
+    fn fence_wait_rechecks_when_stale_signal_arrives_without_reset() {
+        struct UnresetWaitOps {
+            checks: std::sync::atomic::AtomicUsize,
+        }
+        impl FenceWaitOps for UnresetWaitOps {
+            fn completed(&self) -> u64 {
+                // First 2 checks (initial + after first WAIT_OBJECT_0) are still < target.
+                if self.checks.fetch_add(1, Ordering::SeqCst) < 2 { 10 } else { 20 }
+            }
+            fn reset_event(&self) {}
+            fn set_event_on_completion(&self, _target: u64) -> Result<(), String> {
+                Ok(())
+            }
+            fn wait_event(&self, _timeout_ms: u32) -> WaitOutcome {
+                WaitOutcome::Signaled
+            }
+        }
+
+        let ops = UnresetWaitOps { checks: std::sync::atomic::AtomicUsize::new(0) };
+        assert!(wait_for_fence_with(
+            &ops,
+            20,
+            true,
+            Duration::from_millis(200),
+            Duration::from_millis(20),
+        ));
+        assert_eq!(ops.checks.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn fence_wait_respects_bounded_timeout_and_device_removal() {
+        let fence = FakeFence::new(5, true);
+        assert!(!wait_for_fence_with(
+            &fence,
+            20,
+            true,
+            Duration::from_millis(25),
+            Duration::from_millis(5),
+        ));
+
+        // Device removal (u64::MAX) must fail even if target == 20 <= u64::MAX, both with and without event.
+        fence.advance_to(u64::MAX);
+        assert!(!wait_for_fence_with(
+            &fence,
+            20,
+            true,
+            Duration::from_millis(50),
+            Duration::from_millis(10),
+        ));
+        assert!(!wait_for_fence_with(
+            &fence,
+            20,
+            false,
+            Duration::from_millis(50),
+            Duration::from_millis(10),
+        ));
+
+        // Zero target or already-completed fence returns true without arming.
+        let idle = FakeFence::new(25, true);
+        assert!(wait_for_fence_with(&idle, 0, true, Duration::from_millis(10), Duration::from_millis(5)));
+        assert!(wait_for_fence_with(&idle, 25, true, Duration::from_millis(10), Duration::from_millis(5)));
+        assert_eq!(idle.set_calls.load(Ordering::SeqCst), 0);
     }
 }
