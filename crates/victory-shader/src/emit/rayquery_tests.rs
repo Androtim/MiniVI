@@ -496,13 +496,13 @@ fn analyze_native(native_prog: &NativeProgram) -> Plan {
     })
 }
 
-fn lowered_native(native_prog: &NativeProgram) -> (Vec<u8>, super::RayQueries) {
+fn lowered_native_full(native_prog: &NativeProgram) -> lower::Lowered {
     let p = ir::build(&native_prog.code, native_prog.wave64, native_prog.vgprs).expect("ir::build");
     let st = structure::structure(&p).expect("structure");
     let res =
         resource::track(&p, &native_prog.layout, native_prog.stage, Some(&st)).expect("resources");
     let io = io::raise(&p, native_prog).expect("io::raise");
-    let l = lower::lower(&lower::Parts {
+    lower::lower(&lower::Parts {
         native: native_prog,
         p: &p,
         st: &st,
@@ -513,7 +513,11 @@ fn lowered_native(native_prog: &NativeProgram) -> (Vec<u8>, super::RayQueries) {
         prims: Vec::new(),
         mesh_stride: 0,
     })
-    .expect("lowered");
+    .expect("lowered")
+}
+
+fn lowered_native(native_prog: &NativeProgram) -> (Vec<u8>, super::RayQueries) {
+    let l = lowered_native_full(native_prog);
     (l.dxil, l.ray_queries)
 }
 
@@ -552,6 +556,7 @@ enum BvhVariant {
     OpaqueOnlyTriMergeMove,
     AmbiguousTriMergeGuardedMove,
     BlocksWithParamArmAndDeadMaskPhi,
+    BlocksPhiToPhiParamChain,
     MutatedOriginBackedge,
     NonCallbackOpacityCullExecGuard,
     BlocksInconsistentMergePhi,
@@ -600,6 +605,21 @@ fn bvh64_variant_program(variant: BvhVariant) -> Vec<u32> {
     w.extend([s_mov_b32(27, 255), 0x8900_03FF]);
     w.push(s_mov_b32(20, 128)); // inner loop counter s20 = 0
     w.push(s_mov_b32(21, 128)); // outer loop counter s21 = 0
+    if matches!(variant, BvhVariant::BlocksPhiToPhiParamChain) {
+        // Two entry predecessors into B1 so `H0(s0)` remains lazy in `data_phis`
+        // until `P1 -> P2 -> H0` propagation marks it read.
+        w.push(vopc(0xC5, c_int(0), 0)); // v_cmp_ne_u32 vcc_lo, 0, v0
+        let br_b0_b = w.len();
+        w.push(0); // s_cbranch_vccz -> B0_b
+        w.push(vop1(0x01, 40, c_int(0))); // B0_a leaves `s0` untouched (lazy `self.params`)
+        let br_b1_from_a = w.len();
+        w.push(0); // s_branch -> B1
+        let b0_b_word = w.len();
+        patch_branch_rel(&mut w, br_b0_b, 0x06, b0_b_word);
+        w.push(sop1(0x03, 0, 128 + 5)); // B0_b sets `s0 = 5`
+        let b1_word = w.len();
+        patch_branch_rel(&mut w, br_b1_from_a, 0x02, b1_word);
+    }
     if matches!(variant, BvhVariant::OuterLoopExitBackedge) {
         // Jump from B0 -> outer_hdr after inner loop? Wait: put B_outer right after B1 exit!
         // Jump from B0 -> B1 (loop_hdr) directly: B_outer will sit AFTER B1 and branch back to B1!
@@ -850,6 +870,67 @@ fn bvh64_variant_program(variant: BvhVariant) -> Vec<u32> {
             w.push(vop1(0x01, 3, vgpr(3)));
             w.push(vop1(0x01, 39, vgpr(39)));
         }
+        BvhVariant::BlocksPhiToPhiParamChain => {
+            let br_skip_hit = w.len();
+            w.push(0); // s_cbranch_vccz -> B_latch
+            br_to_latch = Some(br_skip_hit);
+            w.extend(vop3(0x371, 34, vgpr(24), c_int(1), c_int(0)));
+            w.push(sop1(0x03, 18, 126)); // s_mov_b32 s18, exec_lo
+            w.push(vopc(0xD5, c_int(1), 34)); // v_cmpx_ne_u32 exec_lo, 1, v34
+            let br_merge = w.len();
+            w.push(0); // s_cbranch_execz -> B_merge
+            // B_cb_entry: branch to B_cb_skip_merge if cur_tri == 0
+            w.push(vopc(0xC5, c_int(0), 36));
+            let br_skip_merge = w.len();
+            w.push(0); // s_cbranch_vccz -> B_cb_skip_merge
+            // B_cb_branch: branch to B_cb_outer_else if cur_tri == 2
+            w.push(vopc(0xC2, c_int(2), 36));
+            let br_outer_else = w.len();
+            w.push(0); // s_cbranch_vccnz -> B_cb_outer_else
+            // B_cb_then: branch to B_cb_inner_b if cur_tri != 1
+            w.push(vopc(0xC2, c_int(1), 36));
+            let br_inner_b = w.len();
+            w.push(0); // s_cbranch_vccz -> B_cb_inner_b
+            // B_cb_inner_a: leaves entry root constant `s0` untouched (lazy `self.params` arm!)
+            w.push(vop1(0x01, 40, c_int(2)));
+            let br_inner_join = w.len();
+            w.push(0); // s_branch -> B_cb_inner_join
+            // B_cb_inner_b: overwrites `s0 = 7` so B_cb_inner_join creates PHI P2(entry s0, 7)
+            let inner_b_word = w.len();
+            patch_branch_rel(&mut w, br_inner_b, 0x06, inner_b_word);
+            w.push(sop1(0x03, 0, 128 + 7));
+            // B_cb_inner_join: P2 = phi(s0, 7) is NOT read by any instruction here;
+            // it flows only into P1 at B_cb_outer_join!
+            let inner_join_word = w.len();
+            patch_branch_rel(&mut w, br_inner_join, 0x02, inner_join_word);
+            w.push(vop1(0x01, 40, c_int(1)));
+            let br_outer_join = w.len();
+            w.push(0); // s_branch -> B_cb_outer_join
+            // B_cb_outer_else: overwrites `s0 = 11` so B_cb_outer_join creates PHI P1(P2, 11)
+            let outer_else_word = w.len();
+            patch_branch_rel(&mut w, br_outer_else, 0x07, outer_else_word);
+            w.push(sop1(0x03, 0, 128 + 11));
+            // B_cb_outer_join: P1 = phi(P2, 11) is read by `v_or_b32`, whose result
+            // (not P1/P2) becomes `acc.next_val` at B_merge, and commits `v3 = v28`.
+            let outer_join_word = w.len();
+            patch_branch_rel(&mut w, br_outer_join, 0x02, outer_join_word);
+            w.push(vop2(0x1C, 39, 0, 39)); // v_or_b32 v39, s0(P1), v39
+            w.push(vop1(0x01, 3, vgpr(28))); // commit tmax
+            let br_commit_to_merge = w.len();
+            w.push(0); // s_branch -> B_merge
+            // B_cb_skip_merge: keeps old v3 and old v39 -> second Pattern A pred of B_merge
+            let skip_merge_word = w.len();
+            patch_branch_rel(&mut w, br_skip_merge, 0x06, skip_merge_word);
+            w.push(vop1(0x01, 3, vgpr(3)));
+            w.push(vop1(0x01, 39, vgpr(39)));
+            // B_merge:
+            let merge_word = w.len();
+            patch_branch_rel(&mut w, br_merge, 0x08, merge_word);
+            patch_branch_rel(&mut w, br_commit_to_merge, 0x02, merge_word);
+            w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+            w.push(vop1(0x01, 3, vgpr(3)));
+            w.push(vop1(0x01, 39, vgpr(39)));
+        }
         BvhVariant::MutatedOriginBackedge => {
             // Mutate v4 (`origin.x`) in loop body (B1/search_blk outside hit_and_cb_blocks) via v_add + v_cndmask!
             w.push(vop2(0x03, 44, c_int(128 + 1), 4)); // v_add_f32 v44, 1.0(const/int 1), v4
@@ -938,7 +1019,10 @@ fn bvh64_variant_program(variant: BvhVariant) -> Vec<u32> {
         w.push(vop1(0x01, 7, vgpr(7))); // dir.x header PHI
     } else if matches!(variant, BvhVariant::MutatedOriginBackedge) {
         w.push(vop1(0x01, 4, vgpr(45))); // mutated origin.x back-edge!
-    } else if matches!(variant, BvhVariant::BlocksWithParamArmAndDeadMaskPhi) {
+    } else if matches!(
+        variant,
+        BvhVariant::BlocksWithParamArmAndDeadMaskPhi | BvhVariant::BlocksPhiToPhiParamChain
+    ) {
         w.push(vop1(0x01, 39, vgpr(39))); // accumulator back-edge!
     }
     if matches!(
@@ -972,7 +1056,7 @@ fn bvh64_variant_program(variant: BvhVariant) -> Vec<u32> {
             w.extend(buffer_store_dword(3, 12));
             w.extend(buffer_store_dword(45, 12)); // live-out mutated origin.x back-edge value
         }
-        BvhVariant::BlocksWithParamArmAndDeadMaskPhi => {
+        BvhVariant::BlocksWithParamArmAndDeadMaskPhi | BvhVariant::BlocksPhiToPhiParamChain => {
             w.extend(buffer_store_dword(3, 12));
             w.extend(buffer_store_dword(39, 12)); // live-out accumulator using `s0` param arm
         }
@@ -1073,6 +1157,22 @@ fn callback_blocks_param_phi_arm_and_unread_mask_phi_lower_and_validate() {
     assert_eq!(rq.lifted, [1, 0], "BlocksWithParamArmAndDeadMaskPhi: {:?}", rq.why);
     assert_eq!(rq.why, None);
     assert_dxil_valid(&dxil);
+}
+
+#[test]
+fn callback_blocks_phi_to_phi_chain_propagates_lazy_param_arm() {
+    let words = bvh64_variant_program(BvhVariant::BlocksPhiToPhiParamChain);
+    let n = NativeProgram { vgprs: 48, ..native(&words) };
+    let _g = HwRt::on(true);
+    let lowered = lowered_native_full(&n);
+    assert_eq!(lowered.ray_queries.lifted, [1, 0], "BlocksPhiToPhiParamChain: {:?}", lowered.ray_queries.why);
+    assert_eq!(lowered.ray_queries.why, None);
+    assert!(
+        lowered.user_data.iter().any(|u| u.root == RootType::Constants && u.slot == 0 && u.dword == 0),
+        "expected lazy root constant s0 to propagate across PHI-to-PHI chain, got user_data={:?}",
+        lowered.user_data
+    );
+    assert_dxil_valid(&lowered.dxil);
 }
 
 #[test]
