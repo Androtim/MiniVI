@@ -478,6 +478,9 @@ pub struct Structured {
     /// SCC values a mask operation sets when some lane's bit of its result is set, with that
     /// lane bit: as data such an SCC is "some lane of the wave has it".
     pub scc_some: HashMap<Value, Bool>,
+    /// Blocks ending in `s_cbranch_vccz`/`s_cbranch_vccnz` where `VCC` may hold bits in lanes
+    /// outside current `EXEC` (e.g. built before narrowing `EXEC` or via non-active mask SOPs).
+    pub vcc_outside_exec: HashSet<usize>,
 }
 
 impl Structured {
@@ -586,6 +589,8 @@ struct Lanes<'a> {
     /// SCC values of [`Self::scc_lane`] that are set when EVERY lane's bit is (`s_cmp_eq` of
     /// two masks: "no lane differs"); the others are set when some lane's is.
     scc_every: HashSet<Value>,
+    /// See [`Structured::vcc_outside_exec`].
+    vcc_outside_exec: HashSet<usize>,
     /// See [`Structured::wave_any`].
     wave_any: Vec<Option<bool>>,
 }
@@ -668,6 +673,7 @@ impl<'a> Lanes<'a> {
             wide: HashSet::new(),
             host: HashSet::new(),
             scc_every: HashSet::new(),
+            vcc_outside_exec: HashSet::new(),
             wave_any: vec![None; blocks.len()],
         })
     }
@@ -679,6 +685,7 @@ impl<'a> Lanes<'a> {
         self.seen.clear();
         self.scc_lane.clear();
         self.scc_every.clear();
+        self.vcc_outside_exec.clear();
         self.wave_any.fill(None);
         self.joins.clear();
         self.phi_joins.clear();
@@ -704,6 +711,7 @@ impl<'a> Lanes<'a> {
         }
         let mut execs: Vec<Vec<Option<Bool>>> =
             p.blocks.iter().map(|b| vec![None; b.insts.len()]).collect();
+        let mut end_exec: Vec<Option<Bool>> = vec![None; p.blocks.len()];
         for n in 0..self.order.len() {
             let b = self.order[n];
             let mut c = if n == 0 { Bool::TRUE } else { Bool::FALSE };
@@ -721,8 +729,11 @@ impl<'a> Lanes<'a> {
                     self.active.insert(phi.value);
                 }
             }
-            // EXEC where known in this block (read or written so far).
-            let mut now = None;
+            // EXEC where known in this block (carried from a single predecessor, read, or written).
+            let mut now = match p.blocks[b].preds.as_slice() {
+                &[q] if self.index[q] < n => end_exec[q],
+                _ => None,
+            };
             for (i, inst) in p.blocks[b].insts.iter().enumerate() {
                 if inst.read(Reg::S(EXEC)).is_some() {
                     let e = self.exec(inst);
@@ -734,10 +745,26 @@ impl<'a> Lanes<'a> {
                     now = self.masks.get(&k).or(self.other.get(&k)).copied();
                 }
             }
+            end_exec[b] = now;
             if let Exit::Branch { .. } = p.blocks[b].exit
                 && let Some(last) = p.blocks[b].insts.last()
             {
-                self.when[b] = Some(self.branch(last));
+                let when = self.branch(last);
+                if matches!(last.name(), "s_cbranch_vccz" | "s_cbranch_vccnz") {
+                    let exec = now.unwrap_or(Bool::TRUE);
+                    let outside = match self.key(|r| last.read(r), VCC) {
+                        Some(k) => {
+                            let vcc = self.mask(k).0;
+                            !self.b.implies(vcc, exec)
+                                || (self.defs.contains_key(&k.0) && !self.active.contains(&k.0))
+                        }
+                        None => false,
+                    };
+                    if outside {
+                        self.vcc_outside_exec.insert(b);
+                    }
+                }
+                self.when[b] = Some(when);
                 self.wave_any[b] = self.wave_kind(last);
             }
         }
@@ -920,6 +947,7 @@ impl<'a> Lanes<'a> {
                 .filter(|(scc, _)| !self.scc_every.contains(scc))
                 .map(|(&scc, &m)| (scc, m))
                 .collect(),
+            vcc_outside_exec: self.vcc_outside_exec,
             phi_masks,
             bools: self.b,
             exits,
@@ -1409,11 +1437,10 @@ impl<'a> Lanes<'a> {
                     Some(k) => self.mask(k).0,
                     None => Bool::FALSE,
                 };
-                let any = self.b.and(vcc, exec);
                 if n.ends_with("nz") {
-                    any
+                    vcc
                 } else {
-                    self.b.not(any)
+                    self.b.not(vcc)
                 }
             }
             n => {
@@ -2014,5 +2041,53 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn vcc_branch_tests_raw_vcc_without_intersecting_exec() {
+        // Build VCC over all lanes, then narrow EXEC with v_cmpx before s_cbranch_vccz.
+        // The branch condition must depend only on VCC's compare atom, not EXEC's.
+        let p = build(
+            &[
+                0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+                0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0
+                0xBF86_0001, // s_cbranch_vccz -> end
+                0x7E02_0280, // v_mov_b32 v1, 0
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s = structure(&p).unwrap();
+        let vcc_cmp = p.blocks[0].insts[0].write(Reg::S(VCC)).unwrap();
+        let LaneExit::Branch { when, .. } = s.exits[0] else {
+            panic!("{:?}", s.exits);
+        };
+        assert_eq!(
+            s.bools.node(when),
+            Some((Atom::Lane(vcc_cmp), Bool::TRUE, Bool::FALSE))
+        );
+        assert!(s.vcc_outside_exec.contains(&0));
+
+        // s_not_b64 vcc, exec followed by s_cbranch_vccnz tests ~exec, not (~exec & exec) == 0.
+        let p = build(
+            &[
+                0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0
+                0xBEEA_087E, // s_not_b64 vcc, exec
+                0xBF87_0001, // s_cbranch_vccnz -> end
+                0x7E02_0280, // v_mov_b32 v1, 0
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s = structure(&p).unwrap();
+        let exec_cmp = p.blocks[0].insts[0].write(Reg::S(EXEC)).unwrap();
+        let LaneExit::Branch { when, .. } = s.exits[0] else {
+            panic!("{:?}", s.exits);
+        };
+        assert_eq!(
+            s.bools.node(when),
+            Some((Atom::Lane(exec_cmp), Bool::TRUE, Bool::FALSE))
+        );
+        assert!(s.vcc_outside_exec.contains(&0));
     }
 }

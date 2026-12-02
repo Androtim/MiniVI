@@ -76,6 +76,12 @@ pub(crate) struct Lowered {
     /// Whether the program declares D3D12's early depth-stencil test.
     #[cfg(test)]
     pub early_depth: bool,
+    /// Whether Wave32 split-LDS group barriers were enabled.
+    #[cfg(test)]
+    pub split_lds: bool,
+    /// Final LDS allocation in dwords (including any lowering scratch).
+    #[cfg(test)]
+    pub lds_dwords: u32,
 }
 
 pub(crate) struct Parts<'a> {
@@ -1894,6 +1900,9 @@ impl<'a> Lower<'a> {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
             s.title_lds_dwords = s.lds_dwords;
+            let mut wave = if x.native.wave64 { 64 } else { 32 };
+            let group = cs.threads.iter().product::<u32>();
+            let one_wave = group <= wave;
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
             // within one wave, where the console compiler leaves out barriers.
@@ -1904,15 +1913,22 @@ impl<'a> Lower<'a> {
                     || n.starts_with("v_permlane")
                     || n.starts_with("v_mbcnt")
                     || matches!(n, "v_readlane_b32" | "v_writelane_b32")
+                    || (group > 1
+                        && n == "v_readfirstlane_b32"
+                        && !i
+                            .writes
+                            .first()
+                            .is_some_and(|w| x.res.waterfall.reads.contains(&w.1)))
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
                     || reads_mask_as_data(x.st, i)
                     || selects_on_mask_data(x.st, i)
             }) || lane_constant_masks(x.st)
                 // (a branch the wave takes together asks the wave)
                 || !x.st.wide.is_empty();
-            let mut wave = if x.native.wave64 { 64 } else { 32 };
-            let group = cs.threads.iter().product::<u32>();
-            let one_wave = group <= wave;
+            // Multi-wave Wave64 LDS compute shaders without intra-wave barriers only
+            // require explicit WaveSize(64) on hosts supporting 64-lane waves (RDNA 4);
+            // Wave32-only hosts only enter `split_lds` for single-wave LDS sharing.
+            let lds_wave = s.lds_dwords > 0 && (one_wave || (x.native.wave64 && host_max_wave() >= 64));
             // A host whose waves are at most 32 lanes (NVIDIA) refuses `WaveSize(64)`. A console
             // wave64 program whose cross-lane code stays inside 32-lane halves – DPP rows,
             // `ds_swizzle`, `v_permlane16` / `v_permlanex16`, which the ISA confines there – runs
@@ -1921,7 +1937,7 @@ impl<'a> Lower<'a> {
             // `v_readlane`, `v_writelane`, `ds_(b)permute`, masks as numbers or lane-constant
             // masks), nor when LDS may be shared within the console wave without barriers (a
             // group over 32 threads with LDS): those still need 64-lane waves.
-            if wave == 64 && host_max_wave() == 32 && (console_lanes || one_wave && s.lds_dwords > 0) {
+            if wave == 64 && host_max_wave() == 32 && (console_lanes || lds_wave) {
                 let crosses = insts().any(|i| {
                     let n = i.name();
                     n.starts_with("v_mbcnt")
@@ -2042,7 +2058,7 @@ impl<'a> Lower<'a> {
                 ticket = Some(s.lds_dwords);
                 s.lds_dwords += 1;
             }
-            if console_lanes || one_wave && s.lds_dwords > 0 {
+            if console_lanes || lds_wave {
                 s.wave_size = Some(wave);
             }
         }
@@ -2936,6 +2952,10 @@ impl<'a> Lower<'a> {
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
             #[cfg(test)]
             early_depth: self.s.flags & flags::EARLY_DEPTH_STENCIL != 0,
+            #[cfg(test)]
+            split_lds: self.split_lds,
+            #[cfg(test)]
+            lds_dwords: self.s.lds_dwords,
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -5232,6 +5252,16 @@ impl<'a> Lower<'a> {
             return Err(LANE_MASK);
         }
         let made = self.def_block.get(&scc).copied();
+        if self.exchange.is_none()
+            && !self.within_exec(scc)
+            && !made.is_none_or(|b| {
+                all_lane_blocks_native(self.x.st)
+                    .is_some_and(|all| all.get(b).copied().unwrap_or(false))
+            })
+        {
+            need(made.unwrap_or(0));
+            return Err(MASK_ELSEWHERE);
+        }
         let at = match made {
             None => self.s.entry,
             Some(b) if b == self.cur_ir => self.cur,
@@ -5257,6 +5287,28 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.cmp(at, pred::NE, both, z))
     }
 
+    /// Whether `b` ends in `s_cbranch_vccz`/`s_cbranch_vccnz` whose `VCC` may hold bits
+    /// outside `EXEC` or in lanes that do not enter `b`.
+    fn vcc_outside_branch(&self, b: usize, wide: bool) -> bool {
+        let Some(last) = self.x.p.blocks[b].insts.last() else {
+            return false;
+        };
+        if !matches!(last.name(), "s_cbranch_vccz" | "s_cbranch_vccnz") {
+            return false;
+        }
+        let vcc_in_block = last
+            .read(Reg::S(crate::ir::VCC))
+            .is_some_and(|lo| self.x.st.active.contains(&lo) && self.def_block.get(&lo).copied() == Some(b));
+        let divergent = !all_lane_blocks_native(self.x.st)
+            .is_some_and(|all| all.get(b).copied().unwrap_or(false))
+            || !self.all_lanes(b);
+        if wide {
+            divergent && (self.x.st.vcc_outside_exec.contains(&b) || !vcc_in_block)
+        } else {
+            self.x.st.vcc_outside_exec.contains(&b) || (divergent && !vcc_in_block)
+        }
+    }
+
     fn wave_wide(&mut self, b: usize, when: Bool) -> Result<V, Why> {
         const WHY: Why = "a wave-wide branch where not every lane runs";
         let any = self.x.st.wave_any.get(b).copied().flatten().ok_or("a wave-wide branch on a scalar condition")?;
@@ -5274,6 +5326,10 @@ impl<'a> Lower<'a> {
             return Ok(self.s.op(c, name, Attr::NoUnwind, i1t, code, &[mine]));
         }
         if self.exchange.is_none() && self.halves.is_none() && self.console_lanes && self.mask_data == MaskData::Console {
+            if self.vcc_outside_branch(b, true) {
+                need(b);
+                return Err(MASK_ELSEWHERE);
+            }
             // The host's waves are the console's: the wave's own answer. The lanes that are
             // elsewhere have no bit set, as on the console, so "some lane" needs no one but
             // the lanes here, and "every lane's bit is clear" is true of the others anyway.
@@ -13833,6 +13889,13 @@ impl<'a> Lower<'a> {
                 taken,
                 not_taken,
             } => {
+                if !self.x.st.wide.contains(&b)
+                    && self.mask_data == MaskData::Console
+                    && self.vcc_outside_branch(b, false)
+                {
+                    need(b);
+                    return Err(unsupported(offset, MASK_ELSEWHERE));
+                }
                 // A negated condition branches the other way round.
                 let (cond, taken, not_taken) = match self.x.st.bools.node(when) {
                     _ if self.x.st.wide.contains(&b) => {
