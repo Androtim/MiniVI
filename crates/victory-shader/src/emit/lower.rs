@@ -381,6 +381,9 @@ struct Lower<'a> {
     /// With `exchange`: VGPR values every lane holds alike ([`lane_uniform`]); a first-lane
     /// read of one needs nothing from the other host wave.
     uniform: HashSet<Value>,
+    /// Scalar register values guaranteed identical across every active lane of
+    /// the host wave ([`uniform_scalars`]).
+    uniform_scalars: HashSet<Value>,
     /// With `exchange`: the wave ORs that only steer a loop over each lane's own bits, which
     /// a host wave takes over its own lanes wherever they stand ([`super::own_bits`]).
     own_bits: super::own_bits::OwnBits,
@@ -554,9 +557,8 @@ fn lane_regions_of(st: &Structured, group: bool) -> Option<Vec<(usize, Vec<bool>
     lane_regions_for(st, group, PAIR_MEETINGS.get())
 }
 
-fn lane_regions_for(st: &Structured, group: bool, loops: bool) -> Option<Vec<(usize, Vec<bool>)>> {
-    let n = st.exits.len();
-    let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
+fn exit_successors(st: &Structured) -> Option<Vec<Vec<usize>>> {
+    let mut succ: Vec<Vec<usize>> = vec![Vec::new(); st.exits.len()];
     for (b, e) in st.exits.iter().enumerate() {
         match *e {
             LaneExit::Jump(t) => succ[b].push(t),
@@ -568,10 +570,24 @@ fn lane_regions_for(st: &Structured, group: bool, loops: bool) -> Option<Vec<(us
             LaneExit::Indirect => return None,
         }
     }
-    // post-dominators (bitsets; a virtual exit after every End)
+    Some(succ)
+}
+
+fn post_dominators(succ: &[Vec<usize>]) -> Vec<Vec<u64>> {
+    let n = succ.len();
     let words = n.div_ceil(64);
     let full = vec![u64::MAX; words];
-    let mut pdom: Vec<Vec<u64>> = (0..n).map(|b| if succ[b].is_empty() { let mut v = vec![0; words]; v[b / 64] |= 1 << (b % 64); v } else { full.clone() }).collect();
+    let mut pdom: Vec<Vec<u64>> = (0..n)
+        .map(|b| {
+            if succ[b].is_empty() {
+                let mut v = vec![0; words];
+                v[b / 64] |= 1 << (b % 64);
+                v
+            } else {
+                full.clone()
+            }
+        })
+        .collect();
     let mut changed = true;
     while changed {
         changed = false;
@@ -592,6 +608,25 @@ fn lane_regions_for(st: &Structured, group: bool, loops: bool) -> Option<Vec<(us
             }
         }
     }
+    pdom
+}
+
+fn branch_region(succ: &[Vec<usize>], pdom: &[Vec<u64>], d: usize, loops: bool) -> Vec<bool> {
+    let mut seen = vec![false; succ.len()];
+    let mut stack: Vec<usize> = succ[d].clone();
+    while let Some(b) = stack.pop() {
+        if seen[b] || pdom[d][b / 64] >> (b % 64) & 1 == 1 && !(loops && b == d) {
+            continue;
+        }
+        seen[b] = true;
+        stack.extend(succ[b].iter().copied());
+    }
+    seen
+}
+
+fn lane_regions_for(st: &Structured, group: bool, loops: bool) -> Option<Vec<(usize, Vec<bool>)>> {
+    let succ = exit_successors(st)?;
+    let pdom = post_dominators(&succ);
     let mut regions = Vec::new();
     for (d, e) in st.exits.iter().enumerate() {
         let LaneExit::Branch { when, .. } = *e else { continue };
@@ -601,19 +636,99 @@ fn lane_regions_for(st: &Structured, group: bool, loops: bool) -> Option<Vec<(us
         {
             continue; // a wave-wide or uniform branch: all lanes go the same way
         }
-        // blocks reachable from the lane branch that do not post-dominate it
-        let mut seen = vec![false; n];
-        let mut stack: Vec<usize> = succ[d].clone();
-        while let Some(b) = stack.pop() {
-            if seen[b] || pdom[d][b / 64] >> (b % 64) & 1 == 1 && !(loops && b == d) {
-                continue;
-            }
-            seen[b] = true;
-            stack.extend(succ[b].iter().copied());
-        }
-        regions.push((d, seen));
+        regions.push((d, branch_region(&succ, &pdom, d, loops)));
     }
     Some(regions)
+}
+
+/// Scalar register and SCC values guaranteed identical across every active lane
+/// of the host wave: root/program scalar inputs, unguarded scalar ALU and
+/// non-waterfall SMEM loads in wave-uniform blocks, and forward PHIs whose
+/// incoming blocks and values are all wave-uniform. Excludes `waterfall.reads`
+/// and any `v_readfirstlane` / divergent PHI / non-uniform `s_cselect` paths.
+fn uniform_scalars(
+    p: &Program,
+    st: &Structured,
+    res: &crate::resource::Resources,
+) -> HashSet<Value> {
+    let Some(mut uniform_block) = all_lane_blocks_native(st) else {
+        return HashSet::new();
+    };
+    let Some(succ) = exit_successors(st) else {
+        return HashSet::new();
+    };
+    let pdom = post_dominators(&succ);
+    let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
+    let mut same: HashSet<Value> = HashSet::new();
+    for &(reg, v) in &p.inputs {
+        if matches!(reg, Reg::S(c) if c < 106) && !is_mask(v) {
+            same.insert(v);
+        }
+    }
+    for b in crate::ir::reverse_postorder(&p.blocks) {
+        let block = &p.blocks[b];
+        let whole = uniform_block[b]
+            && block
+                .preds
+                .iter()
+                .all(|&q| uniform_block.get(q).copied().unwrap_or(false));
+        for phi in &block.phis {
+            if whole
+                && (matches!(phi.reg, Reg::S(c) if c < 106) || phi.reg == Reg::Scc)
+                && !is_mask(phi.value)
+                && !phi.args.is_empty()
+                && phi.args.iter().all(|a| same.contains(a))
+            {
+                same.insert(phi.value);
+            }
+        }
+        if uniform_block[b] {
+            for (i, inst) in block.insts.iter().enumerate() {
+                if st.guards[b][i].is_some() {
+                    continue;
+                }
+                let ok = match &inst.fields {
+                    Fields::Sop { .. } => !inst.name().starts_with("s_getreg"),
+                    Fields::Smem { .. } => {
+                        inst.name().contains("_load_") && !res.waterfall.loads.contains(&(b, i))
+                    }
+                    _ => false,
+                };
+                if !ok {
+                    continue;
+                }
+                let reads_ok = inst.reads.iter().all(|&(reg, v)| {
+                    (matches!(reg, Reg::S(c) if c < 106) || reg == Reg::Scc)
+                        && !is_mask(v)
+                        && same.contains(&v)
+                });
+                if reads_ok {
+                    for &(reg, v) in &inst.writes {
+                        if (matches!(reg, Reg::S(c) if c < 106) || reg == Reg::Scc)
+                            && !is_mask(v)
+                            && !res.waterfall.reads.contains(&v)
+                        {
+                            same.insert(v);
+                        }
+                    }
+                }
+            }
+        }
+        if let LaneExit::Branch { when, .. } = st.exits[b]
+            && st
+                .bools
+                .support(when)
+                .iter()
+                .any(|a| matches!(a, Atom::Uniform(u) if !same.contains(u)))
+        {
+            for (target, in_region) in branch_region(&succ, &pdom, b, true).into_iter().enumerate() {
+                if in_region {
+                    uniform_block[target] = false;
+                }
+            }
+        }
+    }
+    same
 }
 
 /// The per-lane branches (by block) whose regions hold a block of `needs` (blocks where two
@@ -2235,6 +2350,7 @@ impl<'a> Lower<'a> {
                 }
                 _ => HashSet::new(),
             },
+            uniform_scalars: uniform_scalars(p, x.st, x.res),
             own_bits: match &exchange {
                 Some((_, false, _)) if !LOCAL_WAVES.get() && own_bits_on() => {
                     super::own_bits::find(p, x.st, std::env::var_os("VICTORY_WAVE_WHY").is_some())
@@ -4492,15 +4608,24 @@ impl<'a> Lower<'a> {
             Some("x16") => 16,
             _ => return Err("a scalar memory access by address"),
         };
-        let word = |l: &mut Self, k: u8| -> Result<V, Why> {
+        let word = |l: &mut Self, k: u8| -> Result<(Value, V), Why> {
             let v = inst.read(Reg::S(base + k)).ok_or("an address not in SGPRs")?;
-            l.i32_of(v)
+            Ok((v, l.i32_of(v)?))
         };
-        let (mut lo, mut hi) = (word(self, 0)?, word(self, 1)?);
+        let ((lo_ir, mut lo), (hi_ir, mut hi)) = (word(self, 0)?, word(self, 1)?);
+        let mut uniform_addr =
+            self.uniform_scalars.contains(&lo_ir) && self.uniform_scalars.contains(&hi_ir);
         let c = self.cur;
         let i32t = self.s.t.i32;
         if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
             // An offset register counts up from the address.
+            uniform_addr &= match soffset {
+                Operand::Scalar { code, .. } => inst
+                    .read(Reg::S(code))
+                    .is_some_and(|v| self.uniform_scalars.contains(&v)),
+                Operand::Const(128..=248) | Operand::Literal(_) => true,
+                _ => false,
+            };
             let so = self.operand(inst, &soffset)?;
             let sum = self.s.m.bin(c, Bin::Add, lo, so);
             let carry = self.s.m.cmp(c, pred::IULT, sum, lo);
@@ -4514,7 +4639,7 @@ impl<'a> Lower<'a> {
             let page = self.memory_page(lo, hi);
             let (slot, start, there) = self.memory_entry(page, None, false);
             self.page_there = Some(there);
-            let (h, byte) = self.memory_view_with(slot, start, lo, false);
+            let (h, byte) = self.memory_view_with(slot, start, lo, !uniform_addr);
             let words = self.raw_load_words(h, byte, None, 0, u32::from(n), 4);
             for (k, x) in words.into_iter().enumerate() {
                 self.write(inst, Reg::S(code + first + k as u8), x, None);

@@ -2329,3 +2329,91 @@ fn smem_memory_load_uses_uniform_handle_and_validates() {
         v.validate(&mut copy).expect("DXIL validation failed");
     }
 }
+
+#[test]
+fn smem_memory_load_divergent_sgpr_keeps_nonuniform_handle() {
+    use super::super::validator;
+    use super::super::SLOT_MEMORY;
+
+    let layout = || {
+        vec![
+            RootParam {
+                sgprs: 4,
+                ..root(RootType::Constants, 0, 0)
+            },
+            root(RootType::Table, 4, 1),
+        ]
+    };
+    let used = || {
+        vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        }]
+    };
+
+    // Case 1: address produced via v_readfirstlane_b32 from per-lane VGPR arithmetic.
+    let readfirstlane_words = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0x4A02_0000, // v_add_nc_u32 v1, s0, v0
+        0x7E0C_0501, // v_readfirstlane_b32 s6, v1
+        0xBE87_0301, // s_mov_b32 s7, s1
+        0xF408_0203, // s_load_dwordx4 s[8:11], s[6:7], 0
+        0xFA00_0000,
+        0xF408_0102, // s_load_dwordx4 s[4:7], s[4:5], 0
+        0xFA00_0000,
+        0xBF8C_0070, // s_waitcnt vmcnt(0) lgkmcnt(0)
+        0x7E00_0208, // v_mov_b32 v0, s8
+        0xE070_0000, // buffer_store_dword v0, off, s[4:7], 0
+        0x8001_0000,
+        S_ENDPGM,
+    ];
+    let lowered_rfl = lower_with(&readfirstlane_words, layout(), used())
+        .expect("v_readfirstlane smem load lowers");
+    assert!(lowered_rfl.root_srvs.contains(&SLOT_MEMORY));
+    assert!(
+        lowered_rfl.nonuniform_handles >= 1,
+        "v_readfirstlane-derived s_load_dword* must keep NonUniformIndex = true"
+    );
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = lowered_rfl.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed (readfirstlane)");
+    }
+
+    // Case 2: address joined via a divergent SGPR PHI from a per-lane EXEC branch.
+    let divergent_phi_words = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xBE86_0300, // s_mov_b32 s6, s0
+        0x7D88_0081, // v_cmp_gt_u32 vcc_lo, 1, v0
+        0xBE8C_3C6A, // s_and_saveexec_b32 s12, vcc_lo
+        0xBF88_0001, // s_cbranch_execz +1
+        0x8006_8406, // s_add_u32 s6, s6, 4
+        0xBEFE_030C, // s_mov_b32 exec_lo, s12
+        0xBE87_0301, // s_mov_b32 s7, s1
+        0xF408_0203, // s_load_dwordx4 s[8:11], s[6:7], 0
+        0xFA00_0000,
+        0xF408_0102, // s_load_dwordx4 s[4:7], s[4:5], 0
+        0xFA00_0000,
+        0xBF8C_0070, // s_waitcnt vmcnt(0) lgkmcnt(0)
+        0x7E00_0208, // v_mov_b32 v0, s8
+        0xE070_0000, // buffer_store_dword v0, off, s[4:7], 0
+        0x8001_0000,
+        S_ENDPGM,
+    ];
+    let lowered_phi = lower_with(&divergent_phi_words, layout(), used())
+        .expect("divergent phi smem load lowers");
+    assert!(lowered_phi.root_srvs.contains(&SLOT_MEMORY));
+    assert!(
+        lowered_phi.nonuniform_handles >= 1,
+        "divergent-PHI s_load_dword* must keep NonUniformIndex = true"
+    );
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = lowered_phi.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed (divergent phi)");
+    }
+}
