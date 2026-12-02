@@ -2030,7 +2030,14 @@ impl<'a> Lower<'a> {
                     pair_waves = group / 64;
                     s.lds_dwords += 9 * pair_waves;
                 }
-            } else if console_lanes && group > wave && ticket_on() {
+            } else if console_lanes
+                && group > wave
+                && ticket_on()
+                && (s.lds_dwords < HOST_LDS_DWORDS
+                    || cs.threads[1] != 1
+                    || cs.threads[2] != 1
+                    || !group.is_multiple_of(wave))
+            {
                 // the flat id rounded down is not a host wave's base on every host (#1243)
                 ticket = Some(s.lds_dwords);
                 s.lds_dwords += 1;
@@ -2501,14 +2508,14 @@ impl<'a> Lower<'a> {
         let sfx = if float { "f32" } else { "i32" };
         let r = match (op, prefix) {
             (Op::AddU | Op::AddF, Some(inclusive)) => {
-                let (k0, k1) = (self.s.m.i8(0), self.s.m.i8(1));
+                let (k0, unsigned) = (self.s.m.i8(0), self.s.m.i8(u8::from(!float)));
                 let r = self.s.op(
                     c,
                     &format!("wavePrefixOp.{sfx}"),
                     Attr::NoUnwind,
                     ty,
                     121,
-                    &[arg, k0, k1],
+                    &[arg, k0, unsigned],
                 );
                 if inclusive {
                     self.s.m.bin(c, Bin::Add, r, arg)
@@ -2796,8 +2803,8 @@ impl<'a> Lower<'a> {
         let p = self.x.p;
         // A host group has 32 KiB of LDS (D3D12): the program's LDS with the meetings' and
         // exchanges' dwords past it must fit (`CS_CollectTriangles_Meshlets` uses all 32 KiB).
-        if self.pairs.is_some() && self.s.lds_dwords > HOST_LDS_DWORDS {
-            return Err(unsupported(0, "LDS for the console waves' meetings past the host's 32 KiB"));
+        if self.s.lds_dwords > HOST_LDS_DWORDS {
+            return Err(unsupported(0, "LDS past the host's 32 KiB"));
         }
         if counted {
             // Before anything else, so that wave counts, reads of the first
@@ -9150,7 +9157,11 @@ impl<'a> Lower<'a> {
         {
             self.quad_read(x, [0, 1, 2, 3].map(|i| (ctrl >> (2 * i) & 3) as u8))
         } else {
-            self.read_lane(x, src)
+            let safe = match inside {
+                Some(in_row) => self.s.m.select(c, in_row, src, lane),
+                None => src,
+            };
+            self.read_lane(x, safe)
         };
         let mut enable = None;
         if let Some(inside) = inside {
@@ -9943,7 +9954,7 @@ impl<'a> Lower<'a> {
                 self.cross_lane(false)?;
                 let fetch_inactive = v.opsel & 1 != 0;
                 if fetch_inactive
-                    && !all_lane_blocks(self.x.st).is_some_and(|all| all[self.cur_ir])
+                    && !all_lane_blocks_native(self.x.st).is_some_and(|all| all[self.cur_ir])
                 {
                     // DXIL cannot read the last VGPR value of a host invocation
                     // that has left through a lane branch. A guard keeps it here.
