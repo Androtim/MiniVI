@@ -4144,7 +4144,8 @@ pub(crate) extern "system" fn create_at_address(
 /// address, made the first time a draw reads one.
 /// The resource is kept for the run (views and lists name its address);
 /// its host texture is let go when nothing names it any more
-/// ([`let_go_idle`]) and made again on the next use.
+/// ([`let_go_idle`]) and made again on the next use. Entries are only ever
+/// added: `VICTORY_PLACED_SEEN` ([`texture_at`]) lets threads remember them.
 #[cfg(windows)]
 static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
@@ -4247,9 +4248,39 @@ pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Diges
 }
 
 /// The resource for a texture placed at `address` with the resource
-/// description `desc` (as words), made on first use.
+/// description `desc` (as words), made on first use. With
+/// `VICTORY_PLACED_SEEN` (on unless `0`, `crate::listcpu::placed_seen`) a
+/// thread takes what it was given before for the same place and description
+/// without the table: what the table holds for them is kept for the run.
 #[cfg(windows)]
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
+    if crate::listcpu::placed_seen() { texture_at_seen(address, desc) } else { texture_at_table(address, desc) }
+}
+
+/// [`texture_at`] with `VICTORY_PLACED_SEEN`.
+#[cfg(windows)]
+fn texture_at_seen(address: u64, desc: &[u32; 14]) -> Option<This> {
+    let hash = crate::listcpu::hash_words(address, desc);
+    let key = (address, *desc);
+    if let Some(r) = PLACED_SEEN.with(|seen| seen.borrow().get(hash, &key)) {
+        return Some(r as This);
+    }
+    let r = texture_at_table(address, desc)?;
+    PLACED_SEEN.with(|seen| seen.borrow_mut().put(hash, key, r as usize));
+    Some(r)
+}
+
+#[cfg(windows)]
+thread_local! {
+    /// What [`texture_at`] gave this thread lately, by place and description
+    /// as asked (`VICTORY_PLACED_SEEN`).
+    static PLACED_SEEN: std::cell::RefCell<crate::listcpu::Remembered<(u64, [u32; 14]), usize, 1024>> =
+        const { std::cell::RefCell::new(crate::listcpu::Remembered::new()) };
+}
+
+/// [`texture_at`] by the table of placed textures ([`PLACED_TEXTURES`]).
+#[cfg(windows)]
+fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<This> {
     // Words 1 and 13 of the description are the filler of its layout
     // (after the dimension, and at the end): the title leaves there what
     // its stack held, and two views of one texture that differed only in
@@ -6054,6 +6085,49 @@ float4 lit() : SV_Target { return 1.0; }
         let d = unsafe { more.texture.GetDesc() };
         assert_eq!((more.base, d.Width, d.MipLevels), (0, 256, 9));
         assert!(more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    /// `VICTORY_PLACED_SEEN`: what a thread remembers of the placed textures
+    /// is what the table gives, for the same place and description asked
+    /// again, with other filler words, at other places, from another thread,
+    /// and after many others crowded its table.
+    #[cfg(windows)]
+    #[test]
+    fn a_remembered_placed_texture_is_the_tables() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        if crate::host::host().is_none() {
+            return;
+        }
+        // 64x64 RGBA8, one level (2D), and a buffer (never a texture).
+        let texture = [3u32, 0, 0, 0, 64, 0, 64, 0x1_0001, 28, 1, 0, 0, 0, 0];
+        let buffer = [BUFFER, 0, 0, 0, 0x1000, 0, 1, 0x10001, 0, 1, 0, 0, 0, 0];
+        let bytes = placed_bytes(&texture).unwrap();
+        const PLACES: usize = 40;
+        // SAFETY: memory of our own that stays.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), bytes as usize * PLACES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        assert_ne!(at, 0);
+        let asks: Vec<(u64, [u32; 14])> = (0..PLACES as u64)
+            .flat_map(|n| {
+                let mut filler = texture;
+                (filler[1], filler[13]) = (0x55 + n as u32, 0xaa);
+                [(at + n * bytes, texture), (at + n * bytes, filler), (at + n * bytes, buffer)]
+            })
+            .collect();
+        let table: Vec<Option<usize>> = asks.iter().map(|(a, d)| texture_at_table(*a, d).map(|r| r as usize)).collect();
+        for round in 0..3 {
+            for ((a, d), want) in asks.iter().zip(&table) {
+                assert_eq!(texture_at_seen(*a, d).map(|r| r as usize), *want, "round {round} at {a:#x}");
+            }
+        }
+        // Crowded out: a thousand other places later, the same answers.
+        for n in 0..1024u64 {
+            let _ = texture_at_seen(0x7_0000_0000 + n * 0x1000, &buffer);
+        }
+        let again: Vec<Option<usize>> = asks.iter().map(|(a, d)| texture_at_seen(*a, d).map(|r| r as usize)).collect();
+        assert_eq!(again, table);
+        // Another thread, its own table, the same answers.
+        let other = std::thread::spawn(move || asks.iter().map(|(a, d)| texture_at_seen(*a, d).map(|r| r as usize)).collect::<Vec<_>>());
+        assert_eq!(other.join().unwrap(), table);
     }
 
     #[test]
