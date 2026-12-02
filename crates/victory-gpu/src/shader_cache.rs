@@ -43,6 +43,19 @@ pub(crate) fn counts() -> (u64, u64) {
 /// (the BLAKE3 of its sources, `build.rs`), the settings it runs with, and
 /// what it was told of the host. Not our executable: a rebuild of anything
 /// else used to translate every shader again.
+/// Normalizes `VICTORY_BVH_BUILDER` when `VICTORY_HW_RT=1` suppresses it so
+/// parallel precompile workers share keys without `std::env::set_var`.
+fn normalize_env_value<'a>(
+    name: &str,
+    value: Option<&'a std::ffi::OsStr>,
+    hw_rt: bool,
+) -> Option<&'a std::ffi::OsStr> {
+    if hw_rt && name == "VICTORY_BVH_BUILDER" {
+        return Some(std::ffi::OsStr::new("0"));
+    }
+    value
+}
+
 fn build() -> [u8; 32] {
     // The view heap's null slot differs by host GPU: a translation cached
     // without the clamp must not be served (`host_settings` below).
@@ -60,6 +73,10 @@ fn build() -> [u8; 32] {
         bytes.extend_from_slice(&limit.to_le_bytes());
         // Which group barriers wait is part of the translation too.
         bytes.push(victory_shader::emit::group_sync());
+        #[cfg(windows)]
+        let hw_rt = crate::hwrt::requested();
+        #[cfg(not(windows))]
+        let hw_rt = false;
         // So are the switches that pick the form of a wave64 program:
         // without them here a run with `VICTORY_WAVE_WIDE=0` was
         // served the translations an earlier run of the same
@@ -94,7 +111,8 @@ fn build() -> [u8; 32] {
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
-            if let Some(value) = std::env::var_os(name) {
+            let raw = std::env::var_os(name);
+            if let Some(value) = normalize_env_value(name, raw.as_deref(), hw_rt) {
                 bytes.extend_from_slice(value.as_encoded_bytes());
             }
             bytes.push(0);
@@ -110,7 +128,7 @@ fn build() -> [u8; 32] {
             bytes.push(0);
         }
         #[cfg(windows)]
-        if crate::hwrt::requested() {
+        if hw_rt {
             bytes.extend_from_slice(b"VICTORY_HW_RT=1\0");
             if !crate::hwrt::lift_enabled() {
                 bytes.extend_from_slice(b"VICTORY_HW_RT_LIFT=0\0");
@@ -555,5 +573,26 @@ mod tests {
         let rq_bytes = encode(&with_rq);
         assert_eq!(decode(&rq_bytes), Some(with_rq));
         assert_eq!(decode(&rq_bytes[..rq_bytes.len() - 1]), None);
+    }
+
+    #[test]
+    fn hw_rt_normalizes_bvh_builder_env_without_mutation() {
+        use std::ffi::OsStr;
+        assert_eq!(
+            normalize_env_value("VICTORY_BVH_BUILDER", Some(OsStr::new("1")), true),
+            Some(OsStr::new("0"))
+        );
+        assert_eq!(
+            normalize_env_value("VICTORY_BVH_BUILDER", None, true),
+            Some(OsStr::new("0"))
+        );
+        assert_eq!(
+            normalize_env_value("VICTORY_BVH_BUILDER", Some(OsStr::new("1")), false),
+            Some(OsStr::new("1"))
+        );
+        assert_eq!(
+            normalize_env_value("VICTORY_WAVE_WIDE", Some(OsStr::new("1")), true),
+            Some(OsStr::new("1"))
+        );
     }
 }

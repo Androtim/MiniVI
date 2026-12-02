@@ -6,7 +6,6 @@
 //! References: `TrustNo1-Coder/Darner` (`crates/darner-gpu/src/hwrt.rs`, GPL-3.0).
 
 use std::collections::HashMap;
-use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -134,62 +133,39 @@ impl<T> MeshletCache<T> {
     }
 }
 
-/// Returns how many contiguous committed, CPU-readable bytes exist starting at `addr`
-/// (capped at `max_bytes`), materializing lazy placeholder views first.
-pub(super) fn readable_len(addr: u64, max_bytes: u64) -> u64 {
-    #[repr(C)]
-    #[derive(Default)]
-    struct MemBasicInfo {
-        base_address: usize,
-        allocation_base: usize,
-        allocation_protect: u32,
-        partition_id: u16,
-        _pad: u16,
-        region_size: usize,
-        state: u32,
-        protect: u32,
-        ty: u32,
-        _pad2: u32,
-    }
-    unsafe extern "system" {
-        fn VirtualQuery(
-            address: *const c_void,
-            buffer: *mut MemBasicInfo,
-            length: usize,
-        ) -> usize;
-    }
-    const MEM_COMMIT: u32 = 0x1000;
-    const PAGE_NOACCESS: u32 = 0x01;
-    const PAGE_GUARD: u32 = 0x100;
-
-    if addr == 0 || max_bytes == 0 {
-        return 0;
-    }
-    crate::watch::materialize(addr as usize, max_bytes as usize);
-    let mut cur = addr;
-    let end = addr.saturating_add(max_bytes);
-    while cur < end {
-        let mut mbi = MemBasicInfo::default();
-        // SAFETY: plain `VirtualQuery` inspection of virtual address range.
-        let got = unsafe { VirtualQuery(cur as *const c_void, &mut mbi, size_of::<MemBasicInfo>()) };
-        if got == 0 || mbi.state != MEM_COMMIT {
-            break;
-        }
-        if (mbi.protect & 0xFF) == PAGE_NOACCESS || (mbi.protect & PAGE_GUARD) != 0 {
-            break;
-        }
-        let next = (mbi.base_address as u64).saturating_add(mbi.region_size as u64);
-        if next <= cur {
-            break;
-        }
-        cur = next.min(end);
-    }
-    cur.saturating_sub(addr)
+fn le_u16(bytes: &[u8], byte_off: usize) -> Option<u16> {
+    let slice = bytes.get(byte_off..byte_off + 2)?;
+    Some(u16::from_le_bytes([slice[0], slice[1]]))
 }
 
-/// Returns `true` when `[addr, addr + len)` is non-empty and backed by committed readable pages.
-pub(super) fn title_readable(addr: u64, len: u64) -> bool {
-    len > 0 && readable_len(addr, len) >= len
+fn le_u32(bytes: &[u8], byte_off: usize) -> Option<u32> {
+    let slice = bytes.get(byte_off..byte_off + 4)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+/// Copies the longest readable contiguous prefix up to `max_bytes` from `addr`
+/// via [`crate::host::read_into`] so later parsing runs on an owned buffer.
+fn read_prefix_into(addr: u64, max_bytes: usize) -> Vec<u8> {
+    if addr == 0 || max_bytes == 0 {
+        return Vec::new();
+    }
+    let mut out = vec![0u8; max_bytes];
+    if crate::host::read_into(addr as *const u8, &mut out) {
+        return out;
+    }
+    const PAGE: usize = 4096;
+    let mut done = 0usize;
+    while done < max_bytes {
+        let cur = (addr as usize).wrapping_add(done);
+        let to_page_end = PAGE - (cur & (PAGE - 1));
+        let chunk = (max_bytes - done).min(to_page_end);
+        if !crate::host::read_into(cur as *const u8, &mut out[done..done + chunk]) {
+            break;
+        }
+        done += chunk;
+    }
+    out.truncate(done);
+    out
 }
 
 /// Decodes a console meshlet-compressed index buffer (`IndexFormat == 53`,
@@ -211,41 +187,60 @@ pub(super) fn decode_title_meshlet_ib(
 ) -> Option<(u64, u32)> {
     let ib = ib_va & !3;
     let req_tris = icount / 3;
-    if ib == 0 || req_tris == 0 || vertex_count == 0 || !title_readable(ib, 12) {
+    if ib == 0 || req_tris == 0 || vertex_count == 0 {
         return None;
     }
-    // SAFETY: `title_readable(ib, 12)` verified 12 readable bytes at `ib`.
-    let (w0, w1) = unsafe {
-        let p = ib as *const u32;
-        (p.read_unaligned(), p.add(1).read_unaligned())
-    };
+    let mut hdr = [0u8; 12];
+    if !crate::host::read_into(ib as *const u8, &mut hdr) {
+        return None;
+    }
+    let w0 = le_u32(&hdr, 0)?;
+    let w1 = le_u32(&hdr, 4)?;
     let num_meshlets = w0 & 0x1_FFFF;
     let num_packed_tris = w1;
     let tris = req_tris.min(num_packed_tris);
     if num_meshlets == 0 || tris == 0 {
         return None;
     }
-    let packed_tris_off = 12u64.checked_add(u64::from(num_meshlets) * 16)?;
-    let vertex_indices_off = packed_tris_off.checked_add(u64::from(num_packed_tris) * 4)?;
-    if !title_readable(ib, vertex_indices_off) {
+    let packed_tris_off = 12usize.checked_add((num_meshlets as usize).checked_mul(16)?)?;
+    let vertex_indices_off =
+        packed_tris_off.checked_add((num_packed_tris as usize).checked_mul(4)?)?;
+    let mut header_and_tris = vec![0u8; vertex_indices_off];
+    if !crate::host::read_into(ib as *const u8, &mut header_and_tris) {
         return None;
     }
-    let vi_addr = ib.checked_add(vertex_indices_off)?;
-    let max_vi_u16s = readable_len(vi_addr, (0x1_FFFF + 0x7F + 1) * 2) / 2;
+
+    const MAX_VI_U16S: u32 = 0x1_FFFF + 0x7F + 1;
+    let mut needed_u16s = 0u32;
+    for t in 0..tris as usize {
+        let packed = le_u32(&header_and_tris, packed_tris_off + t * 4)?;
+        let max_loc = (packed & 0x7F)
+            .max((packed >> 7) & 0x7F)
+            .max((packed >> 14) & 0x7F);
+        let meshlet_id = (packed >> 21) & 0x7FF;
+        if meshlet_id >= num_meshlets {
+            continue;
+        }
+        let m_off = 12usize + (meshlet_id as usize) * 16;
+        let m0 = le_u32(&header_and_tris, m_off)?;
+        let m1 = le_u32(&header_and_tris, m_off + 4)?;
+        let base_vi = ((m0 << 2) & 0x1_0000) | (m1 & 0xFFFF);
+        let end = base_vi.saturating_add(max_loc).saturating_add(1).min(MAX_VI_U16S);
+        needed_u16s = needed_u16s.max(end);
+    }
+    let vi_addr = ib.checked_add(vertex_indices_off as u64)?;
+    let vi_bytes = read_prefix_into(vi_addr, (needed_u16s as usize) * 2);
+    let max_vi_u16s = (vi_bytes.len() / 2) as u32;
     if max_vi_u16s == 0 {
         return None;
     }
 
     let stage_off = align_stage(stage);
     stage.reserve((tris as usize) * 6);
-    let base_ptr = ib as *const u8;
-    let packed_ptr = (ib + packed_tris_off) as *const u32;
-    let vi_ptr = vi_addr as *const u16;
     let mut bad_tris = 0u32;
 
     for t in 0..tris as usize {
-        // SAFETY: `title_readable(ib, vertex_indices_off)` covers all packed tris.
-        let packed = unsafe { packed_ptr.add(t).read_unaligned() };
+        let packed = le_u32(&header_and_tris, packed_tris_off + t * 4)?;
         let i0_loc = packed & 0x7F;
         let i1_loc = (packed >> 7) & 0x7F;
         let i2_loc = (packed >> 14) & 0x7F;
@@ -256,26 +251,18 @@ pub(super) fn decode_title_meshlet_ib(
             continue;
         }
         let m_off = 12usize + (meshlet_id as usize) * 16;
-        // SAFETY: `meshlet_id < num_meshlets` is inside `[12, packed_tris_off)`.
-        let (m0, m1) = unsafe {
-            let mp = base_ptr.add(m_off).cast::<u32>();
-            (mp.read_unaligned(), mp.add(1).read_unaligned())
-        };
+        let m0 = le_u32(&header_and_tris, m_off)?;
+        let m1 = le_u32(&header_and_tris, m_off + 4)?;
         let base_vi = ((m0 << 2) & 0x1_0000) | (m1 & 0xFFFF);
         let max_loc = i0_loc.max(i1_loc).max(i2_loc);
-        if u64::from(base_vi + max_loc) >= max_vi_u16s {
+        if base_vi + max_loc >= max_vi_u16s {
             bad_tris += 1;
             stage.extend_from_slice(&[0u8; 6]);
             continue;
         }
-        // SAFETY: `base_vi + max_loc < max_vi_u16s` verified by `readable_len`.
-        let (mut v0, v1, mut v2) = unsafe {
-            (
-                vi_ptr.add((base_vi + i0_loc) as usize).read_unaligned(),
-                vi_ptr.add((base_vi + i1_loc) as usize).read_unaligned(),
-                vi_ptr.add((base_vi + i2_loc) as usize).read_unaligned(),
-            )
-        };
+        let mut v0 = le_u16(&vi_bytes, ((base_vi + i0_loc) as usize) * 2)?;
+        let v1 = le_u16(&vi_bytes, ((base_vi + i1_loc) as usize) * 2)?;
+        let mut v2 = le_u16(&vi_bytes, ((base_vi + i2_loc) as usize) * 2)?;
         if flip_winding {
             std::mem::swap(&mut v0, &mut v2);
         }
@@ -319,32 +306,34 @@ pub(super) fn decode_title_quant24_vb(
     stage: &mut Vec<u8>,
 ) -> Option<(u64, [f32; 3], [f32; 3], u32, [f32; 3])> {
     let actual_stride = (stride & 0x7FFF).max(8);
-    if vb_va < 0x20 || vcount == 0 || !title_readable(vb_va - 0x20, 0x20) {
+    if vb_va < 0x20 || vcount == 0 {
         return None;
     }
-    let vbytes = u64::from(vcount.saturating_sub(1))
-        .checked_mul(actual_stride)?
-        .checked_add(8)?;
-    if !title_readable(vb_va, vbytes) {
+    let vbytes = usize::try_from(
+        u64::from(vcount.saturating_sub(1))
+            .checked_mul(actual_stride)?
+            .checked_add(8)?,
+    )
+    .ok()?;
+    let mut hdr = [0u8; 32];
+    if !crate::host::read_into((vb_va - 0x20) as *const u8, &mut hdr) {
         return None;
     }
-    // SAFETY: `title_readable(vb_va - 0x20, 0x20)` verified header readability.
-    let (bias, swizzle, scale) = unsafe {
-        let h = (vb_va - 0x20) as *const u32;
-        (
-            [
-                f32::from_bits(h.read_unaligned()),
-                f32::from_bits(h.add(1).read_unaligned()),
-                f32::from_bits(h.add(2).read_unaligned()),
-            ],
-            h.add(3).read_unaligned(),
-            [
-                f32::from_bits(h.add(4).read_unaligned()),
-                f32::from_bits(h.add(5).read_unaligned()),
-                f32::from_bits(h.add(6).read_unaligned()),
-            ],
-        )
-    };
+    let mut vb_bytes = vec![0u8; vbytes];
+    if !crate::host::read_into(vb_va as *const u8, &mut vb_bytes) {
+        return None;
+    }
+    let bias = [
+        f32::from_bits(le_u32(&hdr, 0)?),
+        f32::from_bits(le_u32(&hdr, 4)?),
+        f32::from_bits(le_u32(&hdr, 8)?),
+    ];
+    let swizzle = le_u32(&hdr, 12)?;
+    let scale = [
+        f32::from_bits(le_u32(&hdr, 16)?),
+        f32::from_bits(le_u32(&hdr, 20)?),
+        f32::from_bits(le_u32(&hdr, 24)?),
+    ];
     if !bias.iter().all(|f| f.is_finite()) || !scale.iter().all(|f| f.is_finite()) {
         return None;
     }
@@ -352,12 +341,11 @@ pub(super) fn decode_title_quant24_vb(
     let stage_off = align_stage(stage);
     stage.reserve((vcount as usize) * 12);
     let mut first_pos = [0.0f32; 3];
+    let stride_usize = actual_stride as usize;
     for i in 0..vcount as usize {
-        // SAFETY: `title_readable(vb_va, vbytes)` verified vertex array readability.
-        let (w0, w1) = unsafe {
-            let p = (vb_va + (i as u64) * actual_stride) as *const u32;
-            (p.read_unaligned(), p.add(1).read_unaligned())
-        };
+        let off = i * stride_usize;
+        let w0 = le_u32(&vb_bytes, off)?;
+        let w1 = le_u32(&vb_bytes, off + 4)?;
         let q0 = w0 >> 8;
         let q1 = ((w1 & 0xFFFF) << 8) | (w0 & 0xFF);
         let q2 = w1 >> 16;
@@ -385,13 +373,13 @@ mod tests {
     use super::super::sanitize::NAN_BITS;
 
     #[test]
-    fn readable_len_reads_committed_buffer_and_stops_at_null() {
-        let buf = vec![0xA5u8; 256];
-        assert_eq!(readable_len(0, 64), 0);
-        assert_eq!(readable_len(buf.as_ptr() as u64, 0), 0);
-        assert_eq!(readable_len(buf.as_ptr() as u64, 128), 128);
-        assert!(title_readable(buf.as_ptr() as u64, 256));
-        assert!(!title_readable(0, 16));
+    fn decoders_reject_null_addresses_without_faulting() {
+        let mut stage = Vec::new();
+        assert!(decode_title_meshlet_ib(0, 6, 5, false, &mut stage).is_none());
+        assert!(decode_title_meshlet_ib(0x1000, 6, 5, false, &mut stage).is_none());
+        assert!(decode_title_quant24_vb(0, 1, 8, &mut stage).is_none());
+        assert!(decode_title_quant24_vb(0x1020, 1, 8, &mut stage).is_none());
+        assert!(stage.is_empty());
     }
 
     #[test]
