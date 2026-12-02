@@ -115,6 +115,7 @@ fn lowered(native: &NativeProgram) -> Result<HostShader, ShaderError> {
         root_uavs: result.root_uavs,
         root_indexed_views: res.root_indexed_views,
         code_table: result.code_table,
+        ray_queries: Default::default(),
     };
     match validator::Validator::load(validator::Validator::default_path().as_deref()) {
         Ok(mut v) => v.validate(&mut shader.dxil.clone()).expect("DXIL validation"),

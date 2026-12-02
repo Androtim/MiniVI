@@ -109,9 +109,15 @@ fn no_hit() -> bool {
 /// `VICTORY_BVH_MISS=1` (disabled when `VICTORY_BVH_BUILDER=1`): node tests
 /// miss (or return synthetic occlusion for `CS_RaytraceShadows*`) with no
 /// title-memory reads (keyed in the shader cache).
-fn bvh_miss() -> bool {
+pub(in crate::emit) fn bvh_miss() -> bool {
     #[cfg(test)]
     if TEST_MISS.get() {
+        return true;
+    }
+    // With `VICTORY_HW_RT=1`, the console traversal structures are replaced by
+    // host DXR 1.1 structures; any unlifted loop must fall back to miss/occlusion
+    // rather than walking unpopulated console BVH memory.
+    if crate::emit::hw_rt() {
         return true;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

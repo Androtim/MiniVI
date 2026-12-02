@@ -391,6 +391,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_uavs,
         root_indexed_views,
         code_table,
+        ray_queries: Default::default(),
     })
 }
 
@@ -426,6 +427,7 @@ mod tests {
                 shift: 5,
             }],
             code_table: vec![7, 0xdead_beef],
+            ray_queries: Default::default(),
         }
     }
 

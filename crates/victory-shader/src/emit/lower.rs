@@ -31,6 +31,7 @@ mod hdr;
 pub(super) use hdr::code_table_start;
 
 mod minmax;
+mod rayquery;
 
 type Why = &'static str;
 
@@ -67,6 +68,8 @@ pub(crate) struct Lowered {
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
     pub wave_size: Option<u32>,
+    /// Native DXR 1.1 `RayQuery` bindings and lifting counters.
+    pub ray_queries: super::RayQueries,
     /// Heap handles made with a non-uniform index.
     #[cfg(test)]
     pub nonuniform_handles: u32,
@@ -122,9 +125,32 @@ fn counted_in_threads(parts: &Parts) -> bool {
 /// at once (`shader.rs` `USER_DISPATCH_THREADS_X`; after DexNom/VIctory
 /// bc3cd4b0, which does so for two of the programs by their digests).
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
+    let rq = rayquery::analyze(parts);
+    match lower_with_plan(parts, counted, &rq) {
+        Ok(l) => Ok(l),
+        Err(e) if rq.is_active() => {
+            if std::env::var_os("VICTORY_HW_RT_WHY").is_some_and(|v| v != "0") {
+                eprintln!("HWRT-FALLBACK: lowering refused lifted plan: {e}");
+            }
+            let fallback = rayquery::Plan {
+                found: rq.found,
+                first_skip: Some(rayquery::lowering_refused(&e)),
+                ..Default::default()
+            };
+            lower_with_plan(parts, counted, &fallback)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn lower_with_plan(
+    parts: &Parts,
+    counted: bool,
+    rq: &rayquery::Plan,
+) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     loop {
-        match Lower::new(parts, &bad).run(counted) {
+        match Lower::new(parts, &bad, rq).run(counted) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
@@ -437,6 +463,12 @@ struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+    /// Pre-lowering `RayQuery` lifting plan (`VICTORY_HW_RT=1`).
+    rq: &'a rayquery::Plan,
+    /// Allocated DXIL `RayQuery` handles by query index.
+    rq_handles: HashMap<usize, V>,
+    /// Post-merge query selector PHIs by `MergedQuery` index.
+    rq_merge_phis: HashMap<usize, V>,
 }
 
 /// One look in the directory of title memory ([`Lower::memory_near`]): what
@@ -1834,7 +1866,7 @@ fn unsupported(offset: usize, what: Why) -> Stop {
 }
 
 impl<'a> Lower<'a> {
-    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>) -> Self {
+    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>, rq: &'a rayquery::Plan) -> Self {
         let p = x.p;
         let mut phi_at = HashMap::new();
         for (b, block) in p.blocks.iter().enumerate() {
@@ -1853,7 +1885,15 @@ impl<'a> Lower<'a> {
         {
             s.flags |= flags::EARLY_DEPTH_STENCIL;
         }
-        let insts = || p.blocks.iter().flat_map(|b| &b.insts);
+        let insts = || {
+            p.blocks.iter().enumerate().flat_map(|(b, blk)| {
+                blk.insts
+                    .iter()
+                    .enumerate()
+                    .filter(move |&(k, _)| !rq.is_eliminated(b, k))
+                    .map(|(_, i)| i)
+            })
+        };
         let writes_uavs = insts().any(|i| match i.fields {
             Fields::Image { .. } | Fields::Buffer { .. } => {
                 i.name().contains("store") || i.name().contains("atomic")
@@ -1950,7 +1990,9 @@ impl<'a> Lower<'a> {
                     if let Some(all) = all_lane_blocks(x.st) {
                         let ok = p.blocks.iter().enumerate().all(|(b, blk)| {
                             blk.insts.iter().enumerate().all(|(k, inst)| {
-                                !lds(b, k, inst) || all.get(b).copied().unwrap_or(false)
+                                rq.is_eliminated(b, k)
+                                    || !lds(b, k, inst)
+                                    || all.get(b).copied().unwrap_or(false)
                             })
                         });
                         let mut lds_ok = !(s.lds_dwords > 0 && group > 32) || ok;
@@ -1963,7 +2005,11 @@ impl<'a> Lower<'a> {
                             // branches around them taken wave-wide they get their barriers)
                             for (b, blk) in p.blocks.iter().enumerate() {
                                 if !all.get(b).copied().unwrap_or(false)
-                                    && blk.insts.iter().enumerate().any(|(k, inst)| lds(b, k, inst))
+                                    && blk
+                                        .insts
+                                        .iter()
+                                        .enumerate()
+                                        .any(|(k, inst)| !rq.is_eliminated(b, k) && lds(b, k, inst))
                                 {
                                     need(b);
                                 }
@@ -2071,7 +2117,13 @@ impl<'a> Lower<'a> {
                 };
                 let fence_only = if insts().any(|i| i.name() == "s_barrier") {
                     (0..p.blocks.len())
-                        .filter(|&b| p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier"))
+                        .filter(|&b| {
+                            p.blocks[b]
+                                .insts
+                                .iter()
+                                .enumerate()
+                                .any(|(k, i)| !rq.is_eliminated(b, k) && i.name() == "s_barrier")
+                        })
                         .filter(|&b| {
                             cut_short
                                 || all
@@ -2263,6 +2315,9 @@ impl<'a> Lower<'a> {
             code_words: Vec::new(),
             counters: HashMap::new(),
             abort: None,
+            rq,
+            rq_handles: HashMap::new(),
+            rq_merge_phis: HashMap::new(),
         }
     }
 
@@ -2829,14 +2884,26 @@ impl<'a> Lower<'a> {
             self.rpo[b] = n;
         }
         for (n, &b) in order.iter().enumerate() {
+            if self.rq.skipped_blocks.contains(&b) && !self.rq.callback_blocks.contains(&b) {
+                continue;
+            }
             self.block[b] = Some(if n == 0 {
                 self.s.entry
             } else {
                 self.s.m.new_block()
             });
         }
+        // Declare any lifted root TLAS SRVs up front in deterministic slot order.
+        for &(tlas_slot, _, _) in &self.rq.tlas_bindings {
+            self.s.root_tlas_handle(tlas_slot);
+        }
         // Loop headers count iterations (`LOOP_LIMIT`).
         for &b in &order {
+            if self.rq.by_header.contains_key(&b)
+                || (self.rq.skipped_blocks.contains(&b) && !self.rq.callback_blocks.contains(&b))
+            {
+                continue;
+            }
             let header = p.blocks[b]
                 .preds
                 .iter()
@@ -2855,8 +2922,15 @@ impl<'a> Lower<'a> {
             self.block[order[0]] = Some(self.cur);
         }
         for &b in &order {
+            if self.rq.skipped_blocks.contains(&b) {
+                continue;
+            }
             self.cur = self.block[b].expect("reachable");
             self.cur_ir = b;
+            if self.rq.by_header.contains_key(&b) {
+                self.emit_ray_query(b)?;
+                continue;
+            }
             let preds: Vec<usize> = p.blocks[b]
                 .preds
                 .iter()
@@ -2880,6 +2954,12 @@ impl<'a> Lower<'a> {
                     }
                 };
                 self.vals.insert(phi.value, val);
+            }
+            if let Some(mids) = self.rq.merged_by_block.get(&b) {
+                for &midx in mids {
+                    let phi = self.s.m.phi(self.cur, self.s.t.i32);
+                    self.rq_merge_phis.insert(midx, phi);
+                }
             }
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].0) {
                 self.lds_meeting();
@@ -2916,8 +2996,11 @@ impl<'a> Lower<'a> {
         let code_table = std::mem::take(&mut self.code_words);
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        let mut ray_queries = self.rq.counts();
+        ray_queries.tlas_srvs = self.rq.tlas_bindings.clone();
         Ok(Lowered {
             wave_size,
+            ray_queries,
             cmp_samplers,
             root_cbvs,
             root_srvs,
@@ -6526,6 +6609,18 @@ impl<'a> Lower<'a> {
     fn inst(&mut self, b: usize, i: usize) -> Result<(), Stop> {
         let inst: &'a Inst = &self.x.p.blocks[b].insts[i];
         let offset = inst.machine.offset;
+        if let Some(&val) = self.rq.dead_sites.get(&(b, i)) {
+            let c = self.s.m.i32(val);
+            for &(reg, _) in &inst.writes {
+                self.write(inst, reg, c, None);
+            }
+            return Ok(());
+        }
+        if self.rq.attr_loads.contains_key(&(b, i)) {
+            return self
+                .emit_rq_attr_load(b, i)
+                .map_err(|why| unsupported(offset, why));
+        }
         let name = inst.name();
         self.local_ok = name.starts_with("s_bcnt1_i32_")
             || name.starts_with("s_ff1_i32_")
@@ -13986,6 +14081,14 @@ impl<'a> Lower<'a> {
                 .ok_or_else(|| unsupported(offset, "a lane-mask join of an untracked mask"))?;
             let mut incoming = Vec::new();
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
+                if self
+                    .rq
+                    .by_header
+                    .get(&b)
+                    .is_some_and(|&qi| self.rq.query_list[qi].loop_blocks.contains(&q))
+                {
+                    continue;
+                }
                 let Some(qb) = self.tail[q] else { continue };
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                 let x = self.boolean(args[n], qb).map_err(|w| unsupported(offset, w))?;
@@ -14035,6 +14138,14 @@ impl<'a> Lower<'a> {
                     .any(|a| matches!(self.vals.get(a), Some(Val::I32(_))));
             let mut incoming = Vec::new();
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
+                if self
+                    .rq
+                    .by_header
+                    .get(&b)
+                    .is_some_and(|&qi| self.rq.query_list[qi].loop_blocks.contains(&q))
+                {
+                    continue;
+                }
                 let Some(qb) = self.tail[q] else { continue };
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                 let arg = phi.args[n];
@@ -14112,6 +14223,17 @@ impl<'a> Lower<'a> {
             self.s.m.set_phi(v, incoming);
         }
         for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
+            self.s.m.set_phi(phi, incoming);
+        }
+        for (&midx, &phi) in &self.rq_merge_phis {
+            let mq = &self.rq.merged_queries[midx];
+            let mut incoming = Vec::new();
+            for (n, &q) in p.blocks[mq.merge_block].preds.iter().enumerate() {
+                let Some(qb) = self.tail[q] else { continue };
+                let qb = self.edges.get(&(q, mq.merge_block)).copied().unwrap_or(qb);
+                let tag = mq.pred_query[n].map_or(u32::MAX, |qi| qi as u32);
+                incoming.push((self.s.m.i32(tag), qb));
+            }
             self.s.m.set_phi(phi, incoming);
         }
         Ok(())

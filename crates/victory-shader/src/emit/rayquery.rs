@@ -52,6 +52,8 @@ pub(crate) mod rq_op {
     pub const COMMITTED_PRIMITIVE_INDEX: u32 = 210;
     pub const COMMITTED_OBJECT_RAY_ORIGIN: u32 = 211;
     pub const COMMITTED_OBJECT_RAY_DIRECTION: u32 = 212;
+    pub const CANDIDATE_INSTANCE_CONTRIBUTION: u32 = 214;
+    pub const COMMITTED_INSTANCE_CONTRIBUTION: u32 = 215;
 }
 
 /// DXR `RAY_FLAG_*` bit constants.
