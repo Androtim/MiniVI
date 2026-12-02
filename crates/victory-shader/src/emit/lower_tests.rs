@@ -1050,3 +1050,156 @@ fn pixel_hdr_clamp_scrubs_nan_to_zero() {
     lower(&parts).unwrap();
     assert!(INSPECT_OFFSETS.get().is_none());
 }
+
+#[test]
+fn pair_meetings_use_group_sync_in_uniform_blocks_and_spin_in_divergent_loops() {
+    use std::collections::HashSet;
+
+    let build_cs = |body: &[u32]| {
+        let mut words = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0x3D << 26 | 0x02 << 18 | 8 << 6 | 2,
+            125 << 25, // s_load_dwordx4 s[8:11], s[4:5], 0
+        ];
+        words.extend_from_slice(body);
+        words.push(S_ENDPGM);
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 16,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: (5 << 1) | (1 << 15), // 5 user SGPRs (s0..s4) + 512 bytes LDS
+                threads: [128, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    };
+
+    let lower_cs = |native: &NativeProgram, p: &ir::Program, wide: &HashSet<usize>| -> Lowered {
+        let st = structure::structure_wide(p, wide).expect("structure_wide");
+        let res = resource::track(p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(p, native).expect("io::raise");
+        let parts = Parts {
+            native,
+            p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        };
+        let was = super::TEST_HOST_WAVE.replace(Some(32));
+        let out = super::with_pair_meetings(|| lower(&parts));
+        super::TEST_HOST_WAVE.set(was);
+        out.expect("pair-meeting lowering")
+    };
+
+    // 1. Mixed shader: divergent widened loop (spin-poll) + reconverged uniform post-loop block (`group_sync`).
+    let mixed_words = [
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0x3A06_00BF, // v_xor_b32 v3, 63, v0
+        0x3406_0682, // v_lshlrev_b32 v3, 2, v3
+        0x4A04_0000, // v_add_nc_u32 v2, s0, v0
+        0x2C0E_0084, // v_lshrrev_b32 v7, 4, v0
+        0x4A0E_0E81, // v_add_nc_u32 v7, 1, v7
+        0x7E0A_0280, // v_mov_b32 v5, 0
+        0xBE8E_047E, // s_mov_b64 s[14:15], exec
+        0xD834_0000,
+        0x0000_0201, // loop: ds_write_b32 v1, v2
+        0xD8D8_0000,
+        0x0400_0003, // ds_read_b32 v4, v3
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x4A04_0902, // v_add_nc_u32 v2, v2, v4
+        0x4A0A_0A81, // v_add_nc_u32 v5, 1, v5
+        0x7DA8_0B07, // v_cmpx_gt_u32 exec, v7, v5
+        0xBF89_FFF7, // s_cbranch_execnz loop
+        0xBEFE_040E, // s_mov_b64 exec, s[14:15]
+        0xD760_0007,
+        0x0001_7F02, // v_readlane_b32 s7, v2, 63
+        0x4A04_0407, // v_add_nc_u32 v2, s7, v2
+        0xE070_1000,
+        0x8002_0201, // buffer_store_dword v2, v1, s[8:11], 0 offen
+    ];
+    let mixed_native = build_cs(&mixed_words);
+    let mixed_p = ir::build(&mixed_native.code, mixed_native.wave64, mixed_native.vgprs).expect("ir::build");
+    let back = (0..mixed_p.blocks.len())
+        .find(|&b| mixed_p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execnz"))
+        .expect("the back edge");
+    let mixed_lowered = lower_cs(&mixed_native, &mixed_p, &HashSet::from([back]));
+    assert_eq!(mixed_lowered.wave_size, Some(32));
+    let mixed_modes =
+        super::super::bitcode::census::barrier_modes(&mixed_lowered.dxil).expect("barrier modes");
+    assert!(
+        mixed_modes.iter().any(|&m| m == 8),
+        "divergent loop must keep LDS spin-poll barrier(8), got {mixed_modes:?}"
+    );
+    assert!(
+        mixed_modes.iter().filter(|&&m| m == 9).count() >= 3,
+        "entry + uniform post-loop v_readlane_b32 must emit >= 3 group_sync barrier(9), got {mixed_modes:?}"
+    );
+
+    // 2. Purely uniform shader: zero spin-poll barrier(8), only hardware group_sync barrier(9).
+    let uniform_words = [
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0x3A06_00BF, // v_xor_b32 v3, 63, v0
+        0x3406_0682, // v_lshlrev_b32 v3, 2, v3
+        0x4A04_0000, // v_add_nc_u32 v2, s0, v0
+        0xD834_0000,
+        0x0000_0201, // ds_write_b32 v1, v2
+        0xD8D8_0000,
+        0x0400_0003, // ds_read_b32 v4, v3
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x4A04_0902, // v_add_nc_u32 v2, v2, v4
+        0xD760_0007,
+        0x0001_7F02, // v_readlane_b32 s7, v2, 63
+        0x4A04_0407, // v_add_nc_u32 v2, s7, v2
+        0xE070_1000,
+        0x8002_0201, // buffer_store_dword v2, v1, s[8:11], 0 offen
+    ];
+    let uniform_native = build_cs(&uniform_words);
+    let uniform_p =
+        ir::build(&uniform_native.code, uniform_native.wave64, uniform_native.vgprs).expect("ir::build");
+    let uniform_lowered = lower_cs(&uniform_native, &uniform_p, &HashSet::new());
+    assert_eq!(uniform_lowered.wave_size, Some(32));
+    let uniform_modes =
+        super::super::bitcode::census::barrier_modes(&uniform_lowered.dxil).expect("barrier modes");
+    assert_eq!(
+        uniform_modes.iter().filter(|&&m| m == 8).count(),
+        0,
+        "purely uniform shader must emit zero barrier(8) spin-polls, got {uniform_modes:?}"
+    );
+    assert!(
+        uniform_modes.iter().filter(|&&m| m == 9).count() >= 3,
+        "purely uniform shader must emit hardware group_sync barrier(9), got {uniform_modes:?}"
+    );
+}
