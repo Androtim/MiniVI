@@ -4045,6 +4045,8 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
     crate::shadow::write_combined_freed(at, len);
+    #[cfg(windows)]
+    crate::hwrt::title_memory_freed(at, len);
     let first = at / BLOCK;
     let shard_count = if guard_shards_on() { GUARD_SHARDS } else { 1 };
     let mut noted: Option<usize> = None;
