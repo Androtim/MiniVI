@@ -17,6 +17,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 mod budget;
+mod decoders;
 mod sanitize;
 
 use std::collections::{HashMap, HashSet};
@@ -32,9 +33,13 @@ use crate::object::{E_INVALIDARG, HRESULT, S_OK, This};
 
 use budget::{
     BLAS_BUDGET_LEAST, BLAS_EVICT_DOWN_TO, BLAS_EVICT_PER_FRAME, BLAS_KEEP_FRAMES,
-    BUDGET_LOOK_FRAMES, Backlog, BlasJob, BlasLru, BlasMemory, Budget, CAPS, CHUNK_BUILDS,
-    CHUNK_BYTES, LeasePool, Ledger, LiveBlas, REMAP_HLSL, blas_budget, chunks, marked,
-    table_entries,
+    BUDGET_LOOK_FRAMES, BUILD_BYTES_PER_FRAME, BUILDS_PER_FRAME, Backlog, BlasJob, BlasLru,
+    BlasMemory, Budget, CAPS, CHUNK_BUILDS, CHUNK_BYTES, LeasePool, Ledger, LiveBlas,
+    REFITS_PER_FRAME, REMAP_HLSL, blas_budget, chunks, marked, table_entries,
+};
+use decoders::{
+    DecodedIb, MESHLET_CACHE_BYTES, MeshletCache, decode_title_meshlet_ib, decode_title_quant24_vb,
+    title_readable,
 };
 use sanitize::{
     OwnedBuild, OwnedGeometry, PostbuildAnswer, SANITIZE_HLSL, SANITIZE_MOST, TITLE_MESHLET_IFMT,
@@ -65,13 +70,19 @@ pub fn requested() -> bool {
                 "VICTORY_BVH_MISS overridden: with VICTORY_HW_RT=1 software BVH memory is unpopulated"
             );
         }
-        if on && std::env::var_os("VICTORY_HW_RT_LIFT").is_some_and(|v| v == "0") {
+        if on && !lift_enabled() {
             tracing::warn!(
                 "VICTORY_HW_RT_LIFT=0 (diagnostic): host AS builds active without shader traversal lifting"
             );
         }
         on
     })
+}
+
+/// Whether shader traversal-loop lifting is enabled (`VICTORY_HW_RT_LIFT != 0`).
+pub(crate) fn lift_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_LIFT").is_none_or(|v| v != "0"))
 }
 
 fn blas_refit_enabled() -> bool {
@@ -398,6 +409,8 @@ struct HwRtManager {
     as_map_version: AtomicU64,
     shown: RwLock<HashMap<u64, Shown>>,
     blas_table: Mutex<CachedBlasTable>,
+    decoded_ibs: RwLock<MeshletCache<Arc<DecodedIb>>>,
+    validated_ibs: RwLock<HashMap<(u64, u32, i32), u32>>,
     pool: Mutex<ScratchPool>,
     queue: Mutex<BlasQueue>,
     lru: Mutex<BlasLru>,
@@ -597,6 +610,8 @@ impl HwRtManager {
             as_map_version: AtomicU64::new(1),
             shown: RwLock::new(HashMap::new()),
             blas_table: Mutex::new(CachedBlasTable::default()),
+            decoded_ibs: RwLock::new(MeshletCache::new(MESHLET_CACHE_BYTES)),
+            validated_ibs: RwLock::new(HashMap::new()),
             pool: Mutex::new(ScratchPool {
                 postbuild,
                 stats,
@@ -1095,6 +1110,85 @@ impl HwRtManager {
         if !old.is_empty() {
             retire(old);
         }
+    }
+
+    fn cached_meshlet_ib(
+        &self,
+        list: &HostList,
+        ib_va: u64,
+        icount: u32,
+        vertex_count: u32,
+        flip_winding: bool,
+    ) -> Option<(u64, u32)> {
+        let key = (ib_va & !3, icount, vertex_count, flip_winding);
+        let frame = crate::frame::current();
+        let generation = {
+            let cache = self.decoded_ibs.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = cache.get(&key, frame) {
+                list.keep(&entry.buffer);
+                return Some((entry.gpu_va, entry.icount));
+            }
+            cache.generation
+        };
+        let mut bytes = Vec::new();
+        let (_, decoded_icount) =
+            decode_title_meshlet_ib(ib_va, icount, vertex_count, flip_winding, &mut bytes)?;
+        STATS[15].fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        let width = (bytes.len() as u64).max(256).next_multiple_of(256);
+        let mut res: Option<ID3D12Resource> = None;
+        // SAFETY: plain committed UPLOAD buffer creation, one-shot map copy, and Unmap.
+        let entry = unsafe {
+            self.device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_UPLOAD,
+                        ..Default::default()
+                    },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: width,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    None,
+                    &mut res,
+                )
+                .ok()?;
+            let buffer = res?;
+            let mut ptr = std::ptr::null_mut();
+            buffer.Map(0, None, Some(&mut ptr)).ok()?;
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
+            buffer.Unmap(0, None);
+            let gpu_va = buffer.GetGPUVirtualAddress();
+            Arc::new(DecodedIb {
+                buffer,
+                gpu_va,
+                icount: decoded_icount,
+            })
+        };
+        let charge = width.next_multiple_of(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64);
+        let (entry, retired) = {
+            let mut cache = self.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = cache.get(&key, frame) {
+                (existing.clone(), vec![entry])
+            } else {
+                let retired = cache.insert(key, entry.clone(), charge, frame, generation);
+                (entry, retired)
+            }
+        };
+        list.keep(&entry.buffer);
+        drop(retired);
+        STATS[9].fetch_add(1, Ordering::Relaxed);
+        Some((entry.gpu_va, entry.icount))
     }
 
     fn emit_blas_wave(
@@ -1639,7 +1733,14 @@ impl HwRtManager {
                         ..
                     } => {
                         match self.prepare_triangles(
-                            list, &list4, bound, b, g, &mut stage, &mut work,
+                            list,
+                            &list4,
+                            bound,
+                            b,
+                            g,
+                            &mut stage,
+                            &mut work,
+                            was_update_req,
                         ) {
                             Some((desc, staged)) => {
                                 for (bit, kind) in [(1u8, 1u8), (2, 2), (4, 3)] {
@@ -1737,6 +1838,7 @@ impl HwRtManager {
         g: &OwnedGeometry,
         stage: &mut Vec<u8>,
         work: &mut Work,
+        was_update_req: bool,
     ) -> Option<(D3D12_RAYTRACING_GEOMETRY_DESC, u8)> {
         let OwnedGeometry::Triangles {
             flags: gflags,
@@ -1756,63 +1858,123 @@ impl HwRtManager {
             return None;
         }
         let mut staged = 0u8;
+        let flip_winding = (vertex_stride & 0x8000) != 0;
         let actual_stride = vertex_stride & 0x7FFF;
 
-        if vertex_format == TITLE_QUANT24_VFMT {
-            static DEFER_Q24: AtomicU64 = AtomicU64::new(0);
-            if DEFER_Q24.fetch_add(1, Ordering::Relaxed) < 4 {
-                tracing::debug!(
-                    dest = format_args!("{:#x}", b.dest_va),
-                    "hwrt: quant24 vertex decoder deferred to decoders submodule; slot inactive"
-                );
-            }
-            return None;
-        }
+        let (mut vfmt, mut host_vb, mut vstride, vb_staged) =
+            if vertex_format == TITLE_QUANT24_VFMT {
+                let Some((vb_off, bias, scale, swizzle, first_pos)) =
+                    decode_title_quant24_vb(vertex_buffer, vertex_count, actual_stride, stage)
+                else {
+                    static BAD_Q24: AtomicU64 = AtomicU64::new(0);
+                    if BAD_Q24.fetch_add(1, Ordering::Relaxed) < 16 {
+                        tracing::warn!(
+                            rehydrate = b.is_rehydrate,
+                            dest = format_args!("{:#x}", b.dest_va),
+                            vb = format_args!("{vertex_buffer:#x}"),
+                            vertex_count,
+                            actual_stride,
+                            "hwrt: failed to decode quant24 VB; geometry given inactive"
+                        );
+                    }
+                    return None;
+                };
+                STATS[15].fetch_add(u64::from(vertex_count) * 12, Ordering::Relaxed);
+                let qn = STATS[8].fetch_add(1, Ordering::Relaxed);
+                if qn < 6 {
+                    tracing::debug!(
+                        idx = qn,
+                        rehydrate = b.is_rehydrate,
+                        dest = format_args!("{:#x}", b.dest_va),
+                        vcount = vertex_count,
+                        swizzle,
+                        bias = ?bias,
+                        scale = ?scale,
+                        v0 = ?first_pos,
+                        "hwrt: decoded quant24 3D vertex buffer"
+                    );
+                }
+                staged |= 1;
+                (DXGI_FORMAT_R32G32B32_FLOAT, vb_off, 12u64, true)
+            } else {
+                let vfmt = pc_vertex_format(vertex_format);
+                let Some(valign) = dxr_vertex_align(vfmt) else {
+                    static BAD_FMT: AtomicU64 = AtomicU64::new(0);
+                    if BAD_FMT.fetch_add(1, Ordering::Relaxed) < 16 {
+                        tracing::warn!(
+                            console_fmt = vertex_format,
+                            pc_fmt = vfmt.0,
+                            rehydrate = b.is_rehydrate,
+                            "hwrt: unsupported BLAS vertex format; geometry given inactive"
+                        );
+                    }
+                    return None;
+                };
+                let fmt_sz = format_bytes(vfmt);
+                let vstride = if actual_stride != 0 {
+                    actual_stride
+                } else {
+                    fmt_sz
+                };
+                let vbytes = u64::from(vertex_count.saturating_sub(1))
+                    .saturating_mul(vstride)
+                    .saturating_add(fmt_sz.max(vstride))
+                    .max(16);
+                let sh = crate::shadow::find(vertex_buffer, vbytes)?;
+                sh.refresh(list, vertex_buffer, vbytes);
+                list.keep(&sh.buffer);
+                let host_vb = sh.gpu(vertex_buffer);
+                if host_vb == 0 || !host_vb.is_multiple_of(valign) || !vstride.is_multiple_of(valign)
+                {
+                    return None;
+                }
+                (vfmt, host_vb, vstride, false)
+            };
 
-        let mut vfmt = pc_vertex_format(vertex_format);
-        let Some(valign) = dxr_vertex_align(vfmt) else {
-            static BAD_FMT: AtomicU64 = AtomicU64::new(0);
-            if BAD_FMT.fetch_add(1, Ordering::Relaxed) < 16 {
-                tracing::warn!(
-                    console_fmt = vertex_format,
-                    pc_fmt = vfmt.0,
-                    rehydrate = b.is_rehydrate,
-                    "hwrt: unsupported BLAS vertex format; geometry given inactive"
-                );
+        let (host_ib, icount, ifmt_eff, vcount_eff) = if index_format == TITLE_MESHLET_IFMT {
+            if index_buffer == 0 || index_count < 3 {
+                return None;
             }
-            return None;
-        };
-        let fmt_sz = format_bytes(vfmt);
-        let mut vstride = if actual_stride != 0 {
-            actual_stride
+            let decoded = if !b.is_rehydrate {
+                self.cached_meshlet_ib(
+                    list,
+                    index_buffer,
+                    index_count,
+                    vertex_count,
+                    flip_winding,
+                )
+            } else {
+                decode_title_meshlet_ib(
+                    index_buffer,
+                    index_count,
+                    vertex_count,
+                    flip_winding,
+                    stage,
+                )
+                .map(|(off, n)| {
+                    STATS[9].fetch_add(1, Ordering::Relaxed);
+                    STATS[15].fetch_add(u64::from(n) * 2, Ordering::Relaxed);
+                    staged |= 2;
+                    (off, n)
+                })
+            };
+            let Some((ib, decoded_icount)) = decoded else {
+                static BAD_MIB: AtomicU64 = AtomicU64::new(0);
+                if BAD_MIB.fetch_add(1, Ordering::Relaxed) < 16 {
+                    tracing::warn!(
+                        rehydrate = b.is_rehydrate,
+                        dest = format_args!("{:#x}", b.dest_va),
+                        ib = format_args!("{index_buffer:#x}"),
+                        index_count,
+                        vertex_count,
+                        "hwrt: failed to decode meshlet IB; geometry given inactive"
+                    );
+                }
+                return None;
+            };
+            (ib, decoded_icount, DXGI_FORMAT_R16_UINT, vertex_count)
         } else {
-            fmt_sz
-        };
-        let vbytes = u64::from(vertex_count.saturating_sub(1))
-            .saturating_mul(vstride)
-            .saturating_add(fmt_sz.max(vstride))
-            .max(16);
-        let sh = crate::shadow::find(vertex_buffer, vbytes)?;
-        sh.refresh(list, vertex_buffer, vbytes);
-        list.keep(&sh.buffer);
-        let mut host_vb = sh.gpu(vertex_buffer);
-        if host_vb == 0 || !host_vb.is_multiple_of(valign) || !vstride.is_multiple_of(valign) {
-            return None;
-        }
-
-        if index_format == TITLE_MESHLET_IFMT {
-            static DEFER_MIB: AtomicU64 = AtomicU64::new(0);
-            if DEFER_MIB.fetch_add(1, Ordering::Relaxed) < 4 {
-                tracing::debug!(
-                    dest = format_args!("{:#x}", b.dest_va),
-                    "hwrt: meshlet index decoder deferred to decoders submodule; slot inactive"
-                );
-            }
-            return None;
-        }
-
-        let ifmt = pc_index_format(index_format);
-        let (host_ib, icount, ifmt_eff, vcount_eff) =
+            let ifmt = pc_index_format(index_format);
             if index_count > 0 || (index_buffer != 0 && ifmt != DXGI_FORMAT_UNKNOWN) {
                 if index_buffer == 0
                     || index_count < 3
@@ -1830,6 +1992,85 @@ impl HwRtManager {
                 if host_ib == 0 || !host_ib.is_multiple_of(isize) {
                     return None;
                 }
+                let mut eff_vc = vertex_count;
+                let ib_key = (index_buffer, icount, ifmt.0);
+                let cached_max = if was_update_req {
+                    self.validated_ibs
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&ib_key)
+                        .copied()
+                } else {
+                    None
+                };
+                let scanned_max = if let Some(m) = cached_max {
+                    Some(m)
+                } else if title_readable(index_buffer, ibytes) {
+                    let m: u32 = if ifmt == DXGI_FORMAT_R16_UINT {
+                        // SAFETY: `title_readable` verified `ibytes`.
+                        unsafe {
+                            std::slice::from_raw_parts(
+                                index_buffer as *const u16,
+                                icount as usize,
+                            )
+                        }
+                        .iter()
+                        .copied()
+                        .max()
+                        .map_or(0, u32::from)
+                    } else {
+                        // SAFETY: `title_readable` verified `ibytes`.
+                        unsafe {
+                            std::slice::from_raw_parts(
+                                index_buffer as *const u32,
+                                icount as usize,
+                            )
+                        }
+                        .iter()
+                        .copied()
+                        .max()
+                        .unwrap_or(0)
+                    };
+                    if !b.is_rehydrate {
+                        self.validated_ibs
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(ib_key, m);
+                    }
+                    Some(m)
+                } else {
+                    None
+                };
+                if let Some(max_idx) = scanned_max
+                    && max_idx >= vertex_count
+                {
+                    let exp_vc = max_idx.saturating_add(1);
+                    let exp_bytes = u64::from(max_idx)
+                        .saturating_mul(vstride)
+                        .saturating_add(format_bytes(vfmt).max(vstride));
+                    if !vb_staged
+                        && let Some(sh_exp) = crate::shadow::find(vertex_buffer, exp_bytes)
+                        && sh_exp.gpu(vertex_buffer) == host_vb
+                    {
+                        sh_exp.refresh(list, vertex_buffer, exp_bytes);
+                        list.keep(&sh_exp.buffer);
+                        eff_vc = exp_vc;
+                    } else {
+                        SANITY[3].fetch_add(1, Ordering::Relaxed);
+                        static OOB_IB: AtomicU64 = AtomicU64::new(0);
+                        if OOB_IB.fetch_add(1, Ordering::Relaxed) < 16 {
+                            tracing::warn!(
+                                rehydrate = b.is_rehydrate,
+                                dest = format_args!("{:#x}", b.dest_va),
+                                console_ifmt = index_format,
+                                vertex_count,
+                                icount,
+                                max_idx,
+                                "hwrt: BLAS index past vertex count; out-of-range triangles degenerated"
+                            );
+                        }
+                    }
+                }
                 let tris = icount / 3;
                 if tris > SANITIZE_MOST {
                     return None;
@@ -1837,7 +2078,7 @@ impl HwRtManager {
                 let dst = self.work(list, work, u64::from(tris) * 12)?;
                 #[cfg(feature = "diagnostics")]
                 list.note_op(|| {
-                    format!("hardware RT: index clamp, {tris} triangles, {vertex_count} vertices")
+                    format!("hardware RT: index clamp, {tris} triangles, {eff_vc} vertices")
                 });
                 self.sanitize(
                     list4,
@@ -1845,24 +2086,27 @@ impl HwRtManager {
                     host_ib,
                     dst,
                     tris,
-                    vertex_count,
+                    eff_vc,
                     u32::from(isize == 4),
                 );
                 *bound = true;
                 SANITY[0].fetch_add(1, Ordering::Relaxed);
-                (dst, icount, DXGI_FORMAT_R32_UINT, vertex_count)
+                (dst, icount, DXGI_FORMAT_R32_UINT, eff_vc)
             } else {
                 let vc = (vertex_count / 3) * 3;
                 if vc < 3 {
                     return None;
                 }
                 (0, 0, DXGI_FORMAT_UNKNOWN, vc)
-            };
+            }
+        };
 
-        if matches!(
-            vfmt,
-            DXGI_FORMAT_R32G32B32_FLOAT | DXGI_FORMAT_R32G32_FLOAT
-        ) {
+        if !vb_staged
+            && matches!(
+                vfmt,
+                DXGI_FORMAT_R32G32B32_FLOAT | DXGI_FORMAT_R32G32_FLOAT
+            )
+        {
             if vcount_eff > SANITIZE_MOST {
                 return None;
             }
@@ -1895,7 +2139,7 @@ impl HwRtManager {
                 let tx = sh_tx.gpu(transform3x4);
                 if tx.is_multiple_of(16) {
                     tx
-                } else {
+                } else if title_readable(transform3x4, 48) {
                     let mut buf = [0u8; 48];
                     if crate::host::read_into(transform3x4 as *const u8, &mut buf) {
                         let tx_off = align_stage(stage);
@@ -1905,6 +2149,8 @@ impl HwRtManager {
                     } else {
                         0
                     }
+                } else {
+                    0
                 }
             } else {
                 0
@@ -2668,10 +2914,143 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .forget(|va| lo <= va && va < hi);
+    let stale = {
+        let mut ibs = mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
+        ibs.forget(lo, hi)
+    };
+    drop(stale);
+    {
+        let mut vibs = mgr.validated_ibs.write().unwrap_or_else(|e| e.into_inner());
+        vibs.retain(|&(ib_va, ..), _| !(lo <= ib_va && ib_va < hi));
+    }
     if removed > 0 {
         mgr.as_map_version.fetch_add(1, Ordering::Release);
         STATS[5].fetch_add(removed as u64, Ordering::Relaxed);
     }
+}
+
+/// Logs periodic hardware RT build, cache, memory-budget, and input-sanitization telemetry.
+pub(crate) fn report_line(_frames: f64) {
+    if !requested() {
+        return;
+    }
+    let Some(mgr) = manager() else {
+        tracing::info!("hardware RT: DXR 1.1 manager inactive (card lacks tier 1.1 / SM 6.5 or init failed)");
+        return;
+    };
+    let (blas, tlas) = {
+        let map = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
+        map.values().fold((0u32, 0u32), |(b, t), e| {
+            if e.kind == AsKind::Blas {
+                (b + 1, t)
+            } else {
+                (b, t + 1)
+            }
+        })
+    };
+    let s = |i: usize| STATS[i].load(Ordering::Relaxed);
+    tracing::info!(
+        "hardware RT: BLAS live {blas} (built {}, refit {}, refit->rebuild {}, rehydrated {}), \
+         TLAS live {tlas} (builds {}), TLAS asked {} found / {} misses, copies {}, evicted {}, \
+         quant24 VB {} / meshlet IB {} decoded ({} MB), BLAS prep {} ms, TLAS prep {} ms, AS memory {} MB",
+        s(0),
+        s(1),
+        s(10),
+        s(3),
+        s(2),
+        s(6),
+        s(7),
+        s(4),
+        s(5),
+        s(8),
+        s(9),
+        s(15) >> 20,
+        s(12) / 1000,
+        s(13) / 1000,
+        s(14) >> 20,
+    );
+    let z = |i: usize| SANITY[i].load(Ordering::Relaxed);
+    let spare = mgr.leases.lock().unwrap_or_else(|e| e.into_inner()).free_bytes;
+    tracing::info!(
+        "hardware RT inputs: IB clamped {}, VB sanitized {}, inactive slots {}, OOB indices {}; \
+         leases made {} ({} MB), spare {} MB",
+        z(0),
+        z(1),
+        z(2),
+        z(3),
+        z(4),
+        z(5) >> 20,
+        spare >> 20,
+    );
+    let (meshlets, meshlet_bytes) = {
+        let cache = mgr.decoded_ibs.read().unwrap_or_else(|e| e.into_inner());
+        (cache.entries.len(), cache.bytes)
+    };
+    tracing::info!(
+        "hardware RT meshlet index cache: {meshlets} buffers, {} MB of {} MB",
+        meshlet_bytes >> 20,
+        MESHLET_CACHE_BYTES >> 20,
+    );
+    let waiting = mgr
+        .queue
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .waiting
+        .len();
+    let masked_total = {
+        let pool = mgr.pool.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: persistently mapped 256-byte readback buffer.
+        pool.stats_rb
+            .as_ref()
+            .map_or(0, |&(_, ptr)| u64::from(unsafe { ptr.add(4).read_volatile() }))
+    };
+    let masked = masked_total.saturating_sub(BUDGET[9].swap(masked_total, Ordering::Relaxed));
+    let b = |i: usize| BUDGET[i].load(Ordering::Relaxed);
+    let most = |i: usize| BUDGET[i].swap(0, Ordering::Relaxed);
+    tracing::info!(
+        "hardware RT budget ({BUILDS_PER_FRAME} builds/{} MB, {REFITS_PER_FRAME} refits): \
+         deferred builds {}, rehydrates {}, refits {}; peak given {}, peak deferred {}; \
+         peak waiting {}, now {waiting}; backlog frames {}; chunks {}; forced {}; instances masked {masked}",
+        BUILD_BYTES_PER_FRAME >> 20,
+        b(0),
+        b(1),
+        b(2),
+        most(6),
+        most(7),
+        most(8),
+        b(3),
+        b(4),
+        b(5),
+    );
+    let (live_n, live_bytes) = {
+        let map = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
+        let mut seen = HashSet::new();
+        map.values()
+            .filter(|e| e.kind == AsKind::Blas && seen.insert(Arc::as_ptr(e) as usize))
+            .fold((0u64, 0u64), |(n, bytes), e| (n + 1, bytes + e.size))
+    };
+    let alive = LEDGER.alive.load(Ordering::Relaxed);
+    let (evicted_now, kept) = {
+        let lru = mgr.lru.lock().unwrap_or_else(|e| e.into_inner());
+        (lru.evicted.len(), lru.recipes.len())
+    };
+    let l = |i: usize| LRU[i].load(Ordering::Relaxed);
+    tracing::info!(
+        "hardware RT BLAS memory: budget {} MB, live {} MB ({live_n} BLAS), pinned {} MB; \
+         evicted {} ({} MB), {evicted_now} currently evicted, re-requested {}, rebuilt {}; \
+         fence-freed {} MB (evicted {} MB); recipes {kept}; feedback read {}, lost {}",
+        l(4) >> 20,
+        live_bytes >> 20,
+        alive.saturating_sub(live_bytes) >> 20,
+        l(0),
+        l(1) >> 20,
+        l(3),
+        l(2),
+        LEDGER.freed.load(Ordering::Relaxed) >> 20,
+        LEDGER.freed_evicted.load(Ordering::Relaxed) >> 20,
+        l(5),
+        l(6),
+    );
 }
 
 #[cfg(test)]

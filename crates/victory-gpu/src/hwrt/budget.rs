@@ -119,7 +119,7 @@ pub(super) struct LiveBlas {
 pub(super) struct BlasLru {
     keep: u64,
     last: HashMap<u64, u64>,
-    recipes: HashMap<u64, OwnedBuild>,
+    pub(super) recipes: HashMap<u64, OwnedBuild>,
     pub(super) evicted: HashMap<u64, OwnedBuild>,
     in_flight: BTreeMap<u32, u64>,
     stamp: u32,
