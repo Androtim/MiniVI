@@ -804,9 +804,9 @@ const PAGE: usize = 64 << 10;
 struct Section {
     handle: HANDLE,
     pages: usize,
-    /// A view of the whole section, kept ([`Section::window`]); 0 if the
-    /// host gave none.
-    window: std::sync::OnceLock<usize>,
+    /// Shared view of the whole section ([`Section::window`]), reused by
+    /// `victory_gpu::inplace::beside` so the section is mapped once.
+    window: std::sync::OnceLock<Option<victory_gpu::SectionWindow>>,
     /// A bit per page: committed, as far as [`Section::window`] asked.
     committed: Box<[std::sync::atomic::AtomicU64]>,
 }
@@ -819,21 +819,21 @@ impl Section {
     /// faulted each of its 4 KiB pages in and unmapped it again, all of it
     /// under the process's one address-space lock, with 24 workers, the
     /// title's own mapping calls (about 100,000 views of one page) and our
-    /// guards asking for the same lock. One view of the section, kept,
+    /// guards asking for the same lock. One shared view of the section, kept,
     /// costs that once per page.
     /// `VICTORY_SECTION_WINDOW=0`: a view for each write, as before.
     fn window(&self, index: usize, n: usize) -> Option<usize> {
         use std::sync::atomic::Ordering;
-        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
         static ON: LazyLock<bool> =
             LazyLock::new(|| std::env::var_os("VICTORY_SECTION_WINDOW").is_none_or(|v| v != "0"));
         if !*ON || index + n > self.pages {
             return None;
         }
-        let base = *self.window.get_or_init(|| {
-            // SAFETY: the whole of a section we own.
-            unsafe { MapViewOfFile(self.handle, FILE_MAP_WRITE, 0, 0, self.pages * PAGE) }.Value as usize
-        });
+        let base = self
+            .window
+            .get_or_init(|| victory_gpu::title_memory_section_window(self.handle as usize))
+            .as_ref()?
+            .base();
         if base == 0 {
             return None;
         }
@@ -894,17 +894,9 @@ unsafe impl Sync for Section {}
 
 impl Drop for Section {
     fn drop(&mut self) {
-        use windows_sys::Win32::System::Memory::UnmapViewOfFile;
-        if let Some(&base) = self.window.get()
-            && base != 0
-        {
-            // SAFETY: our view; whoever writes through it holds the section.
-            unsafe {
-                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
-                    Value: base as *mut c_void,
-                })
-            };
-        }
+        // Release our handle first; `WholeView::drop` unmaps once no active
+        // GPU `beside` / `SectionWindow` holder remains.
+        let _ = self.window.take();
         victory_gpu::title_memory_section_gone(self.handle as usize);
         // SAFETY: our handle; views keep the section alive on their own.
         unsafe { CloseHandle(self.handle) };
@@ -939,6 +931,49 @@ impl Physical {
                 index: s.index + (at - base) / PAGE,
                 section: s.section.clone(),
             })
+    }
+
+    /// Whether `[at, at + len)` already lies inside a single mapped view
+    /// showing consecutive physical pages starting from `want`.
+    fn shows_run(&self, at: usize, len: usize, want: &Slice) -> bool {
+        self.views.range(..=at).next_back().is_some_and(|(&base, &(size, ref s))| {
+            at.saturating_add(len) <= base + size
+                && (at - base).is_multiple_of(PAGE)
+                && Arc::ptr_eq(&s.section, &want.section)
+                && s.index + (at - base) / PAGE == want.index
+        })
+    }
+
+    /// Whether `base` already maps `slices` with identical view granularity
+    /// (coalesced contiguous runs when `by_run`, or per-page views when false).
+    fn shows_slices<'a>(&self, base: usize, count: usize, at: impl Fn(usize) -> Option<&'a Slice>, by_run: bool) -> bool {
+        if count == 0 {
+            return false;
+        }
+        let mut i = 0;
+        while i < count {
+            let Some(first) = at(i) else {
+                return false;
+            };
+            let run = if by_run {
+                let mut r = 1;
+                while i + r < count {
+                    let Some(next) = at(i + r) else { break };
+                    if !Arc::ptr_eq(&next.section, &first.section) || next.index != first.index + r {
+                        break;
+                    }
+                    r += 1;
+                }
+                r
+            } else {
+                1
+            };
+            if !self.shows_run(base + i * PAGE, run * PAGE, first) {
+                return false;
+            }
+            i += run;
+        }
+        true
     }
 }
 
@@ -1760,6 +1795,9 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
         tracing::warn!(page = pages[i], "XMemMapPhysicalPages: unknown page, nothing changed");
         return std::ptr::null_mut();
     }
+    if !lazy && physical.shows_slices(base, n, |k| slices[k].as_ref(), true) {
+        return address;
+    }
     unmap(&mut physical, base, n * PAGE);
     let mut i = 0;
     while i < n {
@@ -1863,6 +1901,9 @@ fn alias_as(to: u64, from: u64, len: u64, runs_in_one: bool, lazy: bool) -> bool
                 return false;
             };
             slices.push(slice);
+        }
+        if lazy.is_none() && physical.shows_slices(to, slices.len(), |k| Some(&slices[k]), runs_in_one) {
+            return true;
         }
     }
     unmap(&mut physical, to, len);
@@ -4635,5 +4676,75 @@ mod tests {
         assert!(release_spare_for(0));
         assert_eq!(*TITLE_SPARE.lock().unwrap_or_else(|e| e.into_inner()), 0);
         assert!(!release_spare_for(0));
+    }
+
+    #[test]
+    fn shared_section_window_matches_victory_gpu_mapping() {
+        let pages = allocate(4);
+        let section = page_table().pages.get(&pages[0]).expect("section exists").section.clone();
+        let xmem_win = section.window(1, 2).expect("xmem section window mapped");
+        let gpu_win = victory_gpu::title_memory_section_window(section.handle as usize).expect("gpu section window");
+        assert_eq!(xmem_win, gpu_win.base() + PAGE, "Section::window must share victory_gpu SectionWindow");
+
+        let view = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            4 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        );
+        assert!(!view.is_null());
+        assert_eq!(XMemMapPhysicalPages(view, 4, pages.as_ptr()), view);
+        // SAFETY: both `xmem_win` and `view.add(PAGE)` refer to physical page 1 of the shared section.
+        unsafe {
+            (xmem_win as *mut u64).write_volatile(0xA1B2_C3D4_E5F6_0718u64);
+            assert_eq!(view.wrapping_byte_add(PAGE).cast::<u64>().read_volatile(), 0xA1B2_C3D4_E5F6_0718u64);
+        }
+        assert_eq!(XMemMapPhysicalPages(view, 4, std::ptr::null()), view);
+        drop(gpu_win);
+        drop(section);
+        assert_eq!(XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
+        assert_ne!(title_virtual_free(view, 0, MEM_RELEASE), 0);
+    }
+
+    #[test]
+    fn same_page_remap_and_alias_are_noops_preserving_data() {
+        let pages = allocate(4);
+        let base = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            8 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        );
+        assert!(!base.is_null());
+        let dst = base.wrapping_byte_add(4 * PAGE);
+        assert_eq!(map_pages(base, 4, pages.as_ptr(), false), base);
+        // SAFETY: mapped read-write across all 4 pages.
+        unsafe {
+            for k in 0..4 {
+                base.wrapping_byte_add(k * PAGE).cast::<u64>().write_volatile(0x5500 + k as u64);
+            }
+        }
+        // Remapping the exact same pages at `base` is a no-op and preserves data/views.
+        let view_before = physical().views.get(&(base as usize)).map(|v| v.0);
+        assert_eq!(view_before, Some(4 * PAGE));
+        assert_eq!(map_pages(base, 4, pages.as_ptr(), false), base);
+        assert_eq!(physical().views.get(&(base as usize)).map(|v| v.0), view_before);
+
+        // Alias `dst` onto `base`, then re-alias with identical source: second call is a no-op.
+        assert!(alias_as(dst as u64, base as u64, (4 * PAGE) as u64, true, false));
+        let dst_view_before = physical().views.get(&(dst as usize)).map(|v| v.0);
+        assert!(alias_as(dst as u64, base as u64, (4 * PAGE) as u64, true, false));
+        assert_eq!(physical().views.get(&(dst as usize)).map(|v| v.0), dst_view_before);
+        // SAFETY: `dst` shows the exact same physical pages as `base`.
+        unsafe {
+            for k in 0..4 {
+                assert_eq!(dst.wrapping_byte_add(k * PAGE).cast::<u64>().read_volatile(), 0x5500 + k as u64);
+            }
+        }
+        assert_eq!(map_pages(base, 8, std::ptr::null(), false), base);
+        assert_eq!(XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
+        assert_ne!(title_virtual_free(base, 0, MEM_RELEASE), 0);
     }
 }

@@ -37,6 +37,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Foundation::HANDLE;
@@ -338,6 +339,36 @@ pub(crate) fn place(device: &ID3D12Device, heap: &ID3D12Heap, offset: u64, size:
 // census needs them to say which view memory is one run of a section (one
 // placed buffer could show it) and which is scattered pages.
 
+pub(crate) struct WholeView {
+    base: usize,
+}
+
+impl Drop for WholeView {
+    fn drop(&mut self) {
+        if self.base != 0 {
+            // SAFETY: mapped by `ensure_whole_view`; dropped once all `SectionWindow` / `beside` holders finish.
+            unsafe {
+                mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: self.base as *mut c_void,
+                })
+            };
+        }
+    }
+}
+
+/// Shared handle to a whole-section view mapped by [`title_memory_section_window`]
+/// and reused by [`beside`] / [`beside_page`] so HLE DirectStorage and GPU landings
+/// never map the same multi-GiB physical-page section twice.
+#[derive(Clone)]
+pub struct SectionWindow(Arc<WholeView>);
+
+impl SectionWindow {
+    /// Base virtual address of the mapped whole-section view.
+    pub fn base(&self) -> usize {
+        self.0.base
+    }
+}
+
 struct Views {
     /// By address: bytes, the section's handle, the offset in it.
     views: BTreeMap<usize, (usize, usize, u64)>,
@@ -350,9 +381,10 @@ struct Views {
     pages_twice: usize,
     /// Sections by handle: bytes, and whether made committed.
     sections: Vec<(usize, u64, bool)>,
-    /// Our own view of a whole section, by its handle (0: the host gave
-    /// none), made when first asked for ([`beside`]) and kept.
-    whole: Vec<(usize, usize)>,
+    /// Our own shared view of a whole section, by its handle (`base == 0`:
+    /// host refused), made when first asked for ([`title_memory_section_window`]
+    /// or [`beside`]) and kept until [`title_memory_section_gone`].
+    whole: Vec<(usize, Arc<WholeView>)>,
 }
 
 /// Read by many threads at once (write faults, landings), changed when the
@@ -376,48 +408,54 @@ fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
 /// The runtime made a section of `bytes` for physical pages; `committed`
 /// if with `SEC_COMMIT` (only such a section can be opened as a heap).
 pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
-    let mut v = views_mut();
-    v.sections.retain(|s| s.0 != section);
-    // A handle's number given out again: the view was of the section that
-    // had it before (it stays mapped: someone may be writing through it).
-    v.whole.retain(|w| w.0 != section);
-    v.sections.push((section, bytes, committed));
+    let stale = {
+        let mut v = views_mut();
+        v.sections.retain(|s| s.0 != section);
+        let at = v.whole.iter().position(|w| w.0 == section);
+        let stale = at.map(|i| v.whole.swap_remove(i).1);
+        v.sections.push((section, bytes, committed));
+        stale
+    };
+    drop(stale);
 }
 
 /// The runtime lets go of a section, and of its handle: no view the title
-/// sees is of it any more, and [`beside`]'s view goes.
+/// sees is of it any more, and [`beside`]'s shared view detaches (`WholeView::drop`
+/// unmaps once any concurrent [`SectionWindow`] or [`beside`] holder finishes).
 pub fn title_memory_section_gone(section: usize) {
     section_view_gone(section);
     let whole = {
         let mut v = views_mut();
+        v.sections.retain(|s| s.0 != section);
         let at = v.whole.iter().position(|w| w.0 == section);
         at.map(|i| v.whole.swap_remove(i).1)
     };
-    if let Some(base) = whole.filter(|&base| base != 0) {
-        // SAFETY: a view of ours. Who writes through it found the section
-        // in a view the title saw and holds off its unmapping
-        // (`crate::watch::title_memory_reading`), which came before this.
-        unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut c_void }) };
-    }
+    drop(whole);
 }
 
 /// The runtime mapped `[at, at + len)` as a view of `section` from
 /// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
+    let mut aliased = false;
     {
         let mut v = views_mut();
         v.views.insert(at, (len, section, offset));
         for k in 0..len.div_ceil(K64) {
             let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();
             shown.push(at + k * K64);
-            let twice = shown.len() == 2;
-            v.pages_twice += usize::from(twice);
+            if shown.len() >= 2 {
+                aliased = true;
+                if shown.len() == 2 {
+                    v.pages_twice += 1;
+                }
+            }
         }
     }
-    // This view is writable from now on: a guard over the same bytes at
-    // another view must look at them again, and the pages are noted written
-    // there (`crate::watch`).
-    crate::watch::views_mapped(section, offset, len);
+    // This view is writable from now on: only when another view shows any of the
+    // same physical bytes must guards over those other views open and re-check.
+    if aliased {
+        crate::watch::views_mapped(section, offset, len);
+    }
 }
 
 /// What `[at, at + len)` showed is gone ([`crate::title_memory_remapped`]):
@@ -635,51 +673,69 @@ fn stretch_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usiz
     Some((start, stop - start, section, (start as i128 - delta) as u64))
 }
 
+fn ensure_whole_view(v: &mut Views, section: usize) -> Option<Arc<WholeView>> {
+    if let Some(w) = v.whole.iter().find(|w| w.0 == section) {
+        return Some(w.1.clone());
+    }
+    let &(_, bytes, _) = v.sections.iter().find(|s| s.0 == section)?;
+    // SAFETY: the whole of a section the runtime made; a view or SectionWindow
+    // keeps it valid while the handle is registered.
+    let base = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, 0, 0, bytes as usize) }.Value as usize;
+    if base == 0 {
+        tracing::warn!(error = %std::io::Error::last_os_error(), "no view of the title's pages beside its own");
+    }
+    let whole = Arc::new(WholeView { base });
+    v.whole.push((section, whole.clone()));
+    Some(whole)
+}
+
+/// Returns (mapping lazily on first use) a refcounted whole-section view of
+/// `section`, shared with [`beside`] so HLE DirectStorage and GPU landings
+/// reuse a single VA mapping per physical-page section.
+pub fn title_memory_section_window(section: usize) -> Option<SectionWindow> {
+    {
+        let v = views();
+        if let Some(w) = v.whole.iter().find(|w| w.0 == section) {
+            return (w.1.base != 0).then(|| SectionWindow(w.1.clone()));
+        }
+    }
+    let mut v = views_mut();
+    let whole = ensure_whole_view(&mut v, section)?;
+    (whole.base != 0).then_some(SectionWindow(whole))
+}
+
 /// Another address of the title memory `[at, at + len)`, if it is a view of
-/// the title's pages, all of it one run of a section: in a view of ours of
+/// the title's pages, all of it one run of a section: in a shared view of ours of
 /// the whole section, which is never guarded (`crate::watch`) nor changed.
 ///
 /// The section's pages are reserved and the runtime commits each before it
 /// shows it, which holds for every view of the section. The caller holds
-/// `crate::watch::title_memory_reading`: until it lets go the title sees
-/// the same pages at `at`.
-pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
+/// `crate::watch::title_memory_reading` or keeps the returned [`WholeView`]
+/// handle alive while writing through the returned address.
+pub(crate) fn beside(at: usize, len: usize) -> Option<(usize, Arc<WholeView>)> {
     let known = {
         let v = views();
         let Cover::Run(section, offset) = cover_in(&v.views, at, len) else {
             return None;
         };
-        v.whole.iter().find(|w| w.0 == section).map(|w| (w.1, offset))
+        v.whole.iter().find(|w| w.0 == section).map(|w| (w.1.clone(), offset))
     };
-    if let Some((base, offset)) = known {
-        return (base != 0).then(|| base + offset as usize);
+    if let Some((whole, offset)) = known {
+        return (whole.base != 0).then(|| (whole.base + offset as usize, whole));
     }
     let mut v = views_mut();
     let Cover::Run(section, offset) = cover_in(&v.views, at, len) else {
         return None;
     };
-    let base = match v.whole.iter().find(|w| w.0 == section) {
-        Some(w) => w.1,
-        None => {
-            let &(_, bytes, _) = v.sections.iter().find(|s| s.0 == section)?;
-            // SAFETY: the whole of a section the runtime made; a view the
-            // title sees is of it, so its handle is open.
-            let base = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, 0, 0, bytes as usize) }.Value as usize;
-            if base == 0 {
-                tracing::warn!(error = %std::io::Error::last_os_error(), "no view of the title's pages beside its own");
-            }
-            v.whole.push((section, base));
-            base
-        }
-    };
-    (base != 0).then(|| base + offset as usize)
+    let whole = ensure_whole_view(&mut v, section)?;
+    (whole.base != 0).then(|| (whole.base + offset as usize, whole))
 }
 
 /// Our own address of the 64 KiB page the title sees at `page` ([`beside`]),
 /// and every address the title sees it at (0: no more); `None` if the page is
-/// in no view of a section, or in very many. While the caller holds
-/// `crate::watch::title_memory_reading`.
-pub(crate) fn beside_page(page: usize) -> Option<(usize, [usize; 8])> {
+/// in no view of a section, or in very many. While the caller holds the returned
+/// [`WholeView`] alive.
+pub(crate) fn beside_page(page: usize) -> Option<(usize, [usize; 8], Arc<WholeView>)> {
     for asked in [false, true] {
         {
             let v = views();
@@ -693,7 +749,7 @@ pub(crate) fn beside_page(page: usize) -> Option<(usize, [usize; 8])> {
                 let mut shown = [0; 8];
                 let all = v.pages.get(&(section, offset))?;
                 shown.get_mut(..all.len())?.copy_from_slice(all);
-                return (whole.1 != 0).then(|| (whole.1 + offset as usize, shown));
+                return (whole.1.base != 0).then(|| (whole.1.base + offset as usize, shown, whole.1.clone()));
             }
         }
         if asked || beside(page, K64).is_none() {
@@ -1619,5 +1675,67 @@ pub(crate) mod tests {
             windows_sys::Win32::Foundation::CloseHandle(h1);
             windows_sys::Win32::Foundation::CloseHandle(h2);
         }
+    }
+
+    #[test]
+    fn shared_section_window_reuses_mapping_and_outlives_section_gone() {
+        // SAFETY: owns the temporary pagefile section and placeholder view created here.
+        unsafe {
+            let invalid = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+            let h = mem::CreateFileMappingW(
+                invalid,
+                std::ptr::null(),
+                mem::PAGE_READWRITE | mem::SEC_COMMIT,
+                0,
+                (2 * K64) as u32,
+                std::ptr::null(),
+            );
+            assert!(!h.is_null());
+            let view = mem::MapViewOfFile(h, mem::FILE_MAP_WRITE, 0, K64 as u32, K64).Value as usize;
+            assert_ne!(view, 0);
+
+            let sec = h as usize;
+            title_memory_section(sec, (2 * K64) as u64, true);
+            title_memory_view(view, K64, sec, K64 as u64);
+
+            let win = title_memory_section_window(sec).expect("shared window mapped");
+            let (addr, whole) = beside(view, 64).expect("beside resolves inside view");
+            assert_eq!(addr, win.base() + K64, "beside must reuse the same base mapping");
+            assert_eq!(Arc::as_ptr(&win.0), Arc::as_ptr(&whole));
+
+            (win.base() as *mut u64).write_volatile(0xDEAD_BEEF_CAFE_BABEu64);
+            ((win.base() + K64) as *mut u64).write_volatile(0x1234_5678_9ABC_DEF0u64);
+            assert_eq!((view as *const u64).read_volatile(), 0x1234_5678_9ABC_DEF0u64);
+
+            // Detaching the section removes it from VIEWS while active `SectionWindow` / `WholeView` remain valid.
+            drop(whole);
+            views_gone(view, K64);
+            title_memory_section_gone(sec);
+            assert!(title_memory_section_window(sec).is_none());
+            assert_eq!((win.base() as *const u64).read_volatile(), 0xDEAD_BEEF_CAFE_BABEu64);
+
+            drop(win);
+            mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut c_void });
+            windows_sys::Win32::Foundation::CloseHandle(h);
+        }
+    }
+
+    #[test]
+    fn non_aliased_title_memory_view_tracks_pages_twice_only_on_alias() {
+        let sec = 0x7_7700usize;
+        let view_a = 0x9_1000_0000usize;
+        let view_b = 0x9_2000_0000usize;
+        title_memory_view(view_a, K64, sec, 0);
+        assert_eq!(views().pages.get(&(sec, 0)).map(Vec::len), Some(1));
+        title_memory_view(view_b, K64, sec, 0);
+        {
+            let v = views();
+            assert_eq!(v.pages.get(&(sec, 0)).map(Vec::len), Some(2));
+            assert!(v.pages_twice >= 1);
+        }
+        views_gone(view_a, K64);
+        assert_eq!(views().pages.get(&(sec, 0)).map(Vec::len), Some(1));
+        views_gone(view_b, K64);
+        assert!(!views().pages.contains_key(&(sec, 0)));
     }
 }
