@@ -128,6 +128,8 @@ const KEPT: &[&str] = &[
     "VICTORY_STREAMLINE_DIR",
     "VICTORY_FIDELITYFX_DIR",
     "VICTORY_LOG",
+    "VICTORY_INPUT_RECORD",
+    "VICTORY_INPUT_PLAY",
 ];
 
 const FG_TYPES: [&str; 3] = ["auto", "dlss", "fsr"];
@@ -1504,5 +1506,11 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kept_preserves_input_script_env_vars() {
+        assert!(KEPT.contains(&"VICTORY_INPUT_RECORD"));
+        assert!(KEPT.contains(&"VICTORY_INPUT_PLAY"));
     }
 }
