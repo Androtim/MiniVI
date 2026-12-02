@@ -638,7 +638,7 @@ unsafe fn piece_at(
         crate::watch::landing(from, to - from);
         spent(stat::NOTES, opening);
     }
-    let into = beside.unwrap_or(title);
+    let into = beside.as_ref().map_or(title, |&(addr, _)| addr);
     let since = crate::watch::changes();
     let (mut pages, mut new_pages, mut blocks, mut dwords, mut missing) = (0, 0u64, 0, 0, 0);
     let mut span: Option<(usize, usize)> = None;

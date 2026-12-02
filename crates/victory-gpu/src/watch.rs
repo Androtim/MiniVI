@@ -1914,7 +1914,7 @@ pub(crate) fn put_beside(block: usize, weight: u32, put: impl FnOnce(usize)) -> 
     let Some(_reading) = title_memory_reading_now() else {
         return Beside::Cannot;
     };
-    let Some((page, shown)) = crate::inplace::beside_page(block * BLOCK) else {
+    let Some((page, shown, _whole)) = crate::inplace::beside_page(block * BLOCK) else {
         return Beside::Cannot;
     };
     put(page.wrapping_sub(block * BLOCK));
@@ -6401,7 +6401,7 @@ mod many_askers_tests {
                             let reading = (next(3) == 0).then(super::title_memory_reading);
                             how = usize::from(reading.is_some());
                             let beside = reading.as_ref().and_then(|_| crate::inplace::beside(word, 8));
-                            if let Some(to) = beside {
+                            if let Some((to, _whole)) = beside {
                                 unsafe { (to as *mut u64).write_volatile(2) };
                                 super::landed_beside(&[word / 4096], &[(word, 8)]);
                                 past.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
