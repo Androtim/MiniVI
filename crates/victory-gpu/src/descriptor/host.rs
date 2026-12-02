@@ -4191,7 +4191,8 @@ impl HostHeap {
                 let at = 2 * views.made.len() as u32;
                 // (Constant buffers copy bytes per draw; TLAS views can rebuild across frames.)
                 let structure = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
-                let is_tlas = matches!(view, View::Shader(_, Some(d)) if d[1] == structure);
+                let is_tlas = crate::hwrt::requested()
+                    && matches!(view, View::Shader(_, Some(d)) if d[1] == structure);
                 if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) || is_tlas {
                     return None;
                 }
@@ -5790,7 +5791,8 @@ fn make_twinned(
         View::Shader(resource, desc) => {
             const STRUCTURE: u32 =
                 D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
-            if let Some(d) = desc
+            if crate::hwrt::requested()
+                && let Some(d) = desc
                 && d[1] == STRUCTURE
             {
                 let console_va = u64::from(d[4]) | (u64::from(d[5]) << 32);

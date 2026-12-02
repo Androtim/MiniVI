@@ -2540,6 +2540,9 @@ impl HwRtManager {
 }
 
 fn manager() -> Option<&'static HwRtManager> {
+    if !requested() {
+        return None;
+    }
     static MGR: OnceLock<Option<HwRtManager>> = OnceLock::new();
     MGR.get_or_init(|| {
         let host = host()?;
