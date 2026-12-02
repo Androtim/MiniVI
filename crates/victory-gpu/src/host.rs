@@ -773,6 +773,7 @@ fn sweep() {
         h.video_memory()
     });
     crate::pool::room(video);
+    crate::ahead::trim_card_pool(video, crate::residency::pressured(), crate::residency::critical_commit());
     crate::pipeline::trim_library();
     crate::drivercache::trim();
     crate::pipeline::trim_shader_bytecode(crate::residency::pressured(), crate::residency::critical_commit());
