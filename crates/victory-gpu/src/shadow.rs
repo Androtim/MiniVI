@@ -237,6 +237,9 @@ struct Card {
     vram_counted: bool,
     /// Whether this card side reserved space in `BY_ADDRESS_USED`.
     by_address_vram: bool,
+    /// Byte offset of this copy inside `Shadow::buffer` (0 for standalone
+    /// buffers, multiple of 64 MiB for chunks of a reserved BVH arena pool).
+    offset: u64,
 }
 
 /// Whether the host copies of big title buffers are in the card's own
@@ -5929,6 +5932,12 @@ impl Shadow {
         Some((&card.staging, before, card.size))
     }
 
+    /// Byte offset inside `self.buffer` where this copy's card memory starts
+    /// (0 for standalone buffers; non-zero for chunks of a reserved BVH arena).
+    pub(crate) fn card_offset(&self) -> u64 {
+        self.card.as_ref().map_or(0, |c| c.offset)
+    }
+
     /// Cached GPU virtual address of the card side's piece-hash slice or
     /// standalone hash buffer, if created.
     #[inline]
@@ -6196,6 +6205,7 @@ impl Shadow {
                 size: len.next_multiple_of(PIECE as u64),
                 vram_counted: false,
                 by_address_vram: false,
+                offset: 0,
             });
         }
         let shadow = Arc::new(shadow);
@@ -6368,6 +6378,7 @@ mod land_tests {
             size: len as u64,
             vram_counted: false,
             by_address_vram: false,
+            offset: 0,
         });
         Some(shadow)
     }
@@ -6841,6 +6852,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     size,
                     vram_counted: true,
                     by_address_vram: false,
+                    offset: 0,
                 };
                 (on_card, Some(card))
             }
@@ -7028,15 +7040,53 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
 /// What shaders write there by address is not brought back, so the copy is
 /// the only place that has it. The CPU's side holds the bytes as they were
 /// last taken, and only dwords that changed since go up.
+/// Optional `VICTORY_MEMORY_CARD_MB` cap on by-address RT/BVH VRAM copies.
+pub(crate) fn memory_card_cap_mb() -> Option<u64> {
+    static OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        std::env::var("VICTORY_MEMORY_CARD_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    })
+}
+
+/// Byte cap and safe VRAM ceiling percentage (`85%`/`90%`/`97%`) for
+/// by-address card buffers. Preserves the GPU VRAM tier headroom even when
+/// `VICTORY_MEMORY_CARD_MB` overrides the cap so sparse texture pools do not
+/// thrash into shared system memory on 8-12 GiB cards.
 fn memory_card_budget(vram_budget: Option<u64>, override_mb: Option<u64>) -> (u64, u64) {
     const GIB: u64 = 1 << 30;
+    let pct = match vram_budget {
+        Some(budget) if budget <= 9 * GIB => 85,
+        Some(budget) if budget <= 12 * GIB => 90,
+        _ => 97,
+    };
     if let Some(mb) = override_mb {
-        return (mb << 20, 97);
+        return (mb << 20, pct);
     }
-    match vram_budget {
-        Some(budget) if budget <= 9 * GIB => ((budget / 4).min(2048 << 20), 85),
-        Some(budget) if budget <= 12 * GIB => (2048 << 20, 90),
-        _ => (4096 << 20, 97),
+    let most = match vram_budget {
+        Some(budget) if budget <= 9 * GIB => (budget / 4).min(2048 << 20),
+        Some(budget) if budget <= 12 * GIB => 2048 << 20,
+        _ => 4096 << 20,
+    };
+    (most, pct)
+}
+
+/// Reserves `len` bytes against `VICTORY_MEMORY_CARD_MB` and the VRAM-tier
+/// `by_address_room` budget, returning `true` if VRAM backing is permitted.
+fn by_address_budget(host: &crate::host::Host, len: u64) -> bool {
+    let video_memory = host.video_memory();
+    let (most, pct) = memory_card_budget(video_memory.map(|[budget, ..]| budget), memory_card_cap_mb());
+    let room = video_memory.is_none_or(|[budget, used, ..]| crate::resource::by_address_room(budget, used, len, pct));
+    if !room {
+        return false;
+    }
+    let prev = BY_ADDRESS_USED.fetch_add(len, Ordering::Relaxed);
+    if prev.saturating_add(len) <= most {
+        true
+    } else {
+        BY_ADDRESS_USED.fetch_sub(len, Ordering::Relaxed);
+        false
     }
 }
 
@@ -7048,26 +7098,17 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // At most so much on the card's own memory (scaled by VRAM unless
     // `VICTORY_MEMORY_CARD_MB` says otherwise), and while it has room; past
     // that the side shaders see is in the PC's memory.
-    static OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    let override_mb = *OVERRIDE.get_or_init(|| {
-        std::env::var("VICTORY_MEMORY_CARD_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-    });
-    let video_memory = host.video_memory();
-    let (most, pct) = memory_card_budget(video_memory.map(|[budget, ..]| budget), override_mb);
-    let room = video_memory.is_none_or(|[budget, used, ..]| crate::resource::by_address_room(budget, used, len, pct));
     let (staging, data) = host.shared_buffer_staging(len)?;
-    let mut on_card = None;
-    if room {
-        let prev = BY_ADDRESS_USED.fetch_add(len, Ordering::Relaxed);
-        if prev.saturating_add(len) <= most {
-            on_card = host.uav_buffer(len);
-        }
-        if on_card.is_none() {
+    let reserved = by_address_budget(host, len);
+    let on_card = if reserved {
+        let buf = host.uav_buffer(len);
+        if buf.is_none() {
             BY_ADDRESS_USED.fetch_sub(len, Ordering::Relaxed);
         }
-    }
+        buf
+    } else {
+        None
+    };
     let has_vram = on_card.is_some();
     let buffer = match on_card {
         Some(buffer) => buffer,
@@ -7096,10 +7137,61 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         size: len,
         vram_counted: has_vram,
         by_address_vram: has_vram,
+        offset: 0,
     });
     let shadow = Arc::new(shadow);
     carded(&shadow);
     Some(shadow)
+}
+
+/// [`by_address`] backed by a tile-mapped slice `[offset, offset + len)` of a
+/// shared reserved BVH arena buffer on the card: all arenas mapped into the
+/// same reserved resource share a single descriptor heap slot so wave lanes
+/// never diverge into multi-iteration non-uniform descriptor waterfalls.
+pub(crate) fn by_address_in(
+    start: u64,
+    len: u64,
+    reserved: ID3D12Resource,
+    offset: u64,
+) -> Option<(Arc<Shadow>, windows::Win32::Graphics::Direct3D12::ID3D12Heap)> {
+    let host = host()?;
+    if !cards() || !host.card_ready() {
+        return None;
+    }
+    if !by_address_budget(host, len) {
+        return None;
+    }
+    let Some(heap) = host.map_buffer_tiles(&reserved, offset, len) else {
+        BY_ADDRESS_USED.fetch_sub(len, Ordering::Relaxed);
+        return None;
+    };
+    let Some((staging, data)) = host.shared_buffer_staging(len) else {
+        BY_ADDRESS_USED.fetch_sub(len, Ordering::Relaxed);
+        return None;
+    };
+    WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+    crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} in arena pool, the CPU's side"));
+    // SAFETY: live reserved buffer, in-bounds offset.
+    let gpu = unsafe { reserved.GetGPUVirtualAddress() } + offset;
+    let mut shadow = Shadow::new(reserved, data, gpu, start, len);
+    shadow.window = true;
+    shadow.changes_only.store(true, Ordering::Relaxed);
+    shadow.card = Some(Card {
+        staging,
+        before: std::sync::OnceLock::new(),
+        before_lock: Mutex::new(()),
+        dirty: Mutex::default(),
+        sent: Mutex::default(),
+        touched: Default::default(),
+        me: std::sync::OnceLock::new(),
+        size: len,
+        vram_counted: true,
+        by_address_vram: true,
+        offset,
+    });
+    let shadow = Arc::new(shadow);
+    carded(&shadow);
+    Some((shadow, heap))
 }
 
 /// Copies of title memory outside buffers, by (start, length).
@@ -7200,6 +7292,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 size: len,
                 vram_counted: true,
                 by_address_vram: false,
+                offset: 0,
             };
             (on_card, Some(card))
         }
@@ -7868,5 +7961,18 @@ mod hash_pool_tests {
         partial.writing(p_addr + PAGE, PAGE);
         let partial_ahead = vec![(p_addr / PAGE, p_addr / PAGE + 3)];
         assert!(!partial.nothing_new_with(&partial_ahead, p_addr, 3 * PAGE));
+    }
+
+    #[test]
+    fn memory_card_budget_keeps_tier_ceiling_with_override() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        assert_eq!(super::memory_card_budget(Some(8 * GIB), None), (2048 * MIB, 85));
+        assert_eq!(super::memory_card_budget(Some(12 * GIB), None), (2048 * MIB, 90));
+        assert_eq!(super::memory_card_budget(Some(16 * GIB), None), (4096 * MIB, 97));
+        // Overriding VICTORY_MEMORY_CARD_MB changes the byte cap without relaxing the GPU tier ceiling.
+        assert_eq!(super::memory_card_budget(Some(8 * GIB), Some(768)), (768 * MIB, 85));
+        assert_eq!(super::memory_card_budget(Some(12 * GIB), Some(1536)), (1536 * MIB, 90));
+        assert_eq!(super::memory_card_budget(Some(16 * GIB), Some(2048)), (2048 * MIB, 97));
     }
 }

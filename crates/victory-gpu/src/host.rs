@@ -5853,6 +5853,7 @@ mod panel;
 pub(crate) mod telemetry;
 mod place;
 mod prelude;
+mod reserved;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
@@ -6593,8 +6594,9 @@ impl Host {
                             continue;
                         };
                         if own.is_none() {
+                            let card_off = shadow.card_offset();
                             for &(a, b) in ranges.iter() {
-                                list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
+                                list.CopyBufferRegion(&shadow.buffer, card_off + a as u64, staging, a as u64, (b - a) as u64);
                             }
                         }
                         let bytes: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
@@ -6667,7 +6669,7 @@ impl Host {
                             continue;
                         }
                         CARD_PASSES[1].fetch_add(total_pieces_u64, Ordering::Relaxed);
-                        let bufs = (shadow.buffer.GetGPUVirtualAddress(), before_gpu);
+                        let bufs = (shadow.buffer.GetGPUVirtualAddress() + shadow.card_offset(), before_gpu);
                         let batch_pieces = (batch_enabled && runs.len() > 1)
                             .then(|| u32::try_from(total_pieces_u64).ok())
                             .flatten()
@@ -6904,7 +6906,7 @@ impl Host {
                             // Lazy compares update hashes only for compared pieces.)
                             let mode = if (r.lazy || flown) && !r.picked { 2 } else { 1 };
                             let key = BatchKey {
-                                buf_gpu: r.shadow.buffer.GetGPUVirtualAddress(),
+                                buf_gpu: r.shadow.buffer.GetGPUVirtualAddress() + r.shadow.card_offset(),
                                 before_gpu,
                                 skew: r.span.skew,
                                 size: size as u32,
@@ -6981,7 +6983,7 @@ impl Host {
                             let (Some(before_gpu), size) = (r.shadow.card_before_gpu(), r.shadow.card_hash_size()) else {
                                 continue;
                             };
-                            let buf_gpu = r.shadow.buffer.GetGPUVirtualAddress();
+                            let buf_gpu = r.shadow.buffer.GetGPUVirtualAddress() + r.shadow.card_offset();
                             if last_bound != (buf_gpu, before_gpu) {
                                 list.SetComputeRootShaderResourceView(1, buf_gpu);
                                 list.SetComputeRootUnorderedAccessView(2, before_gpu);
@@ -7282,7 +7284,7 @@ impl Host {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
                 for (shadow, lo, hi, at) in check.as_ref().map_or(&pieces, |c| &c.copies) {
-                    list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
+                    list.CopyBufferRegion(&buffer, *at, &shadow.buffer, shadow.card_offset() + *lo as u64, (*hi - *lo) as u64);
                 }
                 list.Close()?;
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
