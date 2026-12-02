@@ -228,20 +228,29 @@ impl HostList {
                     let Some(between) = self.between(host, len as u64) else {
                         return false;
                     };
+                    self.shadow_to(&from.buffer, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_GENERIC_READ);
                     unsafe {
                         self.list.CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64);
                         self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                         wait_for_all(host, &self.list);
+                    }
+                    self.shadow_to(&to.buffer, D3D12_RESOURCE_STATE_COPY_DEST);
+                    unsafe {
                         self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
                     }
                 } else {
+                    self.shadow_to(&from.buffer, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_GENERIC_READ);
+                    self.shadow_to(&to.buffer, D3D12_RESOURCE_STATE_COPY_DEST);
                     unsafe { self.list.CopyBufferRegion(&to.buffer, at, &from.buffer, offset, len as u64) };
                 }
                 STATS[2].fetch_add(1, Ordering::Relaxed);
             }
-            (None, Some((from, offset, _))) => unsafe {
-                self.list.CopyBufferRegion(&to.buffer, at, from, *offset, len as u64);
-            },
+            (None, Some((from, offset, _))) => {
+                self.shadow_to(&to.buffer, D3D12_RESOURCE_STATE_COPY_DEST);
+                unsafe {
+                    self.list.CopyBufferRegion(&to.buffer, at, from, *offset, len as u64);
+                }
+            }
             (None, None) => return false,
         }
         unsafe { wait_for_all(host, &self.list) };
@@ -272,6 +281,7 @@ impl HostList {
         let from = shaders_own(src, len)?;
         let between = self.between(host, len as u64)?;
         from.refresh(self, src as u64, len as u64);
+        self.shadow_to(&from.buffer, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_GENERIC_READ);
         STATS[3].fetch_add(1, Ordering::Relaxed);
         // SAFETY: an open list; live buffers, ranges inside them.
         unsafe {
@@ -290,6 +300,76 @@ impl HostList {
         name(&buffer, || "bytes between copies".into());
         self.deferred().between_uavs.push((buffer.clone(), size));
         Some(buffer)
+    }
+
+    /// Transitions a [`crate::shadow::Shadow::buffer`] on this list to
+    /// `wanted`, tracking its per-list state so repeated reads, postbuild
+    /// copies, draws, and indirect clamps never emit mismatched before/after
+    /// resource barriers.
+    pub(crate) fn shadow_to(&self, buffer: &ID3D12Resource, wanted: D3D12_RESOURCE_STATES) {
+        let key = buffer.as_raw() as usize;
+        let before = {
+            let mut deferred = self.deferred();
+            if wanted == D3D12_RESOURCE_STATE_COMMON {
+                match deferred.shadow_states.remove(&key) {
+                    Some((before, buf)) => {
+                        if let Ok(unk) = buf.cast::<windows::core::IUnknown>() {
+                            deferred.kept.push(unk);
+                        }
+                        if before == wanted {
+                            return;
+                        }
+                        before
+                    }
+                    None => return,
+                }
+            } else {
+                match deferred.shadow_states.entry(key) {
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        v.insert((wanted, buffer.clone()));
+                        D3D12_RESOURCE_STATE_COMMON
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut o) => {
+                        let before = o.get().0;
+                        if before == wanted {
+                            return;
+                        }
+                        o.get_mut().0 = wanted;
+                        before
+                    }
+                }
+            }
+        };
+        let barrier = transition(buffer, before, wanted);
+        // SAFETY: open list; `buffer` is kept alive in `shadow_states` or `kept`
+        // until list reset and `before` matches its tracked state on this list.
+        unsafe { self.list.ResourceBarrier(&[barrier]) };
+    }
+
+    /// Before the list closes: any tracked shadow buffers not already in
+    /// `COMMON` return there cleanly so next list reuse finds them in `COMMON`.
+    pub(super) fn shadows_common(&self) {
+        let states = std::mem::take(&mut self.deferred().shadow_states);
+        if states.is_empty() {
+            return;
+        }
+        let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(states.len());
+        let mut keep: Vec<windows::core::IUnknown> = Vec::with_capacity(states.len());
+        for (_, (state, buf)) in states {
+            if state != D3D12_RESOURCE_STATE_COMMON {
+                barriers.push(transition(&buf, state, D3D12_RESOURCE_STATE_COMMON));
+            }
+            if let Ok(unk) = buf.cast::<windows::core::IUnknown>() {
+                keep.push(unk);
+            }
+        }
+        if !barriers.is_empty() {
+            // SAFETY: open list; every `buf` stays alive in `deferred.kept` until reset.
+            unsafe { self.list.ResourceBarrier(&barriers) };
+        }
+        if !keep.is_empty() {
+            self.deferred().kept.extend(keep);
+        }
     }
 }
 

@@ -452,11 +452,26 @@ fn clamp_into(
     ahead: bool,
 ) -> bool {
     let before = list.indirect_state(dst);
-    let recorded = record_clamp_as(c, &list.list, (dst, before), budget, src, count, spec, ahead);
+    let recorded = record_clamp_inner(c, Some(list), &list.list, (dst, before), budget, src, count, spec, ahead);
     if recorded {
         list.indirect_readable(dst);
     }
     recorded
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+fn record_clamp_as(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    dst: (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: u64,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+    ahead: bool,
+) -> bool {
+    record_clamp_inner(c, None, l, dst, budget, src, count, spec, ahead)
 }
 
 /// Records the clamp into `dst`, which is in state `before` (common, or
@@ -465,8 +480,9 @@ fn clamp_into(
 /// their draws ([`bound_ahead`]). False, with nothing recorded, if the
 /// layout or the addresses do not fit the clamp.
 #[allow(clippy::too_many_arguments)]
-fn record_clamp_as(
+fn record_clamp_inner(
     c: &Clamp,
+    host_list: Option<&HostList>,
     l: &ID3D12GraphicsCommandList,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
@@ -519,6 +535,12 @@ fn record_clamp_as(
         None => (src_gpu, 0u32, 0u32),
     };
     let constants = [kind, stride, records, args_offset, has_count | (u32::from(ahead) << 1), count_offset];
+    if let Some(hl) = host_list {
+        hl.shadow_to(src, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_GENERIC_READ);
+        if let Some((cb, _)) = count {
+            hl.shadow_to(cb, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_GENERIC_READ);
+        }
+    }
     // SAFETY: an open list; our root signature and pipeline; live source,
     // count, scratch destination, and budget buffers. `src` and `count` stay
     // in `COMMON` / `GENERIC_READ` via implicit buffer promotion while `dst`
@@ -619,6 +641,7 @@ pub(crate) fn open_batch(
     // A source there is none of is the first again, which no job names.
     let mut ids = [0u64; batch::SOURCES];
     let mut sources = [gpu(source.1)?; batch::SOURCES];
+    list.shadow_to(source.1, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_GENERIC_READ);
     ids[0] = source.0;
     let others = recent.iter().filter(|r| r.0 != source.0).take(batch::SOURCES - 1);
     for (i, (id, buffer)) in others.enumerate() {
@@ -626,6 +649,7 @@ pub(crate) fn open_batch(
             // Bound, and read only if a job names it: kept alive like the
             // copies draws read (`Shadow::refresh`).
             list.keep(buffer);
+            list.shadow_to(buffer, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_GENERIC_READ);
             (ids[i + 1], sources[i + 1]) = (*id, at);
         }
     }

@@ -192,6 +192,7 @@ struct PreparedBlas<'a> {
     geoms: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
     topology: Vec<u64>,
     patches: Vec<(usize, u8)>,
+    input_shadows: Vec<ID3D12Resource>,
     postbuild: &'a [(u64, u32)],
 }
 
@@ -205,6 +206,7 @@ struct ReadyBlas<'a> {
     src_as: Option<Arc<HostAs>>,
     source_gpu_va: u64,
     scratch_off: u64,
+    input_shadows: Vec<ID3D12Resource>,
     postbuild: &'a [(u64, u32)],
 }
 
@@ -1309,7 +1311,6 @@ impl HwRtManager {
         list4: &ID3D12GraphicsCommandList4,
         wave: &mut Vec<ReadyBlas<'_>>,
         wave_scratch: u64,
-        read_shadows: &mut HashSet<usize>,
     ) {
         if wave.is_empty() {
             return;
@@ -1324,6 +1325,9 @@ impl HwRtManager {
         };
 
         for r in wave.iter() {
+            for buf in &r.input_shadows {
+                list.shadow_to(buf, D3D12_RESOURCE_STATE_GENERIC_READ);
+            }
             list.hold(Box::new(r.dest_as.clone()));
             if let Some(ref src) = r.src_as {
                 list.hold(Box::new(src.clone()));
@@ -1371,7 +1375,6 @@ impl HwRtManager {
                     r.dest_as.gpu_va,
                     r.dest_as.result_size,
                     r.postbuild,
-                    read_shadows,
                 );
             }
             if r.is_refit {
@@ -1400,7 +1403,6 @@ impl HwRtManager {
         stage: &mut Vec<u8>,
         prepared: &mut Vec<PreparedBlas<'_>>,
         work: &mut Work,
-        read_shadows: &mut HashSet<usize>,
     ) {
         if prepared.is_empty() {
             stage.clear();
@@ -1421,7 +1423,7 @@ impl HwRtManager {
             // SAFETY: open list, work buffers held by `list`.
             unsafe { list4.ResourceBarrier(&to_read) };
         }
-        self.flush_blas_waves(list, list4, stage, prepared, read_shadows);
+        self.flush_blas_waves(list, list4, stage, prepared);
         let to_uav: Vec<D3D12_RESOURCE_BARRIER> = touched
             .iter()
             .map(|b| {
@@ -1444,7 +1446,6 @@ impl HwRtManager {
         list4: &ID3D12GraphicsCommandList4,
         stage: &mut Vec<u8>,
         prepared: &mut Vec<PreparedBlas<'_>>,
-        read_shadows: &mut HashSet<usize>,
     ) {
         let stage_base = if !stage.is_empty() {
             let bytes = std::mem::take(stage);
@@ -1608,7 +1609,7 @@ impl HwRtManager {
                     || (w.source_gpu_va != 0 && w.source_gpu_va == dest_gpu)
             });
             if !wave.is_empty() && (hazard || wave_scratch + need_aligned > MAX_WAVE_SCRATCH) {
-                self.emit_blas_wave(list, list4, &mut wave, wave_scratch, read_shadows);
+                self.emit_blas_wave(list, list4, &mut wave, wave_scratch);
                 wave_scratch = 0;
             }
             let scratch_off = wave_scratch;
@@ -1623,10 +1624,11 @@ impl HwRtManager {
                 src_as,
                 source_gpu_va,
                 scratch_off,
+                input_shadows: pb.input_shadows,
                 postbuild: pb.postbuild,
             });
         }
-        self.emit_blas_wave(list, list4, &mut wave, wave_scratch, read_shadows);
+        self.emit_blas_wave(list, list4, &mut wave, wave_scratch);
     }
 
     fn job_of(&self, b: &OwnedBuild) -> BlasJob {
@@ -1830,7 +1832,6 @@ impl HwRtManager {
         let mut stage: Vec<u8> = Vec::new();
         let mut work = Work::default();
         let mut prepared: Vec<PreparedBlas<'_>> = Vec::with_capacity(builds.len().min(64));
-        let mut read_shadows: HashSet<usize> = HashSet::new();
 
         for b in builds {
             if b.dest_va == 0 || b.is_tlas {
@@ -1847,6 +1848,7 @@ impl HwRtManager {
                 Vec::with_capacity(b.geometries.len());
             let mut topology: Vec<u64> = Vec::with_capacity(b.geometries.len());
             let mut patches: Vec<(usize, u8)> = Vec::new();
+            let mut input_shadows: Vec<ID3D12Resource> = Vec::new();
 
             for g in &b.geometries {
                 let gi = host_geoms.len();
@@ -1865,9 +1867,9 @@ impl HwRtManager {
                             &mut stage,
                             &mut work,
                             was_update_req,
-                            &mut read_shadows,
                         ) {
-                            Some((desc, staged)) => {
+                            Some((desc, staged, inputs)) => {
+                                input_shadows.extend(inputs);
                                 for (bit, kind) in [(1u8, 1u8), (2, 2), (4, 3)] {
                                     if staged & bit != 0 {
                                         patches.push((gi, kind));
@@ -1890,16 +1892,19 @@ impl HwRtManager {
                         start_address,
                         stride,
                     } => {
-                        let desc = self
-                            .prepare_aabbs(
-                                list,
-                                gflags,
-                                count,
-                                start_address,
-                                stride,
-                                &mut read_shadows,
-                            )
-                            .unwrap_or_else(|| self.inactive_geometry(false, gflags));
+                        let desc = match self.prepare_aabbs(
+                            list,
+                            gflags,
+                            count,
+                            start_address,
+                            stride,
+                        ) {
+                            Some((desc, sh_buf)) => {
+                                input_shadows.push(sh_buf);
+                                desc
+                            }
+                            None => self.inactive_geometry(false, gflags),
+                        };
                         host_geoms.push(desc);
                         topology.push(0);
                     }
@@ -1915,6 +1920,7 @@ impl HwRtManager {
                     geoms: host_geoms,
                     topology,
                     patches,
+                    input_shadows,
                     postbuild: &b.postbuild,
                 });
                 if stage.len() >= (16 << 20) {
@@ -1924,7 +1930,6 @@ impl HwRtManager {
                         &mut stage,
                         &mut prepared,
                         &mut work,
-                        &mut read_shadows,
                     );
                 }
             }
@@ -1935,7 +1940,6 @@ impl HwRtManager {
             &mut stage,
             &mut prepared,
             &mut work,
-            &mut read_shadows,
         );
         STATS[12].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
@@ -1947,8 +1951,7 @@ impl HwRtManager {
         count: u64,
         start_address: u64,
         stride: u64,
-        read_shadows: &mut HashSet<usize>,
-    ) -> Option<D3D12_RAYTRACING_GEOMETRY_DESC> {
+    ) -> Option<(D3D12_RAYTRACING_GEOMETRY_DESC, ID3D12Resource)> {
         if start_address == 0 || count == 0 || stride < 24 || !stride.is_multiple_of(8) {
             return None;
         }
@@ -1956,24 +1959,26 @@ impl HwRtManager {
         let sh = crate::shadow::find(start_address, bytes)?;
         sh.refresh(list, start_address, bytes);
         list.keep(&sh.buffer);
-        read_shadows.insert(sh.buffer.as_raw() as usize);
         let host_aabb = sh.gpu(start_address);
         if host_aabb == 0 || !host_aabb.is_multiple_of(8) {
             return None;
         }
-        Some(D3D12_RAYTRACING_GEOMETRY_DESC {
-            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS,
-            Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(gflags as i32),
-            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
-                AABBs: D3D12_RAYTRACING_GEOMETRY_AABBS_DESC {
-                    AABBCount: count,
-                    AABBs: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
-                        StartAddress: host_aabb,
-                        StrideInBytes: stride,
+        Some((
+            D3D12_RAYTRACING_GEOMETRY_DESC {
+                Type: D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS,
+                Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(gflags as i32),
+                Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                    AABBs: D3D12_RAYTRACING_GEOMETRY_AABBS_DESC {
+                        AABBCount: count,
+                        AABBs: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                            StartAddress: host_aabb,
+                            StrideInBytes: stride,
+                        },
                     },
                 },
             },
-        })
+            sh.buffer.clone(),
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1987,8 +1992,7 @@ impl HwRtManager {
         stage: &mut Vec<u8>,
         work: &mut Work,
         was_update_req: bool,
-        read_shadows: &mut HashSet<usize>,
-    ) -> Option<(D3D12_RAYTRACING_GEOMETRY_DESC, u8)> {
+    ) -> Option<(D3D12_RAYTRACING_GEOMETRY_DESC, u8, Vec<ID3D12Resource>)> {
         let OwnedGeometry::Triangles {
             flags: gflags,
             transform3x4,
@@ -2007,10 +2011,11 @@ impl HwRtManager {
             return None;
         }
         let mut staged = 0u8;
+        let mut inputs: Vec<ID3D12Resource> = Vec::new();
         let flip_winding = (vertex_stride & 0x8000) != 0;
         let actual_stride = vertex_stride & 0x7FFF;
 
-        let (mut vfmt, mut host_vb, mut vstride, vb_staged) =
+        let (mut vfmt, mut host_vb, mut vstride, mut vb_shadow) =
             if vertex_format == TITLE_QUANT24_VFMT {
                 let Some((vb_off, bias, scale, swizzle, first_pos)) =
                     decode_title_quant24_vb(vertex_buffer, vertex_count, actual_stride, stage)
@@ -2044,7 +2049,7 @@ impl HwRtManager {
                     );
                 }
                 staged |= 1;
-                (DXGI_FORMAT_R32G32B32_FLOAT, vb_off, 12u64, true)
+                (DXGI_FORMAT_R32G32B32_FLOAT, vb_off, 12u64, None)
             } else {
                 let vfmt = pc_vertex_format(vertex_format);
                 let Some(valign) = dxr_vertex_align(vfmt) else {
@@ -2072,13 +2077,12 @@ impl HwRtManager {
                 let sh = crate::shadow::find(vertex_buffer, vbytes)?;
                 sh.refresh(list, vertex_buffer, vbytes);
                 list.keep(&sh.buffer);
-                read_shadows.insert(sh.buffer.as_raw() as usize);
                 let host_vb = sh.gpu(vertex_buffer);
                 if host_vb == 0 || !host_vb.is_multiple_of(valign) || !vstride.is_multiple_of(valign)
                 {
                     return None;
                 }
-                (vfmt, host_vb, vstride, false)
+                (vfmt, host_vb, vstride, Some(sh.buffer.clone()))
             };
 
         let (host_ib, icount, ifmt_eff, vcount_eff) = if index_format == TITLE_MESHLET_IFMT {
@@ -2138,7 +2142,6 @@ impl HwRtManager {
                 let sh_ib = crate::shadow::find(index_buffer, ibytes)?;
                 sh_ib.refresh(list, index_buffer, ibytes);
                 list.keep(&sh_ib.buffer);
-                read_shadows.insert(sh_ib.buffer.as_raw() as usize);
                 let host_ib = sh_ib.gpu(index_buffer);
                 if host_ib == 0 || !host_ib.is_multiple_of(isize) {
                     return None;
@@ -2156,8 +2159,9 @@ impl HwRtManager {
                 };
                 let scanned_max = if let Some(m) = cached_max {
                     Some(m)
-                } else if let Ok(raw_len) = usize::try_from(ibytes) {
-                    let mut ib_bytes = vec![0u8; raw_len];
+                } else if let Ok(raw_len) = usize::try_from(ibytes)
+                    && let Some(mut ib_bytes) = decoders::alloc_zeroed(raw_len)
+                {
                     if crate::host::read_into(index_buffer as *const u8, &mut ib_bytes) {
                         let m: u32 = if ifmt == DXGI_FORMAT_R16_UINT {
                             ib_bytes
@@ -2194,13 +2198,13 @@ impl HwRtManager {
                     let exp_bytes = u64::from(max_idx)
                         .saturating_mul(vstride)
                         .saturating_add(format_bytes(vfmt).max(vstride));
-                    if !vb_staged
+                    if vb_shadow.is_some()
                         && let Some(sh_exp) = crate::shadow::find(vertex_buffer, exp_bytes)
                         && sh_exp.gpu(vertex_buffer) == host_vb
                     {
                         sh_exp.refresh(list, vertex_buffer, exp_bytes);
                         list.keep(&sh_exp.buffer);
-                        read_shadows.insert(sh_exp.buffer.as_raw() as usize);
+                        vb_shadow = Some(sh_exp.buffer.clone());
                         eff_vc = exp_vc;
                     } else {
                         SANITY[3].fetch_add(1, Ordering::Relaxed);
@@ -2221,6 +2225,7 @@ impl HwRtManager {
                 let tris = icount / 3;
                 let dst_bytes = u64::from(tris).checked_mul(12)?;
                 let dst = self.work(list, work, dst_bytes)?;
+                list.shadow_to(&sh_ib.buffer, D3D12_RESOURCE_STATE_GENERIC_READ);
                 #[cfg(feature = "diagnostics")]
                 list.note_op(|| {
                     format!("hardware RT: index clamp, {tris} triangles, {eff_vc} vertices")
@@ -2247,34 +2252,37 @@ impl HwRtManager {
             }
         };
 
-        if !vb_staged
-            && matches!(
+        if let Some(vb_buf) = vb_shadow {
+            if matches!(
                 vfmt,
                 DXGI_FORMAT_R32G32B32_FLOAT | DXGI_FORMAT_R32G32_FLOAT
-            )
-        {
-            let dst_bytes = u64::from(vcount_eff).checked_mul(12)?;
-            let dst = self.work(list, work, dst_bytes)?;
-            let components = if vfmt == DXGI_FORMAT_R32G32B32_FLOAT {
-                3
+            ) {
+                let dst_bytes = u64::from(vcount_eff).checked_mul(12)?;
+                let dst = self.work(list, work, dst_bytes)?;
+                let components = if vfmt == DXGI_FORMAT_R32G32B32_FLOAT {
+                    3
+                } else {
+                    2
+                };
+                list.shadow_to(&vb_buf, D3D12_RESOURCE_STATE_GENERIC_READ);
+                #[cfg(feature = "diagnostics")]
+                list.note_op(|| format!("hardware RT: vertex copy, {vcount_eff} vertices"));
+                self.sanitize(
+                    list4,
+                    &self.copy_vb_pso,
+                    host_vb,
+                    dst,
+                    vcount_eff,
+                    vstride as u32,
+                    components,
+                    vstride,
+                );
+                *bound = true;
+                SANITY[1].fetch_add(1, Ordering::Relaxed);
+                (vfmt, host_vb, vstride) = (DXGI_FORMAT_R32G32B32_FLOAT, dst, 12);
             } else {
-                2
-            };
-            #[cfg(feature = "diagnostics")]
-            list.note_op(|| format!("hardware RT: vertex copy, {vcount_eff} vertices"));
-            self.sanitize(
-                list4,
-                &self.copy_vb_pso,
-                host_vb,
-                dst,
-                vcount_eff,
-                vstride as u32,
-                components,
-                vstride,
-            );
-            *bound = true;
-            SANITY[1].fetch_add(1, Ordering::Relaxed);
-            (vfmt, host_vb, vstride) = (DXGI_FORMAT_R32G32B32_FLOAT, dst, 12);
+                inputs.push(vb_buf);
+            }
         }
 
         let host_tx = if transform3x4 != 0 {
@@ -2283,7 +2291,7 @@ impl HwRtManager {
                 list.keep(&sh_tx.buffer);
                 let tx = sh_tx.gpu(transform3x4);
                 if tx.is_multiple_of(16) {
-                    read_shadows.insert(sh_tx.buffer.as_raw() as usize);
+                    inputs.push(sh_tx.buffer.clone());
                     tx
                 } else {
                     let mut buf = [0u8; 48];
@@ -2323,6 +2331,7 @@ impl HwRtManager {
                 },
             },
             staged,
+            inputs,
         ))
     }
 
@@ -2462,7 +2471,6 @@ impl HwRtManager {
         };
         *target_tlas.lock().unwrap_or_else(|e| e.into_inner()) = Some(dest_as.clone());
 
-        let mut read_shadows: HashSet<usize> = HashSet::new();
         let (host_inst_va, dst_inst_used) = if let Some((
             src_shadow,
             ibytes,
@@ -2478,7 +2486,7 @@ impl HwRtManager {
         {
             src_shadow.refresh(list, b.instance_descs_va, ibytes);
             list.keep(&src_shadow.buffer);
-            read_shadows.insert(src_shadow.buffer.as_raw() as usize);
+            list.shadow_to(&src_shadow.buffer, D3D12_RESOURCE_STATE_GENERIC_READ);
             let src_gpu = src_shadow.gpu(b.instance_descs_va);
             let src_bias = (src_gpu & 15) as u32;
             let src_aligned = src_gpu & !15;
@@ -2587,7 +2595,6 @@ impl HwRtManager {
             dest_as.gpu_va,
             dest_as.result_size,
             &b.postbuild,
-            &mut read_shadows,
         );
         STATS[13].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         let tlas_n = STATS[2].fetch_add(1, Ordering::Relaxed) + 1;
@@ -2655,7 +2662,6 @@ impl HwRtManager {
         as_gpu_va: u64,
         told: u64,
         descs: &[(u64, u32)],
-        read_shadows: &mut HashSet<usize>,
     ) {
         if descs.is_empty() {
             return;
@@ -2678,11 +2684,6 @@ impl HwRtManager {
                     sh.refresh(list, dest_va, 8);
                     sh.gpu_writes(list, dest_va, 8);
                     list.keep(&sh.buffer);
-                    let before = if read_shadows.remove(&(sh.buffer.as_raw() as usize)) {
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-                    } else {
-                        D3D12_RESOURCE_STATE_COMMON
-                    };
                     // SAFETY: live shadow resource.
                     let at = unsafe { sh.buffer.GetGPUVirtualAddress() } + sh.offset(dest_va);
                     let words = [(0u64, size as u32), (4, (size >> 32) as u32)].map(|(k, v)| {
@@ -2691,20 +2692,12 @@ impl HwRtManager {
                             Value: v,
                         }
                     });
-                    // SAFETY: open list; explicit transitions keep shadow in COMMON between ops.
+                    list.shadow_to(&sh.buffer, D3D12_RESOURCE_STATE_COPY_DEST);
+                    // SAFETY: open list; shadow is kept in `COPY_DEST` and returned to `COMMON`.
                     unsafe {
-                        list4.ResourceBarrier(&[crate::host::transition(
-                            &sh.buffer,
-                            before,
-                            D3D12_RESOURCE_STATE_COPY_DEST,
-                        )]);
                         list4.WriteBufferImmediate(2, words.as_ptr(), None);
-                        list4.ResourceBarrier(&[crate::host::transition(
-                            &sh.buffer,
-                            D3D12_RESOURCE_STATE_COPY_DEST,
-                            D3D12_RESOURCE_STATE_COMMON,
-                        )]);
                     }
+                    list.shadow_to(&sh.buffer, D3D12_RESOURCE_STATE_COMMON);
                     continue;
                 }
                 PostbuildAnswer::Host(t, bytes) => (t, bytes),
@@ -2715,41 +2708,28 @@ impl HwRtManager {
             sh.refresh(list, dest_va, bytes);
             sh.gpu_writes(list, dest_va, bytes);
             list.keep(&sh.buffer);
-            let before = if read_shadows.remove(&(sh.buffer.as_raw() as usize)) {
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-            } else {
-                D3D12_RESOURCE_STATE_COMMON
-            };
             let pb_desc = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                 // SAFETY: live postbuild buffer.
                 DestBuffer: unsafe { pb_buf.GetGPUVirtualAddress() },
                 InfoType: pc_type,
             };
+            list.shadow_to(&sh.buffer, D3D12_RESOURCE_STATE_COPY_DEST);
             // SAFETY: open list, live postbuild & shadow buffers kept on list.
             unsafe {
                 list4.EmitRaytracingAccelerationStructurePostbuildInfo(&pb_desc, &[as_gpu_va]);
-                list4.ResourceBarrier(&[
-                    crate::host::transition(
-                        &pb_buf,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                        D3D12_RESOURCE_STATE_COPY_SOURCE,
-                    ),
-                    crate::host::transition(&sh.buffer, before, D3D12_RESOURCE_STATE_COPY_DEST),
-                ]);
+                list4.ResourceBarrier(&[crate::host::transition(
+                    &pb_buf,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
                 list4.CopyBufferRegion(&sh.buffer, sh.offset(dest_va), &pb_buf, 0, bytes);
-                list4.ResourceBarrier(&[
-                    crate::host::transition(
-                        &pb_buf,
-                        D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    ),
-                    crate::host::transition(
-                        &sh.buffer,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                        D3D12_RESOURCE_STATE_COMMON,
-                    ),
-                ]);
+                list4.ResourceBarrier(&[crate::host::transition(
+                    &pb_buf,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
             }
+            list.shadow_to(&sh.buffer, D3D12_RESOURCE_STATE_COMMON);
         }
     }
 
@@ -3199,7 +3179,7 @@ pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Re
         }
         STATS[7].fetch_add(1, Ordering::Relaxed);
     }
-    Some((mgr.empty_tlas.gpu_va, mgr.empty_tlas.buffer.clone()))
+    None
 }
 
 /// Evicts any host acceleration structures keyed inside `[at, at + len)` when
@@ -3446,5 +3426,218 @@ mod tests {
         let tri = unsafe { out[1].Anonymous.Triangles };
         assert_eq!(tri.IndexFormat, DXGI_FORMAT_UNKNOWN);
         assert_eq!(tri.IndexCount, 0);
+    }
+
+    #[test]
+    fn tlas_for_descriptor_returns_none_when_unset_or_missing() {
+        assert!(tlas_for_descriptor(0).is_none());
+        assert!(tlas_for_descriptor(0xDEAD_BEEF_0000).is_none());
+    }
+
+    #[test]
+    fn host_list_shadow_states_survive_multi_wave_cross_chunk_and_close_under_debug_layer() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let _ = host.log_messages();
+        let Ok(list) = host.new_list() else {
+            return;
+        };
+        let Some((src_upload, src_ptr)) = host.shared_buffer(4096) else {
+            return;
+        };
+        let Some(dst_default) = host.uav_buffer(4096) else {
+            return;
+        };
+        let Some(default_buf) = host.uav_buffer(4096) else {
+            return;
+        };
+        // SAFETY: mapped host buffer.
+        unsafe { (src_ptr as *mut u32).write_volatile(0xA5A5_5A5A) };
+
+        // Wave 1: prior read + UAV + postbuild write cycle on the same buffer.
+        list.shadow_to(&default_buf, D3D12_RESOURCE_STATE_GENERIC_READ);
+        list.shadow_to(&default_buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        list.shadow_to(&default_buf, D3D12_RESOURCE_STATE_GENERIC_READ);
+        list.shadow_to(&default_buf, D3D12_RESOURCE_STATE_COPY_DEST);
+        // SAFETY: open list; `src_upload` in GENERIC_READ, `default_buf` in COPY_DEST.
+        unsafe { list.list.CopyBufferRegion(&default_buf, 0, &src_upload, 0, 64) };
+        list.shadow_to(&default_buf, D3D12_RESOURCE_STATE_COMMON);
+
+        // Wave 2: re-read after COMMON return -> second postbuild write cycle (tests Finding #2 Paths 1/3).
+        list.shadow_to(&default_buf, D3D12_RESOURCE_STATE_GENERIC_READ);
+        list.shadow_to(&default_buf, D3D12_RESOURCE_STATE_COPY_DEST);
+        if let Ok(list4) = list.list.cast::<ID3D12GraphicsCommandList4>() {
+            // SAFETY: live default buffer in COPY_DEST; 8-byte aligned GPU VA.
+            let gpu = unsafe { default_buf.GetGPUVirtualAddress() };
+            let params = [
+                D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+                    Dest: gpu,
+                    Value: 0x1234_5678,
+                },
+                D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+                    Dest: gpu + 4,
+                    Value: 0x9ABC_DEF0,
+                },
+            ];
+            // SAFETY: open list4; valid GPU VA in COPY_DEST.
+            unsafe { list4.WriteBufferImmediate(2, params.as_ptr(), None) };
+        }
+        list.shadow_to(&default_buf, D3D12_RESOURCE_STATE_COMMON);
+
+        // If WARP supports DXR, verify real BuildRaytracingAccelerationStructure
+        // reads `default_buf` in GENERIC_READ across two waves with postbuild writes
+        // to the exact same buffer between waves without debug layer errors.
+        if let Ok(device5) = host.device.cast::<ID3D12Device5>()
+            && let Ok(list4) = list.list.cast::<ID3D12GraphicsCommandList4>()
+            && raytracing_tier(&host.device) != D3D12_RAYTRACING_TIER_NOT_SUPPORTED
+        {
+            let geom = D3D12_RAYTRACING_GEOMETRY_DESC {
+                Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+                Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_NONE,
+                Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                    Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                        Transform3x4: 0,
+                        IndexFormat: DXGI_FORMAT_UNKNOWN,
+                        VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                        IndexCount: 0,
+                        VertexCount: 3,
+                        IndexBuffer: 0,
+                        VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                            // SAFETY: live default buffer.
+                            StartAddress: unsafe { default_buf.GetGPUVirtualAddress() },
+                            StrideInBytes: 12,
+                        },
+                    },
+                },
+            };
+            let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+                Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+                Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION,
+                NumDescs: 1,
+                DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+                Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+                    pGeometryDescs: &geom,
+                },
+            };
+            let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+            // SAFETY: valid device5 + inputs.
+            unsafe { device5.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+            let make_buf = |bytes: u64, state: D3D12_RESOURCE_STATES| -> Option<ID3D12Resource> {
+                let mut res: Option<ID3D12Resource> = None;
+                let props = D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                };
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: bytes.max(256),
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    ..Default::default()
+                };
+                // SAFETY: valid device5 + descriptors.
+                unsafe {
+                    device5
+                        .CreateCommittedResource(
+                            &props,
+                            D3D12_HEAP_FLAG_NONE,
+                            &desc,
+                            state,
+                            None,
+                            &mut res,
+                        )
+                        .ok()?;
+                }
+                res
+            };
+            if let (Some(as_buf), Some(scratch_buf), Some(pb_buf)) = (
+                make_buf(
+                    info.ResultDataMaxSizeInBytes,
+                    D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                ),
+                make_buf(
+                    info.ScratchDataSizeInBytes,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                ),
+                make_buf(256, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            ) {
+                list.keep(&as_buf);
+                list.keep(&scratch_buf);
+                list.keep(&pb_buf);
+                let build_desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                    // SAFETY: live default buffers.
+                    DestAccelerationStructureData: unsafe { as_buf.GetGPUVirtualAddress() },
+                    Inputs: inputs,
+                    SourceAccelerationStructureData: 0,
+                    // SAFETY: live default scratch buffer.
+                    ScratchAccelerationStructureData: unsafe { scratch_buf.GetGPUVirtualAddress() },
+                };
+                let uav = D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    ..Default::default()
+                };
+                for _ in 0..2 {
+                    list.shadow_to(&default_buf, D3D12_RESOURCE_STATE_GENERIC_READ);
+                    // SAFETY: open list4; `default_buf` in GENERIC_READ, AS in RAYTRACING_AS, scratch in UAV.
+                    unsafe {
+                        list4.BuildRaytracingAccelerationStructure(&build_desc, None);
+                        list4.ResourceBarrier(&[uav.clone()]);
+                    }
+                    let pb_desc = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                        // SAFETY: live postbuild buffer.
+                        DestBuffer: unsafe { pb_buf.GetGPUVirtualAddress() },
+                        InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                    };
+                    list.shadow_to(&default_buf, D3D12_RESOURCE_STATE_COPY_DEST);
+                    // SAFETY: open list4; valid postbuild + CopyBufferRegion buffers.
+                    unsafe {
+                        list4.EmitRaytracingAccelerationStructurePostbuildInfo(
+                            &pb_desc,
+                            &[as_buf.GetGPUVirtualAddress()],
+                        );
+                        list4.ResourceBarrier(&[crate::host::transition(
+                            &pb_buf,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        )]);
+                        list4.CopyBufferRegion(&default_buf, 0, &pb_buf, 0, 8);
+                        list4.ResourceBarrier(&[crate::host::transition(
+                            &pb_buf,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        )]);
+                    }
+                    list.shadow_to(&default_buf, D3D12_RESOURCE_STATE_COMMON);
+                }
+            }
+        }
+
+        // Cross-chunk / prior-read path: read without postbuild, then copy out, then postbuild write,
+        // leaving `default_buf` non-COMMON when `close()` runs `shadows_common()`.
+        list.shadow_to(&default_buf, D3D12_RESOURCE_STATE_GENERIC_READ);
+        list.shadow_to(&dst_default, D3D12_RESOURCE_STATE_COPY_DEST);
+        // SAFETY: `default_buf` is in GENERIC_READ (includes COPY_SOURCE); `dst_default` is COPY_DEST.
+        unsafe { list.list.CopyBufferRegion(&dst_default, 0, &default_buf, 0, 8) };
+        list.shadow_to(&default_buf, D3D12_RESOURCE_STATE_COPY_DEST);
+        // Leave in COPY_DEST intentionally so `list.close()` transitions it back to COMMON.
+        list.close();
+        assert_eq!(host.log_messages(), None, "debug layer reported barrier mismatch on first list");
+        host.execute(&[&list]);
+        list.reset();
+
+        // Next submission on the reset list starts cleanly from COMMON.
+        list.shadow_to(&default_buf, D3D12_RESOURCE_STATE_GENERIC_READ);
+        list.close();
+        assert_eq!(host.log_messages(), None, "debug layer reported mismatch after list reset");
+        host.execute(&[&list]);
+        list.reset();
     }
 }
