@@ -5853,6 +5853,7 @@ mod panel;
 pub(crate) mod telemetry;
 mod place;
 mod prelude;
+mod reserved;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
@@ -6593,8 +6594,9 @@ impl Host {
                             continue;
                         };
                         if own.is_none() {
+                            let card_off = shadow.card_offset();
                             for &(a, b) in ranges.iter() {
-                                list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
+                                list.CopyBufferRegion(&shadow.buffer, card_off + a as u64, staging, a as u64, (b - a) as u64);
                             }
                         }
                         let bytes: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
@@ -6667,7 +6669,7 @@ impl Host {
                             continue;
                         }
                         CARD_PASSES[1].fetch_add(total_pieces_u64, Ordering::Relaxed);
-                        let bufs = (shadow.buffer.GetGPUVirtualAddress(), before_gpu);
+                        let bufs = (shadow.buffer.GetGPUVirtualAddress() + shadow.card_offset(), before_gpu);
                         let batch_pieces = (batch_enabled && runs.len() > 1)
                             .then(|| u32::try_from(total_pieces_u64).ok())
                             .flatten()
@@ -6904,7 +6906,7 @@ impl Host {
                             // Lazy compares update hashes only for compared pieces.)
                             let mode = if (r.lazy || flown) && !r.picked { 2 } else { 1 };
                             let key = BatchKey {
-                                buf_gpu: r.shadow.buffer.GetGPUVirtualAddress(),
+                                buf_gpu: r.shadow.buffer.GetGPUVirtualAddress() + r.shadow.card_offset(),
                                 before_gpu,
                                 skew: r.span.skew,
                                 size: size as u32,
@@ -6981,7 +6983,7 @@ impl Host {
                             let (Some(before_gpu), size) = (r.shadow.card_before_gpu(), r.shadow.card_hash_size()) else {
                                 continue;
                             };
-                            let buf_gpu = r.shadow.buffer.GetGPUVirtualAddress();
+                            let buf_gpu = r.shadow.buffer.GetGPUVirtualAddress() + r.shadow.card_offset();
                             if last_bound != (buf_gpu, before_gpu) {
                                 list.SetComputeRootShaderResourceView(1, buf_gpu);
                                 list.SetComputeRootUnorderedAccessView(2, before_gpu);
@@ -7282,7 +7284,7 @@ impl Host {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
                 for (shadow, lo, hi, at) in check.as_ref().map_or(&pieces, |c| &c.copies) {
-                    list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
+                    list.CopyBufferRegion(&buffer, *at, &shadow.buffer, shadow.card_offset() + *lo as u64, (*hi - *lo) as u64);
                 }
                 list.Close()?;
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
@@ -10424,8 +10426,25 @@ impl HostList {
                             crate::heap_marks::prep_wrote();
                         }
                     }
+                    struct SubmitRefreshScope;
+                    impl SubmitRefreshScope {
+                        fn take(self) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+                            std::mem::forget(self);
+                            SUBMIT_REFRESHES.with(|slot| slot.borrow_mut().take()).unwrap_or_default()
+                        }
+                    }
+                    impl Drop for SubmitRefreshScope {
+                        fn drop(&mut self) {
+                            SUBMIT_REFRESHES.with(|slot| *slot.borrow_mut() = None);
+                        }
+                    }
+                    SUBMIT_REFRESHES.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+                    let scope = SubmitRefreshScope;
                     let _step = crate::timeline::span("a step of ours");
                     work();
+                    for (shadow, address, len) in scope.take() {
+                        batch.add_fresh(&shadow, address, len);
+                    }
                     // It wrote title memory, where is not known here: the
                     // submission's one asking ends, later refreshes ask anew.
                     if matches!(step, Step::Run(_)) {
@@ -10848,6 +10867,26 @@ thread_local! {
     /// each made them anew, grown from nothing (hash tables rehashed as
     /// they grew, about 2% of the submitting thread in profile-y-prof60).
     static SPARE_BATCH: std::cell::Cell<Option<Batch>> = const { std::cell::Cell::new(None) };
+    /// Submit-time copy refreshes queued while executing a [`Step::Host`] callback.
+    static SUBMIT_REFRESHES: std::cell::RefCell<Option<Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Queues a host-copy refresh onto the active submission batch during a
+/// submit-time [`HostList::defer_host`] callback. Returns `true` when accepted by
+/// an active batch.
+pub(crate) fn submit_refresh(shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    SUBMIT_REFRESHES.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(refreshes) = guard.as_mut() else {
+            return false;
+        };
+        refreshes.push((shadow.clone(), address, len));
+        true
+    })
 }
 
 /// Whether the copies that a submission's shaders write are brought up to
@@ -11565,6 +11604,17 @@ impl Batch {
     /// order they first come, with the span of all their refreshes.
     fn stale_under_flights(&self) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
         stale_of(self.spans.iter().filter(|s| s.0.writes_pending()).cloned().collect())
+    }
+
+    /// Invalidates any pre-scanned `ahead` cover for `shadow` and adds a fresh
+    /// `[address, address + len)` refresh into this batch.
+    fn add_fresh(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        self.ahead.remove(&key);
+        if self.last_ahead.0 == key {
+            self.last_ahead = (0, 0, 0);
+        }
+        self.add(shadow, address, len);
     }
 
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
