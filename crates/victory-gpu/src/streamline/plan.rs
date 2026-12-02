@@ -76,8 +76,86 @@ impl Mode {
     /// The render size the title makes of `output` at this scale (it
     /// truncates, as the title's own sizing code does).
     pub fn render_size(self, output: [u32; 2]) -> [u32; 2] {
-        output.map(|v| (v as f32 * self.scale()) as u32)
+        sizes(self.scale(), output)
     }
+
+    /// The scale the title is given for an output of `output`: [`Mode::scale`],
+    /// or with `VICTORY_FFX_RENDER_ALIGN` ([`render_align`]) the nearest under
+    /// it whose scene has both sides multiples of that alignment
+    /// ([`aligned_scale`]).
+    pub fn scale_for(self, output: [u32; 2]) -> f32 {
+        aligned_scale(self.scale(), output, render_align())
+    }
+
+    /// The render size the title makes of `output` at [`Mode::scale_for`].
+    pub fn render_size_for(self, output: [u32; 2]) -> [u32; 2] {
+        sizes(self.scale_for(output), output)
+    }
+}
+
+/// `VICTORY_FFX_RENDER_ALIGN=<n>` (2 to 64; unset: 8; `1`: off): the sides of
+/// the scene the title draws behind DLSS or FSR made multiples of `n`. At
+/// 1706x960 (a 2560x1440 output at quality) and 960x540 (1920x1080 at
+/// performance) the title drew no clouds: the compute programs of its cloud
+/// pass were never bound, its own code skipping them at those sizes; at
+/// 1280x720 (its own upscalers' size) it did, and at 1664x936 (quality for
+/// 2560x1440, aligned) they came back.
+pub fn render_align() -> u32 {
+    static ALIGN: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *ALIGN.get_or_init(|| match std::env::var("VICTORY_FFX_RENDER_ALIGN") {
+        Ok(v) => v.trim().parse::<u32>().ok().filter(|n| (2..=64).contains(n)).unwrap_or(1),
+        Err(_) => 8,
+    })
+}
+
+/// The title's sizes at `scale`: each side of the output times the scale in
+/// single precision, truncated (as its code does: 2560 x 2/3 drew 1706).
+pub fn sizes(scale: f32, output: [u32; 2]) -> [u32; 2] {
+    output.map(|side| (side as f32 * scale) as u32)
+}
+
+/// The largest scale at most `scale`, and no less than 85 % of it, whose
+/// sizes ([`sizes`]) are both multiples of `align`; `scale` itself when it
+/// already gives such sizes, when `align` is 1, or when none is found. The
+/// height goes down a multiple of `align` at a time; for each, a width that
+/// is a multiple too is looked for among the scales giving that height.
+pub fn aligned_scale(scale: f32, output: [u32; 2], align: u32) -> f32 {
+    let [w, h] = output;
+    if align <= 1 || w == 0 || h == 0 || sizes(scale, output).iter().all(|s| s % align == 0) {
+        return scale;
+    }
+    let lowest = (h as f32 * scale * 0.85) as u32;
+    let mut height = sizes(scale, output)[1] / align * align;
+    while height >= lowest.max(align) {
+        // The scales that give this height lie in [height/h, (height+1)/h);
+        // those that give `width` in [width/w, (width+1)/w).
+        let low = f64::from(height) / f64::from(h);
+        let high = f64::from(height + 1) / f64::from(h);
+        let first = (low * f64::from(w)).floor() as u32;
+        let last = (high * f64::from(w)).ceil() as u32;
+        for width in (first.div_ceil(align) * align..last).step_by(align as usize) {
+            let from = low.max(f64::from(width) / f64::from(w));
+            let to = high.min(f64::from(width + 1) / f64::from(w));
+            if from >= to {
+                continue;
+            }
+            // The first single-precision scale from there that the title's
+            // own sums turn into exactly these sizes.
+            let mut candidate = from as f32;
+            for _ in 0..4096 {
+                let got = sizes(candidate, output);
+                if got == [width, height] && candidate <= scale {
+                    return candidate;
+                }
+                if f64::from(candidate) >= to || got[0] > width || got[1] > height {
+                    break;
+                }
+                candidate = f32::from_bits(candidate.to_bits() + 1);
+            }
+        }
+        height -= align;
+    }
+    scale
 }
 
 /// `VICTORY_DLSS_PRESET`: the DLSS model for every mode (`sl::DLSSPreset`).
@@ -406,6 +484,38 @@ mod tests {
         assert_eq!(pick_mode([2561, 1440], out, optimal_1440p), None);
         assert_eq!(pick_mode([0, 1440], out, optimal_1440p), None);
         assert_eq!(pick_mode_by([1280, 720], out, |_| None), None);
+    }
+
+    /// The scenes made multiples of 8: at quality for 2560x1440 1664x936
+    /// (1706x960 before), at performance for 1920x1080 952x536 (960x540);
+    /// sizes already aligned keep the mode's own scale; never above it, never
+    /// under 85 % of it; and each aligned scene still picks its own DLSS mode.
+    #[test]
+    fn aligned_scales_give_aligned_scenes() {
+        let (qhd, uhd, fhd) = ([2560, 1440], [3840, 2160], [1920, 1080]);
+        let quality = Mode::Quality.scale();
+        let performance = Mode::Performance.scale();
+        assert_eq!(sizes(aligned_scale(quality, qhd, 8), qhd), [1664, 936]);
+        assert_eq!(sizes(aligned_scale(performance, fhd, 8), fhd), [952, 536]);
+        assert_eq!(aligned_scale(quality, uhd, 8), quality, "2560x1440 already");
+        assert_eq!(aligned_scale(performance, qhd, 8), performance, "1280x720 already");
+        assert_eq!(aligned_scale(quality, fhd, 8), quality, "1280x720 already");
+        assert_eq!(aligned_scale(quality, qhd, 1), quality, "off");
+        for mode in [Mode::Dlaa, Mode::Quality, Mode::Balanced, Mode::Performance, Mode::UltraPerformance] {
+            for output in [qhd, uhd, fhd] {
+                for align in [2, 4, 8, 16] {
+                    let scale = mode.scale();
+                    let got = aligned_scale(scale, output, align);
+                    assert!(got <= scale && got >= scale * 0.85, "{mode:?} {output:?} {align}: {got}");
+                    let size = sizes(got, output);
+                    if got != scale {
+                        assert!(size.iter().all(|s| s % align == 0), "{mode:?} {output:?} {align}: {size:?}");
+                    }
+                }
+            }
+            let render = sizes(aligned_scale(mode.scale(), qhd, 8), qhd);
+            assert_eq!(pick_mode(render, qhd, optimal_1440p), Some(mode.sl_mode()), "{mode:?} {render:?}");
+        }
     }
 
     #[test]
