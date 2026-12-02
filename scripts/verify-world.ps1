@@ -88,6 +88,7 @@ $envVars = @{
     VICTORY_UPLOAD_AHEAD            = '1'
     VICTORY_SHOW_AFTER              = '1'
     VICTORY_MAP_THREADS             = '1'
+    VICTORY_PRESENT_RELEASE         = '2'
     VICTORY_TEXSPK_PASS_MS          = '8'
     VICTORY_PASSES_HOT              = '1'
     VICTORY_HELPER_PRIORITY         = '1'
