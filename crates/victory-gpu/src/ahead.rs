@@ -65,13 +65,29 @@ fn buffer_desc(size: u64) -> D3D12_RESOURCE_DESC {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Resting {
+    fence: u64,
+    freed_ms: u64,
+    first: u16,
+    count: u16,
+}
+
+fn rest_elapsed(freed_ms: u64, now_ms: u64) -> bool {
+    now_ms.saturating_sub(freed_ms) >= REST_MS
+}
+
+fn card_slot_ready(fence: u64, freed_ms: u64, finished: u64, now_ms: u64) -> bool {
+    fence <= finished && rest_elapsed(freed_ms, now_ms)
+}
+
 struct HeapBlock {
     id: u64,
     heap: Option<ID3D12Heap>,
     taken: u64,
     ever_used: u64,
     live: u16,
-    resting: Vec<(u64, u16, u16)>,
+    resting: Vec<Resting>,
 }
 
 // SAFETY: `ID3D12Heap` is free-threaded and only mutated under its pool's mutex.
@@ -139,13 +155,13 @@ impl HeapBlock {
         Some((first, needs_zero))
     }
 
-    fn retire_with(&mut self, ready: impl Fn(u64) -> bool) {
+    fn retire_with(&mut self, ready: impl Fn(u64, u64) -> bool) {
         let mut i = 0;
         while i < self.resting.len() {
-            let (stamp, first, count) = self.resting[i];
-            if ready(stamp) {
+            let entry = self.resting[i];
+            if ready(entry.fence, entry.freed_ms) {
                 self.resting.swap_remove(i);
-                self.taken &= !Self::range_mask(first, count);
+                self.taken &= !Self::range_mask(entry.first, entry.count);
             } else {
                 i += 1;
             }
@@ -153,16 +169,21 @@ impl HeapBlock {
     }
 
     fn retire_rested(&mut self, now_ms: u64) {
-        self.retire_with(|freed_ms| now_ms.saturating_sub(freed_ms) >= REST_MS);
+        self.retire_with(|_, freed_ms| rest_elapsed(freed_ms, now_ms));
     }
 
-    fn retire_fenced(&mut self, finished: u64) {
-        self.retire_with(|retire_fence| retire_fence <= finished);
+    fn retire_fenced(&mut self, finished: u64, now_ms: u64) {
+        self.retire_with(|fence, freed_ms| card_slot_ready(fence, freed_ms, finished, now_ms));
     }
 
-    fn give(&mut self, first: u16, count: u16, stamp: u64) {
+    fn give(&mut self, first: u16, count: u16, fence: u64, freed_ms: u64) {
         self.live = self.live.saturating_sub(1);
-        self.resting.push((stamp, first, count));
+        self.resting.push(Resting {
+            fence,
+            freed_ms,
+            first,
+            count,
+        });
     }
 
     fn cancel(&mut self, first: u16, count: u16) {
@@ -192,7 +213,7 @@ impl HeapPool {
         &mut self,
         slots: u16,
         require_heap: bool,
-        ready: impl Fn(u64) -> bool,
+        ready: impl Fn(u64, u64) -> bool,
     ) -> Option<(u64, u16, Option<ID3D12Heap>, bool)> {
         // Retire ready slots and prefer non-empty blocks so truly idle heaps can drain and be trimmed.
         for block in &mut self.blocks {
@@ -213,18 +234,20 @@ impl HeapPool {
 
     fn take(&mut self, slots: u16, now_ms: u64) -> Option<(u64, u16, ID3D12Heap, bool)> {
         let (id, first, heap, needs_zero) =
-            self.take_slot_with(slots, true, |freed_ms| now_ms.saturating_sub(freed_ms) >= REST_MS)?;
+            self.take_slot_with(slots, true, |_, freed_ms| rest_elapsed(freed_ms, now_ms))?;
         Some((id, first, heap?, needs_zero))
     }
 
-    fn take_fenced(&mut self, slots: u16, finished: u64) -> Option<(u64, u16, ID3D12Heap, bool)> {
-        let (id, first, heap, needs_zero) = self.take_slot_with(slots, true, |fence| fence <= finished)?;
+    fn take_fenced(&mut self, slots: u16, finished: u64, now_ms: u64) -> Option<(u64, u16, ID3D12Heap, bool)> {
+        let (id, first, heap, needs_zero) = self.take_slot_with(slots, true, |fence, freed_ms| {
+            card_slot_ready(fence, freed_ms, finished, now_ms)
+        })?;
         Some((id, first, heap?, needs_zero))
     }
 
-    fn has_room_fenced(&mut self, slots: u16, finished: u64) -> bool {
+    fn has_room_fenced(&mut self, slots: u16, finished: u64, now_ms: u64) -> bool {
         for block in &mut self.blocks {
-            block.retire_fenced(finished);
+            block.retire_fenced(finished, now_ms);
         }
         self.blocks.iter().any(|b| b.find_run(slots).is_some())
     }
@@ -244,9 +267,9 @@ impl HeapPool {
         self.insert_block(Some(heap), slots)
     }
 
-    fn give(&mut self, block_id: u64, first: u16, count: u16, stamp: u64) {
+    fn give(&mut self, block_id: u64, first: u16, count: u16, fence: u64, freed_ms: u64) {
         if let Some(block) = self.blocks.iter_mut().find(|b| b.id == block_id) {
-            block.give(first, count, stamp);
+            block.give(first, count, fence, freed_ms);
         }
     }
 
@@ -256,7 +279,7 @@ impl HeapPool {
         }
     }
 
-    fn trim_with(&mut self, max_spares: usize, ready: impl Fn(u64) -> bool) -> Vec<HeapBlock> {
+    fn trim_with(&mut self, max_spares: usize, ready: impl Fn(u64, u64) -> bool) -> Vec<HeapBlock> {
         let mut empty = 0usize;
         let mut dropped = Vec::new();
         let mut i = 0;
@@ -275,11 +298,13 @@ impl HeapPool {
     }
 
     fn trim(&mut self, now_ms: u64, max_spares: usize) -> Vec<HeapBlock> {
-        self.trim_with(max_spares, |freed_ms| now_ms.saturating_sub(freed_ms) >= REST_MS)
+        self.trim_with(max_spares, |_, freed_ms| rest_elapsed(freed_ms, now_ms))
     }
 
-    fn trim_fenced(&mut self, finished: u64, max_spares: usize) -> Vec<HeapBlock> {
-        self.trim_with(max_spares, |fence| fence <= finished)
+    fn trim_fenced(&mut self, finished: u64, now_ms: u64, max_spares: usize) -> Vec<HeapBlock> {
+        self.trim_with(max_spares, |fence, freed_ms| {
+            card_slot_ready(fence, freed_ms, finished, now_ms)
+        })
     }
 }
 
@@ -328,12 +353,18 @@ static POOL_RECLAIM_METHODS: PoolReclaimMethods = PoolReclaimMethods([
 const SHARED_RECLAIM_KEY: GUID = GUID::from_u128(0x8c1e3a42_7d04_4f9b_a12e_94c51b0e3f21);
 const CARD_RECLAIM_KEY: GUID = GUID::from_u128(0x3a91c804_5f12_4e87_9b63_d41720fa8e19);
 
+fn card_retire_fence_of(started: u64, queued: u64, bury_lag: u64) -> u64 {
+    started.saturating_add(queued).saturating_add(bury_lag.max(1))
+}
+
 /// Reads `queue::queued` before `host::submissions().0` so a concurrent submit worker
 /// advancing `STARTED` before decrementing `QUEUED` cannot under-count in-flight work.
+/// Adds `bury_lag.max(1)` so thin-mode folded batches and idle/recorded lists retain
+/// a fence margin alongside the `REST_MS` rest window.
 fn card_retire_fence() -> u64 {
     let queued = crate::queue::queued();
     let (started, _) = crate::host::submissions();
-    started + queued
+    card_retire_fence_of(started, queued, crate::host::bury_lag())
 }
 
 fn card_finished_fence() -> u64 {
@@ -374,21 +405,22 @@ unsafe extern "system" fn pool_reclaim_release(this: *mut c_void) -> u32 {
                     SHARED_SMALL_POOL
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .give(gone.block_id, gone.first_slot, gone.count, now);
+                        .give(gone.block_id, gone.first_slot, gone.count, 0, now);
                 }
                 PoolTarget::SharedLarge => {
                     let now = crate::host::now_ms();
                     SHARED_LARGE_POOL
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .give(gone.block_id, gone.first_slot, gone.count, now);
+                        .give(gone.block_id, gone.first_slot, gone.count, 0, now);
                 }
                 PoolTarget::Card => {
                     let fence = card_retire_fence();
+                    let now = crate::host::now_ms();
                     CARD_POOL
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .give(gone.block_id, gone.first_slot, gone.count, fence);
+                        .give(gone.block_id, gone.first_slot, gone.count, fence, now);
                 }
             }
         }
@@ -701,27 +733,30 @@ pub(crate) fn alloc_pooled_card(host: &crate::host::Host, size: u64) -> Option<I
     let slots = size.div_ceil(SLOT) as u16;
     let existing = {
         let finished = card_finished_fence();
+        let now_ms = crate::host::now_ms();
         CARD_POOL
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take_fenced(slots, finished)
+            .take_fenced(slots, finished, now_ms)
     };
     let (block_id, first_slot, heap, needs_zero) = match existing {
         Some(found) => found,
         None => {
             let _creating = CARD_CREATE.lock().unwrap_or_else(|e| e.into_inner());
             let finished = card_finished_fence();
+            let now_ms = crate::host::now_ms();
             if let Some(found) = CARD_POOL
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .take_fenced(slots, finished)
+                .take_fenced(slots, finished, now_ms)
             {
                 found
             } else {
                 let heap = create_card_heap(host)?;
                 let finished = card_finished_fence();
+                let now_ms = crate::host::now_ms();
                 let mut pool = CARD_POOL.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(found) = pool.take_fenced(slots, finished) {
+                if let Some(found) = pool.take_fenced(slots, finished, now_ms) {
                     drop(pool);
                     drop(heap);
                     found
@@ -773,10 +808,11 @@ pub(crate) fn trim_card_pool(video_memory: Option<[u64; 4]>, pressured: bool, cr
     });
     let max_spares = if pressured || critical || vram_high { 0 } else { CARD_SPARES_NORMAL };
     let finished = card_finished_fence();
+    let now_ms = crate::host::now_ms();
     let dropped = CARD_POOL
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .trim_fenced(finished, max_spares);
+        .trim_fenced(finished, now_ms, max_spares);
     drop(dropped);
 }
 
@@ -1003,7 +1039,7 @@ fn fill() {
             && !CARD_POOL
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .has_room_fenced(1, card_finished_fence())
+                .has_room_fenced(1, card_finished_fence(), crate::host::now_ms())
         {
             CARD_BLOCK
         } else {
@@ -1141,7 +1177,7 @@ mod tests {
         assert!(block.alloc_slots(1).is_none());
 
         // Returning slots must wait REST_MS before reuse.
-        block.give(f1, 2, 1_000);
+        block.give(f1, 2, 0, 1_000);
         block.retire_rested(1_000 + REST_MS - 1);
         assert!(block.alloc_slots(1).is_none());
         block.retire_rested(1_000 + REST_MS);
@@ -1158,7 +1194,7 @@ mod tests {
 
         // Retiring every allocation empties the block cleanly.
         for (first, count) in [(0, 31), (31, 2), (33, 30), (63, 1)] {
-            block.give(first, count, 10_000);
+            block.give(first, count, 0, 10_000);
         }
         assert!(!block.is_empty());
         block.retire_rested(10_000 + REST_MS);
@@ -1173,26 +1209,33 @@ mod tests {
         assert_eq!(first_slot, 0);
         for expected in 1..POOL_SLOTS as u16 {
             let (bid, slot, _, needs_zero) = pool
-                .take_slot_with(1, false, |f| f == 0)
+                .take_slot_with(1, false, |f, _| f == 0)
                 .expect("block 1 must fit 64 slots");
             assert_eq!((bid, slot, needs_zero), (b1, expected, false));
         }
-        assert!(pool.take_slot_with(1, false, |f| f == 0).is_none());
+        assert!(pool.take_slot_with(1, false, |f, _| f == 0).is_none());
 
         // Keep slot 0 alive as a single surviving allocation; return slots 1..64 at fences 20 and 10
         // (intentionally out-of-order so `retire_fenced` cannot assume monotonic arrival).
+        let t0 = 1_000u64;
         for slot in (1..POOL_SLOTS as u16).rev() {
             let fence = if slot % 2 == 0 { 20 } else { 10 };
-            pool.give(b1, slot, 1, fence);
+            pool.give(b1, slot, 1, fence, t0);
         }
-        // Before fence 10 finishes, zero slots may be reused and block 1 cannot be trimmed.
-        assert!(!pool.has_room_fenced(1, 9));
-        assert!(pool.trim_fenced(9, 0).is_empty());
+        // Before fence 10 finishes, zero slots may be reused and block 1 cannot be trimmed even past REST_MS.
+        let past_rest = t0 + REST_MS;
+        assert!(!pool.has_room_fenced(1, 9, past_rest));
+        assert!(pool.trim_fenced(9, past_rest, 0).is_empty());
+        // Even once fence 10 finishes, slots must still wait REST_MS before reuse.
+        assert!(!pool.has_room_fenced(1, 10, t0 + REST_MS - 1));
 
-        // Once fence 10 finishes (while fence 20 is still in flight), all odd slots become reusable on block 1.
-        assert!(pool.has_room_fenced(1, 10));
+        // Once both fence 10 finishes and REST_MS elapses (while fence 20 is still in flight),
+        // all odd slots become reusable on block 1.
+        assert!(pool.has_room_fenced(1, 10, past_rest));
         let mut odd_reused = Vec::new();
-        while let Some((bid, slot, _, needs_zero)) = pool.take_slot_with(1, false, |f| f <= 10) {
+        while let Some((bid, slot, _, needs_zero)) =
+            pool.take_slot_with(1, false, |f, t| card_slot_ready(f, t, 10, past_rest))
+        {
             assert_eq!(bid, b1);
             assert!(needs_zero, "reused card slot must require zeroing");
             assert_eq!(slot % 2, 1);
@@ -1200,9 +1243,11 @@ mod tests {
         }
         assert_eq!(odd_reused.len(), 32);
 
-        // Once fence 20 finishes, all 31 even freed slots reuse block 1 too -> still only 1 heap in pool!
+        // Once fence 20 finishes and REST_MS elapses, all 31 even freed slots reuse block 1 too -> still only 1 heap!
         let mut even_reused = Vec::new();
-        while let Some((bid, slot, _, needs_zero)) = pool.take_slot_with(1, false, |f| f <= 20) {
+        while let Some((bid, slot, _, needs_zero)) =
+            pool.take_slot_with(1, false, |f, t| card_slot_ready(f, t, 20, past_rest))
+        {
             assert_eq!(bid, b1);
             assert!(needs_zero);
             assert_eq!(slot % 2, 0);
@@ -1215,28 +1260,37 @@ mod tests {
         // slot 1 freed at fence 30). Allocations must prefer non-empty block 1 so block 2 stays empty and trims.
         let (b2, b2_s0) = pool.insert_block(None, 1);
         assert_ne!(b1, b2);
-        pool.give(b2, b2_s0, 1, 30);
-        pool.give(b1, 1, 1, 30);
+        let t1 = 2_000u64;
+        pool.give(b2, b2_s0, 1, 30, t1);
+        pool.give(b1, 1, 1, 30, t1);
         let (chosen_bid, chosen_slot, _, _) = pool
-            .take_slot_with(1, false, |f| f <= 30)
+            .take_slot_with(1, false, |f, t| card_slot_ready(f, t, 30, t1 + REST_MS))
             .expect("must pick non-empty block 1 before empty block 2");
         assert_eq!((chosen_bid, chosen_slot), (b1, 1));
-        let dropped_idle = pool.trim_fenced(30, 0);
+        let dropped_idle = pool.trim_fenced(30, t1 + REST_MS, 0);
         assert_eq!(dropped_idle.len(), 1);
         assert_eq!(dropped_idle[0].id, b2);
         assert_eq!(pool.blocks.len(), 1);
 
-        // Return all remaining live slots on block 1 at fence 40; block 1 stays alive until fence 40 passes,
-        // then trims completely so zero heaps remain pinned.
-        pool.give(b1, 0, 1, 40);
-        pool.give(b1, 1, 1, 40);
+        // Return all remaining live slots on block 1 at fence 40; block 1 stays alive until both
+        // fence 40 passes and REST_MS elapses, then trims completely so zero heaps remain pinned.
+        let t2 = 3_000u64;
+        pool.give(b1, 0, 1, 40, t2);
+        pool.give(b1, 1, 1, 40, t2);
         for slot in odd_reused.into_iter().filter(|&s| s != 1).chain(even_reused) {
-            pool.give(b1, slot, 1, 40);
+            pool.give(b1, slot, 1, 40, t2);
         }
-        assert!(pool.trim_fenced(39, 0).is_empty(), "resting slots must pin heap until GPU fence finishes");
-        let dropped_final = pool.trim_fenced(40, 0);
+        assert!(
+            pool.trim_fenced(39, t2 + REST_MS, 0).is_empty(),
+            "resting slots must pin heap until GPU fence finishes"
+        );
+        assert!(
+            pool.trim_fenced(40, t2 + REST_MS - 1, 0).is_empty(),
+            "resting slots must pin heap until REST_MS elapses"
+        );
+        let dropped_final = pool.trim_fenced(40, t2 + REST_MS, 0);
         assert_eq!(dropped_final.len(), 1);
-        assert!(pool.blocks.is_empty(), "no empty heap may stay pinned past fence and trim");
+        assert!(pool.blocks.is_empty(), "no empty heap may stay pinned past fence, rest window, and trim");
 
         // Multi-slot contiguous runs (e.g. 1 MiB = 16 slots) and virgin-slot preference:
         // allocate 16 slots at [0..16), return them at fence 50, then allocate 16 slots while
@@ -1244,19 +1298,84 @@ mod tests {
         // before falling back to recycled [0..16) with needs_zero == true.
         let (b3, s0) = pool.insert_block(None, 16);
         assert_eq!(s0, 0);
-        pool.give(b3, 0, 16, 50);
-        let (_, virgin_a, _, zero_a) = pool.take_slot_with(16, false, |f| f <= 50).unwrap();
-        let (_, virgin_b, _, zero_b) = pool.take_slot_with(16, false, |f| f <= 50).unwrap();
-        let (_, virgin_c, _, zero_c) = pool.take_slot_with(16, false, |f| f <= 50).unwrap();
+        let t3 = 4_000u64;
+        pool.give(b3, 0, 16, 50, t3);
+        let (_, virgin_a, _, zero_a) = pool
+            .take_slot_with(16, false, |f, t| card_slot_ready(f, t, 50, t3 + REST_MS))
+            .unwrap();
+        let (_, virgin_b, _, zero_b) = pool
+            .take_slot_with(16, false, |f, t| card_slot_ready(f, t, 50, t3 + REST_MS))
+            .unwrap();
+        let (_, virgin_c, _, zero_c) = pool
+            .take_slot_with(16, false, |f, t| card_slot_ready(f, t, 50, t3 + REST_MS))
+            .unwrap();
         assert_eq!((virgin_a, virgin_b, virgin_c), (16, 32, 48));
         assert!(!(zero_a || zero_b || zero_c));
-        let (_, reused_0, _, zero_0) = pool.take_slot_with(16, false, |f| f <= 50).unwrap();
+        let (_, reused_0, _, zero_0) = pool
+            .take_slot_with(16, false, |f, t| card_slot_ready(f, t, 50, t3 + REST_MS))
+            .unwrap();
         assert_eq!(reused_0, 0);
         assert!(zero_0);
         for slot in [0u16, 16, 32, 48] {
-            pool.give(b3, slot, 16, 60);
+            pool.give(b3, slot, 16, 60, t3 + REST_MS);
         }
-        assert_eq!(pool.trim_fenced(60, 0).len(), 1);
+        assert_eq!(pool.trim_fenced(60, t3 + 2 * REST_MS, 0).len(), 1);
+        assert!(pool.blocks.is_empty());
+    }
+
+    #[test]
+    fn card_retire_fence_includes_bury_lag_margin() {
+        // Even on an idle queue with VICTORY_BURY_LAG=0, bury_lag.max(1) keeps a +1 fence margin
+        // so recorded/unsubmitted lists cannot trigger immediate zeroing or heap drop.
+        assert_eq!(card_retire_fence_of(100, 0, 0), 101);
+        assert_eq!(card_retire_fence_of(100, 0, 1), 101);
+        // Under thin-mode folded Job::Lists (queued = 1, unfolded into runs > 1 GPU submissions),
+        // bury_lag provides headroom past the first completed unfolded submission.
+        assert_eq!(card_retire_fence_of(100, 1, 16), 117);
+        assert_eq!(card_retire_fence_of(100, 1, 64), 165);
+        assert_eq!(card_retire_fence_of(u64::MAX - 2, 5, 64), u64::MAX);
+    }
+
+    #[test]
+    fn card_pool_requires_both_fence_and_rest_window() {
+        let mut pool = HeapPool::new();
+        let (block_id, s0) = pool.insert_block(None, 1);
+        assert_eq!(s0, 0);
+        // Fill remaining 63 slots so allocation depends strictly on recycling slot 0.
+        for _ in 1..POOL_SLOTS {
+            assert!(pool.take_slot_with(1, false, |_, _| false).is_some());
+        }
+        let freed_ms = 5_000u64;
+        let retire_fence = card_retire_fence_of(10, 1, 16);
+        assert_eq!(retire_fence, 27);
+        pool.give(block_id, 0, 1, retire_fence, freed_ms);
+
+        // Fence satisfied, REST_MS not yet elapsed -> must not recycle or have room.
+        assert!(!pool.has_room_fenced(1, retire_fence, freed_ms + REST_MS - 1));
+        assert!(
+            pool.take_slot_with(1, false, |f, t| card_slot_ready(f, t, retire_fence, freed_ms + REST_MS - 1))
+                .is_none()
+        );
+        // REST_MS elapsed, fence not yet satisfied -> must not recycle or have room.
+        assert!(!pool.has_room_fenced(1, retire_fence - 1, freed_ms + REST_MS));
+        assert!(
+            pool.take_slot_with(1, false, |f, t| card_slot_ready(f, t, retire_fence - 1, freed_ms + REST_MS))
+                .is_none()
+        );
+        // Both fence and REST_MS satisfied -> slot recycles cleanly with zeroing required.
+        assert!(pool.has_room_fenced(1, retire_fence, freed_ms + REST_MS));
+        let (bid, slot, _, needs_zero) = pool
+            .take_slot_with(1, false, |f, t| card_slot_ready(f, t, retire_fence, freed_ms + REST_MS))
+            .expect("slot must retire once both fence and REST_MS pass");
+        assert_eq!((bid, slot, needs_zero), (block_id, 0, true));
+
+        // Return all slots and confirm trim_fenced also enforces both gates.
+        for slot in 0..POOL_SLOTS as u16 {
+            pool.give(block_id, slot, 1, retire_fence + 1, freed_ms + REST_MS);
+        }
+        assert!(pool.trim_fenced(retire_fence + 1, freed_ms + 2 * REST_MS - 1, 0).is_empty());
+        assert!(pool.trim_fenced(retire_fence, freed_ms + 2 * REST_MS, 0).is_empty());
+        assert_eq!(pool.trim_fenced(retire_fence + 1, freed_ms + 2 * REST_MS, 0).len(), 1);
         assert!(pool.blocks.is_empty());
     }
 
@@ -1330,11 +1449,24 @@ mod tests {
         // recycled slots are exercised and zeroed on GPU without D3D12 errors.
         let survivor = cards.swap_remove(0);
         drop(cards);
+        // Advance retire fence and timestamp past REST_MS to recycle card slots immediately under test.
+        {
+            let mut guard = CARD_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            for block in &mut guard.blocks {
+                block.retire_fenced(u64::MAX, u64::MAX);
+            }
+        }
         let recycled_cards: Vec<_> = (0..63)
             .map(|_| alloc_pooled_card(&host, SIZE).expect("recycled pooled card 64 KiB"))
             .collect();
         drop(recycled_cards);
         drop(survivor);
+        {
+            let mut guard = CARD_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            for block in &mut guard.blocks {
+                block.retire_fenced(u64::MAX, u64::MAX);
+            }
+        }
         trim_card_pool(None, true, true);
     }
 }
