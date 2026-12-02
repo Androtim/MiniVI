@@ -845,6 +845,13 @@ pub(crate) fn trim_library() {
     library::trim();
 }
 
+/// Milliseconds since pipeline loading or compilation last completed, or `None`
+/// while any pipeline call is in flight or before the first call completes.
+#[cfg(windows)]
+pub(crate) fn quiet_ms() -> Option<u64> {
+    library::quiet_ms()
+}
+
 #[cfg(windows)]
 fn shader_trim_enabled(raw: Option<&str>) -> bool {
     raw.is_none_or(|v| v.trim() != "0")

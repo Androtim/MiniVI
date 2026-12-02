@@ -774,6 +774,7 @@ fn sweep() {
     });
     crate::pool::room(video);
     crate::pipeline::trim_library();
+    crate::drivercache::trim();
     crate::pipeline::trim_shader_bytecode(crate::residency::pressured(), crate::residency::critical_commit());
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();

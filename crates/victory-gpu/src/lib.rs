@@ -36,6 +36,8 @@ pub mod descriptor;
 mod detile;
 pub mod device;
 #[cfg(windows)]
+mod drivercache;
+#[cfg(windows)]
 mod draw;
 mod ds_hold;
 pub mod dxgi;
