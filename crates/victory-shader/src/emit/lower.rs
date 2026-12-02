@@ -1541,6 +1541,43 @@ pub(super) fn host_rdna() -> u32 {
     if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) { super::rdna_float() } else { 0 }
 }
 
+/// How `v_mul_legacy_f32` and related instructions lower (`VICTORY_LEGACY_MUL`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LegacyForm {
+    Exact,
+    Bounded,
+    Data,
+    Ieee,
+}
+
+fn legacy_form_for(raw: Option<&str>) -> LegacyForm {
+    match raw.map(str::trim) {
+        Some("0" | "exact") => LegacyForm::Exact,
+        Some("bounded") => LegacyForm::Bounded,
+        Some("ieee") => LegacyForm::Ieee,
+        _ => LegacyForm::Data,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`legacy_form`], for its thread only.
+    pub(super) static TEST_LEGACY: std::cell::Cell<Option<LegacyForm>> = const { std::cell::Cell::new(None) };
+}
+
+/// How `v_mul_legacy_f32` and related instructions lower on non-RDNA hosts
+/// (`VICTORY_LEGACY_MUL`: default `data` omits zero guards when factors are
+/// finite data; `0` or `exact` restores exact zero guards; `bounded` uses
+/// range bounds; `ieee` emits plain IEEE multiply).
+fn legacy_form() -> LegacyForm {
+    #[cfg(test)]
+    if let Some(form) = TEST_LEGACY.get() {
+        return form;
+    }
+    static FORM: std::sync::OnceLock<LegacyForm> = std::sync::OnceLock::new();
+    *FORM.get_or_init(|| legacy_form_for(std::env::var("VICTORY_LEGACY_MUL").ok().as_deref()))
+}
+
 /// The refusal of a first half of an interpolation whose result is read
 /// as data ([`Lower::interp`]).
 pub(super) const FIRST_HALF: &str = "the first half of an interpolation";
@@ -4655,14 +4692,18 @@ impl<'a> Lower<'a> {
     /// `0 × anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
-        if host_rdna() & super::rdna::LEGACY != 0 {
-            let m = self.s.m.bin(c, Bin::Mul, a, b);
-            let zero = self.s.m.f32(0);
+        let form = legacy_form();
+        if form == LegacyForm::Ieee {
+            return self.s.m.bin(c, Bin::Mul, a, b);
+        }
+        let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
+        let m = self.s.m.bin(c, Bin::Mul, a, b);
+        let zero = self.s.m.f32(0);
+        if form == LegacyForm::Bounded || (form == LegacyForm::Data && host_rdna() & super::rdna::LEGACY != 0) {
             // A product is not 0 only where one factor is 0 and the other an
             // infinity or no number: never of a value with itself, nor of two
             // finite ones, and only where the finite one of two is 0.
             let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
-            let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
             if a == b || fa && fb || not_zero(self, a) || not_zero(self, b) {
                 return m;
             }
@@ -4677,8 +4718,22 @@ impl<'a> Lower<'a> {
             let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
             return self.s.m.select(c, z, zero, m);
         }
-        let m = self.s.m.bin(c, Bin::Mul, a, b);
-        let zero = self.s.m.f32(0);
+        if form == LegacyForm::Data {
+            let (fa, fb) = (self.s.m.finite_data(a), self.s.m.finite_data(b));
+            if a == b || (fa && fb) || not_zero(self, a) || not_zero(self, b) {
+                return m;
+            }
+            let z = match (fa, fb) {
+                (true, _) => self.s.m.cmp(c, pred::OEQ, a, zero),
+                (_, true) => self.s.m.cmp(c, pred::OEQ, b, zero),
+                _ => {
+                    let az = self.s.m.cmp(c, pred::OEQ, a, zero);
+                    let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
+                    self.s.m.bin(c, Bin::Or, az, bz)
+                }
+            };
+            return self.s.m.select(c, z, zero, m);
+        }
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let z = self.s.m.bin(c, Bin::Or, az, bz);
