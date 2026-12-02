@@ -745,6 +745,112 @@ pub(crate) fn once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_ONCE").is_none_or(|v| v != "0"))
 }
 
+fn parse_ask_overlap(raw: Option<&str>) -> bool {
+    raw.is_none_or(|v| v.trim() != "0")
+}
+
+/// Whether asynchronous submission overlapped write-watch `ask_once` with
+/// `card_steps` preparation (`VICTORY_ASK_OVERLAP=0` disables).
+pub(crate) fn ask_overlap() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("VICTORY_ASK_OVERLAP").ok();
+        parse_ask_overlap(raw.as_deref())
+    })
+}
+
+struct AskOnceState {
+    asked: u64,
+    done: u64,
+    ranges: Option<std::sync::Arc<Vec<(usize, usize)>>>,
+}
+
+static ASK_ONCE_WORK: (std::sync::Mutex<AskOnceState>, std::sync::Condvar) = (
+    std::sync::Mutex::new(AskOnceState {
+        asked: 0,
+        done: 0,
+        ranges: None,
+    }),
+    std::sync::Condvar::new(),
+);
+
+/// In-flight [`ask_once`] running on `victory-ask`, waited for on [`Self::finish`] or drop.
+pub(crate) struct AskedOnce(Option<u64>);
+
+impl AskedOnce {
+    /// Waits for the overlapped `ask_once` pass to finish before reading the journal.
+    pub(crate) fn finish(mut self) {
+        self.wait();
+    }
+
+    fn wait(&mut self) {
+        let Some(mine) = self.0.take() else {
+            return;
+        };
+        let mut st = ASK_ONCE_WORK.0.lock().unwrap_or_else(|e| e.into_inner());
+        while st.done < mine {
+            st = ASK_ONCE_WORK.1.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+impl Drop for AskedOnce {
+    fn drop(&mut self) {
+        self.wait();
+    }
+}
+
+/// Starts [`ask_once`] on a dedicated fast-core worker (`victory-ask`) so kernel
+/// `GetWriteWatch` queries overlap `card_steps` planning on the submitting thread.
+pub(crate) fn begin_ask_once(ranges: std::sync::Arc<Vec<(usize, usize)>>) -> AskedOnce {
+    if !once() || ranges.is_empty() {
+        return AskedOnce(None);
+    }
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    static THREAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    STARTED.call_once(|| {
+        let made = std::thread::Builder::new().name("victory-ask".into()).spawn(|| {
+            crate::cores::keep_on_fast_cores("victory-ask");
+            struct Done;
+            impl Drop for Done {
+                fn drop(&mut self) {
+                    let mut st = ASK_ONCE_WORK.0.lock().unwrap_or_else(|e| e.into_inner());
+                    st.done += 1;
+                    ASK_ONCE_WORK.1.notify_all();
+                }
+            }
+            loop {
+                let ranges = {
+                    let mut st = ASK_ONCE_WORK.0.lock().unwrap_or_else(|e| e.into_inner());
+                    while st.asked == st.done {
+                        st = ASK_ONCE_WORK.1.wait(st).unwrap_or_else(|e| e.into_inner());
+                    }
+                    st.ranges.take()
+                };
+                let _done = Done;
+                if let Some(ranges) = ranges {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask_once(&ranges)));
+                }
+            }
+        });
+        THREAD.store(made.is_ok(), std::sync::atomic::Ordering::Release);
+    });
+    if !THREAD.load(std::sync::atomic::Ordering::Acquire) {
+        ask_once(&ranges);
+        return AskedOnce(None);
+    }
+    let mut st = ASK_ONCE_WORK.0.lock().unwrap_or_else(|e| e.into_inner());
+    while st.done < st.asked {
+        st = ASK_ONCE_WORK.1.wait(st).unwrap_or_else(|e| e.into_inner());
+    }
+    st.asked += 1;
+    let mine = st.asked;
+    st.ranges = Some(ranges);
+    drop(st);
+    ASK_ONCE_WORK.1.notify_all();
+    AskedOnce(Some(mine))
+}
+
 /// With [`once`]: asks about `ranges` (everything a submission's lists
 /// refresh) as [`ask_ahead`] does, and lets that asking stand until
 /// [`ask_once_end`].
@@ -755,6 +861,19 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     ask_once_end();
     ask_ahead(ranges);
     ask_rest(ranges);
+}
+
+/// Extends an already-begun `ask_once` pass with additional ranges produced
+/// after the main worker started (e.g. from `own.list()` steps).
+pub(crate) fn ask_once_extend(extra_ranges: &[(usize, usize)]) {
+    if !once() || extra_ranges.is_empty() {
+        return;
+    }
+    if !KEPT.load(std::sync::atomic::Ordering::Acquire) {
+        ask_once(extra_ranges);
+    } else {
+        ask_rest(extra_ranges);
+    }
 }
 
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
@@ -6659,5 +6778,26 @@ mod many_askers_tests {
             super::PROTECTED.clear(b1);
         }
         super::OPENING.clear(b0);
+    }
+
+    #[test]
+    fn parse_ask_overlap_defaults_on() {
+        assert!(super::parse_ask_overlap(None));
+        assert!(super::parse_ask_overlap(Some("")));
+        assert!(super::parse_ask_overlap(Some("1")));
+        assert!(!super::parse_ask_overlap(Some("0")));
+        assert!(!super::parse_ask_overlap(Some(" 0 ")));
+    }
+
+    #[test]
+    fn begin_ask_once_empty_and_roundtrip_finish() {
+        let empty = super::begin_ask_once(std::sync::Arc::new(Vec::new()));
+        empty.finish();
+        let non_empty = super::begin_ask_once(std::sync::Arc::new(vec![(0x1000, 0x2000)]));
+        non_empty.finish();
+        super::ask_once_extend(&[(0x5000, 0x6000)]);
+        super::ask_once_end();
+        // Also verify Drop waits cleanly without panic.
+        let _dropped = super::begin_ask_once(std::sync::Arc::new(vec![(0x3000, 0x4000)]));
     }
 }
