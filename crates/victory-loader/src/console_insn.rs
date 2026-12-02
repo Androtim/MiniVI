@@ -192,23 +192,28 @@ fn with_patch(word: u128, at: usize, patch: &[u8]) -> Option<u128> {
 static PATCHING: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<u8>>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-/// Replaces the bytes at `at`, which are `was`, by `patch`, in one store that other threads
-/// see whole: whether they are replaced now (not where they cross 16 aligned bytes, or the page
-/// cannot be written).
+/// Replaces `was` bytes at `at` with `patch` in one 16-byte atomic CAS so
+/// concurrent threads observe the full replacement. Returns `false` if the bytes
+/// cross an aligned 16-byte boundary, `cmpxchg16b` is unavailable, protection
+/// fails, or memory no longer matches `was`.
 ///
 /// # Safety
-/// `at` is in code that stays mapped, and `patch` does for it what `was` does.
-unsafe fn patch<const N: usize>(at: usize, was: [u8; N], patch: [u8; N]) -> bool {
+/// `at` is in code that stays mapped, and `patch` preserves semantics for `was`.
+unsafe fn patch_bytes(at: usize, was: &[u8], patch: &[u8]) -> bool {
     use std::sync::atomic::Ordering::SeqCst;
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    if (at & 15) + N > 16 || !std::is_x86_feature_detected!("cmpxchg16b") {
+    if was.len() != patch.len()
+        || was.is_empty()
+        || (at & 15) + was.len() > 16
+        || !std::is_x86_feature_detected!("cmpxchg16b")
+    {
         return false;
     }
     let mut patches = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
     let word = (at & !15) as *mut u128;
-    let here = (at & 15)..(at & 15) + N;
+    let here = (at & 15)..(at & 15) + was.len();
     let mut old = 0u32;
     // SAFETY: the aligned 16 bytes around the instruction lie in one page of mapped code, made
     // writable for the store and put back; the processor has the instruction (asked above).
@@ -224,7 +229,7 @@ unsafe fn patch<const N: usize>(at: usize, was: [u8; N], patch: [u8; N]) -> bool
                 // (Another thread's fault at the same place: done already.)
                 break true;
             }
-            let Some(new) = (bytes == was).then(|| with_patch(now, at, &patch)).flatten() else {
+            let Some(new) = (bytes == was).then(|| with_patch(now, at, patch)).flatten() else {
                 break false;
             };
             let there = std::arch::x86_64::cmpxchg16b(word, now, new, SeqCst, SeqCst);
@@ -238,6 +243,17 @@ unsafe fn patch<const N: usize>(at: usize, was: [u8; N], patch: [u8; N]) -> bool
         FlushInstructionCache(GetCurrentProcess(), word.cast(), 16);
         done
     }
+}
+
+/// Replaces the bytes at `at`, which are `was`, by `patch`, in one store that other threads
+/// see whole: whether they are replaced now (not where they cross 16 aligned bytes, or the page
+/// cannot be written).
+///
+/// # Safety
+/// `at` is in code that stays mapped, and `patch` does for it what `was` does.
+unsafe fn patch<const N: usize>(at: usize, was: [u8; N], patch: [u8; N]) -> bool {
+    // SAFETY: caller upholds `at` and equivalence invariants for `was` and `patch`.
+    unsafe { patch_bytes(at, &was, &patch) }
 }
 
 /// Diagnostics: how often each place in the title's code raises one of these exceptions, the
@@ -423,16 +439,15 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     match what {
         ConsoleOnly::Ud2 => return 0,
         ConsoleOnly::Clwb => {
-            // nothing to write back on the PC: patched to NOPs, no exception next time
-            use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
-            let mut old = 0u32;
-            let mut patches = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: the instruction's own bytes, made writable for the patch and restored.
-            unsafe {
-                if VirtualProtect(rip as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) != 0 {
-                    std::slice::from_raw_parts_mut(rip as *mut u8, len).fill(0x90);
-                    VirtualProtect(rip as *const _, len, old, &mut old);
-                    patches.insert(rip, vec![0x90; len]);
+            // Nothing to write back on the PC: atomically patch to NOPs when the
+            // instruction lies within one aligned 16-byte word, else emulate by
+            // stepping over it without patching.
+            if len <= 16 {
+                let nops = [0x90u8; 16];
+                // SAFETY: the instruction's own bytes in title code, which stays mapped.
+                if unsafe { patch_bytes(rip, &code[..len], &nops[..len]) } {
+                    #[cfg(feature = "diagnostics")]
+                    sites::patched();
                 }
             }
         }
@@ -753,6 +768,37 @@ mod tests {
             std::ptr::copy_nonoverlapping(foreign.as_ptr(), page, foreign.len());
             context.Rip = page as u64;
             assert_eq!(emulate(&mut context), 0);
+            VirtualFree(page.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn patch_bytes_handles_clwb_alignment_atomically() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        if !std::is_x86_feature_detected!("cmpxchg16b") {
+            return;
+        }
+        // `clwb [rax]` = `66 0f ae 30` (4 bytes).
+        let clwb = [0x66u8, 0x0f, 0xae, 0x30];
+        let nops = [0x90u8; 4];
+        // SAFETY: the test owns this page and does not execute it.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE).cast::<u8>();
+            assert!(!page.is_null());
+
+            // Aligned inside one 16-byte word -> atomically NOP-patched.
+            std::ptr::copy_nonoverlapping(clwb.as_ptr(), page, clwb.len());
+            assert!(patch_bytes(page as usize, &clwb, &nops));
+            assert_eq!(std::slice::from_raw_parts(page, 4), &nops);
+
+            // Crosses a 16-byte boundary (offset 14..18) -> returns false and leaves bytes intact.
+            let cross = page.add(14);
+            std::ptr::copy_nonoverlapping(clwb.as_ptr(), cross, clwb.len());
+            assert!(!patch_bytes(cross as usize, &clwb, &nops));
+            assert_eq!(std::slice::from_raw_parts(cross, 4), &clwb);
+
             VirtualFree(page.cast(), 0, MEM_RELEASE);
         }
     }

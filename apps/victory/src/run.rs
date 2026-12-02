@@ -691,7 +691,7 @@ impl LateDlls {
             if let Some(base) = image_named(file) {
                 return Ok(Some(base));
             }
-            let new = {
+            let (new, bound_err) = {
                 let mut mapped = self.mapped.lock().unwrap_or_else(|e| e.into_inner());
                 let wanted = |dll: &str| title_dll(&self.host, dll) && image_named(dll).is_none();
                 let new = victory_loader::load_title_dll(
@@ -712,18 +712,37 @@ impl LateDlls {
                 // As at startup: Bink imports of DLLs loaded later too
                 // (VICTORY_SKIP_BINK; bound as before otherwise).
                 let resolver = victory_hle::modules::bink::SkipMovies { inner: &resolver };
+                let mut bound_err = None;
                 for (name, dll) in &new {
                     println!(
                         "title dll      {name} at {:#x} (loaded by the title)",
                         dll.base()
                     );
-                    show(name, dll.bind_imports(&resolver, self.policy)?);
-                    set_image_path(dll.base(), &self.title_dir.join(name));
+                    match dll.bind_imports(&resolver, self.policy) {
+                        Ok(report) => {
+                            show(name, report);
+                            set_image_path(dll.base(), &self.title_dir.join(name));
+                        }
+                        Err(err) => {
+                            bound_err = Some(err);
+                            break;
+                        }
+                    }
                 }
-                // Visible before their `DllMain`s run, which may load more.
-                mapped.extend(new.iter().cloned());
-                new
+                if bound_err.is_none() {
+                    // Visible before their `DllMain`s run, which may load more.
+                    mapped.extend(new.iter().cloned());
+                }
+                (new, bound_err)
             };
+            if let Some(error) = bound_err {
+                for (_, dll) in new {
+                    forget_image(dll.base());
+                    // SAFETY: never attached, and no title code holds it yet.
+                    unsafe { dll.unload() };
+                }
+                return Err(error);
+            }
             let failed = new.iter().enumerate().find_map(|(i, (name, dll))| {
                 // SAFETY: bound above, dependencies attached first.
                 let attached = unsafe { dll.attach() };
@@ -767,23 +786,51 @@ struct LoaderLock {
 #[cfg(windows)]
 impl LoaderLock {
     fn hold<T>(&self, f: impl FnOnce() -> T) -> T {
+        struct Guard<'a>(&'a LoaderLock);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                let mut owner = self.0.owner.lock().unwrap_or_else(|e| e.into_inner());
+                owner.1 -= 1;
+                if owner.1 == 0 {
+                    owner.0 = None;
+                    self.0.free.notify_one();
+                }
+            }
+        }
+
         let me = std::thread::current().id();
-        let lock = || self.owner.lock().unwrap_or_else(|e| e.into_inner());
         {
-            let mut owner = lock();
+            let mut owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
             while owner.0.is_some_and(|o| o != me) {
                 owner = self.free.wait(owner).unwrap_or_else(|e| e.into_inner());
             }
             *owner = (Some(me), owner.1 + 1);
         }
-        let result = f();
-        let mut owner = lock();
-        owner.1 -= 1;
-        if owner.1 == 0 {
-            owner.0 = None;
-            self.free.notify_one();
-        }
-        result
+        let _guard = Guard(self);
+        f()
+    }
+}
+
+#[cfg(all(test, windows))]
+mod loader_lock_tests {
+    use super::LoaderLock;
+    use std::panic::AssertUnwindSafe;
+    use std::sync::Arc;
+
+    #[test]
+    fn reenters_on_same_thread_and_releases_on_panic() {
+        let lock = Arc::new(LoaderLock::default());
+        let nested = lock.hold(|| lock.hold(|| 42));
+        assert_eq!(nested, 42);
+
+        let panicked = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            lock.hold(|| panic!("boom inside loader lock"));
+        }));
+        assert!(panicked.is_err());
+
+        let other = Arc::clone(&lock);
+        let acquired = std::thread::spawn(move || other.hold(|| 7)).join().unwrap();
+        assert_eq!(acquired, 7);
     }
 }
 
