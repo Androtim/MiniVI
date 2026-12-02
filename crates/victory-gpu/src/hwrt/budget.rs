@@ -16,6 +16,9 @@ pub(super) const LEASE_MIN: u64 = 64 << 10;
 /// Maximum spare pooled bytes kept between command-list resets (256 MiB).
 pub(super) const LEASE_SPARE: u64 = 256 << 20;
 
+/// Maximum fence-retired AS buffer bytes pooled for TLAS/BLAS rebuild reuse (128 MiB).
+pub(super) const AS_POOL_SPARE: u64 = 128 << 20;
+
 /// Pool of device-local scratch/instance/work buffers keyed by power-of-two size.
 /// A leased piece belongs exclusively to one list until `HostList::reset` returns it.
 pub(super) struct LeasePool<T> {
@@ -52,6 +55,55 @@ impl<T> LeasePool<T> {
         self.free_bytes += bucket;
         self.free.push((bucket, piece));
         None
+    }
+}
+
+/// Pool of fence-retired acceleration structure buffers reused to avoid
+/// per-frame `CreateCommittedResource` calls without mutating live AS buffers.
+pub(super) struct AsPool<T> {
+    free: Vec<(u64, T)>,
+    pub(super) free_bytes: u64,
+}
+
+impl<T> AsPool<T> {
+    pub(super) const fn new() -> Self {
+        Self {
+            free: Vec::new(),
+            free_bytes: 0,
+        }
+    }
+
+    /// Takes the smallest free buffer in `[need, need * 2]` if available.
+    pub(super) fn take_fit(&mut self, need: u64) -> Option<(u64, T)> {
+        let max = need.saturating_mul(2);
+        let best = self
+            .free
+            .iter()
+            .enumerate()
+            .filter(|(_, (b, _))| *b >= need && *b <= max)
+            .min_by_key(|(_, (b, _))| *b)
+            .map(|(i, _)| i)?;
+        let (b, piece) = self.free.swap_remove(best);
+        self.free_bytes -= b;
+        Some((b, piece))
+    }
+
+    /// Stores a fence-retired buffer up to `AS_POOL_SPARE`, returning `Some(piece)`
+    /// to drop immediately if over the cap.
+    pub(super) fn give(&mut self, size: u64, piece: T) -> Option<T> {
+        if size == 0 || size > AS_POOL_SPARE || self.free_bytes.saturating_add(size) > AS_POOL_SPARE
+        {
+            return Some(piece);
+        }
+        self.free_bytes += size;
+        self.free.push((size, piece));
+        None
+    }
+
+    /// Empties pooled AS buffers under VRAM budget pressure.
+    pub(super) fn drain(&mut self) -> Vec<T> {
+        self.free_bytes = 0;
+        self.free.drain(..).map(|(_, p)| p).collect()
     }
 }
 
@@ -155,20 +207,24 @@ impl BlasLru {
     }
 
     /// Records `dest` as a copy of `src` at `frame`, inheriting its rebuild recipe.
-    pub(super) fn copied(&mut self, dest: u64, src: u64, frame: u64) {
+    /// When `resident` is `false` (for example, copying from an evicted source), the
+    /// recipe is placed in `evicted` so TLAS feedback schedules a rebuild.
+    pub(super) fn copied(&mut self, dest: u64, src: u64, frame: u64, resident: bool) {
         let recipe = self
             .recipes
             .get(&src)
             .or_else(|| self.evicted.get(&src))
             .cloned();
         self.evicted.remove(&dest);
-        match recipe {
-            Some(mut r) => {
-                r.dest_va = dest;
+        self.recipes.remove(&dest);
+        if let Some(mut r) = recipe {
+            r.dest_va = dest;
+            r.source_va = 0;
+            r.postbuild = Vec::new();
+            if resident {
                 self.recipes.insert(dest, r);
-            }
-            None => {
-                self.recipes.remove(&dest);
+            } else {
+                self.evicted.insert(dest, r);
             }
         }
         self.last.insert(dest, frame);
@@ -1005,12 +1061,47 @@ mod tests {
     fn a_copy_is_built_again_from_its_sources_request() {
         let mut lru = BlasLru::new(10);
         lru.asked(&blas(0xA, 0), 1);
-        lru.copied(0xC, 0xA, 2);
+        lru.copied(0xC, 0xA, 2, true);
         lru.evict(0xC);
         let s = lru.submit(3);
         lru.complete(s, [0xC]);
         let wanted = lru.take_wanted();
         assert_eq!(wanted.len(), 1);
         assert_eq!(wanted[0].1.dest_va, 0xC);
+    }
+
+    #[test]
+    fn copying_from_an_evicted_source_marks_dest_evicted_for_rebuild() {
+        let mut lru = BlasLru::new(10);
+        lru.asked(&blas(0xA, 0), 1);
+        lru.evict(0xA);
+        lru.copied(0xC, 0xA, 2, false);
+        assert!(lru.evicted.contains_key(&0xC));
+        assert!(!lru.recipes.contains_key(&0xC));
+        let s = lru.submit(3);
+        lru.complete(s, [0xC]);
+        let wanted = lru.take_wanted();
+        assert_eq!(wanted.len(), 1);
+        assert_eq!(wanted[0].0, 0xC);
+        assert_eq!(wanted[0].1.dest_va, 0xC);
+    }
+
+    #[test]
+    fn as_pool_reuses_tight_fit_and_drains_cleanly() {
+        let mut pool: AsPool<u32> = AsPool::new();
+        assert_eq!(pool.take_fit(4096), None);
+        assert_eq!(pool.give(8192, 1), None);
+        assert_eq!(pool.give(4096, 2), None);
+        assert_eq!(pool.give(16384, 3), None);
+        // Picks smallest buffer inside [4096, 8192].
+        assert_eq!(pool.take_fit(4096), Some((4096, 2)));
+        assert_eq!(pool.take_fit(4096), Some((8192, 1)));
+        // 16384 exceeds need * 2 (8192) so it is skipped for 4096, but fits 9000.
+        assert_eq!(pool.take_fit(4096), None);
+        assert_eq!(pool.take_fit(9000), Some((16384, 3)));
+        assert_eq!(pool.give(AS_POOL_SPARE + 256, 4), Some(4));
+        assert_eq!(pool.give(1024, 5), None);
+        assert_eq!(pool.drain(), vec![5]);
+        assert_eq!(pool.free_bytes, 0);
     }
 }
