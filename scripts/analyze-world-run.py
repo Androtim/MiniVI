@@ -808,11 +808,20 @@ def analyze_run(
         )
 
         b_drop = float(b_perf.get("median_dropped_no_pipeline", 0.0))
-        add_check(
-            "A/B Pipeline drops non-regression",
-            perf["median_dropped_no_pipeline"] <= b_drop + 10.0,
-            f"current={perf['median_dropped_no_pipeline']} vs baseline={b_drop}",
-        )
+        median_ok = perf["median_dropped_no_pipeline"] <= b_drop + 10.0
+        if "max_dropped_no_pipeline" in b_perf:
+            b_drop_max = int(b_perf["max_dropped_no_pipeline"])
+            max_limit = max(int(b_drop_max * 1.25), b_drop_max + 20)
+            max_ok = perf["max_dropped_no_pipeline"] <= max_limit
+            drops_ok = median_ok and max_ok
+            drop_detail = (
+                f"median={perf['median_dropped_no_pipeline']} vs {b_drop}; "
+                f"max={perf['max_dropped_no_pipeline']} vs {b_drop_max} (limit {max_limit})"
+            )
+        else:
+            drops_ok = median_ok
+            drop_detail = f"current={perf['median_dropped_no_pipeline']} vs baseline={b_drop}"
+        add_check("A/B Pipeline drops non-regression", drops_ok, drop_detail)
 
         if "no_room_reuploads_max" in b_vram or "room_false_ratio" in b_vram:
             no_room_ok = True
@@ -830,21 +839,40 @@ def analyze_run(
                 add_check("A/B No-room starvation non-regression", no_room_ok, "; ".join(details))
 
         b_bakes = baseline.get("bakes", {})
-        if b_bakes and int(b_bakes.get("bakes", 0)) > 0 and bakes_latest["bakes"] > 0:
+        has_bake_counts = bool(b_bakes) and int(b_bakes.get("bakes", 0)) > 0 and bakes_latest["bakes"] > 0
+        has_unsettled_check = bool(b_bakes) and "flush_unsettled_events" in b_bakes and (
+            int(b_bakes.get("flush_unsettled_events", 0)) > 0 or bakes_latest["flush_unsettled_events"] > 0
+        )
+        if has_bake_counts:
             b_other = int(b_bakes.get("other_bytes", 0))
             b_another = int(b_bakes.get("showed_another_view", 0))
             b_failed = int(b_bakes.get("failed", 0))
+            b_unsettled = int(b_bakes.get("flush_unsettled_events", 0))
+            unsettled_ok = (
+                bakes_latest["flush_unsettled_events"] <= b_unsettled
+                if "flush_unsettled_events" in b_bakes
+                else True
+            )
             bakes_ok = (
                 bakes_latest["other_bytes"] <= b_other + 50
                 and bakes_latest["showed_another_view"] <= b_another + 50
                 and bakes_latest["failed"] <= b_failed
+                and unsettled_ok
             )
-            add_check(
-                "A/B Decoration bake sources non-regression",
-                bakes_ok,
+            detail = (
                 f"other_bytes={bakes_latest['other_bytes']} vs {b_other}, "
                 f"showed_another_view={bakes_latest['showed_another_view']} vs {b_another}, "
-                f"failed={bakes_latest['failed']} vs {b_failed}",
+                f"failed={bakes_latest['failed']} vs {b_failed}"
+            )
+            if "flush_unsettled_events" in b_bakes:
+                detail += f", flush_unsettled={bakes_latest['flush_unsettled_events']} vs {b_unsettled}"
+            add_check("A/B Decoration bake sources non-regression", bakes_ok, detail)
+        elif has_unsettled_check:
+            b_unsettled = int(b_bakes.get("flush_unsettled_events", 0))
+            add_check(
+                "A/B Decoration bake sources non-regression",
+                bakes_latest["flush_unsettled_events"] <= b_unsettled,
+                f"flush_unsettled={bakes_latest['flush_unsettled_events']} vs {b_unsettled}",
             )
 
         if not allow_no_frames and b_vis.get("world_png_count", 0) > 0 and visuals["world_png_count"] > 0:

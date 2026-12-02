@@ -245,6 +245,50 @@ class AnalyzeWorldRunTests(unittest.TestCase):
         self.assertFalse(bad_gates["A/B Decoration bake sources non-regression"])
         self.assertFalse(bad["ok"])
 
+    def test_ab_pipeline_drop_spike_and_unsettled_bake_flush_gates(self) -> None:
+        base = self._write_and_analyze(PARITY_SAMPLE_LOG)
+        ok = self._write_and_analyze(PARITY_SAMPLE_LOG, baseline=base)
+        ok_gates = {c["name"]: c["ok"] for c in ok["checks"]}
+        self.assertTrue(ok_gates["A/B Pipeline drops non-regression"])
+        self.assertTrue(ok_gates["A/B Decoration bake sources non-regression"])
+
+        # Spike in a single window keeps median at 10 but pushes max_dropped_no_pipeline to 50.
+        spike_log = PARITY_SAMPLE_LOG.replace(
+            "6700 draws/frame, dropped 10 without a host pipeline",
+            "6700 draws/frame, dropped 50 without a host pipeline",
+        )
+        # Add an extra settled=false flush event while leaving other_bytes/showed_another_view/failed unchanged.
+        unsettled_line = (
+            "2026-11-29T17:10:02Z INFO victory_gpu::draw: flushed deferred texture stand-ins "
+            "before decoration bake frame=10540 flushes=129 drained_ahead=8 flipped=749 "
+            "promoted_from_lists=2461 settled=false\n"
+        )
+        regressed = self._write_and_analyze(spike_log + unsettled_line, baseline=base)
+        bad_gates = {c["name"]: c["ok"] for c in regressed["checks"]}
+        self.assertEqual(regressed["performance"]["median_dropped_no_pipeline"], 10.0)
+        self.assertEqual(regressed["performance"]["max_dropped_no_pipeline"], 50)
+        self.assertFalse(bad_gates["A/B Pipeline drops non-regression"])
+        self.assertFalse(bad_gates["A/B Decoration bake sources non-regression"])
+        self.assertFalse(regressed["ok"])
+
+        # Unsettled flush regressions are also caught when decoration bakes' sources count is 0.
+        no_bakes_base_log = (
+            "2026-11-29T17:10:02Z INFO victory_gpu::host: 12.0 fps, 83.33 ms/frame "
+            "(18.0 preparing: copies 2.0 ms 10.0 MB; 50.0 on the GPU; 5.0 copying back 2.0 MB), "
+            "6500 draws/frame, dropped 10 without a host pipeline and 0 indirect; "
+            "textures picked by index: 40000 uploaded so far (1500.0 MB), 1200 waiting, 50 passed over unmapped\n"
+            "2026-11-29T17:10:02Z INFO victory_gpu::resource: card accounting: room true, "
+            "the card 5650 MB in use of a budget of 6600 MB; host copies of textures the title fills: "
+            "100 alive 2000 MB, of which 0 MB are levels whose title memory is not mapped; "
+            "of the host copies 0 are made level by level and hold 0 MB of tiles\n"
+            "2026-11-29T17:10:02Z INFO victory_gpu::host: new card memory waited for until it is mapped "
+            "(VICTORY_WAIT_RESIDENT=0: not), since the start: 10 times, 5.0 ms, the longest 1.0 ms\n"
+        )
+        no_bakes_base = self._write_and_analyze(no_bakes_base_log)
+        no_bakes_reg = self._write_and_analyze(no_bakes_base_log + unsettled_line, baseline=no_bakes_base)
+        no_bakes_gates = {c["name"]: c["ok"] for c in no_bakes_reg["checks"]}
+        self.assertFalse(no_bakes_gates["A/B Decoration bake sources non-regression"])
+
 
 if __name__ == "__main__":
     unittest.main()
