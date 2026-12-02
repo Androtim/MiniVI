@@ -236,6 +236,23 @@ fn title_executable(given: &Path) -> Result<std::path::PathBuf> {
     )
 }
 
+/// The output the title's FidelityFX path scales its scene from without the
+/// 1440p patch: the Series S picture, 1920x1080; on Series X the display mode
+/// reported to it (`VICTORY_DISPLAY_MODE`, else 3840x2160).
+#[cfg(windows)]
+fn title_output(console: Console) -> [u32; 2] {
+    if matches!(console, Console::SeriesS) {
+        return [1920, 1080];
+    }
+    std::env::var("VICTORY_DISPLAY_MODE")
+        .ok()
+        .and_then(|v| {
+            let (w, h) = v.trim().split_once(['x', 'X'])?;
+            Some([w.trim().parse().ok()?, h.trim().parse().ok()?])
+        })
+        .unwrap_or([3840, 2160])
+}
+
 #[cfg(windows)]
 pub fn run(
     exe: &Path,
@@ -312,9 +329,10 @@ pub fn run(
             std::env::set_var("VICTORY_DISPLAY_MODE", format!("{}x{}", native_1440p::WIDTH, native_1440p::HEIGHT));
             std::env::set_var("VICTORY_NATIVE_1440P", "1");
         }
-        match upscaler.map(|mode| (mode, native_1440p::prepare_upscaler(&mut prepared, mode))) {
+        let output = [native_1440p::WIDTH, native_1440p::HEIGHT];
+        match upscaler.map(|mode| (mode, native_1440p::prepare_upscaler(&mut prepared, mode, output))) {
             Some((mode, Ok(()))) => {
-                let [rw, rh] = mode.render_size([native_1440p::WIDTH, native_1440p::HEIGHT]);
+                let [rw, rh] = mode.render_size_for(output);
                 println!(
                     "display        {}x{} SDR, scene {rw}x{rh} through the title's FidelityFX path ({})",
                     native_1440p::WIDTH,
@@ -332,9 +350,17 @@ pub fn run(
             }
         }
     } else if let Some(mode) = upscaler {
-        match native_1440p::prepare_upscaler(&mut prepared, mode) {
+        let output = title_output(console);
+        match native_1440p::prepare_upscaler(&mut prepared, mode, output) {
             Ok(()) => {
-                println!("display        the title's output, scene at {} of it through its FidelityFX path ({})", mode.scale(), mode.name());
+                let [rw, rh] = mode.render_size_for(output);
+                println!(
+                    "display        the title's output, scene at {} of it ({rw}x{rh} of {}x{}) through its FidelityFX path ({})",
+                    mode.scale_for(output),
+                    output[0],
+                    output[1],
+                    mode.name()
+                );
                 cfg.cache_subdir(&format!("images/upscaler-{}", mode.name()))?
             }
             Err(e) => {
