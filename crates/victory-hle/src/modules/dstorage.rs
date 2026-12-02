@@ -123,11 +123,11 @@ extern "system" fn release_file(this: *mut Instance<File>) -> u32 {
 }
 
 /// Retains a `File` COM reference for a queued or in-flight read request.
-struct FileRef(*mut Instance<File>);
+struct RetainedFile(*mut Instance<File>);
 
-impl FileRef {
+impl RetainedFile {
     fn retain(request: &Request) -> Option<Self> {
-        if request.options & MEMORY_SOURCE != 0 || request.source.is_null() {
+        if request.options & (MEMORY_SOURCE | PAGE_SOURCE) != 0 || request.source.is_null() {
             return None;
         }
         let file = request.source.cast::<Instance<File>>().cast_mut();
@@ -136,7 +136,7 @@ impl FileRef {
     }
 }
 
-impl Drop for FileRef {
+impl Drop for RetainedFile {
     fn drop(&mut self) {
         release_file(self.0);
     }
@@ -682,7 +682,7 @@ impl ErrorRecord {
             tag: request.tag,
             ..ErrorRecord::none()
         };
-        if request.options & MEMORY_SOURCE != 0 {
+        if request.options & (MEMORY_SOURCE | PAGE_SOURCE) != 0 {
             record.source = request.source;
         } else if !request.source.is_null() {
             // SAFETY: a file object we created; the title keeps it open.
@@ -783,7 +783,7 @@ struct Job {
     request: Request,
     note: Note,
     staging: u64,
-    _file: Option<FileRef>,
+    _file: Option<RetainedFile>,
 }
 
 // SAFETY: as for `Lane`.
@@ -906,6 +906,8 @@ fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::
     }
     let file = if request.options & MEMORY_SOURCE != 0 {
         "memory".to_string()
+    } else if request.options & PAGE_SOURCE != 0 {
+        "pages".to_string()
     } else {
         let files = WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner());
         let source = request.source as usize;
@@ -1315,8 +1317,9 @@ const ZLIB: u64 = 1;
 const BCPACK: u64 = 0xf << 1;
 const PAGE_DESTINATION: u64 = 1 << 21;
 const MEMORY_SOURCE: u64 = 1 << 22;
-// Bits 5-20 select a further transform, bit 23 a source in physical pages;
-// The title's packages need neither, so requests with them fail.
+const PAGE_SOURCE: u64 = 1 << 23;
+// Bits 5-20 select a further transform, bit 23 (`PAGE_SOURCE`) a source in
+// physical pages; the title's packages need neither, so requests with them fail.
 
 const PAGE: usize = 64 * 1024;
 
@@ -1329,7 +1332,7 @@ enum Command {
 struct Read {
     request: Request,
     note: Note,
-    _file: Option<FileRef>,
+    _file: Option<RetainedFile>,
 }
 
 /// The streaming trace (`VICTORY_DSTORAGE_TRACE`): 0 or unset: off; 1: a
@@ -1555,7 +1558,7 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     let Some(&request) = (unsafe { request.as_ref() }) else {
         return;
     };
-    let _file = FileRef::retain(&request);
+    let _file = RetainedFile::retain(&request);
     let note = Note::enqueued(&request);
     queue(this, Command::Read(Read { request, note, _file }));
 }
@@ -3589,9 +3592,9 @@ mod tests {
 
         let mut req = request(0, std::ptr::null_mut(), 5, raw_file, 0, 5);
         req.destination_size = 5;
-        let retained = FileRef::retain(&req);
+        let retained = RetainedFile::retain(&req);
         assert!(retained.is_some());
-        // SAFETY: `FileRef::retain` incremented refcount to 2.
+        // SAFETY: `RetainedFile::retain` incremented refcount to 2.
         assert_eq!(unsafe { &*file }.refs.load(Ordering::Acquire), 2);
 
         // Caller releases its reference while the read is still queued.
@@ -3613,9 +3616,22 @@ mod tests {
             }));
         l.submit(0, false);
         let job = l.start().expect("job started");
-        // SAFETY: Job still owns the FileRef, keeping refcount at 1.
+        // SAFETY: Job still owns the RetainedFile, keeping refcount at 1.
         assert_eq!(unsafe { &*file }.refs.load(Ordering::Acquire), 1);
         l.finish(&job, Ok(()));
         drop(job);
+    }
+
+    #[test]
+    fn retain_ignores_memory_page_and_null_sources() {
+        let sentinel = std::ptr::dangling::<c_void>();
+        let null_source = request(0, std::ptr::null_mut(), 4, std::ptr::null(), 0, 4);
+        assert!(RetainedFile::retain(&null_source).is_none());
+
+        let memory_source = request(MEMORY_SOURCE, std::ptr::null_mut(), 4, sentinel, 0, 4);
+        assert!(RetainedFile::retain(&memory_source).is_none());
+
+        let page_source = request(PAGE_SOURCE, std::ptr::null_mut(), 4, sentinel, 0, 4);
+        assert!(RetainedFile::retain(&page_source).is_none());
     }
 }
