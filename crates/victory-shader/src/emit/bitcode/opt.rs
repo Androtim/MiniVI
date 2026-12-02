@@ -690,6 +690,46 @@ impl Module {
                     _ => None,
                 }
             }
+            Op::Call(f, ref args) => {
+                let name = self.funcs[f as usize].name.as_str();
+                let (_, code) = args.first().and_then(|&v| self.int_k(v))?;
+                if name == "dx.op.unary.f32"
+                    && code == 7
+                    && let [_, x] = args.as_slice()
+                    && let V::Inst(j) = *x
+                    && let Op::Call(f2, ref a2) = self.insts[j as usize].op
+                    && self.funcs[f2 as usize].name == "dx.op.unary.f32"
+                    && a2.len() == 2
+                    && self.int_k(a2[0]).is_some_and(|(_, c2)| c2 == 7)
+                {
+                    return Some(*x);
+                }
+                if name == "dx.op.binary.f32"
+                    && matches!(code, 35 | 36)
+                    && let [_, a, b] = args.as_slice()
+                {
+                    if a == b {
+                        return Some(*a);
+                    }
+                    let absorbs = |inner_v: V, other: V| {
+                        let V::Inst(j) = inner_v else { return false };
+                        let Op::Call(f2, ref a2) = self.insts[j as usize].op else {
+                            return false;
+                        };
+                        self.funcs[f2 as usize].name == "dx.op.binary.f32"
+                            && a2.len() == 3
+                            && self.int_k(a2[0]).is_some_and(|(_, c2)| c2 == code)
+                            && (a2[1] == other || a2[2] == other)
+                    };
+                    if absorbs(*a, *b) {
+                        return Some(*a);
+                    }
+                    if absorbs(*b, *a) {
+                        return Some(*b);
+                    }
+                }
+                None
+            }
             _ => None,
         }
     }
@@ -2224,5 +2264,78 @@ mod tests {
         }
         // The programs are of the wasteful kind: the passes find work.
         assert!(removed > 4000, "{removed} instructions removed");
+    }
+
+    #[test]
+    fn idempotent_saturate_and_minmax_calls_fold() {
+        let Kit {
+            mut m,
+            b,
+            writes,
+            ..
+        } = kit();
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let fty_in = m.func_ty(i32t, vec![i32t, i32t]);
+        let load_input = m.function("dx.op.loadInput.i32", fty_in, Some(Attr::ReadNone), false);
+        let fty_u = m.func_ty(f32t, vec![i32t, f32t]);
+        let unary_f32 = m.function("dx.op.unary.f32", fty_u, Some(Attr::ReadNone), false);
+        let fty_b = m.func_ty(f32t, vec![i32t, f32t, f32t]);
+        let binary_f32 = m.function("dx.op.binary.f32", fty_b, Some(Attr::ReadNone), false);
+
+        let zero_i = m.int_const(i32t, 0);
+        let one_i = m.int_const(i32t, 1);
+        let k_sat = m.int_const(i32t, 7);
+        let k_fmax = m.int_const(i32t, 35);
+        let k_fmin = m.int_const(i32t, 36);
+
+        let raw_x = m.call(b, load_input, vec![zero_i, zero_i]);
+        let raw_y = m.call(b, load_input, vec![zero_i, one_i]);
+        let x = m.cast(b, Cast::Bitcast, raw_x, f32t);
+        let y = m.cast(b, Cast::Bitcast, raw_y, f32t);
+
+        let sat1 = m.call(b, unary_f32, vec![k_sat, x]);
+        let sat2 = m.call(b, unary_f32, vec![k_sat, sat1]);
+
+        let max_xx = m.call(b, binary_f32, vec![k_fmax, x, x]);
+        let min_xx = m.call(b, binary_f32, vec![k_fmin, y, y]);
+
+        let max_xy = m.call(b, binary_f32, vec![k_fmax, x, y]);
+        let max_xy_y = m.call(b, binary_f32, vec![k_fmax, max_xy, y]);
+
+        let min_xy = m.call(b, binary_f32, vec![k_fmin, x, y]);
+        let min_x_xy = m.call(b, binary_f32, vec![k_fmin, x, min_xy]);
+
+        // Different op (FMax around FMin) must NOT be absorbed.
+        let mixed = m.call(b, binary_f32, vec![k_fmax, min_xy, y]);
+
+        for (slot, val) in [sat2, max_xx, min_xx, max_xy_y, min_x_xy, mixed]
+            .into_iter()
+            .enumerate()
+        {
+            let idx = m.int_const(i32t, slot as i64);
+            let bits = m.cast(b, Cast::Bitcast, val, i32t);
+            m.call(b, writes, vec![idx, bits]);
+        }
+        m.terminate(b, Term::Ret);
+
+        m.optimise(ALL);
+
+        let count_calls = |target_name: &str| -> usize {
+            m.blocks[b]
+                .body
+                .iter()
+                .filter(|&&i| {
+                    matches!(m.insts[i as usize].op, Op::Call(f, _) if m.funcs[f as usize].name == target_name)
+                })
+                .count()
+        };
+        assert_eq!(count_calls("dx.op.unary.f32"), 1, "Saturate(Saturate(x)) should fold to 1 call");
+        assert_eq!(
+            count_calls("dx.op.binary.f32"),
+            3,
+            "expected only max_xy, min_xy, and mixed FMax(FMin(x, y), y) to remain"
+        );
+        m.write();
     }
 }
