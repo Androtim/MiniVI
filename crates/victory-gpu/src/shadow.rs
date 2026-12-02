@@ -7161,11 +7161,11 @@ pub(crate) fn by_address_in(
     if !by_address_budget(host, len) {
         return None;
     }
-    let Some(heap) = host.map_buffer_tiles(&reserved, offset, len) else {
+    let Some((staging, data)) = host.shared_buffer_staging(len) else {
         BY_ADDRESS_USED.fetch_sub(len, Ordering::Relaxed);
         return None;
     };
-    let Some((staging, data)) = host.shared_buffer_staging(len) else {
+    let Some(heap) = host.map_buffer_tiles(&reserved, offset, len) else {
         BY_ADDRESS_USED.fetch_sub(len, Ordering::Relaxed);
         return None;
     };

@@ -97,6 +97,46 @@ impl Host {
         };
         let flags = D3D12_TILE_RANGE_FLAG_NONE;
         let heap_offset = 0u32;
+        let unmap_and_retire = |slot: &Mutex<Option<(ID3D12CommandQueue, ID3D12Fence, u64)>>, heap: ID3D12Heap| {
+            let unmap_flags = D3D12_TILE_RANGE_FLAG_NULL;
+            let fence_val = {
+                let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((queue, fence, value)) = guard.as_mut() {
+                    // SAFETY: live reserved resource; NULL range unmaps the previously bound tiles cleanly.
+                    unsafe {
+                        queue.UpdateTileMappings(
+                            buffer,
+                            1,
+                            Some(&coord),
+                            Some(&region),
+                            None,
+                            1,
+                            Some(&unmap_flags),
+                            None,
+                            Some(&tiles),
+                            D3D12_TILE_MAPPING_FLAG_NONE,
+                        );
+                    }
+                    *value += 1;
+                    // SAFETY: live queue and fence.
+                    unsafe { queue.Signal(&*fence, *value) }.ok().map(|()| (fence.clone(), *value))
+                } else {
+                    None
+                }
+            };
+            if let Some((fence, wait_val)) = fence_val {
+                // SAFETY: live fence; wait best-effort for NULL unmap before retiring heap.
+                let _ = unsafe {
+                    if fence.GetCompletedValue() < wait_val {
+                        fence.SetEventOnCompletion(wait_val, windows::Win32::Foundation::HANDLE::default())
+                    } else {
+                        Ok(())
+                    }
+                };
+            }
+            // Defer dropping `heap` until in-flight GPU work completes even if TILE_QUEUE fence failed.
+            crate::host::retire(heap);
+        };
         let (fence, value) = {
             let mut slot = TILE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             if slot.is_none() {
@@ -139,6 +179,8 @@ impl Host {
             // SAFETY: live queue and fence.
             if let Err(e) = unsafe { queue.Signal(&*fence, *value) } {
                 tracing::warn!(error = %e, "tile mapping fence signal failed");
+                drop(slot);
+                unmap_and_retire(&TILE_QUEUE, heap);
                 return None;
             }
             (fence.clone(), *value)
@@ -152,6 +194,7 @@ impl Host {
             }
         } {
             tracing::warn!(error = %e, "tile mapping fence wait failed");
+            unmap_and_retire(&TILE_QUEUE, heap);
             return None;
         }
         Some(heap)

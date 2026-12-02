@@ -304,13 +304,13 @@ struct ArenaPool {
     _heaps: Vec<ID3D12Heap>,
 }
 
-/// One 64 MiB chunk inside an [`ArenaPool`], with dirty-frame and free-page
-/// tracking so [`Memory::bring_up`] skips `GetWriteWatch` on untouched static
-/// BVH chunks.
+/// One 64 MiB chunk inside an [`ArenaPool`], with monotonic dirty/refreshed
+/// epochs so [`Memory::bring_up`] refreshes any dirtied chunk regardless of
+/// frame age while skipping `GetWriteWatch` scans on clean static chunks.
 struct ArenaChunk {
     shadow: Arc<Shadow>,
-    dirty_frame: u64,
-    free_pages: u32,
+    dirty_epoch: u64,
+    refreshed_epoch: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// A free arena page ready to assign in [`Memory::hold`].
@@ -345,10 +345,12 @@ struct Memory {
     arena_pools: Vec<ArenaPool>,
     /// Chunk shadows backed inside `arena_pools` (refreshed in [`bring_up`]).
     arena_chunks: Vec<ArenaChunk>,
-    /// Last frame in which `directory` was modified (`fill`/`close`/`gone`/`let_go`).
-    directory_dirty_frame: u64,
+    /// Monotonic dirty/refreshed epochs for `directory` so clean frames skip
+    /// redundant directory `GetWriteWatch` scans without dropping delayed refreshes.
+    directory_dirty_epoch: u64,
+    directory_refreshed_epoch: Arc<std::sync::atomic::AtomicU64>,
     /// Monotonic counter bumped whenever `directory` or an `ArenaChunk`
-    /// transitions to dirty in the current frame.
+    /// is dirtied.
     dirty_epoch: u64,
     /// Places of title buffers' copies among `views`.
     numbers: HashMap<usize, usize>,
@@ -506,8 +508,9 @@ impl Memory {
             slot_shadows,
             arena_pools,
             arena_chunks: Vec::new(),
-            directory_dirty_frame: 0,
-            dirty_epoch: 0,
+            directory_dirty_epoch: 1,
+            directory_refreshed_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            dirty_epoch: 1,
             numbers: HashMap::new(),
             arenas: Vec::new(),
             pages: HashMap::new(),
@@ -765,11 +768,6 @@ impl Memory {
         if held.fault != 0 {
             self.fault_held[usize::from(held.fault) - 1] -= 1;
         }
-        if let Some(ci) = held.chunk
-            && let Some(c) = self.arena_chunks.get_mut(ci)
-        {
-            c.free_pages += 1;
-        }
         self.free.push(FreePage {
             slot: held.slot,
             gpu_offset: held.gpu_offset,
@@ -782,36 +780,27 @@ impl Memory {
         self.mark_directory_dirty();
     }
 
-    /// Marks the directory as modified in the current frame so [`bring_up`]
-    /// refreshes it while in-flight lists may still need the new entries.
+    /// Marks the directory as modified so [`bring_up`] schedules a refresh
+    /// until an actual submission runs and advances `directory_refreshed_epoch`.
     fn mark_directory_dirty(&mut self) {
-        if self.directory_dirty_frame != self.frame {
-            self.directory_dirty_frame = self.frame;
-            self.dirty_epoch = self.dirty_epoch.wrapping_add(1);
-        }
+        self.directory_dirty_epoch = self.directory_dirty_epoch.wrapping_add(1);
+        self.dirty_epoch = self.dirty_epoch.wrapping_add(1);
     }
 
-    /// Marks an [`ArenaChunk`] as modified in the current frame so [`bring_up`]
-    /// refreshes it while skipping `GetWriteWatch` on untouched static chunks.
+    /// Marks an [`ArenaChunk`] as modified so [`bring_up`] schedules a refresh
+    /// until an actual submission runs and advances `refreshed_epoch`.
     fn mark_chunk_dirty(&mut self, chunk: Option<usize>) {
         if let Some(ci) = chunk
             && let Some(c) = self.arena_chunks.get_mut(ci)
-            && c.dirty_frame != self.frame
         {
-            c.dirty_frame = self.frame;
+            c.dirty_epoch = c.dirty_epoch.wrapping_add(1);
             self.dirty_epoch = self.dirty_epoch.wrapping_add(1);
         }
     }
 
-    /// Pops one free arena page and updates its chunk's `free_pages` count.
+    /// Pops one free arena page.
     fn pop_free(&mut self) -> Option<FreePage> {
-        let fp = self.free.pop()?;
-        if let Some(ci) = fp.chunk
-            && let Some(c) = self.arena_chunks.get_mut(ci)
-        {
-            c.free_pages = c.free_pages.saturating_sub(1);
-        }
-        Some(fp)
+        self.free.pop()
     }
 
     /// Allocates a new 64 MiB arena chunk into a shared 2 GiB reserved buffer
@@ -858,8 +847,8 @@ impl Memory {
         let chunk_idx = self.arena_chunks.len();
         self.arena_chunks.push(ArenaChunk {
             shadow: shadow.clone(),
-            dirty_frame: self.frame,
-            free_pages: (ARENA / PAGE) as u32,
+            dirty_epoch: 1,
+            refreshed_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         });
         self.dirty_epoch = self.dirty_epoch.wrapping_add(1);
         Some((slot, chunk_offset, Some(chunk_idx), shadow))
@@ -1010,7 +999,6 @@ impl Memory {
             &mut self.packed,
             &mut self.pages,
             &mut self.free,
-            &mut self.arena_chunks,
             address,
             keep_through,
             |page| {
@@ -1182,6 +1170,37 @@ impl Memory {
         crate::host::copy_mapped(header.as_mut_ptr(), address as *const u8, 8, false);
         let header = u64::from_le_bytes(header);
         Some((packed_len(header)?, header))
+    }
+
+    /// Runs [`Self::land`] at submission time and triggers `shadow.refresh` on
+    /// `directory` and every BVH arena chunk touched or allocated during landing.
+    fn land_and_refresh(&mut self, address: u64) {
+        let dir_before = self.directory_dirty_epoch;
+        let chunk_epochs_before: Vec<u64> = self.arena_chunks.iter().map(|c| c.dirty_epoch).collect();
+        self.land(address);
+        if self.directory_dirty_epoch != dir_before
+            || self
+                .directory_refreshed_epoch
+                .load(std::sync::atomic::Ordering::Acquire)
+                != self.directory_dirty_epoch
+        {
+            submit_refresh_epoch(
+                &self.directory.1,
+                self.directory_dirty_epoch,
+                &self.directory_refreshed_epoch,
+            );
+        }
+        for (i, chunk) in self.arena_chunks.iter().enumerate() {
+            let changed = chunk_epochs_before.get(i).is_none_or(|&prev| prev != chunk.dirty_epoch);
+            if changed
+                || chunk
+                    .refreshed_epoch
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    != chunk.dirty_epoch
+            {
+                submit_refresh_epoch(&chunk.shadow, chunk.dirty_epoch, &chunk.refreshed_epoch);
+            }
+        }
     }
 
     /// At the submission of a list whose builder dispatch was given `address`
@@ -1463,25 +1482,22 @@ impl Memory {
     /// Every copy is brought up to date when `list` is submitted, after what
     /// it deferred so far (once until a copy of the title's intervenes).
     ///
-    /// Untouched static BVH arena chunks (and untouched `directory`) skip
-    /// `shadow.refresh()` once outside the `DIRTY_WINDOW` frame window so
-    /// command submissions avoid redundant `GetWriteWatch` scans over static
-    /// unpacked arenas.
-    fn bring_up(&self, list: &HostList, has_land: bool) {
-        const DIRTY_WINDOW: u64 = YOUNG + 4;
-        if has_land || self.frame <= self.directory_dirty_frame.saturating_add(DIRTY_WINDOW) {
-            let (start, len) = self.directory.1.span();
-            self.directory.1.refresh(list, start, len);
-        }
+    /// Clean static BVH arena chunks (and clean `directory`, where
+    /// `dirty_epoch == refreshed_epoch`) skip `shadow.refresh()` so command
+    /// submissions avoid redundant `GetWriteWatch` scans without frame-age cutoffs.
+    fn bring_up(&self, list: &HostList) {
+        refresh_if_dirty(
+            list,
+            &self.directory.1,
+            self.directory_dirty_epoch,
+            &self.directory_refreshed_epoch,
+        );
         for shadow in self.slot_shadows.iter().flatten() {
             let (start, len) = shadow.span();
             shadow.refresh(list, start, len);
         }
         for chunk in &self.arena_chunks {
-            if (has_land && chunk.free_pages > 0) || self.frame <= chunk.dirty_frame.saturating_add(DIRTY_WINDOW) {
-                let (start, len) = chunk.shadow.span();
-                chunk.shadow.refresh(list, start, len);
-            }
+            refresh_if_dirty(list, &chunk.shadow, chunk.dirty_epoch, &chunk.refreshed_epoch);
         }
     }
 
@@ -1785,20 +1801,12 @@ pub(crate) fn ready(
                 }
                 m.bring(at / PAGE, (at + len - 1) / PAGE + 1);
             }
-            // Mark chunks of any already-mapped pages that `land(at)` may update
-            // at submit time so `bring_up(list, true)` covers them.
-            let land_end = m.packed.get(&at).map_or(VIEW, |p| p.len);
-            for page in at / PAGE..=(at + land_end.saturating_sub(1)) / PAGE {
-                if let Some(chunk) = m.pages.get(&page).and_then(|h| h.chunk) {
-                    m.mark_chunk_dirty(Some(chunk));
-                }
-            }
             list.defer_host(move || {
                 if let Some(m) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                    m.land(at);
+                    m.land_and_refresh(at);
                 }
             });
-            m.bring_up(list, true);
+            m.bring_up(list);
         }
         if builds && written.contains(&at) && list.first_use(usize::MAX - (4 << 33) - (at >> 2 & 0x7FFF_FFFF) as usize) {
             if let Some((start, len)) = lookup_buf()
@@ -1873,7 +1881,7 @@ pub(crate) fn ready(
         .wrapping_add(m.dirty_epoch as usize)
         & 0x7FFF_FFFF;
     if list.first_use(usize::MAX - (6 << 33) - bring_key) {
-        m.bring_up(list, false);
+        m.bring_up(list);
     }
     if first_read {
         list.keep(&m.faults.0);
@@ -2107,11 +2115,37 @@ fn directory_entry(directory: *mut u32, page: u64) -> *mut u32 {
     unsafe { directory.add(page as usize * 2) }
 }
 
+fn refresh_if_dirty(
+    list: &HostList,
+    shadow: &Arc<Shadow>,
+    dirty: u64,
+    refreshed: &Arc<std::sync::atomic::AtomicU64>,
+) {
+    if refreshed.load(std::sync::atomic::Ordering::Acquire) != dirty {
+        let (start, len) = shadow.span();
+        shadow.refresh(list, start, len);
+        let refreshed = refreshed.clone();
+        list.defer_host(move || {
+            refreshed.fetch_max(dirty, std::sync::atomic::Ordering::AcqRel);
+        });
+    }
+}
+
+fn submit_refresh_epoch(
+    shadow: &Arc<Shadow>,
+    dirty: u64,
+    refreshed: &Arc<std::sync::atomic::AtomicU64>,
+) {
+    let (start, len) = shadow.span();
+    if crate::host::submit_refresh(shadow, start as usize, len as usize) {
+        refreshed.fetch_max(dirty, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 fn release_packed_pages(
     packed: &mut HashMap<u64, Packed>,
     pages: &mut HashMap<u64, Held>,
     free: &mut Vec<FreePage>,
-    arena_chunks: &mut [ArenaChunk],
     address: u64,
     keep_through: Option<u64>,
     mut clear_entry: impl FnMut(u64),
@@ -2129,11 +2163,6 @@ fn release_packed_pages(
             let Some(held) = pages.remove(&page) else {
                 continue;
             };
-            if let Some(ci) = held.chunk
-                && let Some(c) = arena_chunks.get_mut(ci)
-            {
-                c.free_pages += 1;
-            }
             free.push(FreePage {
                 slot: held.slot,
                 gpu_offset: held.gpu_offset,
@@ -2277,7 +2306,6 @@ mod tests {
         pages.insert(base_page + 11, make_held(21, 1, false));
 
         let mut free = Vec::new();
-        let mut chunks = Vec::new();
         let mut cleared = Vec::new();
 
         // Replace `addr` with a smaller 2-page structure (`base_page..=base_page+1`).
@@ -2285,7 +2313,6 @@ mod tests {
             &mut packed,
             &mut pages,
             &mut free,
-            &mut chunks,
             addr,
             Some(base_page + 1),
             |p| cleared.push(p),
@@ -2309,7 +2336,6 @@ mod tests {
             &mut packed,
             &mut pages,
             &mut free,
-            &mut chunks,
             non_theirs_addr,
             Some(base_page + 10),
             |p| cleared.push(p),
@@ -2326,7 +2352,6 @@ mod tests {
             &mut packed,
             &mut pages,
             &mut free,
-            &mut chunks,
             addr,
             None,
             |p| cleared.push(p),
@@ -2436,5 +2461,41 @@ void main() {
             assert_eq!(u32::from_le_bytes(out[132..136].try_into().unwrap()), 0x12345678, "chunk 20 root UAV scatter word 1");
         }
         drop((heap0, heap1, heap20, reserved));
+    }
+
+    #[test]
+    fn chunk_refresh_epochs_remain_dirty_until_submitted_and_ignore_frame_age() {
+        let mut backing = vec![0u8; 64];
+        let dummy = Shadow::unbacked(0x10_0000 * PAGE, backing.as_mut_ptr(), PAGE, false);
+        let refreshed = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut chunk = ArenaChunk {
+            shadow: dummy.clone(),
+            dirty_epoch: 1,
+            refreshed_epoch: refreshed.clone(),
+        };
+        assert_ne!(
+            chunk.refreshed_epoch.load(std::sync::atomic::Ordering::Acquire),
+            chunk.dirty_epoch,
+            "fresh chunk starts dirty regardless of elapsed frame count"
+        );
+        // Outside an active Batch submission, `submit_refresh_epoch` does not advance `refreshed_epoch`.
+        submit_refresh_epoch(&chunk.shadow, chunk.dirty_epoch, &chunk.refreshed_epoch);
+        assert_eq!(
+            chunk.refreshed_epoch.load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "unsubmitted call must not advance refreshed_epoch"
+        );
+        // Advancing `refreshed_epoch` on submission marks it clean, even after a monotonic bump.
+        refreshed.fetch_max(chunk.dirty_epoch, std::sync::atomic::Ordering::AcqRel);
+        assert_eq!(refreshed.load(std::sync::atomic::Ordering::Acquire), chunk.dirty_epoch);
+        chunk.dirty_epoch = chunk.dirty_epoch.wrapping_add(1);
+        assert_ne!(
+            refreshed.load(std::sync::atomic::Ordering::Acquire),
+            chunk.dirty_epoch
+        );
+        // Out-of-order stale epoch completion cannot regress a newer refreshed epoch.
+        refreshed.fetch_max(chunk.dirty_epoch, std::sync::atomic::Ordering::AcqRel);
+        refreshed.fetch_max(1, std::sync::atomic::Ordering::AcqRel);
+        assert_eq!(refreshed.load(std::sync::atomic::Ordering::Acquire), 2);
     }
 }
