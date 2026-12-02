@@ -950,6 +950,12 @@ impl Physical {
         if count == 0 {
             return false;
         }
+        let Some(len) = count.checked_mul(PAGE) else {
+            return false;
+        };
+        if has_lazy_overlap(base, len) {
+            return false;
+        }
         let mut i = 0;
         while i < count {
             let Some(first) = at(i) else {
@@ -2878,6 +2884,18 @@ fn maybe_lazy(at: usize, len: usize) -> bool {
     last - first >= 16 || last >= LAZY_AT.len() || LAZY_AT[first..=last].iter().any(|n| n.load(Ordering::Acquire) != 0)
 }
 
+/// Whether any view currently in [`LAZY`] overlaps `[at, at + len)`.
+fn has_lazy_overlap(at: usize, len: usize) -> bool {
+    if len == 0 || !maybe_lazy(at, len) {
+        return false;
+    }
+    let end = at.saturating_add(len);
+    let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner());
+    lazy.range(..end)
+        .next_back()
+        .is_some_and(|(&base, view)| base.saturating_add(view.0) > at)
+}
+
 /// What is counted of the views in our books alone, since the start: the
 /// fields of the streaming log's M line after the mapping costs, in this
 /// order (there since the last line), then how many there are now.
@@ -4743,6 +4761,60 @@ mod tests {
                 assert_eq!(dst.wrapping_byte_add(k * PAGE).cast::<u64>().read_volatile(), 0x5500 + k as u64);
             }
         }
+        assert_eq!(map_pages(base, 8, std::ptr::null(), false), base);
+        assert_eq!(XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
+        assert_ne!(title_virtual_free(base, 0, MEM_RELEASE), 0);
+    }
+
+    #[test]
+    fn non_lazy_remap_and_alias_materialize_overlapping_lazy_views() {
+        use windows_sys::Win32::System::Memory::VirtualQuery;
+        let host_state = |at: *mut c_void| {
+            // SAFETY: plain out-struct for `VirtualQuery`.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: valid address returned by `XMemVirtualAlloc`.
+            unsafe { VirtualQuery(at, &mut info, size_of_val(&info)) };
+            info.State
+        };
+        let is_lazy = |at: usize| LAZY.read().unwrap().contains_key(&at);
+
+        let pages = allocate(4);
+        let base = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            8 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        );
+        assert!(!base.is_null());
+        let dst = base.wrapping_byte_add(4 * PAGE);
+
+        // Map `base` lazily: `physical.views` records the slices, while `LAZY` keeps host state MEM_RESERVE.
+        assert_eq!(map_pages(base, 4, pages.as_ptr(), true), base);
+        assert!(is_lazy(base as usize));
+        assert_eq!(host_state(base), MEM_RESERVE);
+
+        // A non-lazy `map_pages` over the exact same slices must NOT short-circuit via `shows_slices`.
+        assert_eq!(map_pages(base, 4, pages.as_ptr(), false), base);
+        assert!(!is_lazy(base as usize));
+        assert_eq!(host_state(base), MEM_COMMIT);
+        // SAFETY: `base` is now materialized and writable.
+        unsafe { base.cast::<u64>().write_volatile(0xCAFE_BABE_1234_5678) };
+
+        // Map `dst` lazily via `alias_as(..., true)`, then non-lazily via `alias_as(..., false)`:
+        // `shows_slices` must detect the `LAZY` overlap and materialize the host mapping.
+        assert!(alias_as(dst as u64, base as u64, (4 * PAGE) as u64, false, true));
+        assert!(is_lazy(dst as usize));
+        assert_eq!(host_state(dst), MEM_RESERVE);
+
+        assert!(alias_as(dst as u64, base as u64, (4 * PAGE) as u64, true, false));
+        for k in 0..4 {
+            assert!(!is_lazy(dst as usize + k * PAGE));
+            assert_eq!(host_state(dst.wrapping_byte_add(k * PAGE)), MEM_COMMIT);
+        }
+        // SAFETY: `dst` now maps the same committed physical page as `base`.
+        assert_eq!(unsafe { dst.cast::<u64>().read_volatile() }, 0xCAFE_BABE_1234_5678);
+
         assert_eq!(map_pages(base, 8, std::ptr::null(), false), base);
         assert_eq!(XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
         assert_ne!(title_virtual_free(base, 0, MEM_RELEASE), 0);

@@ -468,3 +468,24 @@ fn what_landing_costs() {
         busy.store(false, Ordering::Relaxed);
     });
 }
+
+#[test]
+fn each_wide_sub_visits_every_index_once_when_concurrent_or_nested() {
+    let counts: Vec<AtomicUsize> = (0..64).map(|_| AtomicUsize::new(0)).collect();
+    each_wide_sub(counts.len(), &|i| {
+        counts[i].fetch_add(1, Ordering::Relaxed);
+    });
+    assert!(counts.iter().all(|c| c.load(Ordering::Relaxed) == 1));
+
+    // Concurrent / nested callers hit inline fallback safely without losing or duplicating indices.
+    let worker_counts: Vec<Vec<AtomicUsize>> =
+        (0..4).map(|_| (0..32).map(|_| AtomicUsize::new(0)).collect()).collect();
+    each_under(worker_counts.len(), &|w| {
+        each_wide_sub(worker_counts[w].len(), &|i| {
+            worker_counts[w][i].fetch_add(1, Ordering::Relaxed);
+        });
+    });
+    for wc in &worker_counts {
+        assert!(wc.iter().all(|c| c.load(Ordering::Relaxed) == 1));
+    }
+}

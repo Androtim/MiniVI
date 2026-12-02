@@ -273,6 +273,45 @@ impl<W: Work> Lane<W> {
         }
     }
 
+    /// The title's wait at its present ([`present`]): as
+    /// [`Lane::wait_presents`], or, with `ahead` ([`release_ahead`]), until
+    /// the oldest present beyond `most` is being done or has at most `ahead`
+    /// submissions in front of it in the line.
+    pub(super) fn wait_presents_ahead(&self, most: usize, ahead: Option<usize>) {
+        let Some(ahead) = ahead else {
+            return self.wait_presents(most);
+        };
+        let mut state = self.lock();
+        while state.presents > most && !Self::released(&state, most, ahead) {
+            state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        if state.presents > most {
+            RELEASED_AHEAD.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// Whether the presents beyond `most` (one, the oldest) let the title go
+    /// on: it is being done (out of the line, not yet counted off), or at most
+    /// `ahead` submissions stand in front of it.
+    fn released(state: &State<W>, most: usize, ahead: usize) -> bool {
+        if state.presents > most + 1 {
+            return false;
+        }
+        let lined = state.items.iter().filter(|e| e.what.shows()).count();
+        if lined < state.presents {
+            // (One is being done.)
+            return true;
+        }
+        let mut runs = 0;
+        for e in &state.items {
+            if e.what.shows() {
+                return runs <= ahead;
+            }
+            runs += usize::from(e.what.runs());
+        }
+        true
+    }
+
     /// Waits until at most `most` submissions are in the line, or what is
     /// left of it stands at something.
     pub(super) fn wait_runs(&self, most: usize) {
@@ -498,8 +537,9 @@ enum Job {
     /// they run in.
     Run(usize, Vec<crate::list::Detached>, Vec<usize>),
     /// A submission whose lists are being translated ([`crate::list::thin`]):
-    /// the parts of it are known when they are.
-    Lists(usize, Recordings),
+    /// the parts of it are known when they are. The `bool` records whether
+    /// any thin recording in the batch dispatched a potential `SIZES` query.
+    Lists(usize, Recordings, bool),
     /// Parts taken along with a submission ([`crate::host::joins`]): where they
     /// begin in the order, and the signals given behind them.
     Joined(usize, Vec<crate::list::Detached>, Vec<usize>, Vec<usize>, Vec<(usize, u64)>),
@@ -531,7 +571,7 @@ impl Work for Job {
         match self {
             &Job::Wait(fence, value) => Some(Ask::Wait(fence, value)),
             Job::Value(_, wait) => Some(Ask::Value(*wait)),
-            Job::Lists(_, lists) => Some(Ask::Lists(lists.clone())),
+            Job::Lists(_, lists, _) => Some(Ask::Lists(lists.clone())),
             _ => None,
         }
     }
@@ -541,11 +581,18 @@ impl Work for Job {
     }
 
     fn unfold(self) -> Vec<Self> {
-        let Job::Lists(queue, recordings) = self else {
+        let Job::Lists(queue, recordings, had_sizes) = self else {
             return vec![self];
         };
         let lists: Vec<This> = recordings.iter().map(|r| r.back()).collect();
         let jobs = jobs_of(queue as This, &lists);
+        // Paired with `has_pending_sizes`: publish `SIZES_QUEUED` before marking
+        // `THIN_SIZES_DONE` so a reader inspecting `THIN_SIZES_DONE` first never
+        // misses a newly unfolded `SIZES` list.
+        note_queued_sizes(&jobs);
+        if had_sizes {
+            THIN_SIZES_DONE.fetch_add(1, Release);
+        }
         // It stood for one submission not begun.
         let runs = jobs.iter().filter(|j| j.runs()).count() as u64;
         QUEUED.fetch_add(runs, Relaxed);
@@ -691,11 +738,15 @@ impl Work for Job {
             Job::Run(queue, lists, order) => {
                 #[cfg(feature = "diagnostics")]
                 crate::capture::op(queue, || format!("RUN submission of {} lists (its thread's)", order.len()));
+                let done_sizes: u64 = lists.iter().filter(|d| crate::memory::list_has_sizes(d.host())).count() as u64;
                 let after = crate::host::two_queues::take_after(queue);
                 crate::host::two_queues::for_title(super::kind_of(queue), after, || match crate::host::host() {
                     Some(host) => host.execute_late(lists, order),
                     None => drop(lists),
                 });
+                if done_sizes > 0 {
+                    SIZES_DONE.fetch_add(done_sizes, Release);
+                }
                 QUEUED.fetch_sub(1, Release);
             }
             Job::Joined(queue, lists, order, parts, signals) => {
@@ -703,11 +754,15 @@ impl Work for Job {
                 crate::capture::op(queue, || {
                     format!("RUN {} parts of submissions in one, {} lists (its thread's)", 1 + parts.len(), order.len())
                 });
+                let done_sizes: u64 = lists.iter().filter(|d| crate::memory::list_has_sizes(d.host())).count() as u64;
                 let after = crate::host::two_queues::take_after(queue);
                 crate::host::two_queues::for_title(super::kind_of(queue), after, || match crate::host::host() {
                     Some(host) => host.execute_parts(lists, order, &parts),
                     None => drop(lists),
                 });
+                if done_sizes > 0 {
+                    SIZES_DONE.fetch_add(done_sizes, Release);
+                }
                 // (A part that had no list is one all the same.)
                 QUEUED.fetch_sub(1 + parts.len() as u64, Release);
                 for (fence, value) in signals {
@@ -746,6 +801,51 @@ impl Work for Job {
 }
 
 static LANE: Lane<Job> = Lane::new();
+
+static SIZES_QUEUED: AtomicU64 = AtomicU64::new(0);
+static SIZES_DONE: AtomicU64 = AtomicU64::new(0);
+static THIN_SIZES_QUEUED: AtomicU64 = AtomicU64::new(0);
+static THIN_SIZES_DONE: AtomicU64 = AtomicU64::new(0);
+
+fn job_size_lists(job: &Job) -> u64 {
+    match job {
+        Job::Run(_, lists, _) | Job::Joined(_, lists, _, _, _) => lists
+            .iter()
+            .filter(|d| crate::memory::list_has_sizes(d.host()))
+            .count() as u64,
+        _ => 0,
+    }
+}
+
+fn note_queued_sizes(jobs: &[Job]) {
+    let n: u64 = jobs.iter().map(job_size_lists).sum();
+    if n > 0 {
+        SIZES_QUEUED.fetch_add(n, Release);
+    }
+}
+
+fn pending_sizes(
+    sync_on: bool,
+    thin_done: u64,
+    thin_queued: u64,
+    sizes_done: u64,
+    sizes_queued: u64,
+) -> bool {
+    sync_on && (thin_done < thin_queued || sizes_done < sizes_queued)
+}
+
+/// Whether async submission queues still hold un-submitted `SIZES` work or
+/// untranslated thin recordings that may contain a BVH compacted-size query.
+pub(super) fn has_pending_sizes() -> bool {
+    // Load `THIN_SIZES_DONE` before `SIZES_QUEUED` (reverse of `Job::unfold`'s
+    // `note_queued_sizes` -> `THIN_SIZES_DONE` Release stores) so a reader
+    // observing `thin_done == thin_queued` is synchronized-with `SIZES_QUEUED`.
+    let thin_done = THIN_SIZES_DONE.load(Acquire);
+    let thin_queued = THIN_SIZES_QUEUED.load(Acquire);
+    let sizes_done = SIZES_DONE.load(Acquire);
+    let sizes_queued = SIZES_QUEUED.load(Acquire);
+    pending_sizes(crate::memory::sizes_sync_on(), thin_done, thin_queued, sizes_done, sizes_queued)
+}
 
 /// Presents put in the line since the start, and those that have gone: a
 /// submission put in when as many had been put as have gone now has no
@@ -798,6 +898,34 @@ fn frames_most() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
     *MOST.get_or_init(|| number("VICTORY_SUBMIT_FRAMES").unwrap_or(1))
 }
+
+/// Whether the title waiting at its present goes on before the present
+/// ahead of it ([`frames_most`]) is done (`VICTORY_PRESENT_RELEASE=<n>`;
+/// unset: once it is done, as before): once that present is being done or
+/// has at most `n` submissions in front of it in the line (0: when we take
+/// it). Less than the whole frame `VICTORY_SUBMIT_FRAMES=2` gives: the title
+/// begins its next frame while we finish the one before (the present's own
+/// list and Present, or its last `n` submissions), so that our line, and the
+/// card, run dry less often; never with two presents ahead of its own.
+/// Diagnostics builds can switch it during a run (`VICTORY_AB`; on: the
+/// variable's `n` or 0). With `n` = 2, measured inside
+/// runs (`VICTORY_AB`, 10 s phases in a busy area, two runs): the frame's
+/// p90 4.2 +- 1.4 ms shorter, its median 1.0 +- 0.6, the title 2.8 ms a frame
+/// less at its presents, the time from its present call to ours shown no
+/// longer.
+fn release_ahead() -> Option<usize> {
+    static AHEAD: OnceLock<Option<usize>> = OnceLock::new();
+    let ahead = *AHEAD.get_or_init(|| number("VICTORY_PRESENT_RELEASE"));
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_PRESENT_RELEASE") {
+        return on.then(|| ahead.unwrap_or(0));
+    }
+    ahead
+}
+
+/// Since the last frame line: presents of the title let go before the
+/// present ahead of theirs was done ([`release_ahead`]).
+static RELEASED_AHEAD: AtomicU64 = AtomicU64::new(0);
 
 fn number(name: &str) -> Option<usize> {
     std::env::var(name).ok()?.trim().parse().ok()
@@ -906,10 +1034,14 @@ pub(super) fn submit(this: This, lists: &[This]) {
         if recordings.is_empty() {
             return;
         }
+        let had_sizes = crate::memory::sizes_sync_on() && recordings.iter().any(|r| r.has_sizes());
+        if had_sizes {
+            THIN_SIZES_QUEUED.fetch_add(1, Release);
+        }
         let before = QUEUED.fetch_add(1, Relaxed);
         STATS[DEPTH].fetch_add(before, Relaxed);
         STATS[DEEPEST].fetch_max(before + 1, Relaxed);
-        LANE.push(queue, [Job::Lists(queue, recordings)]);
+        LANE.push(queue, [Job::Lists(queue, recordings, had_sizes)]);
         room(before + 1);
         return;
     }
@@ -919,6 +1051,7 @@ pub(super) fn submit(this: This, lists: &[This]) {
     STATS[RUNS].fetch_add(runs, Relaxed);
     STATS[DEPTH].fetch_add(before, Relaxed);
     STATS[DEEPEST].fetch_max(before + runs, Relaxed);
+    note_queued_sizes(&jobs);
     LANE.push(queue, jobs);
     room(before + runs);
 }
@@ -999,7 +1132,7 @@ pub(super) fn present(
     LANE.push(this as usize, [Job::Present(texture, overlay, shown)]);
     let began = Instant::now();
     let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
-    LANE.wait_presents(frames_most());
+    LANE.wait_presents_ahead(frames_most(), release_ahead());
     STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
 }
 
@@ -1011,7 +1144,8 @@ pub(super) fn line(frames: f64) {
         "submissions prepared by a thread of ours, per frame (VICTORY_ASYNC_SUBMIT): {:.1} in {:.1} presents, {:.1} in the line \
          when one was added (at most {:.0}); that thread worked {:.1} ms, and {:.2} ms more taking translated lists out of the \
          line (under its lock); threads of the title waited {:.1} ms for room in the \
-         line, {:.1} ms at presents, {:.1} ms in {:.1} drains; waits not met at a present {:.2}; {:.1} of the \
+         line, {:.1} ms at presents ({:.2} let go before the present ahead was done, VICTORY_PRESENT_RELEASE={}), \
+         {:.1} ms in {:.1} drains; waits not met at a present {:.2}; {:.1} of the \
          submissions were prepared together with the one before them (VICTORY_JOIN_PARTS)",
         s[RUNS] / frames,
         s[PRESENTS] / frames,
@@ -1021,6 +1155,8 @@ pub(super) fn line(frames: f64) {
         ms(UNFOLDING),
         ms(ROOM),
         ms(AT_PRESENT),
+        RELEASED_AHEAD.swap(0, Relaxed) as f64 / frames,
+        release_ahead().map_or_else(|| "unset".to_string(), |n| n.to_string()),
         ms(DRAINING),
         s[DRAINS] / frames,
         s[FORCED] / frames,
@@ -1426,5 +1562,45 @@ mod tests {
         look(&lane);
         assert_eq!(*log.lock().unwrap(), ["g1", "after_wait"]);
         assert!(lane.lock().items.is_empty());
+    }
+
+    /// `VICTORY_PRESENT_RELEASE`: the title waiting at its present goes on
+    /// once the present ahead of it has at most so many submissions in front
+    /// of it, or is being done; never with two presents ahead of its own.
+    #[test]
+    fn the_title_is_let_go_as_the_present_ahead_comes_near() {
+        let lane: Lane<T> = Lane::new();
+        let log: Log = Default::default();
+        lane.push(1, [T::Run("a", log.clone()), T::Run("b", log.clone()), T::Present("one", log.clone())]);
+        lane.push(1, [T::Run("c", log.clone()), T::Present("two", log.clone())]);
+        let released = |ahead| Lane::<T>::released(&lane.lock(), 1, ahead);
+        // Two submissions in front of the present ahead.
+        assert!(!released(0) && !released(1) && released(2));
+        // One left; then none.
+        lane.lock().items.pop_front();
+        assert!(!released(0) && released(1));
+        lane.lock().items.pop_front();
+        assert!(released(0));
+        // Taken out to be done: not counted off yet.
+        lane.lock().items.pop_front();
+        assert_eq!(lane.lock().presents, 2);
+        assert!(released(0));
+        // With it let go, the wait returns at once (nothing serves this line).
+        lane.wait_presents_ahead(1, Some(0));
+        // A third present: the one ahead is not the title's last but one.
+        lane.push(1, [T::Present("three", log.clone())]);
+        assert!(!released(5));
+    }
+
+    #[test]
+    fn pending_sizes_triggers_only_on_size_batches_and_unfold_handoff() {
+        // Normal thin frames with no size-query recordings do not drain at Present.
+        assert!(!pending_sizes(true, 0, 0, 0, 0));
+        assert!(!pending_sizes(true, 4, 4, 3, 3));
+        // Pending thin batch containing a size query or unfolded `SIZES` list triggers settle.
+        assert!(pending_sizes(true, 0, 1, 0, 0));
+        assert!(pending_sizes(true, 1, 1, 0, 1));
+        // Sync disabled ignores counters.
+        assert!(!pending_sizes(false, 0, 1, 0, 1));
     }
 }

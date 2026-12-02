@@ -82,6 +82,19 @@ fn bakes(pipeline: This) -> bool {
     in_order() > 0 && !pipeline.is_null() && bakes(pipeline)
 }
 
+/// Whether `pipeline` may dispatch a `[1, 1, 1]` BVH compacted-size query.
+fn maybe_size_query(pipeline: This) -> bool {
+    #[cfg(not(test))]
+    {
+        crate::pipeline::maybe_size_query(pipeline)
+    }
+    #[cfg(test)]
+    {
+        let _ = crate::pipeline::maybe_size_query;
+        pipeline == tests::SIZE_QUERY
+    }
+}
+
 /// What a title list keeps: the recording being written and the words of it
 /// not handed over yet.
 #[derive(Default)]
@@ -92,6 +105,8 @@ pub(super) struct Front {
     submitted: bool,
     /// Calls after a bake pipeline bind are translated inline ([`in_order`]).
     here: bool,
+    /// Currently bound pipeline can record a `[1, 1, 1]` BVH size query.
+    maybe_sizes: bool,
 }
 
 impl Drop for Front {
@@ -113,6 +128,7 @@ impl Front {
         drop_untranslated_uploads(&self.words);
         self.words.clear();
         self.here = false;
+        self.maybe_sizes = false;
     }
 
     /// Begins a recording, with `pipeline` bound.
@@ -130,6 +146,7 @@ impl Front {
         self.closed = false;
         self.submitted = false;
         self.here = false;
+        self.maybe_sizes = maybe_size_query(pipeline);
         self.bound(bakes(pipeline));
         self.put(RESET, &[pipeline as u64]);
     }
@@ -179,8 +196,19 @@ impl Front {
 
     #[inline]
     fn put(&mut self, op: u64, args: &[u64]) {
-        if self.closed || self.recording.is_none() {
+        let Some(recording) = &self.recording else {
             return;
+        };
+        if self.closed {
+            return;
+        }
+        if (op == Plain::DISPATCH as u64
+            || op == Plain::DISPATCH_X as u64
+            || op == Plain::EXECUTE_INDIRECT as u64)
+            && self.maybe_sizes
+            && crate::memory::sizes_sync_on()
+        {
+            recording.mark_has_sizes();
         }
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
@@ -328,6 +356,8 @@ pub(crate) struct Recording {
     wanted: AtomicBool,
     /// When it was first held back, in microseconds (0: it is not).
     parked: AtomicU64,
+    /// Whether this recording recorded a dispatch on a potential size-query pipeline.
+    has_sizes: AtomicBool,
 }
 
 #[derive(Default)]
@@ -362,7 +392,21 @@ impl Recording {
             frame: AtomicU64::new(0),
             wanted: AtomicBool::new(false),
             parked: AtomicU64::new(0),
+            has_sizes: AtomicBool::new(false),
         }
+    }
+
+    /// Notes that this recording contains a dispatch on a pipeline that may
+    /// issue a BVH compacted-size query.
+    fn mark_has_sizes(&self) {
+        if !self.has_sizes.load(Relaxed) {
+            self.has_sizes.store(true, Release);
+        }
+    }
+
+    /// Whether this recording may contain a BVH compacted-size query (`asks_size`).
+    pub(crate) fn has_sizes(&self) -> bool {
+        self.has_sizes.load(Acquire)
     }
 
     /// The title submitted it.
@@ -1253,6 +1297,7 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
 
 extern "system" fn set_pipeline_thin(this: This, pipeline: This) {
     let f = front(this);
+    f.maybe_sizes = maybe_size_query(pipeline);
     f.bound(bakes(pipeline));
     f.put(Plain::SET_PIPELINE as u64, &[pipeline as u64]);
 }
@@ -1315,6 +1360,7 @@ mod tests {
     use super::*;
 
     pub(super) const BAKE: This = 0xBA4Eu64 as This;
+    pub(super) const SIZE_QUERY: This = 0x512Eu64 as This;
     static PARKED_TEST: Mutex<()> = Mutex::new(());
 
     /// Every method of the tables that records is written down too: what is
@@ -1663,5 +1709,27 @@ mod tests {
             addr,
             "dropped untranslated UPLOAD op should return its slot to upload::ARENAS"
         );
+    }
+
+    #[test]
+    fn recording_has_sizes_tracks_only_size_query_dispatches() {
+        let mut plain = Front::default();
+        plain.begin(0, std::ptr::null());
+        plain.put(Plain::DISPATCH as u64, &[1, 1, 1]);
+        assert!(!plain.recording.as_ref().unwrap().has_sizes());
+
+        let mut query = Front::default();
+        query.begin(0, SIZE_QUERY);
+        query.put(Plain::TOPOLOGY as u64, &[4]);
+        assert!(!query.recording.as_ref().unwrap().has_sizes());
+        query.put(Plain::DISPATCH as u64, &[1, 1, 1]);
+        assert!(query.recording.as_ref().unwrap().has_sizes());
+
+        // Switching away before dispatch leaves a clean recording unmarked.
+        let mut switched = Front::default();
+        switched.begin(0, SIZE_QUERY);
+        switched.maybe_sizes = maybe_size_query(std::ptr::null());
+        switched.put(Plain::DISPATCH as u64, &[1, 1, 1]);
+        assert!(!switched.recording.as_ref().unwrap().has_sizes());
     }
 }

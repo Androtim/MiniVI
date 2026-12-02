@@ -79,6 +79,14 @@ impl HostPolicy {
             return None;
         }
         let address = imp::resolve(dll, symbol)?;
+        // The title's pins of its threads and its turning the boost off are
+        // ours to decide (`VICTORY_TITLE_FREE`).
+        #[cfg(windows)]
+        if let ImportSymbol::Name { name, .. } = symbol
+            && let Some(ours) = crate::modules::title_free::import(name)
+        {
+            return Some(ours);
+        }
         // The title's copies of memory look where they write.
         #[cfg(windows)]
         if let ImportSymbol::Name { name, .. } = symbol {
