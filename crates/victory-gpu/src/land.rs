@@ -295,12 +295,32 @@ impl Pool {
     /// Calls `f` with every number below `count`, on the pool's threads and
     /// this one, and returns when every call has.
     fn each(&self, count: usize, f: &(dyn Fn(usize) + Sync)) {
+        self.each_with_mode(count, f, false);
+    }
+
+    /// Like [`Self::each`], but falls back to inline execution on `count` if
+    /// another caller already holds the pool turn lock (prevents nested waits).
+    fn each_or_inline(&self, count: usize, f: &(dyn Fn(usize) + Sync)) {
+        self.each_with_mode(count, f, true);
+    }
+
+    fn each_with_mode(&self, count: usize, f: &(dyn Fn(usize) + Sync), try_only: bool) {
         if count < 2 || self.threads < 2 {
             (0..count).for_each(f);
             return;
         }
         let _spread = crate::timeline::span("landing: spread over threads");
-        let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        let _turn = if try_only {
+            match self.turn.try_lock() {
+                Ok(g) => g,
+                Err(_) => {
+                    (0..count).for_each(f);
+                    return;
+                }
+            }
+        } else {
+            self.turn.lock().unwrap_or_else(|e| e.into_inner())
+        };
         // SAFETY: the lifetime is left out only until this call returns, and
         // it does not before no helper is inside `f` and none can enter.
         let work = Work(unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync + 'static)>(f) });
@@ -362,6 +382,18 @@ pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
         Pool::new("victory-under", threads.clamp(1, 16))
     })
     .each(count, f);
+}
+
+/// Separate nested [`Pool::each`] for large single-copy range splits
+/// (`Shadow::take_all`) so calls originating inside `victory-wide` never
+/// contend on `victory-wide` or stall on nested turn locks.
+pub(crate) fn each_wide_sub(count: usize, f: &(dyn Fn(usize) + Sync)) {
+    static POOL: OnceLock<&'static Pool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let default = std::thread::available_parallelism().map_or(4, |n| (n.get() / 4).clamp(4, 8));
+        Pool::new("victory-wide-sub", default)
+    })
+    .each_or_inline(count, f);
 }
 
 /// Calls `f` with every number below `count`, on this thread and on threads
