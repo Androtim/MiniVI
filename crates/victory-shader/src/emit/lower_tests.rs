@@ -1203,3 +1203,125 @@ fn pair_meetings_use_group_sync_in_uniform_blocks_and_spin_in_divergent_loops() 
         "purely uniform shader must emit hardware group_sync barrier(9), got {uniform_modes:?}"
     );
 }
+
+#[test]
+fn legacy_form_for_defaults_to_data_and_honors_kill_switches() {
+    use super::{LegacyForm, legacy_form_for};
+    assert_eq!(legacy_form_for(None), LegacyForm::Data);
+    assert_eq!(legacy_form_for(Some("data")), LegacyForm::Data);
+    assert_eq!(legacy_form_for(Some("0")), LegacyForm::Exact);
+    assert_eq!(legacy_form_for(Some(" 0 ")), LegacyForm::Exact);
+    assert_eq!(legacy_form_for(Some("exact")), LegacyForm::Exact);
+    assert_eq!(legacy_form_for(Some("bounded")), LegacyForm::Bounded);
+    assert_eq!(legacy_form_for(Some("ieee")), LegacyForm::Ieee);
+}
+
+#[test]
+fn legacy_mul_data_mode_elides_zero_guards_for_finite_data_and_guards_rcp() {
+    let lower_cs = |words: &[u32], form: super::LegacyForm| -> super::super::bitcode::census::Census {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![root(RootType::Descriptor, 0, 0), root(RootType::Table, 4, 1)],
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Srv,
+                    root: RootType::Descriptor,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 0,
+                    slot: 0,
+                },
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 0,
+                threads: [1, 1, 1],
+            }),
+            code,
+        };
+        let p = ir::build(&native.code, false, 16).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        };
+        let was_rdna = super::TEST_RDNA.replace(Some(0));
+        let was_form = super::TEST_LEGACY.replace(Some(form));
+        let lowered = super::super::bitcode::census::counting(|| lower(&parts)).unwrap();
+        super::TEST_LEGACY.set(was_form);
+        super::TEST_RDNA.set(was_rdna);
+        super::super::bitcode::census::take(&lowered.dxil).expect("census recorded")
+    };
+
+    let select_idx = super::super::bitcode::census::KINDS
+        .iter()
+        .position(|&k| k == "select")
+        .unwrap();
+
+    // Two buffer loads multiplied with v_mul_legacy_f32 v0, v1, v2:
+    let finite_words = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+        0x7E00_0280, // v_mov_b32 v0, 0
+        0xDC30_8000,
+        0x0100_0000, // global_load_dword v1, v0, s[0:1]
+        0xDC30_8004,
+        0x0200_0000, // global_load_dword v2, v0, s[0:1] offset:4
+        0xBF8C_0F70, // s_waitcnt vmcnt(0)
+        0xD507_0000,
+        0x0002_0501, // v_mul_legacy_f32 v0, v1, v2
+        0xE070_0000,
+        0x8002_0000, // buffer_store_dword v0, off, s[8:11], 0
+        S_ENDPGM,
+    ];
+    let exact_census = lower_cs(&finite_words, super::LegacyForm::Exact);
+    let data_census = lower_cs(&finite_words, super::LegacyForm::Data);
+    assert!(exact_census.counts[select_idx] > data_census.counts[select_idx]);
+    assert_eq!(data_census.counts[select_idx], 0, "finite-data legacy mul must omit zero select guards");
+
+    // One factor from v_rcp_f32 (potentially non-finite) and one finite buffer load:
+    // Data mode keeps a single zero-guard select on the finite operand.
+    let rcp_words = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+        0x7E00_0280, // v_mov_b32 v0, 0
+        0xDC30_8000,
+        0x0100_0000, // global_load_dword v1, v0, s[0:1]
+        0xDC30_8004,
+        0x0200_0000, // global_load_dword v2, v0, s[0:1] offset:4
+        0xBF8C_0F70, // s_waitcnt vmcnt(0)
+        0x7E02_5501, // v_rcp_f32 v1, v1
+        0xD507_0000,
+        0x0002_0501, // v_mul_legacy_f32 v0, v1, v2
+        0xE070_0000,
+        0x8002_0000, // buffer_store_dword v0, off, s[8:11], 0
+        S_ENDPGM,
+    ];
+    let rcp_data_census = lower_cs(&rcp_words, super::LegacyForm::Data);
+    assert_eq!(rcp_data_census.counts[select_idx], 1, "rcp * finite_data keeps 1 select guard");
+}
