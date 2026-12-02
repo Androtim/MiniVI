@@ -396,14 +396,22 @@ RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+// cos/sin(2.399963) for golden-angle spiral stepping without per-tap trig.
+static const float CA = -0.7373688780783201;
+static const float SA = 0.6754902942615237;
 
 #ifndef BOUND
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
-float3 seen(int2 p, float2 size) {
-    float d = depth.Load(int3(clamp(p, int2(0, 0), int2(size) - 1), 0));
+float3 seen_fast(int2 p, int2 max_p, float2 inv_size, float tan_x) {
+    float d = depth.Load(int3(clamp(p, int2(0, 0), max_p), 0));
     float z = min(near / max(d, 1e-7), 1000.0);
-    float2 ndc = (float2(p) + 0.5) / size * 2.0 - 1.0;
-    return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
+    float2 ndc = (float2(p) + 0.5) * inv_size * 2.0 - 1.0;
+    return float3(ndc.x * tan_x * z, -ndc.y * tan_y * z, z);
+}
+
+float seen_z(int2 p, int2 max_p) {
+    float d = depth.Load(int3(clamp(p, int2(0, 0), max_p), 0));
+    return min(near / max(d, 1e-7), 1000.0);
 }
 #endif
 
@@ -427,21 +435,33 @@ void keep(uint3 at : SV_DispatchThreadID) {
     }
     cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
 }
+groupshared float3 mean_sum[64];
 [RootSignature(RS)]
-[numthreads(1, 1, 1)]
-void mean() {
-    float3 sum = 0;
-    for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
-    float4 was = cells[CELLS];
-    float3 now = sum / CELLS;
-    // (`jump` > 0: a change of more than that factor either way is
-    // followed at once, as a new room is.)
-    float a = max(dot(now, LUMA), 1e-5), b = max(dot(was.rgb, LUMA), 1e-5);
-    bool jumped = jump > 0.0 && max(a / b, b / a) > jump;
-    // Its fourth part: seconds since the light around last jumped (from
-    // 0.001; 0: nothing kept yet).
-    float age = was.a > 0.0 && !jumped ? was.a + dt : 0.001;
-    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, jumped ? 1.0 : follow) : now, age);
+[numthreads(64, 1, 1)]
+void mean(uint3 gtid : SV_GroupThreadID) {
+    uint tid = gtid.x;
+    float3 s = 0.0;
+    for (uint i = tid; i < CELLS; i += 64) {
+        s += cells[i].rgb;
+    }
+    mean_sum[tid] = s;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint stride = 32; stride > 0; stride >>= 1) {
+        if (tid < stride) mean_sum[tid] += mean_sum[tid + stride];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (tid == 0) {
+        float4 was = cells[CELLS];
+        float3 now = mean_sum[0] / CELLS;
+        // (`jump` > 0: a change of more than that factor either way is
+        // followed at once, as a new room is.)
+        float a = max(dot(now, LUMA), 1e-5), b = max(dot(was.rgb, LUMA), 1e-5);
+        bool jumped = jump > 0.0 && max(a / b, b / a) > jump;
+        // Its fourth part: seconds since the light around last jumped (from
+        // 0.001; 0: nothing kept yet).
+        float age = was.a > 0.0 && !jumped ? was.a + dt : 0.001;
+        cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, jumped ? 1.0 : follow) : now, age);
+    }
 }
 #endif
 
@@ -450,41 +470,61 @@ void mean() {
 [numthreads(8, 4, 1)]
 void place(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
-    float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(CX, CY)), size);
+    int2 max_p = int2(width - 1, height - 1);
+    float2 inv_size = 1.0 / size;
+    float tan_x = tan_y * size.x * inv_size.y;
+    float3 p = seen_fast(int2((float2(at.xy) + 0.5) * size / float2(CX, CY)), max_p, inv_size, tan_x);
     cells[CELLS + 1 + at.y * CX + at.x] = float4(p, p.z * p.z);
 }
 #endif
 
 #ifdef GATHER
+groupshared float4 tile_pos[64];
+groupshared float3 tile_lit[64];
 [RootSignature(RS)]
-[numthreads(8, 2, 1)]
-void gather(uint3 at : SV_DispatchThreadID) {
+[numthreads(8, 8, 1)]
+void gather(uint3 at : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
+    uint tid = gtid.y * 8 + gtid.x;
+    bool active = at.x < PX && at.y < PY;
+    uint2 safe_at = min(at.xy, uint2(PX - 1, PY - 1));
     float2 size = float2(width, height);
-    float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
+    int2 max_p = int2(width - 1, height - 1);
+    float2 inv_size = 1.0 / size;
+    float tan_x = tan_y * size.x * inv_size.y;
+    float3 p = seen_fast(int2((float2(safe_at) + 0.5) * size / float2(PX, PY)), max_p, inv_size, tan_x);
     float r2 = 0.25 + 0.0025 * p.z * p.z;
+    float r2q = 0.25 * r2;
     float whole = 0;
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
-    for (uint i = 0; i < CELLS; i++) {
-        float4 c = cells[CELLS + 1 + i];
-        float3 L = cells[i].rgb;
-        float3 d = c.xyz - p;
-        float dd = dot(d, d);
-        float w = c.w / (dd + r2);
-        float3 dir = d / sqrt(dd + 0.25 * r2);
-        whole += w;
-        toward += w * dir;
-        light += w * L;
-        red += w * L.r * dir;
-        green += w * L.g * dir;
-        blue += w * L.b * dir;
+    for (uint base = 0; base < CELLS; base += 64) {
+        tile_pos[tid] = cells[CELLS + 1 + base + tid];
+        tile_lit[tid] = cells[base + tid].rgb;
+        GroupMemoryBarrierWithGroupSync();
+        [unroll(8)] for (uint j = 0; j < 64; j++) {
+            float4 c = tile_pos[j];
+            float3 L = tile_lit[j];
+            float3 d = c.xyz - p;
+            float dd = dot(d, d);
+            float w = c.w / (dd + r2);
+            float3 dir = d * rsqrt(dd + r2q);
+            whole += w;
+            toward += w * dir;
+            light += w * L;
+            red += w * L.r * dir;
+            green += w * L.g * dir;
+            blue += w * L.b * dir;
+        }
+        GroupMemoryBarrierWithGroupSync();
     }
-    whole = max(whole, 1e-6);
-    light /= whole;
-    toward /= whole;
-    uint at0 = (at.y * PX + at.x) * 3;
-    points[at0] = float4(red / whole - light.r * toward, light.r);
-    points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
-    points[at0 + 2] = float4(blue / whole - light.b * toward, light.b);
+    if (active) {
+        whole = max(whole, 1e-6);
+        light /= whole;
+        toward /= whole;
+        uint at0 = (safe_at.y * PX + safe_at.x) * 3;
+        points[at0] = float4(red / whole - light.r * toward, light.r);
+        points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
+        points[at0 + 2] = float4(blue / whole - light.b * toward, light.b);
+    }
 }
 #endif
 
@@ -527,26 +567,29 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     reflected.GetDimensions(w, h);
     if (at.x >= w || at.y >= h) return;
     float2 size = float2(width, height);
+    int2 max_p = int2(width - 1, height - 1);
+    float2 inv_size = 1.0 / size;
+    float tan_x = tan_y * size.x * inv_size.y;
     int2 p = int2((float2(at.xy) + 0.5) * size / float2(w, h));
-    float3 c = seen(p, size);
+    float3 c = seen_fast(p, max_p, inv_size, tan_x);
     // Nothing is reflected by the sky.
     if (c.z >= 999.0) return;
-    float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
-    float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
+    float3 l = seen_fast(p + int2(-1, 0), max_p, inv_size, tan_x), r = seen_fast(p + int2(1, 0), max_p, inv_size, tan_x);
+    float3 u = seen_fast(p + int2(0, -1), max_p, inv_size, tan_x), d = seen_fast(p + int2(0, 1), max_p, inv_size, tan_x);
     float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
     float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
     float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
     if (dot(n, c) > 0.0) n = -n;
     float3 v = normalize(c);
     float3 ray = v - 2.0 * dot(v, n) * n;
-    float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5;
+    float2 g = (float2(p) + 0.5) * inv_size * float2(PX, PY) - 0.5;
     int2 g0 = int2(floor(g));
     float2 f = g - float2(g0);
     float4 sr = 0, sg = 0, sb = 0;
     float sum = 0;
     for (int k = 0; k < 4; k++) {
         int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
-        float z = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
+        float z = seen_z(int2((float2(q) + 0.5) * size / float2(PX, PY)), max_p);
         float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
         float wgt = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
         uint at0 = (q.y * PX + q.x) * 3;
@@ -618,10 +661,13 @@ uint pack(float3 c) {
 void raise(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
     if (at.x >= width || at.y >= height) return;
+    int2 max_p = int2(width - 1, height - 1);
+    float2 inv_size = 1.0 / size;
+    float tan_x = tan_y * size.x * inv_size.y;
     int2 p = int2(at.xy);
-    float3 c = seen(p, size);
-    float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
-    float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
+    float3 c = seen_fast(p, max_p, inv_size, tan_x);
+    float3 l = seen_fast(p + int2(-1, 0), max_p, inv_size, tan_x), r = seen_fast(p + int2(1, 0), max_p, inv_size, tan_x);
+    float3 u = seen_fast(p + int2(0, -1), max_p, inv_size, tan_x), d = seen_fast(p + int2(0, 1), max_p, inv_size, tan_x);
     float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
     float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
     float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
@@ -633,13 +679,17 @@ void raise(uint3 at : SV_DispatchThreadID) {
     if (strength > 0.0 && px >= 1.5 && c.z < 400.0) {
         float sum = 0.0;
         const int N = 12;
+        float inv_r2 = 1.0 / (radius * radius);
+        float bias = 0.004 * c.z + 0.005;
+        float a0 = noise * 6.2831853;
+        float2 dir = float2(cos(a0), sin(a0));
         for (int i = 0; i < N; i++) {
-            float a = i * 2.399963 + noise * 6.2831853;
-            float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / N) * px);
-            float3 v = seen(p + int2(round(o)), size) - c;
+            float2 o = dir * (sqrt((i + 0.5) / N) * px);
+            float3 v = seen_fast(p + int2(round(o)), max_p, inv_size, tan_x) - c;
             float vv = dot(v, v);
-            float over = dot(v, n) - 0.004 * c.z - 0.005;
-            sum += max(over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
+            float over = dot(v, n) - bias;
+            sum += max(over, 0.0) * rsqrt(vv + 1e-6) * saturate(1.0 - vv * inv_r2);
+            dir = float2(dir.x * CA - dir.y * SA, dir.x * SA + dir.y * CA);
         }
         open = saturate(1.0 - strength * 2.0 * sum / N);
     }
@@ -651,14 +701,14 @@ void raise(uint3 at : SV_DispatchThreadID) {
     }
     // Between the four points around, those at its own depth first; which
     // four is dithered a little.
-    float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5 + (noise - 0.5) * 0.5;
+    float2 g = (float2(p) + 0.5) * inv_size * float2(PX, PY) - 0.5 + (noise - 0.5) * 0.5;
     int2 g0 = int2(floor(g));
     float2 f = g - float2(g0);
     float4 sr = 0, sg = 0, sb = 0;
     float sum = 0;
     for (int k = 0; k < 4; k++) {
         int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
-        float z = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
+        float z = seen_z(int2((float2(q) + 0.5) * size / float2(PX, PY)), max_p);
         float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
         float w = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
         uint at0 = (q.y * PX + q.x) * 3;
@@ -827,6 +877,24 @@ fn uav_barrier(list: &ID3D12GraphicsCommandList) {
     let barrier = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
     // SAFETY: an open list; the barrier names no resource.
     unsafe { list.ResourceBarrier(&[barrier]) };
+}
+
+fn uav_barrier_for(list: &ID3D12GraphicsCommandList, resource: &ID3D12Resource) {
+    let mut barrier = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                pResource: std::mem::ManuallyDrop::new(Some(resource.clone())),
+            }),
+        },
+    };
+    // SAFETY: `resource` is a live D3D12 buffer; `pResource` is dropped right after.
+    unsafe {
+        list.ResourceBarrier(std::slice::from_ref(&barrier));
+        std::mem::ManuallyDrop::drop(&mut (*barrier.Anonymous.UAV).pResource);
+        std::mem::ManuallyDrop::drop(&mut barrier.Anonymous.UAV);
+    }
 }
 
 /// Whether the light of a frame has been kept: the estimate has something
@@ -1093,22 +1161,29 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
-        let run = |pso: &ID3D12PipelineState, x, y, z| {
-            l.SetPipelineState(pso);
-            l.Dispatch(x, y, z);
-            uav_barrier(l);
-        };
         match role {
             Role::Radiance => {
-                run(&pass.keep, 8, 9, 1);
-                run(&pass.mean, 1, 1, 1);
+                l.SetPipelineState(&pass.keep);
+                l.Dispatch(8, 9, 1);
+                uav_barrier_for(l, &pass.cells);
+                l.SetPipelineState(&pass.mean);
+                l.Dispatch(1, 1, 1);
+                uav_barrier_for(l, &pass.cells);
                 KEPT.store(true, Ordering::Relaxed);
             }
-            Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
+            Role::Air => {
+                l.SetPipelineState(&pass.air);
+                l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2));
+                uav_barrier(l);
+            }
             Role::Resolve => {
                 if constant == 0.0 {
-                    run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 45, 1);
+                    l.SetPipelineState(&pass.place);
+                    l.Dispatch(8, 9, 1);
+                    uav_barrier_for(l, &pass.cells);
+                    l.SetPipelineState(&pass.gather);
+                    l.Dispatch(20, 12, 1);
+                    uav_barrier_for(l, &pass.points);
                     GATHERED.store(true, Ordering::Relaxed);
                 }
                 let raise = if crate::pipeline::builder_runs() {
@@ -1116,15 +1191,23 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 } else {
                     pass.raise_untraced_outliers.as_ref().unwrap_or(&pass.raise)
                 };
-                run(raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                l.SetPipelineState(raise);
+                l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                uav_barrier(l);
             }
             Role::Miss => {
                 // The points afresh, from this frame's depth: the diffuse
                 // stand-in makes them later in the frame.
-                run(&pass.place, 8, 9, 1);
-                run(&pass.gather, 20, 45, 1);
+                l.SetPipelineState(&pass.place);
+                l.Dispatch(8, 9, 1);
+                uav_barrier_for(l, &pass.cells);
+                l.SetPipelineState(&pass.gather);
+                l.Dispatch(20, 12, 1);
+                uav_barrier_for(l, &pass.points);
                 GATHERED.store(true, Ordering::Relaxed);
-                run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                l.SetPipelineState(&pass.reflect);
+                l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                uav_barrier(l);
             }
         }
     }
@@ -1343,6 +1426,10 @@ mod tests {
     #[test]
     fn diffuse_probe_outlier_and_core_shaders_compile() {
         for (part, entry) in [
+            ("KEEP", s!("keep")),
+            ("KEEP", s!("mean")),
+            ("PLACE", s!("place")),
+            ("GATHER", s!("gather")),
             ("RAISE", s!("raise")),
             ("RAISE_OUTLIERS", s!("raise")),
             ("AIR", s!("clear_air")),
