@@ -144,13 +144,20 @@ pub fn home_override() -> Option<PathBuf> {
 /// `%LOCALAPPDATA%/victory/<name>` (elsewhere the XDG or home cache), or
 /// `VICTORY_HOME/<name>`.
 fn default_dir(name: &str) -> Result<PathBuf> {
-    if let Some(home) = home_override() {
+    default_dir_from(name, |k| std::env::var_os(k))
+}
+
+fn default_dir_from(
+    name: &str,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<PathBuf> {
+    let non_empty = |k: &str| env(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if let Some(home) = non_empty("VICTORY_HOME") {
         return Ok(home.join(name));
     }
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+    let base = non_empty("LOCALAPPDATA")
+        .or_else(|| non_empty("XDG_CACHE_HOME"))
+        .or_else(|| non_empty("HOME").map(|h| h.join(".cache")))
         .context("cannot determine a user directory; set VICTORY_CACHE_DIR and VICTORY_DATA_DIR")?;
     Ok(base.join("victory").join(name))
 }
@@ -243,5 +250,38 @@ mod tests {
             ..Default::default()
         };
         assert!(cfg.data_subdir("x").is_err());
+    }
+
+    #[test]
+    fn default_dir_ignores_empty_env_vars() {
+        let env_home = |k: &str| match k {
+            "VICTORY_HOME" | "LOCALAPPDATA" | "XDG_CACHE_HOME" => Some(OsString::new()),
+            "HOME" => Some(OsString::from("/tmp/user")),
+            _ => None,
+        };
+        assert_eq!(
+            default_dir_from("cache", env_home).unwrap(),
+            PathBuf::from("/tmp/user")
+                .join(".cache")
+                .join("victory")
+                .join("cache")
+        );
+
+        let env_xdg = |k: &str| match k {
+            "LOCALAPPDATA" => Some(OsString::new()),
+            "XDG_CACHE_HOME" => Some(OsString::from("/tmp/xdg")),
+            "HOME" => Some(OsString::from("/tmp/user")),
+            _ => None,
+        };
+        assert_eq!(
+            default_dir_from("cache", env_xdg).unwrap(),
+            PathBuf::from("/tmp/xdg").join("victory").join("cache")
+        );
+
+        let env_all_empty = |k: &str| match k {
+            "VICTORY_HOME" | "LOCALAPPDATA" | "XDG_CACHE_HOME" | "HOME" => Some(OsString::new()),
+            _ => None,
+        };
+        assert!(default_dir_from("cache", env_all_empty).is_err());
     }
 }
