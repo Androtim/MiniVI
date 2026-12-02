@@ -1583,9 +1583,6 @@ impl Memory {
 /// A list with this key ([`HostList::used`]) asks the builder for sizes.
 const SIZES: usize = usize::MAX - (9 << 33);
 
-/// Whether at least one BVH builder compacted-size query has been recorded.
-static SIZES_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// How dynamic BVH compacted-size queries (`asks_size`) synchronize with the CPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SizesSync {
@@ -1628,11 +1625,6 @@ pub(crate) fn sizes_sync_on() -> bool {
 /// Whether legacy eager submission-site wait (`VICTORY_BVH_SIZES_WAIT=1`) is requested.
 pub(crate) fn sizes_wait_eager() -> bool {
     sizes_sync() == SizesSync::Eager
-}
-
-/// Whether any dynamic BVH compacted-size query has been recorded in this process.
-pub(crate) fn sizes_seen() -> bool {
-    SIZES_SEEN.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Whether `list` recorded an `asks_size` query under active sync.
@@ -1786,9 +1778,10 @@ pub(crate) fn ready(
     let builds = use_ != Use::Reads;
     if builds && sizes_sync_on() && asks_size(written, constants, threads) {
         list.first_use(SIZES);
-        SIZES_SEEN.store(true, std::sync::atomic::Ordering::Release);
         for &at in written {
-            crate::shadow::wake_quiet(at);
+            if crate::shadow::in_buffer(at, 1).is_some_and(|b| b.1 <= BACK) {
+                crate::shadow::wake_quiet(at);
+            }
         }
     }
     while builds && m.free.len() < spare_pages() && m.pages.len() + m.free.len() < most_pages() && m.another() {}

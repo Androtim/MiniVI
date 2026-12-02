@@ -537,8 +537,9 @@ enum Job {
     /// they run in.
     Run(usize, Vec<crate::list::Detached>, Vec<usize>),
     /// A submission whose lists are being translated ([`crate::list::thin`]):
-    /// the parts of it are known when they are.
-    Lists(usize, Recordings),
+    /// the parts of it are known when they are. The `bool` records whether
+    /// any thin recording in the batch dispatched a potential `SIZES` query.
+    Lists(usize, Recordings, bool),
     /// Parts taken along with a submission ([`crate::host::joins`]): where they
     /// begin in the order, and the signals given behind them.
     Joined(usize, Vec<crate::list::Detached>, Vec<usize>, Vec<usize>, Vec<(usize, u64)>),
@@ -570,7 +571,7 @@ impl Work for Job {
         match self {
             &Job::Wait(fence, value) => Some(Ask::Wait(fence, value)),
             Job::Value(_, wait) => Some(Ask::Value(*wait)),
-            Job::Lists(_, lists) => Some(Ask::Lists(lists.clone())),
+            Job::Lists(_, lists, _) => Some(Ask::Lists(lists.clone())),
             _ => None,
         }
     }
@@ -580,13 +581,18 @@ impl Work for Job {
     }
 
     fn unfold(self) -> Vec<Self> {
-        let Job::Lists(queue, recordings) = self else {
+        let Job::Lists(queue, recordings, had_sizes) = self else {
             return vec![self];
         };
         let lists: Vec<This> = recordings.iter().map(|r| r.back()).collect();
         let jobs = jobs_of(queue as This, &lists);
+        // Paired with `has_pending_sizes`: publish `SIZES_QUEUED` before marking
+        // `THIN_SIZES_DONE` so a reader inspecting `THIN_SIZES_DONE` first never
+        // misses a newly unfolded `SIZES` list.
         note_queued_sizes(&jobs);
-        THIN_DONE.fetch_add(1, Release);
+        if had_sizes {
+            THIN_SIZES_DONE.fetch_add(1, Release);
+        }
         // It stood for one submission not begun.
         let runs = jobs.iter().filter(|j| j.runs()).count() as u64;
         QUEUED.fetch_add(runs, Relaxed);
@@ -798,8 +804,8 @@ static LANE: Lane<Job> = Lane::new();
 
 static SIZES_QUEUED: AtomicU64 = AtomicU64::new(0);
 static SIZES_DONE: AtomicU64 = AtomicU64::new(0);
-static THIN_QUEUED: AtomicU64 = AtomicU64::new(0);
-static THIN_DONE: AtomicU64 = AtomicU64::new(0);
+static THIN_SIZES_QUEUED: AtomicU64 = AtomicU64::new(0);
+static THIN_SIZES_DONE: AtomicU64 = AtomicU64::new(0);
 
 fn job_size_lists(job: &Job) -> u64 {
     match job {
@@ -818,12 +824,27 @@ fn note_queued_sizes(jobs: &[Job]) {
     }
 }
 
+fn pending_sizes(
+    sync_on: bool,
+    thin_done: u64,
+    thin_queued: u64,
+    sizes_done: u64,
+    sizes_queued: u64,
+) -> bool {
+    sync_on && (thin_done < thin_queued || sizes_done < sizes_queued)
+}
+
 /// Whether async submission queues still hold un-submitted `SIZES` work or
 /// untranslated thin recordings that may contain a BVH compacted-size query.
 pub(super) fn has_pending_sizes() -> bool {
-    crate::memory::sizes_seen()
-        && (SIZES_DONE.load(Acquire) < SIZES_QUEUED.load(Acquire)
-            || THIN_DONE.load(Acquire) < THIN_QUEUED.load(Acquire))
+    // Load `THIN_SIZES_DONE` before `SIZES_QUEUED` (reverse of `Job::unfold`'s
+    // `note_queued_sizes` -> `THIN_SIZES_DONE` Release stores) so a reader
+    // observing `thin_done == thin_queued` is synchronized-with `SIZES_QUEUED`.
+    let thin_done = THIN_SIZES_DONE.load(Acquire);
+    let thin_queued = THIN_SIZES_QUEUED.load(Acquire);
+    let sizes_done = SIZES_DONE.load(Acquire);
+    let sizes_queued = SIZES_QUEUED.load(Acquire);
+    pending_sizes(crate::memory::sizes_sync_on(), thin_done, thin_queued, sizes_done, sizes_queued)
 }
 
 /// Presents put in the line since the start, and those that have gone: a
@@ -1013,11 +1034,14 @@ pub(super) fn submit(this: This, lists: &[This]) {
         if recordings.is_empty() {
             return;
         }
+        let had_sizes = crate::memory::sizes_sync_on() && recordings.iter().any(|r| r.has_sizes());
+        if had_sizes {
+            THIN_SIZES_QUEUED.fetch_add(1, Release);
+        }
         let before = QUEUED.fetch_add(1, Relaxed);
         STATS[DEPTH].fetch_add(before, Relaxed);
         STATS[DEEPEST].fetch_max(before + 1, Relaxed);
-        THIN_QUEUED.fetch_add(1, Release);
-        LANE.push(queue, [Job::Lists(queue, recordings)]);
+        LANE.push(queue, [Job::Lists(queue, recordings, had_sizes)]);
         room(before + 1);
         return;
     }
@@ -1566,5 +1590,17 @@ mod tests {
         // A third present: the one ahead is not the title's last but one.
         lane.push(1, [T::Present("three", log.clone())]);
         assert!(!released(5));
+    }
+
+    #[test]
+    fn pending_sizes_triggers_only_on_size_batches_and_unfold_handoff() {
+        // Normal thin frames with no size-query recordings do not drain at Present.
+        assert!(!pending_sizes(true, 0, 0, 0, 0));
+        assert!(!pending_sizes(true, 4, 4, 3, 3));
+        // Pending thin batch containing a size query or unfolded `SIZES` list triggers settle.
+        assert!(pending_sizes(true, 0, 1, 0, 0));
+        assert!(pending_sizes(true, 1, 1, 0, 1));
+        // Sync disabled ignores counters.
+        assert!(!pending_sizes(false, 0, 1, 0, 1));
     }
 }
