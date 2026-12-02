@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use anyhow::Result;
 use victory_shader::emit::host::{self, Host};
@@ -420,7 +420,7 @@ fn for_sources<T: Sync>(jobs: &[T], threads: usize, work: impl Fn(&T) + Sync) {
     }
 }
 
-/// Skip known texture, media, audio, and metadata packs that cannot contain shader containers.
+/// Skip known non-shader asset, media, text, and font files that cannot contain shader containers.
 fn may_hold_shaders(path: &std::path::Path) -> bool {
     match path.extension().and_then(|e| e.to_str()) {
         None => true,
@@ -439,6 +439,26 @@ fn may_hold_shaders(path: &std::path::Path) -> bool {
                 | "pri"
                 | "config"
                 | "alignmentchunk"
+                | "txt"
+                | "log"
+                | "json"
+                | "ini"
+                | "pdb"
+                | "svg"
+                | "ico"
+                | "bmp"
+                | "tga"
+                | "wav"
+                | "ogg"
+                | "mp3"
+                | "mp4"
+                | "webm"
+                | "ttf"
+                | "otf"
+                | "woff"
+                | "woff2"
+                | "csv"
+                | "md"
         ),
     }
 }
@@ -464,6 +484,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let started = std::time::Instant::now();
     let seen = Mutex::new(HashSet::new());
     let done = AtomicUsize::new(0);
+    let last_report_sec = AtomicU64::new(0);
     let failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
     // Counted first, from metadata alone, so progress has a total to print against.
     let mut files = Vec::new();
@@ -496,7 +517,16 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
             match victory_hle::modules::d3d12x::precompile(&bytes) {
                 Ok(_) => {
                     let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                    if n.is_multiple_of(1000) {
+                    let secs = started.elapsed().as_secs();
+                    let last = last_report_sec.load(Ordering::Relaxed);
+                    let time_due = secs >= last.saturating_add(3)
+                        && last_report_sec
+                            .compare_exchange(last, secs, Ordering::Relaxed, Ordering::Relaxed)
+                            .is_ok();
+                    if n.is_multiple_of(500) || time_due {
+                        if n.is_multiple_of(500) {
+                            last_report_sec.store(secs, Ordering::Relaxed);
+                        }
                         println!("{}", progress_line(n, at, started.elapsed().as_secs_f64()));
                     }
                 }

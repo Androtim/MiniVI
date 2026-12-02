@@ -39,6 +39,69 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
+fn compute_settings_bytes_with<F: Fn(&str) -> Option<std::ffi::OsString>>(var: F) -> Vec<u8> {
+    let limit = victory_shader::emit::loop_limit();
+    let mut bytes = env!("VICTORY_TRANSLATOR").as_bytes().to_vec();
+    bytes.extend_from_slice(&limit.to_le_bytes());
+    // Which group barriers wait is part of the translation too.
+    bytes.push(victory_shader::emit::group_sync());
+    // So are the switches that pick the form of a wave64 program:
+    // without them here a run with `VICTORY_WAVE_WIDE=0` was
+    // served the translations an earlier run of the same
+    // executable had cached with the switch unset.
+    for name in [
+        "VICTORY_WAVE_WIDE",
+        "VICTORY_WAVE_DEEP_SKIPS",
+        "VICTORY_WAVE_OWN_BITS",
+        "VICTORY_WAVE_LOCAL",
+        "VICTORY_F16_NEAREST",
+        "VICTORY_FILTER_3D",
+        "VICTORY_HELPER_OWN",
+        "VICTORY_FIRSTLANE_OWN",
+        "VICTORY_FIRST_HALF",
+        "VICTORY_STRICT_JOINS",
+        "VICTORY_MESH_OUTPUT_STRICT",
+        "VICTORY_BVH_FENCES",
+        "VICTORY_BVH_BOUNDS",
+        "VICTORY_BVH_BUILDER",
+        "VICTORY_BVH_MISS",
+        "VICTORY_BVH_NO_HIT",
+        "VICTORY_SHADOW_RAYS_LIT",
+        "VICTORY_MEMORY_NEAR",
+        "VICTORY_THREAD_TICKET",
+        "VICTORY_LDS_LOOP_ATOMICS",
+        "VICTORY_LDS_BOUNDS",
+        "VICTORY_HDR_CLAMP",
+        "VICTORY_CODE_TABLE_PRIVATE",
+        // Exact rewrites in `victory_shader::emit::cost`.
+        "VICTORY_MINMAX_NONZERO",
+        "VICTORY_MED3_CLAMP",
+    ] {
+        bytes.extend_from_slice(name.as_bytes());
+        bytes.push(b'=');
+        if let Some(value) = var(name) {
+            bytes.extend_from_slice(value.as_encoded_bytes());
+        }
+        bytes.push(0);
+    }
+    // So is whether pixel programs keep the console's early depth test
+    // (`VICTORY_EARLY_DEPTH=1`): only while it is on, so that the
+    // translations cached without it are still served without it.
+    if var("VICTORY_EARLY_DEPTH").is_some_and(|v| v == "1") {
+        bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
+        bytes.push(0);
+    }
+    // And which clean-up passes ran over the translated code.
+    bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
+    bytes
+}
+
+/// Stable 256-bit stamp of the shader translator sources and shader-affecting
+/// switches, computed without creating a D3D12 device.
+pub fn translation_settings_stamp() -> [u8; 32] {
+    *blake3::hash(&compute_settings_bytes_with(|name| std::env::var_os(name))).as_bytes()
+}
+
 /// What identifies a translation beside its container: the translator
 /// (the BLAKE3 of its sources, `build.rs`), the settings it runs with, and
 /// what it was told of the host. Not our executable: a rebuild of anything
@@ -56,62 +119,18 @@ fn build() -> [u8; 32] {
                 "VICTORY_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
-        let mut bytes = env!("VICTORY_TRANSLATOR").as_bytes().to_vec();
-        bytes.extend_from_slice(&limit.to_le_bytes());
-        // Which group barriers wait is part of the translation too.
-        bytes.push(victory_shader::emit::group_sync());
-        // So are the switches that pick the form of a wave64 program:
-        // without them here a run with `VICTORY_WAVE_WIDE=0` was
-        // served the translations an earlier run of the same
-        // executable had cached with the switch unset.
-        for name in [
-            "VICTORY_WAVE_WIDE",
-            "VICTORY_WAVE_DEEP_SKIPS",
-            "VICTORY_WAVE_OWN_BITS",
-            "VICTORY_WAVE_LOCAL",
-            "VICTORY_F16_NEAREST",
-            "VICTORY_FILTER_3D",
-            "VICTORY_HELPER_OWN",
-            "VICTORY_FIRSTLANE_OWN",
-            "VICTORY_FIRST_HALF",
-            "VICTORY_STRICT_JOINS",
-            "VICTORY_MESH_OUTPUT_STRICT",
-            "VICTORY_BVH_FENCES",
-            "VICTORY_BVH_BOUNDS",
-            "VICTORY_BVH_BUILDER",
-            "VICTORY_BVH_MISS",
-            "VICTORY_BVH_NO_HIT",
-            "VICTORY_SHADOW_RAYS_LIT",
-            "VICTORY_MEMORY_NEAR",
-            "VICTORY_THREAD_TICKET",
-            "VICTORY_LDS_LOOP_ATOMICS",
-            "VICTORY_LDS_BOUNDS",
-            "VICTORY_HDR_CLAMP",
-            "VICTORY_CODE_TABLE_PRIVATE",
-            // Exact rewrites in `victory_shader::emit::cost`.
-            "VICTORY_MINMAX_NONZERO",
-            "VICTORY_MED3_CLAMP",
-        ] {
-            bytes.extend_from_slice(name.as_bytes());
-            bytes.push(b'=');
-            if let Some(value) = std::env::var_os(name) {
-                bytes.extend_from_slice(value.as_encoded_bytes());
-            }
-            bytes.push(0);
-        }
-        // So is whether pixel programs keep the console's early depth test
-        // (`VICTORY_EARLY_DEPTH=1`): only while it is on, so that the
-        // translations cached without it are still served without it.
         if victory_shader::emit::early_depth() {
             tracing::info!(
                 "VICTORY_EARLY_DEPTH=1: pixel programs whose console code tests depth before them get the host's early depth-stencil test"
             );
-            bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
-            bytes.push(0);
         }
-        // And which clean-up passes ran over the translated code.
-        bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
-        bytes
+        compute_settings_bytes_with(|name| {
+            if name == "VICTORY_EARLY_DEPTH" {
+                victory_shader::emit::early_depth().then(|| std::ffi::OsString::from("1"))
+            } else {
+                std::env::var_os(name)
+            }
+        })
     });
     let mut hash = blake3::Hasher::new();
     hash.update(fixed);
@@ -487,5 +506,15 @@ mod tests {
         legacy.code_table.clear();
         let legacy_bytes = encode(&legacy);
         assert_eq!(decode(&legacy_bytes), Some(legacy));
+    }
+
+    #[test]
+    fn translation_settings_stamp_tracks_shader_switches_deterministically() {
+        assert_eq!(translation_settings_stamp(), translation_settings_stamp());
+        let base = compute_settings_bytes_with(|_| None);
+        let alt = compute_settings_bytes_with(|name| {
+            (name == "VICTORY_EARLY_DEPTH").then(|| std::ffi::OsString::from("1"))
+        });
+        assert_ne!(base, alt);
     }
 }

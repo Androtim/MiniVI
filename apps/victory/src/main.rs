@@ -305,6 +305,9 @@ enum Command {
         /// (defaults to every logical core for shaders, two thirds for warming).
         #[arg(long)]
         jobs: Option<NonZeroUsize>,
+        /// Run in automatic first-run warmup mode (compact banner).
+        #[arg(long, hide = true)]
+        auto: bool,
     },
     /// Play: the title with this fork's settings, as a start with no
     /// command at all does (a double click on the program inside a GDK title
@@ -423,10 +426,16 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     if let Command::Play(options) = &cli.command {
         // (Read before `prepare` clears the `VICTORY_...` variables: the menu's restart sets it.)
-        let preload = options.preload || std::env::var_os("VICTORY_PRELOAD").is_some_and(|v| v == "1");
+        let explicit_preload = options.preload || std::env::var_os("VICTORY_PRELOAD").is_some_and(|v| v == "1");
         let done = play::prepare(options).and_then(|ready| {
-            if preload {
-                play::preload(&ready.exe);
+            let auto_env = std::env::var_os("VICTORY_AUTO_PRELOAD");
+            let skip_warm_probe =
+                explicit_preload || options.no_preload || auto_env.as_deref().is_some_and(|v| v == "0");
+            let warm = skip_warm_probe || play::cache_is_warm(&ready.exe);
+            match play::decide_preload(explicit_preload, options.no_preload, auto_env.as_deref(), warm) {
+                play::PreloadAction::Explicit => play::preload(&ready.exe, false),
+                play::PreloadAction::Auto => play::preload(&ready.exe, true),
+                play::PreloadAction::Skip => {}
             }
             victory_core::logging::init("info");
             // F1's MFG UNLOCKER: the mod, before the layer makes its device or loads Streamline.
@@ -488,12 +497,21 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
         #[cfg(windows)]
-        Command::Preload { paths, jobs } => {
+        Command::Preload { paths, jobs, auto } => {
             let jobs = jobs.map(NonZeroUsize::get);
-            play::explain_preload();
-            translate::precompile(paths, jobs)?;
+            let resolved = crate::default_paths(paths)?;
+            if auto {
+                play::explain_auto_preload();
+            } else {
+                play::explain_preload();
+            }
+            translate::precompile(resolved.clone(), jobs)?;
             warm::run(jobs, None, false, false, None)?;
-            warm::into_library(jobs)
+            warm::into_library(jobs)?;
+            for folder in &resolved {
+                play::write_preload_stamp(folder);
+            }
+            Ok(())
         }
         #[cfg(windows)]
         Command::Play(_) => unreachable!("handled above"),
