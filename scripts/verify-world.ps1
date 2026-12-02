@@ -113,7 +113,8 @@ $envVars = @{
     VICTORY_SYNC_FINE               = '1'
     VICTORY_HEAP_SYNC_AT_SUBMIT     = '1'
     VICTORY_AMBIENT                 = '0.8'
-    VICTORY_AMBIENT_AIR             = '1.5'
+    VICTORY_AMBIENT_AIR             = '1'
+    VICTORY_BVH_MISS                = '1'
     VICTORY_EARLY_DEPTH             = '1'
     VICTORY_LEAVE_OUT               = '02384a60fda6f2d0,731a39171b568298'
     VICTORY_PIPELINE_BOOK           = '1'
@@ -163,7 +164,8 @@ if ($PlayParity) {
         $envVars.VICTORY_LEVELS_ON_DEMAND = '0'
     }
 }
-if ($FrameGen -and $DlssMode -ne 'off' -and (Test-Path $slDir)) {
+$frameGenActive = $FrameGen -and $DlssMode -ne 'off' -and (Test-Path $slDir)
+if ($frameGenActive) {
     $envVars.VICTORY_FRAMEGEN = '1'
     $envVars.VICTORY_FRAMEGEN_X = '2'
     $envVars.VICTORY_TEXTURE_ROOM_PERCENT = '86'
@@ -172,17 +174,18 @@ if ($FrameGen -and $DlssMode -ne 'off' -and (Test-Path $slDir)) {
 }
 if ($LowVram -or $PlayParity) {
     $is4k = ($Res -eq '4k') -and ($Console -ne 'series-s')
-    if ($LowVram -and $Console -eq 'series-x') {
+    if ($Console -eq 'series-x') {
         $envVars.VICTORY_TEXTURE_CATCHUP = '0'
         $envVars.VICTORY_TEXTURE_STAGE_MS = '16'
     }
     $envVars.VICTORY_CARD_BUFFERS_MB = if ($is4k) { '384' } elseif ($RayTracing) { '512' } else { '1024' }
     $envVars.VICTORY_CARD_WINDOWS_MB = if ($is4k) { '128' } else { '256' }
     $envVars.VICTORY_CARD_ROOM_FOR_TARGETS_MB = if ($is4k) { '2048' } else { '512' }
-    if ($is4k -and -not $FrameGen) {
+    $envVars.VICTORY_DSTORAGE_STAGING_MB = '64'
+    $envVars.VICTORY_SLOT_EVICT_PERCENT = if ($frameGenActive) { '84' } elseif ($is4k) { '85' } else { '86' }
+    $envVars.VICTORY_SLOT_EVICT_LOW_PERCENT = if ($frameGenActive) { '78' } elseif ($is4k) { '78' } else { '80' }
+    if ($is4k -or -not $frameGenActive) {
         $envVars.VICTORY_TEXTURE_ROOM_PERCENT = '88'
-        $envVars.VICTORY_SLOT_EVICT_PERCENT = '85'
-        $envVars.VICTORY_SLOT_EVICT_LOW_PERCENT = '78'
     }
     if ($RayTracing) {
         $envVars.VICTORY_RT_MEMORY_MB = '768'
