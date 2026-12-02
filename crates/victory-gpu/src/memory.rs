@@ -1583,43 +1583,84 @@ impl Memory {
 /// A list with this key ([`HostList::used`]) asks the builder for sizes.
 const SIZES: usize = usize::MAX - (9 << 33);
 
-/// Whether a submission that asks for the sizes of structures is waited for,
-/// and landed, before the title goes on (`VICTORY_BVH_SIZES_WAIT=1`; off).
-///
-/// Off: it does not help. In run light-15, with it, 33 of 154 copies had the
-/// slot's old size still (all of them recorded one frame after the size was
-/// asked for) against 53 of 230 in light-11, 48 of 275 dynamic structures
-/// were good, and the title asks in every frame, so every frame waits (109 ms
-/// against 90). The title reads the slot before our submission of the asking
-/// list is through, or reads it for another purpose; not known.
-///
-/// The title asks for a new structure's compacted size (a program of one
-/// thread stores it into a small buffer), reads it a frame or two later
-/// without looking whether it is there, takes memory of that size and copies
-/// the structure into it. With submissions that land up to two frames late it
-/// read what the slot held before, some other structure's size, and the copy
-/// wrote over its neighbours: of 230 such copies of run light-11, 99 were
-/// asked for two frames earlier and landed in that frame, none of those with
-/// the right size.
-fn sizes_wait() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_SIZES_WAIT").is_some_and(|v| v == "1"))
+/// Whether at least one BVH builder compacted-size query has been recorded.
+static SIZES_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How dynamic BVH compacted-size queries (`asks_size`) synchronize with the CPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SizesSync {
+    /// No size-query synchronization (`VICTORY_BVH_SIZES_SYNC=0` without `WAIT=1`).
+    Off,
+    /// Non-stalling frame-boundary sync (`VICTORY_BVH_SIZES_SYNC=1`, default):
+    /// records the query's flight number and settles up to that flight at
+    /// `Present` without mid-frame pipeline drains.
+    Deferred,
+    /// Legacy opt-in eager wait (`VICTORY_BVH_SIZES_WAIT=1`), upgraded to wait
+    /// only for the query flight rather than draining later flights.
+    Eager,
+}
+
+fn sizes_sync_mode(wait_env: Option<&str>, sync_env: Option<&str>) -> SizesSync {
+    if wait_env == Some("1") {
+        SizesSync::Eager
+    } else if sync_env == Some("0") {
+        SizesSync::Off
+    } else {
+        SizesSync::Deferred
+    }
+}
+
+fn sizes_sync() -> SizesSync {
+    static MODE: std::sync::OnceLock<SizesSync> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let wait_env = std::env::var("VICTORY_BVH_SIZES_WAIT").ok();
+        let sync_env = std::env::var("VICTORY_BVH_SIZES_SYNC").ok();
+        sizes_sync_mode(wait_env.as_deref(), sync_env.as_deref())
+    })
+}
+
+/// Whether dynamic BVH compacted-size sync is active (only triggers on
+/// `Use::Builds` dispatches matching `asks_size`; zero cost when off).
+pub(crate) fn sizes_sync_on() -> bool {
+    sizes_sync() != SizesSync::Off
+}
+
+/// Whether legacy eager submission-site wait (`VICTORY_BVH_SIZES_WAIT=1`) is requested.
+pub(crate) fn sizes_wait_eager() -> bool {
+    sizes_sync() == SizesSync::Eager
+}
+
+/// Whether any dynamic BVH compacted-size query has been recorded in this process.
+pub(crate) fn sizes_seen() -> bool {
+    SIZES_SEEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Whether `list` recorded an `asks_size` query under active sync.
+pub(crate) fn list_has_sizes(list: &HostList) -> bool {
+    sizes_sync_on() && list.used(SIZES)
+}
+
+/// Matches the BVH builder size-query dispatch signature (`threads == [1, 1, 1]`
+/// and `[lo, hi in 1..0x20, mode in 1..=3, ...]`).
+fn asks_size_shape(constants: &[u32], threads: Option<[u32; 3]>) -> bool {
+    threads == Some([1, 1, 1]) && matches!(*constants, [_, hi, 1..=3, ..] if (1..0x20).contains(&hi))
 }
 
 /// Whether a dispatch of the builder is its program of a structure's size:
 /// one thread, the structure's address and what to store (1: the compacted
-/// size) as constants, a small title buffer to store into.
+/// size) as constants, and a small title buffer to store into.
 fn asks_size(written: &[u64], constants: &[u32], threads: Option<[u32; 3]>) -> bool {
-    threads == Some([1, 1, 1])
-        && matches!(*constants, [_, hi, 1..=3, ..] if (1..0x20).contains(&hi))
-        && written.first().is_some_and(|&at| crate::shadow::in_buffer(at, 1).is_some_and(|b| b.1 <= BACK))
+    asks_size_shape(constants, threads)
+        && written
+            .iter()
+            .any(|&at| crate::shadow::in_buffer(at, 1).is_some_and(|b| b.1 <= BACK))
 }
 
 /// Whether one of `lists` asks for sizes.
 pub(crate) fn asked_sizes<'a>(lists: impl Iterator<Item = &'a HostList>) -> bool {
     let mut lists = lists;
-    let asked = sizes_wait() && lists.any(|l| l.used(SIZES));
-    if asked {
+    let asked = sizes_sync_on() && lists.any(|l| l.used(SIZES));
+    if asked && sizes_wait_eager() {
         static TIMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = TIMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if n.is_power_of_two() || n.is_multiple_of(100) {
@@ -1743,8 +1784,12 @@ pub(crate) fn ready(
         m.trace.dispatch(frame, list, addresses, written, constants, threads);
     }
     let builds = use_ != Use::Reads;
-    if builds && sizes_wait() && asks_size(written, constants, threads) {
+    if builds && sizes_sync_on() && asks_size(written, constants, threads) {
         list.first_use(SIZES);
+        SIZES_SEEN.store(true, std::sync::atomic::Ordering::Release);
+        for &at in written {
+            crate::shadow::wake_quiet(at);
+        }
     }
     while builds && m.free.len() < spare_pages() && m.pages.len() + m.free.len() < most_pages() && m.another() {}
     m.stats.uses[usize::from(builds)] += 1;
@@ -2497,5 +2542,26 @@ void main() {
         refreshed.fetch_max(chunk.dirty_epoch, std::sync::atomic::Ordering::AcqRel);
         refreshed.fetch_max(1, std::sync::atomic::Ordering::AcqRel);
         assert_eq!(refreshed.load(std::sync::atomic::Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn sizes_sync_mode_defaults_to_deferred_and_respects_overrides() {
+        assert_eq!(sizes_sync_mode(None, None), SizesSync::Deferred);
+        assert_eq!(sizes_sync_mode(Some("0"), Some("1")), SizesSync::Deferred);
+        assert_eq!(sizes_sync_mode(None, Some("0")), SizesSync::Off);
+        assert_eq!(sizes_sync_mode(Some("1"), Some("0")), SizesSync::Eager);
+        assert_eq!(sizes_sync_mode(Some("1"), None), SizesSync::Eager);
+    }
+
+    #[test]
+    fn asks_size_shape_matches_compacted_size_dispatch_constants() {
+        assert!(asks_size_shape(&[0x1234_0000, 0x5, 1, 0], Some([1, 1, 1])));
+        assert!(asks_size_shape(&[0x1234_0000, 0x1F, 3], Some([1, 1, 1])));
+        // Wrong thread group size, hi == 0 or >= 0x20, or mode outside 1..=3.
+        assert!(!asks_size_shape(&[0x1234_0000, 0x5, 1], Some([32, 1, 1])));
+        assert!(!asks_size_shape(&[0x1234_0000, 0, 1], Some([1, 1, 1])));
+        assert!(!asks_size_shape(&[0x1234_0000, 0x20, 1], Some([1, 1, 1])));
+        assert!(!asks_size_shape(&[0x1234_0000, 0x5, 0], Some([1, 1, 1])));
+        assert!(!asks_size_shape(&[0x1234_0000, 0x5, 4], Some([1, 1, 1])));
     }
 }

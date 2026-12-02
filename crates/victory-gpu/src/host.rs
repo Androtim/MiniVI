@@ -5794,7 +5794,9 @@ mod place;
 mod prelude;
 mod reserved;
 mod send;
+mod sizes;
 pub(crate) use send::{goes_as_words, words_under};
+pub(crate) use sizes::settle_for_present as settle_sizes_for_present;
 mod sweep;
 pub(crate) use sweep::bury_lag;
 use sweep::{landed_lag, sweep_async_on, trigger_sweep};
@@ -7786,6 +7788,7 @@ impl Host {
         let after = std::time::Instant::now();
         let told = !sent.writes.is_empty();
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
+        let sizes_flight = sent.number;
         let most = {
             let mut line = line();
             let Line { line: items, written, narrow, lists: flying, target, .. } = &mut *line;
@@ -7815,12 +7818,15 @@ impl Host {
         if let Some(handoff) = sent.handoff {
             publish(handoff);
         }
+        if sizes {
+            sizes::record(sizes_flight);
+        }
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
         if told && !late_writes() {
             self.settle(&mut submitted, WHY_WRITES);
-        } else if sizes {
-            self.settle(&mut submitted, WHY_READ);
+        } else if sizes && crate::memory::sizes_wait_eager() {
+            sizes::settle_until(self, sizes_flight, &mut submitted, WHY_READ);
         } else if most && relay_exact() {
             // Until there are fewer, not until there are none.
             if !relay_wait_most(WHY_MOST, |line| line.lists < late_most(), late_most_wait()) {

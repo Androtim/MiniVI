@@ -958,6 +958,10 @@ extern "system" fn present(
     // and what that frees runs in its own order, before anything is forced.
     #[cfg(windows)]
     if behind::on() {
+        if behind::has_pending_sizes() {
+            behind::drain();
+        }
+        crate::host::settle_sizes_for_present();
         // The present goes into the line of what the queues were given.
     } else if crate::host::late() && !crate::host::late_free_present() {
         crate::host::settle_for_present();
@@ -965,8 +969,10 @@ extern "system" fn present(
         crate::host::settle_for_present();
     } else if crate::host::late() {
         // The present is sent ahead too: what waits for a value a flight
-        // will write runs behind that flight, and nothing is settled here.
+        // will write runs behind that flight; only prior `SIZES` flights
+        // land before the next frame reads compacted sizes.
         release_held(false);
+        crate::host::settle_sizes_for_present();
     }
     // shortcut: what a queue still holds at a present runs now, whatever
     // its fence: a wait is not kept across frames.

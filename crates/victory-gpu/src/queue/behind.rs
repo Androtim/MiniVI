@@ -585,6 +585,8 @@ impl Work for Job {
         };
         let lists: Vec<This> = recordings.iter().map(|r| r.back()).collect();
         let jobs = jobs_of(queue as This, &lists);
+        note_queued_sizes(&jobs);
+        THIN_DONE.fetch_add(1, Release);
         // It stood for one submission not begun.
         let runs = jobs.iter().filter(|j| j.runs()).count() as u64;
         QUEUED.fetch_add(runs, Relaxed);
@@ -730,11 +732,15 @@ impl Work for Job {
             Job::Run(queue, lists, order) => {
                 #[cfg(feature = "diagnostics")]
                 crate::capture::op(queue, || format!("RUN submission of {} lists (its thread's)", order.len()));
+                let done_sizes: u64 = lists.iter().filter(|d| crate::memory::list_has_sizes(d.host())).count() as u64;
                 let after = crate::host::two_queues::take_after(queue);
                 crate::host::two_queues::for_title(super::kind_of(queue), after, || match crate::host::host() {
                     Some(host) => host.execute_late(lists, order),
                     None => drop(lists),
                 });
+                if done_sizes > 0 {
+                    SIZES_DONE.fetch_add(done_sizes, Release);
+                }
                 QUEUED.fetch_sub(1, Release);
             }
             Job::Joined(queue, lists, order, parts, signals) => {
@@ -742,11 +748,15 @@ impl Work for Job {
                 crate::capture::op(queue, || {
                     format!("RUN {} parts of submissions in one, {} lists (its thread's)", 1 + parts.len(), order.len())
                 });
+                let done_sizes: u64 = lists.iter().filter(|d| crate::memory::list_has_sizes(d.host())).count() as u64;
                 let after = crate::host::two_queues::take_after(queue);
                 crate::host::two_queues::for_title(super::kind_of(queue), after, || match crate::host::host() {
                     Some(host) => host.execute_parts(lists, order, &parts),
                     None => drop(lists),
                 });
+                if done_sizes > 0 {
+                    SIZES_DONE.fetch_add(done_sizes, Release);
+                }
                 // (A part that had no list is one all the same.)
                 QUEUED.fetch_sub(1 + parts.len() as u64, Release);
                 for (fence, value) in signals {
@@ -785,6 +795,36 @@ impl Work for Job {
 }
 
 static LANE: Lane<Job> = Lane::new();
+
+static SIZES_QUEUED: AtomicU64 = AtomicU64::new(0);
+static SIZES_DONE: AtomicU64 = AtomicU64::new(0);
+static THIN_QUEUED: AtomicU64 = AtomicU64::new(0);
+static THIN_DONE: AtomicU64 = AtomicU64::new(0);
+
+fn job_size_lists(job: &Job) -> u64 {
+    match job {
+        Job::Run(_, lists, _) | Job::Joined(_, lists, _, _, _) => lists
+            .iter()
+            .filter(|d| crate::memory::list_has_sizes(d.host()))
+            .count() as u64,
+        _ => 0,
+    }
+}
+
+fn note_queued_sizes(jobs: &[Job]) {
+    let n: u64 = jobs.iter().map(job_size_lists).sum();
+    if n > 0 {
+        SIZES_QUEUED.fetch_add(n, Release);
+    }
+}
+
+/// Whether async submission queues still hold un-submitted `SIZES` work or
+/// untranslated thin recordings that may contain a BVH compacted-size query.
+pub(super) fn has_pending_sizes() -> bool {
+    crate::memory::sizes_seen()
+        && (SIZES_DONE.load(Acquire) < SIZES_QUEUED.load(Acquire)
+            || THIN_DONE.load(Acquire) < THIN_QUEUED.load(Acquire))
+}
 
 /// Presents put in the line since the start, and those that have gone: a
 /// submission put in when as many had been put as have gone now has no
@@ -976,6 +1016,7 @@ pub(super) fn submit(this: This, lists: &[This]) {
         let before = QUEUED.fetch_add(1, Relaxed);
         STATS[DEPTH].fetch_add(before, Relaxed);
         STATS[DEEPEST].fetch_max(before + 1, Relaxed);
+        THIN_QUEUED.fetch_add(1, Release);
         LANE.push(queue, [Job::Lists(queue, recordings)]);
         room(before + 1);
         return;
@@ -986,6 +1027,7 @@ pub(super) fn submit(this: This, lists: &[This]) {
     STATS[RUNS].fetch_add(runs, Relaxed);
     STATS[DEPTH].fetch_add(before, Relaxed);
     STATS[DEEPEST].fetch_max(before + runs, Relaxed);
+    note_queued_sizes(&jobs);
     LANE.push(queue, jobs);
     room(before + runs);
 }

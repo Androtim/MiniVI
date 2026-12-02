@@ -85,6 +85,23 @@ impl Quiet {
         self.note_compared_with(on(), from, to, changed_bytes);
     }
 
+    /// Wakes a muted tracker immediately (for example when a BVH size query
+    /// explicitly targets a small title buffer).
+    pub(crate) fn wake(&self) {
+        if !self.ready.load(Ordering::Acquire) {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.streak < QUIET_AFTER && state.range.is_none() {
+            return;
+        }
+        state.streak = 0;
+        state.audit = 0;
+        state.range = None;
+        self.ready.store(false, Ordering::Release);
+        WOKEN.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn note_compared_with(&self, enabled: bool, from: usize, to: usize, changed_bytes: usize) {
         if !enabled || from >= to {
             return;
@@ -227,5 +244,16 @@ mod tests {
         assert!(q2.should_skip_with(true, 0, 4096));
         assert!(!q2.should_skip_with(true, 4096, 8192));
         assert!(!q2.should_skip_with(true, 0, 4096));
+    }
+
+    #[test]
+    fn wake_resets_muted_state_immediately() {
+        let q = Quiet::default();
+        for _ in 0..QUIET_AFTER {
+            q.note_compared_with(true, 0, 4096, 0);
+        }
+        assert!(q.should_skip_with(true, 0, 4096));
+        q.wake();
+        assert!(!q.should_skip_with(true, 0, 4096));
     }
 }
