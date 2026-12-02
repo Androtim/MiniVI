@@ -9,7 +9,7 @@ use super::*;
 
 /// Analyzes `parts` and builds a [`Plan`] lifting every fully-verified BVH
 /// traversal loop into DXIL `RayQuery`.
-pub(in crate::emit::lower) fn analyze(parts: &Parts<'_>) -> Plan {
+pub(in crate::emit) fn analyze(parts: &Parts<'_>) -> Plan {
     let mut plan = Plan::default();
     if !super::super::super::hw_rt()
         || parts.native.stage != HwStage::Cs
@@ -209,8 +209,13 @@ pub(in crate::emit::lower) fn analyze(parts: &Parts<'_>) -> Plan {
                 if let Some(df) = other.inst_block_info.dyn_ray_flags {
                     other_seeds.push((df, other.header));
                 }
-                if let TlasKind::Heap { dynamic: Some(v), .. } = other.tlas_info.kind {
-                    other_seeds.push((v, other.header));
+                if let TlasKind::Heap {
+                    dynamic, dynamic2, ..
+                } = other.tlas_info.kind
+                {
+                    for v in [dynamic, dynamic2].into_iter().flatten() {
+                        other_seeds.push((v, other.header));
+                    }
                 }
                 // Also seed all header PHIs explicitly read inside `other`'s callback (user accumulators or invariants)!
                 if let Some(cb) = &other.tri_info.callback {
@@ -285,12 +290,13 @@ pub(in crate::emit::lower) fn analyze(parts: &Parts<'_>) -> Plan {
     let mut tlas_slot_map: BTreeMap<(u8, u32), u8> = BTreeMap::new();
     let mut next_tlas_slot = SLOT_TLAS_BASE;
     let mut all_lifted_blocks: HashSet<usize> = HashSet::new();
+    let mut heap_tlas_loads: Vec<Site> = Vec::new();
     let mut surviving_bvh32: Vec<(usize, Option<Site>, Vec<Value>)> = Vec::new();
     let mut surviving_meta: Vec<SurvivingMeta> = Vec::new();
 
     for (idx, cand) in candidates.into_iter().enumerate() {
         let tag = if cand.is_bvh32 { "bvh32" } else { "bvh64" };
-        let Some(mut fin) = final_results[idx].take() else {
+        let Some(fin) = final_results[idx].take() else {
             plan.skipped(tag, skip_reasons[idx].as_deref().unwrap_or("skipped"));
             if why {
                 let off = parts.p.blocks[cand.bvh_site.0].insts[cand.bvh_site.1].machine.offset;
@@ -326,9 +332,19 @@ pub(in crate::emit::lower) fn analyze(parts: &Parts<'_>) -> Plan {
                 };
                 TlasSource::RootTable { tlas_slot }
             }
-            TlasKind::Heap { const_off, dynamic } => {
-                fin.dead_sites.push((cand.tlas_info.load_site, 0));
-                TlasSource::Heap { const_off, dynamic }
+            TlasKind::Heap {
+                const_off,
+                dynamic,
+                dynamic2,
+                nonuniform,
+            } => {
+                heap_tlas_loads.push(cand.tlas_info.load_site);
+                TlasSource::Heap {
+                    const_off,
+                    dynamic,
+                    dynamic2,
+                    nonuniform,
+                }
             }
         };
 
@@ -388,7 +404,12 @@ pub(in crate::emit::lower) fn analyze(parts: &Parts<'_>) -> Plan {
                 CallbackKind::Blocks { blocks, .. } => {
                     plan.callback_blocks.extend(blocks.iter().copied());
                 }
-                CallbackKind::Inline { .. } => {}
+                CallbackKind::Inline { block, start, end } => {
+                    plan.inline_callbacks
+                        .entry(*block)
+                        .or_default()
+                        .push((*start, *end));
+                }
             }
         }
         for (site, val) in fin.dead_sites {
@@ -405,6 +426,28 @@ pub(in crate::emit::lower) fn analyze(parts: &Parts<'_>) -> Plan {
             committed_tri_vals: fin.committed_tri_vals,
         });
         plan.query_list.push(query);
+    }
+
+    // Only kill heap TLAS `s_load` sites when none of their written dwords
+    // (including sibling descriptors from coalesced `s_load_dwordx8/x16`) are
+    // used outside lifted loops.
+    for load_site in heap_tlas_loads {
+        let inst = ir.inst(load_site);
+        let no_external_uses = inst.writes.iter().all(|&(_, w)| {
+            ir.inst_uses.get(&w).is_none_or(|us| {
+                us.iter().all(|&u| {
+                    all_lifted_blocks.contains(&u.0)
+                        || plan.dead_sites.contains_key(&u)
+                        || plan.attr_loads.contains_key(&u)
+                })
+            }) && ir
+                .phi_uses
+                .get(&w)
+                .is_none_or(|ps| ps.iter().all(|&(pb, _)| all_lifted_blocks.contains(&pb)))
+        });
+        if no_external_uses {
+            plan.dead_sites.insert(load_site, 0);
+        }
     }
 
     // Phase 4: Cross-query merged post-loop committed attribute loads
@@ -606,20 +649,23 @@ fn analyze_bvh64_structure(
         latch,
         &loop_blocks,
         bvh_res,
+        tmax_val,
         tmax_phi,
         &leaf_info,
         &inst_block_info,
     )?;
 
-    // Combine constant ray flags.
+    // Combine constant ray flags (never force opaque when dynamic ray flags exist).
     let mut const_ray_flags = inst_block_info.cull_flags;
     if tri_info.callback.is_none() {
         const_ray_flags |= if tri_info.cull_non_opaque {
             ray_flag::CULL_NON_OPAQUE
         } else if tri_info.cull_opaque {
             ray_flag::CULL_OPAQUE
-        } else {
+        } else if inst_block_info.dyn_ray_flags.is_none() {
             ray_flag::FORCE_OPAQUE
+        } else {
+            ray_flag::NONE
         };
     } else {
         const_ray_flags |= inst_block_info.opacity_flags;
@@ -759,12 +805,13 @@ fn analyze_bvh32_structure(
     if !exit_edges.iter().all(|&(_, t)| t == exit) {
         return Err(format!("outer bvh32 loop exits to multiple targets: {exit_edges:?}"));
     }
-    // Prefer the exit latch with highest RPO (the post-BLAS pop-stack exit latch).
-    let latch = exit_edges
-        .iter()
-        .map(|&(b, _)| b)
-        .max_by_key(|&b| ir.rpo[b])
-        .unwrap();
+    let mut exit_preds: Vec<usize> = Vec::new();
+    for &(b, _) in &exit_edges {
+        if !exit_preds.contains(&b) {
+            exit_preds.push(b);
+        }
+    }
+    let latch = select_bvh32_exit_latch(ir, parts.st, exit, &exit_preds, &outer_blocks)?;
 
     // 3. Extract outer (11 addr VGPRs + 4 rsrc SGPRs) and inner `image_bvh_intersect_ray` operands.
     let outer_inst = ir.inst(outer_bvh);
@@ -907,20 +954,23 @@ fn analyze_bvh32_structure(
         latch,
         &outer_blocks,
         inner_bvh_res,
+        tmax_val,
         tmax_phi,
         &leaf_info,
         &inst_block_info,
     )?;
 
-    // Combine constant ray flags.
+    // Combine constant ray flags (never force opaque when dynamic ray flags exist).
     let mut const_ray_flags = inst_block_info.cull_flags;
     if tri_info.callback.is_none() {
         const_ray_flags |= if tri_info.cull_non_opaque {
             ray_flag::CULL_NON_OPAQUE
         } else if tri_info.cull_opaque {
             ray_flag::CULL_OPAQUE
-        } else {
+        } else if inst_block_info.dyn_ray_flags.is_none() {
             ray_flag::FORCE_OPAQUE
+        } else {
+            ray_flag::NONE
         };
     } else {
         const_ray_flags |= inst_block_info.opacity_flags;
@@ -952,6 +1002,125 @@ fn analyze_bvh32_structure(
     })
 }
 
+/// Deterministically validates multi-exit predecessors of `exit` from `outer_blocks`
+/// and chooses the representative latch block whose exit state (`q.latch -> q.exit`)
+/// is wired into DXIL.
+pub(in crate::emit) fn select_bvh32_exit_latch(
+    ir: &IrIndex<'_>,
+    st: &crate::structure::Structured,
+    exit: usize,
+    exit_preds: &[usize],
+    outer_blocks: &HashSet<usize>,
+) -> Result<usize, String> {
+    let mut cands: Vec<usize> = exit_preds
+        .iter()
+        .copied()
+        .filter(|&p| ir.rpo[p] != usize::MAX && ir.p.blocks[exit].preds.contains(&p))
+        .collect();
+    if cands.is_empty() {
+        return Err("no reachable CFG exit predecessor for bvh32 outer loop".to_owned());
+    }
+    let backedge = ir.rpo[exit] <= ir.rpo[cands[0]];
+    if cands.iter().any(|&p| (ir.rpo[exit] <= ir.rpo[p]) != backedge) {
+        return Err("inconsistent back-edge polarity across bvh32 loop exits".to_owned());
+    }
+
+    // Check every live non-EXEC PHI at `exit` so picking one exit predecessor
+    // never drops traversal results in favor of an incompatible early-exit path.
+    let mut header_opt = None;
+    for phi in &ir.p.blocks[exit].phis {
+        if matches!(phi.reg, Reg::S(c) if c == EXEC || c == EXEC + 1) {
+            continue;
+        }
+        let is_live = ir.inst_uses.contains_key(&phi.value) || ir.phi_uses.contains_key(&phi.value);
+        if !is_live {
+            continue;
+        }
+        for &p in &cands {
+            if let Some(idx) = ir.p.blocks[exit].preds.iter().position(|&q| q == p) {
+                let av = ir.strip_mov(phi.args[idx]);
+                if let Some(&(hb, _)) = ir.def_phi.get(&av)
+                    && outer_blocks.contains(&hb)
+                    && ir.rpo[hb] <= ir.rpo[p]
+                {
+                    header_opt.get_or_insert(hb);
+                }
+            }
+        }
+    }
+
+    let is_loop_def = |v: Value| {
+        let vs = ir.strip_mov(v);
+        ir.def_block.get(&vs).is_some_and(|b| outer_blocks.contains(b))
+    };
+
+    // Sort candidates so higher `loop_def` count and latest RPO come first.
+    cands.sort_by(|&a, &b| {
+        let score = |p: usize| -> (usize, usize, usize) {
+            let mut loop_defs = 0usize;
+            for phi in &ir.p.blocks[exit].phis {
+                if matches!(phi.reg, Reg::S(c) if c == EXEC || c == EXEC + 1) {
+                    continue;
+                }
+                if !(ir.inst_uses.contains_key(&phi.value) || ir.phi_uses.contains_key(&phi.value)) {
+                    continue;
+                }
+                if let Some(idx) = ir.p.blocks[exit].preds.iter().position(|&q| q == p)
+                    && is_loop_def(phi.args[idx])
+                {
+                    loop_defs += 1;
+                }
+            }
+            let non_jump = usize::from(!matches!(st.exits[p], LaneExit::Jump(_)));
+            (loop_defs, non_jump, ir.rpo[p])
+        };
+        score(b).cmp(&score(a))
+    });
+
+    let chosen = cands[0];
+    let chosen_idx = ir.p.blocks[exit]
+        .preds
+        .iter()
+        .position(|&q| q == chosen)
+        .ok_or("selected latch not in exit preds")?;
+
+    // Verify all other exit preds agree with `chosen` on every live non-EXEC `exit` PHI
+    // (or bring only a matching pre-loop entry value of a `header` PHI on an early exit).
+    for phi in &ir.p.blocks[exit].phis {
+        if matches!(phi.reg, Reg::S(c) if c == EXEC || c == EXEC + 1) {
+            continue;
+        }
+        if !(ir.inst_uses.contains_key(&phi.value) || ir.phi_uses.contains_key(&phi.value)) {
+            continue;
+        }
+        let chosen_arg = ir.strip_mov(phi.args[chosen_idx]);
+        let chosen_entry = ir
+            .def_phi
+            .get(&chosen_arg)
+            .filter(|&&(hb, _)| header_opt == Some(hb) || outer_blocks.contains(&hb))
+            .and_then(|_| ir.header_phi_entry_val(chosen_arg, outer_blocks))
+            .map(|ev| ir.strip_mov(ev));
+        for &other in &cands[1..] {
+            let Some(other_idx) = ir.p.blocks[exit].preds.iter().position(|&q| q == other) else {
+                continue;
+            };
+            let other_arg = ir.strip_mov(phi.args[other_idx]);
+            if other_arg == chosen_arg {
+                continue;
+            }
+            if chosen_entry == Some(other_arg) && !is_loop_def(other_arg) {
+                continue;
+            }
+            return Err(format!(
+                "bvh32 multi-exit PHI {:?} disagrees across B{chosen} ({chosen_arg:?}) and B{other} ({other_arg:?})",
+                phi.value
+            ));
+        }
+    }
+
+    Ok(chosen)
+}
+
 /// Steps 8..10: Verifies live-outs, attribute loads, and dead pre-loop setup
 /// for `cand`, ignoring `other_skipped` (non-callback blocks of other active
 /// candidates) and `other_dead_sites` (their dead pre-loop stack-init chains)
@@ -979,6 +1148,9 @@ fn finalize_candidate(
         other_skipped,
         other_dead_sites,
         other_seeds,
+        &cand.origin_vals,
+        &cand.dir_vals,
+        cand.tmax_val,
         cand.tmax_phi,
         &cand.tri_info,
     )?;
@@ -1047,7 +1219,12 @@ fn finalize_candidate(
 
 pub(super) enum TlasKind {
     Table((u8, u32)),
-    Heap { const_off: u32, dynamic: Option<Value> },
+    Heap {
+        const_off: u32,
+        dynamic: Option<Value>,
+        dynamic2: Option<Value>,
+        nonuniform: bool,
+    },
 }
 
 pub(super) struct TlasInfo {
@@ -1105,7 +1282,7 @@ fn trace_tlas_source(
         .def_inst
         .get(&tlas_base_lo)
         .ok_or("tlas_base_lo has no def")?;
-    trace_tlas_from_shr(parts, ir, shr_site)
+    trace_tlas_from_shr(parts, ir, shr_site, loop_blocks)
 }
 
 /// Traces a Template B outer `image_bvh_intersect_ray`'s `rsrc[0]` (`tlas_base_lo`)
@@ -1176,7 +1353,7 @@ fn trace_tlas_source_bvh32(
         break;
     }
     let shr_site = shr_site.ok_or("cannot trace bvh32 rsrc[0] back to s_lshr_b64")?;
-    let tlas_info = trace_tlas_from_shr(parts, ir, shr_site)?;
+    let tlas_info = trace_tlas_from_shr(parts, ir, shr_site, outer_blocks)?;
 
     // Locate the pre-loop `s_load_dword s_root, [TLAS + 48]` feeding `s_node_phi`!
     let mut tlas_root_load = None;
@@ -1206,10 +1383,49 @@ fn trace_tlas_source_bvh32(
     Ok((tlas_info, tlas_root_load))
 }
 
+/// Returns true if an SSA scalar index/offset value depends on a per-lane VGPR
+/// operation (`v_readfirstlane_b32`, `v_readlane_b32`, `v_permlane*`, or any VGPR read).
+fn uses_per_lane_source(ir: &IrIndex<'_>, root: Value) -> bool {
+    let mut visited = HashSet::new();
+    let mut work = vec![root];
+    while let Some(v) = work.pop() {
+        if !visited.insert(v) || visited.len() > 256 {
+            continue;
+        }
+        if let Some(&site) = ir.def_inst.get(&v) {
+            let inst = ir.inst(site);
+            let name = inst.name();
+            if name.starts_with("v_readfirstlane")
+                || name.starts_with("v_readlane")
+                || name.starts_with("v_permlane")
+            {
+                return true;
+            }
+            for &(r, rv) in &inst.reads {
+                if matches!(r, Reg::V(_)) {
+                    return true;
+                }
+                if !matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1) && r != Reg::Scc {
+                    work.push(rv);
+                }
+            }
+        } else if let Some(&(pb, pi)) = ir.def_phi.get(&v) {
+            if matches!(ir.p.blocks[pb].phis[pi].reg, Reg::V(_)) {
+                return true;
+            }
+            for &arg in &ir.p.blocks[pb].phis[pi].args {
+                work.push(arg);
+            }
+        }
+    }
+    false
+}
+
 fn trace_tlas_from_shr(
     parts: &Parts<'_>,
     ir: &IrIndex<'_>,
     shr_site: Site,
+    loop_blocks: &HashSet<usize>,
 ) -> Result<TlasInfo, String> {
     let shr_inst = ir.inst(shr_site);
     if shr_inst.name() != "s_lshr_b64" {
@@ -1221,12 +1437,39 @@ fn trace_tlas_from_shr(
     let d0_raw = read_op_word(shr_inst, &src[0], 0).ok_or("missing s_lshr_b64 src lo")?;
     let d0 = ir.strip_mov(d0_raw);
 
-    // `d0` is dword 0 of `s_load_dwordx4` (or `s_load_dwordx2`).
+    // `d0` is dword 0 of `s_load_dwordx4` (or `s_load_dwordx2`, or coalesced `x8`/`x16`).
     let load_site = *ir.def_inst.get(&d0).ok_or("tlas d0 has no def")?;
+    if loop_blocks.contains(&load_site.0) {
+        return Err("TLAS s_load is inside traversal loop".to_owned());
+    }
     let load_inst = ir.inst(load_site);
     if !load_inst.name().starts_with("s_load_dword") {
         return Err(format!("expected s_load_dword* for TLAS descriptor, got {}", load_inst.name()));
     }
+    let Fields::Smem { data: Some(Operand::Scalar { code: ld_reg, dwords: ld_dw }), .. } =
+        load_inst.fields
+    else {
+        return Err("TLAS s_load has non-scalar data".to_owned());
+    };
+    if ld_dw < 2 {
+        return Err("TLAS s_load < 2 dwords".to_owned());
+    }
+    let d0_reg = load_inst
+        .writes
+        .iter()
+        .find_map(|&(r, w)| match r {
+            Reg::S(sr) if w == d0 => Some(sr),
+            _ => None,
+        })
+        .ok_or("missing d0 reg in TLAS s_load")?;
+    if d0_reg < ld_reg {
+        return Err("TLAS d0 register precedes s_load base register".to_owned());
+    }
+    let dword_off = u32::from(d0_reg - ld_reg);
+    if dword_off + 2 > u32::from(ld_dw) {
+        return Err("TLAS d0 descriptor out of bounds of coalesced s_load".to_owned());
+    }
+
     let addr = parts
         .res
         .scalar
@@ -1240,35 +1483,42 @@ fn trace_tlas_from_shr(
         .get(addr.param)
         .copied()
         .ok_or("TLAS address param out of range")?;
-    let kind = if rp.root == RootType::Table && addr.dynamic.is_none() && addr.offset.is_multiple_of(4) {
-        TlasKind::Table((rp.slot, addr.offset / 4))
+    let eff_offset = addr.offset.wrapping_add(dword_off.saturating_mul(4));
+    let kind = if rp.root == RootType::Table
+        && addr.dynamic.is_none()
+        && addr.dynamic2.is_none()
+        && eff_offset.is_multiple_of(4)
+    {
+        TlasKind::Table((rp.slot, eff_offset / 4))
     } else if rp.root == RootType::ResourceHeap {
+        for dv in [addr.dynamic, addr.dynamic2].into_iter().flatten() {
+            if ir.def_block.get(&dv).is_some_and(|b| loop_blocks.contains(b)) {
+                return Err("heap TLAS dynamic index defined inside traversal loop".to_owned());
+            }
+        }
+        let nonuniform = parts.res.waterfall.loads.contains(&load_site)
+            || [addr.dynamic, addr.dynamic2]
+                .into_iter()
+                .flatten()
+                .any(|dv| uses_per_lane_source(ir, dv));
         TlasKind::Heap {
-            const_off: addr.offset,
+            const_off: eff_offset,
             dynamic: addr.dynamic,
+            dynamic2: addr.dynamic2,
+            nonuniform,
         }
     } else {
         return Err(format!(
-            "TLAS load not a supported table/heap source: root={:?} off={} dyn={:?}",
-            rp.root, addr.offset, addr.dynamic
+            "TLAS load not a supported table/heap source: root={:?} off={} dyn={:?} dyn2={:?}",
+            rp.root, eff_offset, addr.dynamic, addr.dynamic2
         ));
     };
 
     // Collect `d0` of `load_inst` and its masked VA forms:
     //  (1) `s_and_b32 ..., d0_copy, 0xffffff00`
     //  (2) `s_lshl_b64 ..., [base_lo_copy, _], 8` (Template B!)
-    let Fields::Smem { data: Some(Operand::Scalar { code: ld_reg, dwords: ld_dw }), .. } =
-        load_inst.fields
-    else {
-        return Err("TLAS s_load has non-scalar data".to_owned());
-    };
-    if ld_dw < 2 {
-        return Err("TLAS s_load < 2 dwords".to_owned());
-    }
-    let ld_d0 = load_inst.write(Reg::S(ld_reg)).ok_or("missing ld_d0")?;
-
     let mut tlas_lo_vals = HashSet::new();
-    let mut d0_copies = vec![ld_d0];
+    let mut d0_copies = vec![d0];
     let mut idx = 0;
     while idx < d0_copies.len() {
         let v = d0_copies[idx];
@@ -1697,6 +1947,177 @@ struct InstanceBlockInfo {
     flags_bfi_val: Value,
 }
 
+/// Resolves an [`InstanceMask`] from the uses of a shifted or bit-extracted slice
+/// of instance `dw0` (where bits `24..=31` hold the 8-bit DXR instance inclusion mask),
+/// following `mov` copies and requiring every leaf use in `filter_blocks` to agree.
+fn instance_mask_from_shifted_bits(
+    ir: &IrIndex<'_>,
+    root_write: Value,
+    bit_off: u32,
+    bit_width: u32,
+    filter_blocks: &HashSet<usize>,
+    loop_blocks: &HashSet<usize>,
+) -> Option<InstanceMask> {
+    if !(24..=31).contains(&bit_off) || bit_width == 0 {
+        return None;
+    }
+    let clamped_width = bit_width.min(32 - bit_off);
+    let avail_u32 = (((1u32 << clamped_width) - 1) << (bit_off - 24)) & 0xff;
+    let all_bits = u8::try_from(avail_u32).ok().filter(|&m| m != 0)?;
+
+    let mut copies = vec![root_write];
+    let mut seen = HashSet::from([root_write]);
+    let mut leaf_uses: Vec<(Site, Value)> = Vec::new();
+    let mut idx = 0;
+    while idx < copies.len() {
+        let v = copies[idx];
+        idx += 1;
+        if let Some(puses) = ir.phi_uses.get(&v)
+            && puses.iter().any(|&(pb, _)| loop_blocks.contains(&pb))
+        {
+            return None;
+        }
+        if let Some(uses) = ir.inst_uses.get(&v) {
+            for &u in uses {
+                if !loop_blocks.contains(&u.0) {
+                    return None;
+                }
+                if !filter_blocks.contains(&u.0) {
+                    return None;
+                }
+                let ui = ir.inst(u);
+                if ui
+                    .reads
+                    .iter()
+                    .all(|&(r, rv)| rv != v || !is_explicit_read(ui, r))
+                {
+                    continue;
+                }
+                if matches!(ui.name(), "s_mov_b32" | "v_mov_b32")
+                    && let Some(w) = primary_write(ui)
+                {
+                    if seen.insert(w) {
+                        copies.push(w);
+                    }
+                } else {
+                    leaf_uses.push((u, v));
+                }
+            }
+        }
+    }
+    if leaf_uses.is_empty() {
+        return None;
+    }
+
+    let mut detected: Option<InstanceMask> = None;
+    for (u, v_used) in leaf_uses {
+        let ui = ir.inst(u);
+        let candidate = match (ui.name(), &ui.fields) {
+            ("s_and_b32", Fields::Sop { src, .. }) if src.len() >= 2 => {
+                let other = if read_op(ui, &src[0]) == Some(v_used) {
+                    &src[1]
+                } else if read_op(ui, &src[1]) == Some(v_used) {
+                    &src[0]
+                } else {
+                    return None;
+                };
+                if let Some(k) = const_u32(other).or_else(|| read_op(ui, other).and_then(|x| ir.const_val(x))) {
+                    let m = ((k << (bit_off - 24)) & avail_u32) as u8;
+                    if m == 0 {
+                        return None;
+                    }
+                    InstanceMask::Const(m)
+                } else if bit_off == 24
+                    && all_bits == 0xff
+                    && let Some(raw) = read_op(ui, other)
+                    && !ir.def_block.get(&raw).is_some_and(|b| loop_blocks.contains(b))
+                {
+                    InstanceMask::Value(raw)
+                } else {
+                    return None;
+                }
+            }
+            ("v_and_b32", Fields::Valu(v)) if v.src.len() >= 2 => {
+                let other = if read_op(ui, &v.src[0]) == Some(v_used) {
+                    &v.src[1]
+                } else if read_op(ui, &v.src[1]) == Some(v_used) {
+                    &v.src[0]
+                } else {
+                    return None;
+                };
+                if let Some(k) = const_u32(other).or_else(|| read_op(ui, other).and_then(|x| ir.const_val(x))) {
+                    let m = ((k << (bit_off - 24)) & avail_u32) as u8;
+                    if m == 0 {
+                        return None;
+                    }
+                    InstanceMask::Const(m)
+                } else if bit_off == 24
+                    && all_bits == 0xff
+                    && let Some(raw) = read_op(ui, other)
+                    && !ir.def_block.get(&raw).is_some_and(|b| loop_blocks.contains(b))
+                {
+                    InstanceMask::Value(raw)
+                } else {
+                    return None;
+                }
+            }
+            (
+                "s_cmp_eq_u32" | "s_cmp_ne_u32" | "s_cmp_eq_i32" | "s_cmp_ne_i32",
+                Fields::Sop { src, .. },
+            ) if src.len() >= 2 => {
+                let other = if read_op(ui, &src[0]) == Some(v_used) {
+                    &src[1]
+                } else if read_op(ui, &src[1]) == Some(v_used) {
+                    &src[0]
+                } else {
+                    return None;
+                };
+                let c = const_u32(other)?;
+                if c == 0 || (clamped_width == 1 && c == 1) {
+                    InstanceMask::Const(all_bits)
+                } else {
+                    return None;
+                }
+            }
+            (
+                "v_cmp_eq_u32" | "v_cmp_ne_u32" | "v_cmpx_eq_u32" | "v_cmpx_ne_u32"
+                | "v_cmp_eq_i32" | "v_cmp_ne_i32" | "v_cmpx_eq_i32" | "v_cmpx_ne_i32",
+                Fields::Valu(v),
+            ) if v.src.len() >= 2 => {
+                let other = if read_op(ui, &v.src[0]) == Some(v_used) {
+                    &v.src[1]
+                } else if read_op(ui, &v.src[1]) == Some(v_used) {
+                    &v.src[0]
+                } else {
+                    return None;
+                };
+                let c = const_u32(other)?;
+                if c == 0 || (clamped_width == 1 && c == 1) {
+                    InstanceMask::Const(all_bits)
+                } else {
+                    return None;
+                }
+            }
+            ("s_bitcmp0_b32" | "s_bitcmp1_b32", Fields::Sop { src, .. })
+                if src.len() >= 2 && read_op(ui, &src[0]) == Some(v_used) =>
+            {
+                let bit = const_u32(&src[1])?;
+                if bit >= clamped_width || bit_off + bit > 31 {
+                    return None;
+                }
+                InstanceMask::Const(1u8 << (bit_off - 24 + bit))
+            }
+            _ => return None,
+        };
+        match detected {
+            None => detected = Some(candidate),
+            Some(prev) if prev == candidate => {}
+            Some(_) => return None,
+        }
+    }
+    detected
+}
+
 fn find_instance_block_info(
     ir: &IrIndex<'_>,
     leaf: &LeafFetchInfo,
@@ -1723,9 +2144,42 @@ fn find_instance_block_info(
                     if let Some(shift) = const_u32(&v.src[0])
                         && (24..=31).contains(&shift)
                         && read_op(inst, &v.src[1]) == Some(dw0)
+                        && let Some(w) = primary_write(inst)
+                        && let Some(resolved) = instance_mask_from_shifted_bits(
+                            ir,
+                            w,
+                            shift,
+                            32 - shift,
+                            loop_blocks,
+                            loop_blocks,
+                        )
                     {
-                        mask = Some(InstanceMask::Const(1u8 << (shift - 24)));
+                        mask = Some(resolved);
                         break 'mask_search;
+                    }
+                }
+                "v_bfe_u32" if v.src.len() >= 3 => {
+                    if read_op(inst, &v.src[0]) == Some(dw0)
+                        && let Some(off_raw) = const_u32(&v.src[1])
+                        && let Some(width_raw) = const_u32(&v.src[2])
+                    {
+                        let off = off_raw & 0x1f;
+                        let width = width_raw & 0x1f;
+                        if (24..=31).contains(&off)
+                            && width > 0
+                            && let Some(w) = primary_write(inst)
+                            && let Some(resolved) = instance_mask_from_shifted_bits(
+                                ir,
+                                w,
+                                off,
+                                width,
+                                loop_blocks,
+                                loop_blocks,
+                            )
+                        {
+                            mask = Some(resolved);
+                            break 'mask_search;
+                        }
                     }
                 }
                 "v_and_b32" if v.src.len() >= 2 => {
@@ -1812,6 +2266,11 @@ fn find_instance_block_info_bvh32(
     outer_blocks: &HashSet<usize>,
     inner_blocks: &HashSet<usize>,
 ) -> Result<InstanceBlockInfo, String> {
+    let outer_only: HashSet<usize> = outer_blocks
+        .iter()
+        .copied()
+        .filter(|b| !inner_blocks.contains(b))
+        .collect();
     let mut mask = None;
     'mask_search: for &dw0 in &leaf.dw0_vals {
         let Some(uses) = ir.inst_uses.get(&dw0) else { continue };
@@ -1876,32 +2335,25 @@ fn find_instance_block_info_bvh32(
                     mask = Some(InstanceMask::Const(0x80));
                     break 'mask_search;
                 }
-                // `s_lshr_b32 dst, dw0, shift` where `shift in 24..=31` (e.g. `s_lshr_b32 s0, s0, 30; s_and_b32 s0, 1, s0`)!
+                // `s_lshr_b32 dst, dw0, shift` where `shift in 24..=31`: inspect all downstream uses
+                // rather than truncating multi-bit masks or dynamic masks to a single bit.
                 "s_lshr_b32"
                     if src.len() >= 2
                         && read_op(inst, &src[0]) == Some(dw0)
                         && const_u32(&src[1]).is_some_and(|s| (24..=31).contains(&s)) =>
                 {
                     let shift = const_u32(&src[1]).unwrap();
-                    let mut m = 1u32 << (shift - 24);
-                    // Check if shifted value is masked by a multi-bit constant (e.g. `s_and_b32 ..., k`)!
                     if let Some(w) = primary_write(inst)
-                        && let Some(wuses) = ir.inst_uses.get(&w)
+                        && let Some(resolved) = instance_mask_from_shifted_bits(
+                            ir,
+                            w,
+                            shift,
+                            32 - shift,
+                            &outer_only,
+                            outer_blocks,
+                        )
                     {
-                        for &wu in wuses {
-                            let wui = ir.inst(wu);
-                            if wui.name() == "s_and_b32"
-                                && let Fields::Sop { src: ws, .. } = &wui.fields
-                                && ws.len() >= 2
-                                && let Some(k) = const_u32(&ws[0]).or_else(|| const_u32(&ws[1]))
-                            {
-                                m = (k << (shift - 24)) & 0xff;
-                                break;
-                            }
-                        }
-                    }
-                    if m != 0 {
-                        mask = Some(InstanceMask::Const(m as u8));
+                        mask = Some(resolved);
                         break 'mask_search;
                     }
                 }
@@ -1909,12 +2361,20 @@ fn find_instance_block_info_bvh32(
                     if let Some(imm) = const_u32(&src[1]) {
                         let off = imm & 0x1f;
                         let width = (imm >> 16) & 0x7f;
-                        if off >= 24 && (1..=8).contains(&width) {
-                            let m = (((1u32 << width) - 1) << (off - 24)) & 0xff;
-                            if m != 0 {
-                                mask = Some(InstanceMask::Const(m as u8));
-                                break 'mask_search;
-                            }
+                        if (24..=31).contains(&off)
+                            && width > 0
+                            && let Some(w) = primary_write(inst)
+                            && let Some(resolved) = instance_mask_from_shifted_bits(
+                                ir,
+                                w,
+                                off,
+                                width,
+                                &outer_only,
+                                outer_blocks,
+                            )
+                        {
+                            mask = Some(resolved);
+                            break 'mask_search;
                         }
                     }
                 }
@@ -2182,9 +2642,10 @@ fn find_triangle_hit_info(
     parts: &Parts<'_>,
     ir: &IrIndex<'_>,
     header: usize,
-    _latch: usize,
+    latch: usize,
     loop_blocks: &HashSet<usize>,
     bvh_res: [Value; 4],
+    tmax_val: Value,
     tmax_phi: Option<Value>,
     leaf: &LeafFetchInfo,
     inst_info: &InstanceBlockInfo,
@@ -2250,8 +2711,13 @@ fn find_triangle_hit_info(
     flags_vals_roots.push(inst_info.flags_bfi_val);
 
     // 7b. Extract `tmin` and `tmax_in_tri` from comparisons against `v_t` in `tri_block`.
+    let tmax_stripped = ir.strip_mov(tmax_val);
     let is_tmax_val = |tv: Value| {
-        tmax_phi.is_some() && ir.trace_to_header_phi(tv, header, loop_blocks) == tmax_phi
+        if let Some(tp) = tmax_phi {
+            ir.trace_to_header_phi(tv, header, loop_blocks) == Some(tp)
+        } else {
+            tv == tmax_val || ir.strip_mov(tv) == tmax_stripped
+        }
     };
     let mut tmin = None;
     let mut tmax_in_tri = None;
@@ -2418,7 +2884,7 @@ fn find_triangle_hit_info(
                 && v.src.len() == 1
                 && const_u32(&v.src[0]) == Some(0)
                 && let Some(w) = primary_write(inst)
-                && feeds_latch_state_check(ir, w, loop_blocks)
+                && feeds_latch_state_direct(ir, w, loop_blocks)
             {
                 opaque_sets_state_zero = true;
             }
@@ -2426,12 +2892,118 @@ fn find_triangle_hit_info(
     }
 
     // 7d. If NO non-opaque callback (`nonop_idx.is_none()`):
-    //     Detect `RAY_FLAG_CULL_NON_OPAQUE` / `CULL_OPAQUE` (when `tri_block` is
-    //     pre-filtered by `v_and_or_b32(..., tri_dw12, 1, ...) == 1` as in
-    //     `CS_ComputeClosestDepth`), and trace which header PHIs are updated!
+    //     Trace committed header PHIs / `v_state = 0` sites and verify opacity
+    //     culling polarity (`CULL_NON_OPAQUE` / `CULL_OPAQUE`) against commit guards.
     if nonop_idx.is_none() {
+        let mut hit_tri_phi = None;
+        let mut hit_inst_phi = None;
+        let mut hit_u_phi = None;
+        let mut hit_v_phi = None;
+        let mut hit_ff_phi = None;
+        let mut commit_conds: Vec<(crate::structure::Bool, Option<(crate::structure::Bool, bool)>)> =
+            Vec::new();
+
+        for (ci, inst) in p.blocks[search_blk].insts.iter().enumerate() {
+            let Some(w) = primary_write(inst) else { continue };
+            let inst_g = st.guards[search_blk][ci].unwrap_or(st.reach[search_blk]);
+
+            // Direct or conditional `v_state = 0` (`accept_first_hit`).
+            if inst.name() == "v_mov_b32"
+                && let Fields::Valu(v) = &inst.fields
+                && v.src.len() == 1
+                && const_u32(&v.src[0]) == Some(0)
+                && feeds_latch_state_direct(ir, w, loop_blocks)
+            {
+                opaque_sets_state_zero = true;
+                commit_conds.push((inst_g, None));
+            } else if inst.name() == "v_cndmask_b32"
+                && let Fields::Valu(v) = &inst.fields
+                && v.src.len() >= 3
+                && feeds_latch_state_check(ir, w, loop_blocks)
+            {
+                let c0 = const_u32(&v.src[0])
+                    .or_else(|| read_op(inst, &v.src[0]).and_then(|x| ir.const_val(x)));
+                let c1 = const_u32(&v.src[1])
+                    .or_else(|| read_op(inst, &v.src[1]).and_then(|x| ir.const_val(x)));
+                let z0_k3 = c0 == Some(0) && c1 == Some(3);
+                let z3_k0 = c0 == Some(3) && c1 == Some(0);
+                if (z0_k3 || z3_k0)
+                    && let Some(mv) = read_op(inst, &v.src[2])
+                    && let Some(&mb) = st.masks.get(&mv)
+                {
+                    commit_conds.push((inst_g, Some((mb, z3_k0))));
+                }
+            }
+
+            let Some(phi_v) = find_updated_header_phi(ir, w, header, loop_blocks) else {
+                continue;
+            };
+            if tmax_phi == Some(phi_v) {
+                let extra = if inst.name() == "v_cndmask_b32"
+                    && let Fields::Valu(v) = &inst.fields
+                    && v.src.len() >= 3
+                    && let Some(mv) = read_op(inst, &v.src[2])
+                    && let Some(&mb) = st.masks.get(&mv)
+                {
+                    let s0 = read_op(inst, &v.src[0]);
+                    let s1 = read_op(inst, &v.src[1]);
+                    let pol = if s1.is_some_and(|x| x == v_t || ir.strip_mov(x) == v_t) {
+                        Some(true)
+                    } else if s0.is_some_and(|x| x == v_t || ir.strip_mov(x) == v_t) {
+                        Some(false)
+                    } else {
+                        None
+                    };
+                    pol.map(|p_flag| (mb, p_flag))
+                } else {
+                    None
+                };
+                commit_conds.push((inst_g, extra));
+                continue;
+            }
+            // Check what value `inst` assigns to `phi_v` on hit!
+            let (assigned, extra) = match (inst.name(), &inst.fields) {
+                ("v_mov_b32", Fields::Valu(v)) if v.src.len() == 1 => (read_op(inst, &v.src[0]), None),
+                ("v_cndmask_b32", Fields::Valu(v)) if v.src.len() >= 3 => {
+                    let s0 = read_op(inst, &v.src[0]);
+                    let s1 = read_op(inst, &v.src[1]);
+                    let mv = read_op(inst, &v.src[2]).and_then(|x| st.masks.get(&x).copied());
+                    if s0.and_then(|x| ir.trace_to_header_phi(x, header, loop_blocks)) == Some(phi_v) {
+                        (s1, mv.map(|mb| (mb, true)))
+                    } else {
+                        (s0, mv.map(|mb| (mb, false)))
+                    }
+                }
+                _ => (Some(w), None),
+            };
+            let Some(a) = assigned else { continue };
+            let a_stripped = ir.strip_mov(a);
+            let matched = if leaf.cur_tri_vals.contains(&a) || leaf.cur_tri_vals.contains(&a_stripped) {
+                hit_tri_phi = Some(phi_v);
+                true
+            } else if leaf.cur_inst_vals.contains(&a) || leaf.cur_inst_vals.contains(&a_stripped) {
+                hit_inst_phi = Some(phi_v);
+                true
+            } else if cand_u.is_some_and(|u| a == u || w == u || a_stripped == u) {
+                hit_u_phi = Some(phi_v);
+                true
+            } else if cand_v.is_some_and(|vv| a == vv || w == vv || a_stripped == vv) {
+                hit_v_phi = Some(phi_v);
+                true
+            } else if cand_ff.is_some_and(|ff| a == ff || w == ff || a_stripped == ff) {
+                hit_ff_phi = Some(phi_v);
+                true
+            } else {
+                false
+            };
+            if matched {
+                commit_conds.push((inst_g, extra));
+            }
+        }
+
         let mut cull_non_opaque = false;
         let mut cull_opaque = false;
+        let mut meets = crate::structure::Meets::default();
         let check_blks: Vec<usize> = std::iter::once(tri_block)
             .chain(p.blocks[tri_block].preds.iter().copied().filter(|pr| loop_blocks.contains(pr)))
             .collect();
@@ -2450,60 +3022,78 @@ fn find_triangle_hit_info(
                             continue;
                         }
                         let ui = ir.inst(u);
-                        if let Fields::Valu(uv) = &ui.fields
-                            && uv.src.len() >= 2
-                            && (const_u32(&uv.src[0]) == Some(1) || const_u32(&uv.src[1]) == Some(1))
+                        let Fields::Valu(uv) = &ui.fields else {
+                            continue;
+                        };
+                        if uv.src.len() < 2 {
+                            continue;
+                        }
+                        let imm = match (const_u32(&uv.src[0]), const_u32(&uv.src[1])) {
+                            (Some(c), _) if read_op(ui, &uv.src[1]) == Some(op_v) && (c == 0 || c == 1) => c,
+                            (_, Some(c)) if read_op(ui, &uv.src[0]) == Some(op_v) && (c == 0 || c == 1) => c,
+                            _ => continue,
+                        };
+                        let true_means_opaque = match (ui.name(), imm) {
+                            ("v_cmp_eq_u32" | "v_cmpx_eq_u32", 1)
+                            | ("v_cmp_ne_u32" | "v_cmpx_ne_u32", 0) => true,
+                            ("v_cmp_ne_u32" | "v_cmpx_ne_u32", 1)
+                            | ("v_cmp_eq_u32" | "v_cmpx_eq_u32", 0) => false,
+                            _ => continue,
+                        };
+                        let cmp_w = if ui.name().starts_with("v_cmpx_") {
+                            ui.write(Reg::S(EXEC))
+                        } else {
+                            primary_write(ui)
+                        };
+                        let Some(cmp_bool) = cmp_w.and_then(|w| st.masks.get(&w).copied()) else {
+                            return Err("cannot resolve non-callback opacity compare mask".to_owned());
+                        };
+                        if commit_conds.is_empty() {
+                            return Err("cannot verify opacity polarity without commit site".to_owned());
+                        }
+                        let mut saw_true_only = false;
+                        let mut saw_false_only = false;
+                        let mut saw_ambiguous = false;
+                        for &(g, extra) in &commit_conds {
+                            let mut q_true = vec![(g, true), (cmp_bool, true)];
+                            let mut q_false = vec![(g, true), (cmp_bool, false)];
+                            if let Some(ex) = extra {
+                                q_true.push(ex);
+                                q_false.push(ex);
+                            }
+                            let can_true = st.bools.meet_seen(&q_true, &mut meets);
+                            let can_false = st.bools.meet_seen(&q_false, &mut meets);
+                            match (can_true, can_false) {
+                                (true, false) => saw_true_only = true,
+                                (false, true) => saw_false_only = true,
+                                (true, true) => saw_ambiguous = true,
+                                (false, false) => {}
+                            }
+                        }
+                        if (saw_true_only && saw_false_only)
+                            || (saw_ambiguous && (saw_true_only || saw_false_only))
                         {
-                            if matches!(ui.name(), "v_cmp_eq_u32" | "v_cmpx_eq_u32") {
+                            return Err("ambiguous opacity culling polarity across commit sites".to_owned());
+                        }
+                        if saw_true_only {
+                            if true_means_opaque {
                                 cull_non_opaque = true;
-                            } else if matches!(ui.name(), "v_cmp_ne_u32" | "v_cmpx_ne_u32") {
+                            } else {
                                 cull_opaque = true;
+                            }
+                        } else if saw_false_only {
+                            if true_means_opaque {
+                                cull_opaque = true;
+                            } else {
+                                cull_non_opaque = true;
                             }
                         }
                     }
                 }
             }
         }
-
-        let mut hit_tri_phi = None;
-        let mut hit_inst_phi = None;
-        let mut hit_u_phi = None;
-        let mut hit_v_phi = None;
-        let mut hit_ff_phi = None;
-
-        for inst in &p.blocks[search_blk].insts {
-            let Some(w) = primary_write(inst) else { continue };
-            let target_phi = find_updated_header_phi(ir, w, header, loop_blocks);
-            let Some(phi_v) = target_phi else { continue };
-            if tmax_phi == Some(phi_v) {
-                continue;
-            }
-            // Check what value `inst` assigns to `phi_v` on hit!
-            let assigned = match (inst.name(), &inst.fields) {
-                ("v_mov_b32", Fields::Valu(v)) if v.src.len() == 1 => read_op(inst, &v.src[0]),
-                ("v_cndmask_b32", Fields::Valu(v)) if v.src.len() >= 2 => {
-                    let s0 = read_op(inst, &v.src[0]);
-                    let s1 = read_op(inst, &v.src[1]);
-                    if s0.and_then(|x| ir.trace_to_header_phi(x, header, loop_blocks)) == Some(phi_v) {
-                        s1
-                    } else {
-                        s0
-                    }
-                }
-                _ => Some(w),
-            };
-            let Some(a) = assigned else { continue };
-            if leaf.cur_tri_vals.contains(&a) || leaf.cur_tri_vals.contains(&ir.strip_mov(a)) {
-                hit_tri_phi = Some(phi_v);
-            } else if leaf.cur_inst_vals.contains(&a) || leaf.cur_inst_vals.contains(&ir.strip_mov(a)) {
-                hit_inst_phi = Some(phi_v);
-            } else if cand_u.is_some_and(|u| a == u || w == u) {
-                hit_u_phi = Some(phi_v);
-            } else if cand_v.is_some_and(|vv| a == vv || w == vv) {
-                hit_v_phi = Some(phi_v);
-            } else if cand_ff.is_some_and(|ff| a == ff || w == ff) {
-                hit_ff_phi = Some(phi_v);
-            }
+        if cull_non_opaque && cull_opaque {
+            return Err("contradictory opacity cull flags in non-callback hit".to_owned());
         }
 
         let mut hit_and_cb_blocks = HashSet::from([tri_block, search_blk]);
@@ -2529,7 +3119,7 @@ fn find_triangle_hit_info(
     // 7e. Non-opaque callback exists at `(search_blk, ni)`!
     let ni = nonop_idx.unwrap();
     let (cb_kind, tri_merge_block, cb_inst_sites) =
-        extract_callback_region(p, st, ir, search_blk, ni, loop_blocks)?;
+        extract_callback_region(p, st, ir, header, latch, search_blk, ni, loop_blocks)?;
 
     // Determine committed hit PHIs updated at `tri_merge_block` (right after `s_mov_b32/64 exec, saved`!).
     let mut hit_tri_phi = None;
@@ -2538,26 +3128,257 @@ fn find_triangle_hit_info(
     let mut hit_v_phi = None;
     let mut hit_ff_phi = None;
 
-    // Look at `v_mov_b32` writes in `tri_merge_block` (after the inline callback end, or whole block).
     let merge_start = match &cb_kind {
         CallbackKind::Blocks { .. } => 0,
         CallbackKind::Inline { end, .. } => *end,
     };
 
-    // Also inspect the `v_cndmask_b32` instructions at the tail of the callback
-    // (selecting between `old_committed` and `cand_*` based on commit mask!)!
-    let mut commit_decision = None;
-    let mut abort_on_commit = false;
+    let cb_block_set: HashSet<usize> = match &cb_kind {
+        CallbackKind::Blocks { blocks, .. } => blocks.iter().copied().collect(),
+        CallbackKind::Inline { block, .. } => HashSet::from([*block]),
+    };
+    let cb_site_set: HashSet<Site> = cb_inst_sites.iter().copied().collect();
 
-    // Gather all values defined in `cb_inst_sites` that select `v_t` vs `tmax_old`!
+    let cb_dominates_merge = |target: usize| -> bool {
+        match &cb_kind {
+            CallbackKind::Inline { block, .. } => target == *block || ir.dominates(target, *block),
+            CallbackKind::Blocks {
+                entry_block,
+                blocks,
+                merge_block,
+            } => {
+                if target == *entry_block
+                    || (!cb_block_set.contains(&target) && ir.dominates(target, *entry_block))
+                {
+                    return true;
+                }
+                if !cb_block_set.contains(&target) {
+                    return false;
+                }
+                let cb_entry = blocks[0];
+                if target == cb_entry {
+                    return true;
+                }
+                let mut vis = HashSet::new();
+                let mut stk = vec![cb_entry];
+                while let Some(b) = stk.pop() {
+                    if b == *merge_block {
+                        return false;
+                    }
+                    if b == target || !cb_block_set.contains(&b) || !vis.insert(b) {
+                        continue;
+                    }
+                    match st.exits[b] {
+                        LaneExit::Jump(t) => stk.push(t),
+                        LaneExit::Branch { taken: t, not_taken: f, .. } => {
+                            stk.push(t);
+                            stk.push(f);
+                        }
+                        _ => {}
+                    }
+                }
+                true
+            }
+        }
+    };
+
+    let val_dominates_cb_commit = |v: Value| -> bool {
+        if let Some(&site) = ir.def_inst.get(&v) {
+            if cb_block_set.contains(&site.0) {
+                match &cb_kind {
+                    CallbackKind::Inline { block, end, .. } => site.0 == *block && site.1 < *end,
+                    CallbackKind::Blocks { .. } => cb_dominates_merge(site.0),
+                }
+            } else {
+                !loop_blocks.contains(&site.0) || ir.dominates(site.0, search_blk)
+            }
+        } else if let Some(&(pb, _)) = ir.def_phi.get(&v) {
+            if cb_block_set.contains(&pb) {
+                cb_dominates_merge(pb)
+            } else {
+                !loop_blocks.contains(&pb) || ir.dominates(pb, search_blk)
+            }
+        } else {
+            true
+        }
+    };
+
+    let bool_dominates_cb_commit = |b: Bool| -> bool {
+        st.bools.support(b).into_iter().all(|atom| match atom {
+            Atom::Lane(av) | Atom::Opaque(av) => val_dominates_cb_commit(av),
+            Atom::Phi(ap) => val_dominates_cb_commit(ap),
+            _ => true,
+        })
+    };
+
+    let cand_kind_of = |x: Value| -> Option<u8> {
+        let xs = ir.strip_mov(x);
+        if x == v_t || xs == v_t {
+            Some(0)
+        } else if leaf.cur_tri_vals.contains(&x) || leaf.cur_tri_vals.contains(&xs) {
+            Some(1)
+        } else if leaf.cur_inst_vals.contains(&x) || leaf.cur_inst_vals.contains(&xs) {
+            Some(2)
+        } else if cand_u.is_some_and(|u| x == u || xs == u) {
+            Some(3)
+        } else if cand_v.is_some_and(|vv| x == vv || xs == vv) {
+            Some(4)
+        } else if cand_ff.is_some_and(|ff| x == ff || xs == ff) {
+            Some(5)
+        } else {
+            None
+        }
+    };
+
     let tmax_old = tmax_in_tri.or(tmax_phi).unwrap_or(v_t);
+    let mut abort_on_commit = false;
     let mut committed_tri_old = None;
     let mut committed_inst_old = None;
     let mut committed_u_old = None;
     let mut committed_v_old = None;
     let mut committed_ff_old = None;
 
-    // Identify `v_cndmask_b32` at the end of callback that feeds `tmax_phi`!
+    let mut merge_commit_decision: Option<CommitDecision> = None;
+    let mut mask_commit_decision: Option<CommitDecision> = None;
+    let mut guard_commit_decision: Option<CommitDecision> = None;
+
+    // Pattern A (`CallbackKind::Blocks`): branched commit/skip paths joining at `tri_merge_block` PHIs.
+    if let CallbackKind::Blocks { merge_block, .. } = &cb_kind {
+        let cb_preds: Vec<(usize, usize)> = p.blocks[*merge_block]
+            .preds
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(_, pr)| cb_block_set.contains(&pr))
+            .collect();
+        if cb_preds.len() >= 2 {
+            let mut agreed_commit_preds: Option<Vec<usize>> = None;
+            for phi in &p.blocks[*merge_block].phis {
+                if matches!(phi.reg, Reg::S(c) if c == EXEC || c == EXEC + 1) {
+                    continue;
+                }
+                let updated_hp = find_updated_header_phi(ir, phi.value, header, loop_blocks);
+                let is_state_phi = feeds_latch_state_check(ir, phi.value, loop_blocks);
+                if updated_hp.is_none() && !is_state_phi {
+                    continue;
+                }
+
+                // Check if this PHI separates candidate vs old committed (or 0 vs 3 state).
+                let mut phi_kind: Option<u8> = None;
+                let mut is_abort_phi = false;
+                let mut commits = Vec::new();
+                let mut skips = Vec::new();
+                let mut old_repr = None;
+                let mut invalid = false;
+
+                for &(arg_idx, pred_b) in &cb_preds {
+                    let arg = phi.args[arg_idx];
+                    if is_state_phi {
+                        if ir.const_val(arg) == Some(0) {
+                            is_abort_phi = true;
+                            commits.push(pred_b);
+                            continue;
+                        }
+                        if ir.const_val(arg) == Some(3)
+                            || ir
+                                .trace_to_header_phi(arg, header, loop_blocks)
+                                .is_some_and(|hp| feeds_latch_state_check(ir, hp, loop_blocks))
+                        {
+                            is_abort_phi = true;
+                            skips.push(pred_b);
+                            continue;
+                        }
+                    }
+                    if let Some(k) = cand_kind_of(arg) {
+                        if let Some(prev_k) = phi_kind
+                            && prev_k != k
+                        {
+                            invalid = true;
+                            break;
+                        }
+                        phi_kind = Some(k);
+                        commits.push(pred_b);
+                    } else if updated_hp.is_some()
+                        && (ir.trace_to_header_phi(arg, header, loop_blocks) == updated_hp
+                            || (tmax_phi == updated_hp && (arg == tmax_old || is_tmax_val(arg))))
+                    {
+                        old_repr.get_or_insert(arg);
+                        skips.push(pred_b);
+                    } else {
+                        invalid = true;
+                        break;
+                    }
+                }
+                if invalid || (commits.is_empty() && skips.is_empty()) || commits.is_empty() {
+                    if invalid && !commits.is_empty() {
+                        return Err("inconsistent merge PHI edges inside non-opaque callback".to_owned());
+                    }
+                    continue;
+                }
+                if is_abort_phi && !commits.is_empty() {
+                    abort_on_commit = true;
+                }
+                if let (Some(k), Some(hp)) = (phi_kind, updated_hp) {
+                    match k {
+                        0 if tmax_phi != Some(hp) => {
+                            return Err("callback merge PHI routes cand_t to non-tmax PHI".to_owned());
+                        }
+                        0 => {}
+                        1 if tmax_phi != Some(hp) => {
+                            hit_tri_phi = Some(hp);
+                            if let Some(ov) = old_repr {
+                                committed_tri_old = Some(ov);
+                            }
+                        }
+                        2 if tmax_phi != Some(hp) => {
+                            hit_inst_phi = Some(hp);
+                            if let Some(ov) = old_repr {
+                                committed_inst_old = Some(ov);
+                            }
+                        }
+                        3 if tmax_phi != Some(hp) => {
+                            hit_u_phi = Some(hp);
+                            if let Some(ov) = old_repr {
+                                committed_u_old = Some(ov);
+                            }
+                        }
+                        4 if tmax_phi != Some(hp) => {
+                            hit_v_phi = Some(hp);
+                            if let Some(ov) = old_repr {
+                                committed_v_old = Some(ov);
+                            }
+                        }
+                        5 if tmax_phi != Some(hp) => {
+                            hit_ff_phi = Some(hp);
+                            if let Some(ov) = old_repr {
+                                committed_ff_old = Some(ov);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                commits.sort_unstable();
+                match &agreed_commit_preds {
+                    None => agreed_commit_preds = Some(commits),
+                    Some(prev) if *prev == commits => {}
+                    Some(_) => {
+                        return Err("mismatched commit edge sets across merge PHIs in callback".to_owned());
+                    }
+                }
+            }
+            if let Some(commit_preds) = agreed_commit_preds {
+                merge_commit_decision = Some(if commit_preds.len() == cb_preds.len() {
+                    CommitDecision::Always
+                } else {
+                    CommitDecision::MergeEdges { commit_preds }
+                });
+            }
+        }
+    }
+
+    // Pattern B: `v_cndmask_b32` selecting candidate hit state vs old committed (or 0 vs 3 abort state).
+    let mut selected_mask: Option<(Value, bool)> = None;
     for &site in cb_inst_sites.iter().rev() {
         let inst = ir.inst(site);
         if inst.name() != "v_cndmask_b32" {
@@ -2574,93 +3395,113 @@ fn find_triangle_hit_info(
         let s1 = read_op(inst, &v.src[1]);
         let Some(mask_val) = read_op(inst, &v.src[2]) else { continue };
 
-        // Check if this `cndmask` selects `v_t` vs `tmax_old`!
-        let s0_is_t = s0 == Some(v_t);
-        let s1_is_t = s1 == Some(v_t);
-        let s0_is_old = s0.is_some_and(|x| x == tmax_old || is_tmax_val(x));
-        let s1_is_old = s1.is_some_and(|x| x == tmax_old || is_tmax_val(x));
-        if (s1_is_t && s0_is_old) || (s0_is_t && s1_is_old) {
-            let invert = s0_is_t;
-            commit_decision = Some(CommitDecision::Mask { mask_val, invert });
-            break;
+        // Check `0 vs 3` state update feeding latch check (note: constant operands have `read_op == None`!).
+        let c0 = const_u32(&v.src[0]).or_else(|| s0.and_then(|x| ir.const_val(x)));
+        let c1 = const_u32(&v.src[1]).or_else(|| s1.and_then(|x| ir.const_val(x)));
+        let z0_k3 = c0 == Some(0) && c1 == Some(3);
+        let z3_k0 = c0 == Some(3) && c1 == Some(0);
+        if (z0_k3 || z3_k0) && feeds_latch_state_check(ir, w, loop_blocks) {
+            let invert = z0_k3;
+            if !cb_dominates_merge(site.0)
+                || !val_dominates_cb_commit(mask_val)
+                || !st.masks.get(&mask_val).is_some_and(|&mb| bool_dominates_cb_commit(mb))
+            {
+                return Err("callback state cndmask/mask does not dominate commit point".to_owned());
+            }
+            match selected_mask {
+                None => selected_mask = Some((mask_val, invert)),
+                Some((pm, pi)) if ir.strip_mov(pm) == ir.strip_mov(mask_val) && pi == invert => {}
+                Some(_) => {
+                    return Err("conflicting commit masks across callback cndmasks".to_owned());
+                }
+            }
+            abort_on_commit = true;
+            continue;
         }
-        let _ = w;
-    }
 
-    // If no `cndmask` selected `v_t`, check if `v_t` flows unconditionally to `tmax_phi` (Always) or never (Never).
-    let commit_decision = match commit_decision {
-        Some(d) => d,
-        None => {
-            // Check if any instruction in `tri_merge_block[merge_start..]` copies `v_t` to `tmax_phi`.
-            let direct_t = p.blocks[tri_merge_block].insts[merge_start..]
-                .iter()
-                .any(|inst| {
-                    inst.name() == "v_mov_b32"
-                        && matches!(&inst.fields, Fields::Valu(v) if v.src.len() == 1 && read_op(inst, &v.src[0]) == Some(v_t))
-                });
-            if direct_t {
-                CommitDecision::Always
-            } else {
-                CommitDecision::Never
+        // Check candidate attribute vs old committed value feeding a header PHI.
+        let Some(s0) = s0 else { continue };
+        let Some(s1) = s1 else { continue };
+        let k0 = cand_kind_of(s0);
+        let k1 = cand_kind_of(s1);
+        let (cand_k, old_v, invert) = match (k0, k1) {
+            (None, Some(k)) => (k, s0, false),
+            (Some(k), None) => (k, s1, true),
+            _ => continue,
+        };
+        let target_phi = find_updated_header_phi(ir, w, header, loop_blocks)
+            .or_else(|| ir.trace_to_header_phi(old_v, header, loop_blocks));
+        let Some(phi_v) = target_phi else { continue };
+        let matches_old = if cand_k == 0 {
+            old_v == tmax_old || is_tmax_val(old_v)
+        } else {
+            tmax_phi != Some(phi_v)
+                && (ir.trace_to_header_phi(old_v, header, loop_blocks) == Some(phi_v)
+                    || find_updated_header_phi(ir, w, header, loop_blocks) == Some(phi_v))
+        };
+        if !matches_old {
+            continue;
+        }
+        if !cb_dominates_merge(site.0)
+            || !val_dominates_cb_commit(mask_val)
+            || !st.masks.get(&mask_val).is_some_and(|&mb| bool_dominates_cb_commit(mb))
+        {
+            return Err("callback commit cndmask/mask does not dominate commit point".to_owned());
+        }
+        match selected_mask {
+            None => selected_mask = Some((mask_val, invert)),
+            Some((pm, pi)) if ir.strip_mov(pm) == ir.strip_mov(mask_val) && pi == invert => {}
+            Some(_) => {
+                return Err("conflicting commit masks across callback hit attributes".to_owned());
             }
         }
-    };
-
-    // Check `cndmask` instructions using the same `commit_decision` mask to identify
-    // `hit_tri_phi`, `hit_inst_phi`, `hit_u_phi`, `hit_v_phi`, `hit_ff_phi`, AND `abort_on_commit`!
-    if let CommitDecision::Mask { mask_val, invert } = commit_decision {
-        for &site in &cb_inst_sites {
-            let inst = ir.inst(site);
-            if inst.name() != "v_cndmask_b32" {
-                continue;
-            }
-            let Fields::Valu(v) = &inst.fields else { continue };
-            if v.src.len() < 3 || read_op(inst, &v.src[2]) != Some(mask_val) {
-                continue;
-            }
-            let Some(w) = primary_write(inst) else { continue };
-            let (old_op, new_op) = if !invert {
-                (&v.src[0], &v.src[1])
-            } else {
-                (&v.src[1], &v.src[0])
-            };
-            // Check `v_cndmask_b32 v_state, 3, 0, mask` (abort on commit!).
-            if const_u32(old_op) == Some(3) && const_u32(new_op) == Some(0) {
-                abort_on_commit = true;
-                continue;
-            }
-            let Some(old_v) = read_op(inst, old_op) else { continue };
-            let Some(new_v) = read_op(inst, new_op) else { continue };
-            let Some(phi_v) = ir.trace_to_header_phi(old_v, header, loop_blocks) else {
-                continue;
-            };
-            if tmax_phi == Some(phi_v) {
-                continue;
-            }
-            let new_stripped = ir.strip_mov(new_v);
-            if leaf.cur_tri_vals.contains(&new_v) || leaf.cur_tri_vals.contains(&new_stripped) {
+        match cand_k {
+            0 => {}
+            1 => {
                 hit_tri_phi = Some(phi_v);
                 committed_tri_old = Some(old_v);
-            } else if leaf.cur_inst_vals.contains(&new_v) || leaf.cur_inst_vals.contains(&new_stripped) {
+            }
+            2 => {
                 hit_inst_phi = Some(phi_v);
                 committed_inst_old = Some(old_v);
-            } else if cand_u.is_some_and(|u| new_v == u || new_stripped == u) {
+            }
+            3 => {
                 hit_u_phi = Some(phi_v);
                 committed_u_old = Some(old_v);
-            } else if cand_v.is_some_and(|vv| new_v == vv || new_stripped == vv) {
+            }
+            4 => {
                 hit_v_phi = Some(phi_v);
                 committed_v_old = Some(old_v);
-            } else if cand_ff.is_some_and(|ff| new_v == ff || new_stripped == ff) {
+            }
+            5 => {
                 hit_ff_phi = Some(phi_v);
                 committed_ff_old = Some(old_v);
             }
-            let _ = w;
+            _ => {}
         }
     }
+    if let Some((mask_val, invert)) = selected_mask {
+        mask_commit_decision = Some(CommitDecision::Mask { mask_val, invert });
+    }
 
-    // Also scan `tri_merge_block[merge_start..]` for any `v_mov_b32` updating `hit_*_phi`
-    // directly (for `CommitDecision::Always` or opaque-bypass merges!).
-    for inst in &p.blocks[tri_merge_block].insts[merge_start..] {
+    // Pattern C: Direct `v_mov_b32` writes (inside dominating callback instructions
+    // or at `tri_merge_block[merge_start..]`), tracking inner EXEC guards for `Inline`.
+    let inline_entry_guard = match &cb_kind {
+        CallbackKind::Inline { block, start, end } if *start < *end => st.guards[*block][*start],
+        CallbackKind::Inline { block, .. } => Some(st.reach[*block]),
+        CallbackKind::Blocks { .. } => None,
+    };
+    let mut merge_mov_sites: Vec<Site> = Vec::new();
+    for &s in &cb_inst_sites {
+        if cb_dominates_merge(s.0) {
+            merge_mov_sites.push(s);
+        }
+    }
+    for j in merge_start..p.blocks[tri_merge_block].insts.len() {
+        merge_mov_sites.push((tri_merge_block, j));
+    }
+    for site in merge_mov_sites {
+        let inst = ir.inst(site);
         if inst.name() != "v_mov_b32" {
             continue;
         }
@@ -2669,74 +3510,169 @@ fn find_triangle_hit_info(
             continue;
         }
         let Some(w) = primary_write(inst) else { continue };
+
+        // Record guard when direct `v_mov_b32` originates inside inline callback (not merge tail),
+        // or inside inline callback before `end`.
+        let site_decision = if cb_site_set.contains(&site) {
+            match &cb_kind {
+                CallbackKind::Inline { .. } => {
+                    let g = st.guards[site.0][site.1];
+                    if g == inline_entry_guard {
+                        Some(CommitDecision::Always)
+                    } else if let Some(gb) = g {
+                        Some(CommitDecision::GuardBool(gb))
+                    } else {
+                        Some(CommitDecision::Always)
+                    }
+                }
+                CallbackKind::Blocks { .. } => Some(CommitDecision::Always),
+            }
+        } else {
+            // `tri_merge_block[merge_start..]`: if it copies a value produced inside `Inline` cb, inherit that guard!
+            let src_guard = read_op(inst, &v.src[0])
+                .map(|sv| ir.strip_mov(sv))
+                .and_then(|sv| ir.def_inst.get(&sv).copied())
+                .filter(|s| cb_site_set.contains(s));
+            if let Some(ds) = src_guard {
+                if matches!(cb_kind, CallbackKind::Inline { .. }) {
+                    let g = st.guards[ds.0][ds.1];
+                    if g == inline_entry_guard {
+                        Some(CommitDecision::Always)
+                    } else {
+                        g.map(CommitDecision::GuardBool)
+                    }
+                } else if cb_dominates_merge(ds.0) {
+                    Some(CommitDecision::Always)
+                } else {
+                    None
+                }
+            } else {
+                Some(CommitDecision::Always)
+            }
+        };
+
+        if const_u32(&v.src[0]) == Some(0)
+            && feeds_latch_state_direct(ir, w, loop_blocks)
+        {
+            if cb_site_set.contains(&site) {
+                let dec = site_decision.ok_or("unguarded state write in callback")?;
+                match &guard_commit_decision {
+                    None => guard_commit_decision = Some(dec),
+                    Some(prev) if *prev == dec => {}
+                    Some(_) => {
+                        return Err("conflicting commit guards on state write in callback".to_owned());
+                    }
+                }
+                abort_on_commit = true;
+            }
+            continue;
+        }
+
+        let Some(src_v) = read_op(inst, &v.src[0]) else { continue };
         let Some(phi_v) = find_updated_header_phi(ir, w, header, loop_blocks) else {
             continue;
         };
-        if tmax_phi == Some(phi_v) {
-            continue;
-        }
-        let Some(src_v) = read_op(inst, &v.src[0]) else { continue };
-        // If `src_v` is a PHI at `tri_merge_block` (merging opaque vs callback), check opaque arm!
-        let check_val = |x: Value| {
-            let xs = ir.strip_mov(x);
-            if leaf.cur_tri_vals.contains(&x) || leaf.cur_tri_vals.contains(&xs) {
-                return Some(0u8);
-            }
-            if leaf.cur_inst_vals.contains(&x) || leaf.cur_inst_vals.contains(&xs) {
-                return Some(1u8);
-            }
-            if cand_u.is_some_and(|u| xs == u) {
-                return Some(2u8);
-            }
-            if cand_v.is_some_and(|vv| xs == vv) {
-                return Some(3u8);
-            }
-            if cand_ff.is_some_and(|ff| xs == ff) {
-                return Some(4u8);
-            }
-            None
-        };
-        let mut kind = check_val(src_v);
+
+        // Resolve kind directly (or from opaque arm if `src_v` is `tri_merge_block` PHI).
+        let mut kind = cand_kind_of(src_v);
+        let mut from_merge_phi = false;
         if kind.is_none()
             && let Some(&(pb, pi)) = ir.def_phi.get(&src_v)
             && pb == tri_merge_block
         {
+            from_merge_phi = true;
             for &arg in &p.blocks[pb].phis[pi].args {
-                if let Some(k) = check_val(arg) {
+                if let Some(k) = cand_kind_of(arg) {
                     kind = Some(k);
                     break;
                 }
             }
         }
-        match kind {
-            Some(0) => {
+        let Some(k) = kind else { continue };
+        if (k == 0 && tmax_phi != Some(phi_v)) || (k != 0 && tmax_phi == Some(phi_v)) {
+            continue;
+        }
+        match k {
+            0 => {}
+            1 => {
                 hit_tri_phi.get_or_insert(phi_v);
             }
-            Some(1) => {
+            2 => {
                 hit_inst_phi.get_or_insert(phi_v);
             }
-            Some(2) => {
+            3 => {
                 hit_u_phi.get_or_insert(phi_v);
             }
-            Some(3) => {
+            4 => {
                 hit_v_phi.get_or_insert(phi_v);
             }
-            Some(4) => {
+            5 => {
                 hit_ff_phi.get_or_insert(phi_v);
             }
             _ => {}
         }
+        if !from_merge_phi {
+            if let Some(dec) = site_decision {
+                // Do not override `Mask` or `MergeEdges` if this just forwards a `cndmask`/`phi` output!
+                let src_is_cndmask = ir
+                    .def_inst
+                    .get(&ir.strip_mov(src_v))
+                    .is_some_and(|s| ir.inst(*s).name() == "v_cndmask_b32" && cb_site_set.contains(s));
+                if !src_is_cndmask {
+                    match &guard_commit_decision {
+                        None => guard_commit_decision = Some(dec),
+                        Some(prev) if *prev == dec => {}
+                        Some(_) => {
+                            return Err("conflicting commit guards across direct callback moves".to_owned());
+                        }
+                    }
+                }
+            } else {
+                return Err("callback write originates in non-dominating block".to_owned());
+            }
+        }
     }
+
+    // Combine patterns and verify ZERO unhandled commit flows exist before ever emitting `Never`.
+    let commit_decision = match (merge_commit_decision, mask_commit_decision, guard_commit_decision) {
+        (Some(d), None, None) | (None, Some(d), None) | (None, None, Some(d)) => d,
+        (None, None, None) => {
+            // Verify NO candidate hit attribute or `v_state = 0` flows out of the callback!
+            let leaks_commit = cb_inst_sites.iter().any(|&s| {
+                let inst = ir.inst(s);
+                let Some(w) = primary_write(inst) else { return false };
+                let touches_cand = inst
+                    .reads
+                    .iter()
+                    .any(|&(r, rv)| is_explicit_read(inst, r) && cand_kind_of(rv).is_some())
+                    || (matches!(inst.name(), "v_mov_b32" | "v_cndmask_b32")
+                        && feeds_latch_state_check(ir, w, loop_blocks));
+                touches_cand
+                    && (find_updated_header_phi(ir, w, header, loop_blocks).is_some()
+                        || feeds_latch_state_check(ir, w, loop_blocks))
+            }) || matches!(&cb_kind, CallbackKind::Blocks { merge_block, .. } if p.blocks[*merge_block].phis.iter().any(|phi| {
+                p.blocks[*merge_block].preds.iter().enumerate().any(|(idx, &pr)| {
+                    cb_block_set.contains(&pr)
+                        && (cand_kind_of(phi.args[idx]).is_some()
+                            || (ir.const_val(phi.args[idx]) == Some(0)
+                                && feeds_latch_state_check(ir, phi.value, loop_blocks)))
+                }) && (find_updated_header_phi(ir, phi.value, header, loop_blocks).is_some()
+                    || feeds_latch_state_check(ir, phi.value, loop_blocks))
+            }));
+            if leaks_commit {
+                return Err("unrecognized non-opaque callback commit pattern".to_owned());
+            }
+            CommitDecision::Never
+        }
+        _ => {
+            return Err("ambiguous multiple commit mechanisms inside non-opaque callback".to_owned());
+        }
+    };
 
     // Collect `prebound_lanes` and `prebound_mask_phis`: every `Atom::Lane(v)` and
     // `Atom::Phi(id)` referenced by `st.guards`, `st.exits`, `st.phi_masks`,
     // `st.masks` of reads inside the callback, or `commit_decision` whose defining
     // site is in `loop_blocks \ callback`!
-    let cb_block_set: HashSet<usize> = match &cb_kind {
-        CallbackKind::Blocks { blocks, .. } => blocks.iter().copied().collect(),
-        CallbackKind::Inline { block, .. } => HashSet::from([*block]),
-    };
-    let cb_site_set: HashSet<Site> = cb_inst_sites.iter().copied().collect();
     let mut prebound_lanes = Vec::new();
     let mut prebound_mask_phis = Vec::new();
     let mut seen_lanes = HashSet::new();
@@ -2755,6 +3691,7 @@ fn find_triangle_hit_info(
                             site,
                             inv_d,
                             v_t,
+                            tmax_val,
                             tmax_phi,
                             header,
                             loop_blocks,
@@ -2821,11 +3758,15 @@ fn find_triangle_hit_info(
             }
         }
     }
-    // 3. `commit_decision` mask itself!
-    if let CommitDecision::Mask { mask_val, .. } = commit_decision
-        && let Some(&b) = st.masks.get(&mask_val)
-    {
-        collect_bool_atoms(b);
+    // 3. `commit_decision` mask / guard itself!
+    match &commit_decision {
+        CommitDecision::Mask { mask_val, .. } => {
+            if let Some(&b) = st.masks.get(mask_val) {
+                collect_bool_atoms(b);
+            }
+        }
+        CommitDecision::GuardBool(gb) => collect_bool_atoms(*gb),
+        _ => {}
     }
 
     // Collect implicit old-dst VGPR reads on guarded instructions inside the callback
@@ -2982,11 +3923,13 @@ fn find_triangle_hit_info(
 
 /// Evaluates the known truth value of a pre-callback comparison in the
 /// triangle-hit setup block when execution enters a non-opaque candidate callback.
+#[allow(clippy::too_many_arguments)]
 fn eval_pre_callback_lane_bit(
     ir: &IrIndex<'_>,
     site: Site,
     inv_d: Value,
     v_t: Value,
+    tmax_val: Value,
     tmax_phi: Option<Value>,
     header: usize,
     loop_blocks: &HashSet<usize>,
@@ -3000,8 +3943,13 @@ fn eval_pre_callback_lane_bit(
     let s1 = v.src.get(1).and_then(|o| read_op(inst, o));
     let c0 = v.src.first().and_then(const_u32);
     let c1 = v.src.get(1).and_then(const_u32);
+    let tmax_stripped = ir.strip_mov(tmax_val);
     let is_tmax_val = |x: Value| {
-        tmax_phi.is_some() && ir.trace_to_header_phi(x, header, loop_blocks) == tmax_phi
+        if let Some(tp) = tmax_phi {
+            ir.trace_to_header_phi(x, header, loop_blocks) == Some(tp)
+        } else {
+            x == tmax_val || ir.strip_mov(x) == tmax_stripped
+        }
     };
     match name {
         // Front-face comparison `0 < inv_d` computed before non-opaque branch!
@@ -3058,6 +4006,21 @@ fn eval_pre_callback_lane_bit(
 
 /// Checks whether `v_state_val` flows into the loop latch's `v_cmp[x]_ne_u32 ..., 3, v_state`.
 fn feeds_latch_state_check(ir: &IrIndex<'_>, start: Value, loop_blocks: &HashSet<usize>) -> bool {
+    feeds_latch_state_impl(ir, start, loop_blocks, true)
+}
+
+/// Checks whether a constant `0` write flows into `v_cmp[x]_ne_u32 ..., 3, v_state`
+/// directly through moves/PHIs without passing through a conditional `v_cndmask_b32`.
+fn feeds_latch_state_direct(ir: &IrIndex<'_>, start: Value, loop_blocks: &HashSet<usize>) -> bool {
+    feeds_latch_state_impl(ir, start, loop_blocks, false)
+}
+
+fn feeds_latch_state_impl(
+    ir: &IrIndex<'_>,
+    start: Value,
+    loop_blocks: &HashSet<usize>,
+    through_cndmask: bool,
+) -> bool {
     let mut seen = HashSet::new();
     let mut work = vec![start];
     while let Some(v) = work.pop() {
@@ -3075,9 +4038,9 @@ fn feeds_latch_state_check(ir: &IrIndex<'_>, start: Value, loop_blocks: &HashSet
                 {
                     return true;
                 }
-                if matches!(ui.name(), "v_mov_b32" | "v_cndmask_b32")
-                    && let Some(w) = primary_write(ui)
-                {
+                let follow = ui.name() == "v_mov_b32"
+                    || (through_cndmask && ui.name() == "v_cndmask_b32");
+                if follow && let Some(w) = primary_write(ui) {
                     work.push(w);
                 }
             }
@@ -3134,26 +4097,92 @@ fn find_updated_header_phi(
     None
 }
 
+/// Validates the structural invariants of a structured multi-block callback
+/// region `[cb_entry .. merge_block)` prior to emitting `CallbackKind::Blocks`.
+fn validate_cb_blocks(
+    p: &Program,
+    ir: &IrIndex<'_>,
+    header: usize,
+    latch: usize,
+    search_blk: usize,
+    cb_entry: usize,
+    merge_block: usize,
+    cb_set: &HashSet<usize>,
+) -> Result<Vec<usize>, String> {
+    if cb_set.is_empty()
+        || cb_set.contains(&header)
+        || cb_set.contains(&latch)
+        || cb_set.contains(&search_blk)
+        || cb_set.contains(&merge_block)
+    {
+        return Err("callback block region overlaps header, latch, search, or merge block".to_owned());
+    }
+    let entry_rpo = ir.rpo[cb_entry];
+    let merge_rpo = ir.rpo[merge_block];
+    if entry_rpo == usize::MAX || merge_rpo == usize::MAX || entry_rpo >= merge_rpo {
+        return Err("callback entry/merge RPO ordering invalid".to_owned());
+    }
+    let mut blocks: Vec<usize> = cb_set.iter().copied().collect();
+    blocks.sort_by_key(|&b| ir.rpo[b]);
+    if blocks.first().copied() != Some(cb_entry) {
+        return Err("callback blocks entry is not earliest block in RPO".to_owned());
+    }
+    for &b in &blocks {
+        let brpo = ir.rpo[b];
+        if brpo == usize::MAX || brpo < entry_rpo || brpo >= merge_rpo {
+            return Err(format!("callback block B{b} has invalid RPO relative to merge B{merge_block}"));
+        }
+        let reach_preds: Vec<usize> = p.blocks[b]
+            .preds
+            .iter()
+            .copied()
+            .filter(|&pr| ir.rpo[pr] != usize::MAX)
+            .collect();
+        if reach_preds.is_empty() {
+            return Err(format!("callback block B{b} has no reachable predecessors"));
+        }
+        if b == cb_entry {
+            if !reach_preds.contains(&search_blk)
+                || !reach_preds.iter().all(|&pr| pr == search_blk || cb_set.contains(&pr))
+            {
+                return Err(format!(
+                    "callback entry B{b} has unexpected external predecessor in {reach_preds:?}"
+                ));
+            }
+        } else if !reach_preds.iter().all(|pr| cb_set.contains(pr)) {
+            return Err(format!(
+                "callback interior block B{b} entered from outside callback region ({reach_preds:?})"
+            ));
+        }
+    }
+    if !p.blocks[merge_block].preds.iter().any(|pr| cb_set.contains(pr)) {
+        return Err("callback merge block has no predecessor from callback blocks".to_owned());
+    }
+    Ok(blocks)
+}
+
 /// Extracts the non-opaque candidate callback region starting after
 /// `v_cmpx_ne_u32 exec..., 1, v_opaque` at `(search_blk, ni)`.
+#[allow(clippy::too_many_arguments)]
 fn extract_callback_region(
     p: &Program,
     st: &crate::structure::Structured,
     ir: &IrIndex<'_>,
+    header: usize,
+    latch: usize,
     search_blk: usize,
     ni: usize,
     loop_blocks: &HashSet<usize>,
 ) -> Result<(CallbackKind, usize, Vec<Site>), String> {
+    if search_blk == header {
+        return Err("non-opaque callback inside loop header block".to_owned());
+    }
     let blk = &p.blocks[search_blk];
     // Case 1: Branched callback (`ni + 1` is the block's `s_cbranch_execz` terminator).
     if ni + 2 == blk.insts.len() && blk.insts[ni + 1].name() == "s_cbranch_execz" {
         let LaneExit::Branch { taken, not_taken, .. } = st.exits[search_blk] else {
             return Err("non-opaque branch exit is not LaneExit::Branch".to_owned());
         };
-        // In `s_cbranch_execz label_merge`, `taken` is `tri_commit_merge` (when
-        // opaque/execz -> skip callback), and `not_taken` is `callback_entry`!
-        // Note: `structure.rs` reverses `taken`/`not_taken` if needed, so check
-        // `p.blocks[search_blk].exit` directly!
         let crate::ir::Exit::Branch { taken: raw_taken, not_taken: raw_not_taken } = blk.exit else {
             return Err("raw exit of non-opaque block is not Branch".to_owned());
         };
@@ -3167,11 +4196,14 @@ fn extract_callback_region(
         let mut cb_set = HashSet::new();
         let mut work = vec![cb_entry];
         while let Some(b) = work.pop() {
-            if b == merge_block || !cb_set.insert(b) {
+            if b == merge_block {
                 continue;
             }
-            if !loop_blocks.contains(&b) {
-                return Err(format!("callback block B{b} escapes loop"));
+            if b == header || b == latch || b == search_blk || !loop_blocks.contains(&b) {
+                return Err(format!("callback block B{b} escapes callback region"));
+            }
+            if !cb_set.insert(b) {
+                continue;
             }
             match st.exits[b] {
                 LaneExit::Jump(t) => work.push(t),
@@ -3182,8 +4214,8 @@ fn extract_callback_region(
                 _ => return Err(format!("callback block B{b} has unsupported exit")),
             }
         }
-        let mut blocks: Vec<usize> = cb_set.into_iter().collect();
-        blocks.sort_by_key(|&b| ir.rpo[b]);
+        let blocks =
+            validate_cb_blocks(p, ir, header, latch, search_blk, cb_entry, merge_block, &cb_set)?;
         let mut sites = Vec::new();
         for &b in &blocks {
             for i in 0..p.blocks[b].insts.len() {
@@ -3192,6 +4224,7 @@ fn extract_callback_region(
         }
         return Ok((
             CallbackKind::Blocks {
+                entry_block: search_blk,
                 blocks,
                 merge_block,
             },
@@ -3200,104 +4233,170 @@ fn extract_callback_region(
         ));
     }
 
-    // Case 1b: `without_execz_skips` (wave64->wave32 lowering) removed
-    // `s_cbranch_execz` after `v_cmpx_ne_u32`, turning `Branch` into `Jump(cb_entry)`.
-    // Trace forward from `cb_entry` until the block that restores `EXEC` from the
-    // SGPR saved before `v_cmpx_ne_u32` (e.g. `s_mov_b64 s[56:57], exec`).
-    if ni + 1 == blk.insts.len()
-        && let crate::ir::Exit::Jump(cb_entry) = blk.exit
-        && loop_blocks.contains(&cb_entry)
-    {
-        let saved_reg = blk.insts[..ni].iter().rev().find_map(|ins| {
+    // Helper: finds the saved EXEC register & exact SSA value just before `ni` (in `search_blk`,
+    // or unique predecessor tail if split right before `v_cmpx_ne_u32`).
+    let find_saved_exec = |insts: &[Inst]| -> Option<(u8, Value)> {
+        for ins in insts.iter().rev() {
             if matches!(
                 ins.name(),
                 "s_mov_b32" | "s_mov_b64" | "s_and_saveexec_b32" | "s_and_saveexec_b64"
             ) && ins.reads.iter().any(|&(r, _)| r == Reg::S(EXEC))
-            {
-                ins.writes.iter().find_map(|&(r, _)| match r {
-                    Reg::S(sr) if sr != EXEC && sr != EXEC + 1 => Some(sr),
+                && let Some((sr, wv)) = ins.writes.iter().find_map(|&(r, w)| match r {
+                    Reg::S(sr) if sr != EXEC && sr != EXEC + 1 => Some((sr, w)),
                     _ => None,
                 })
-            } else {
-                None
+            {
+                return Some((sr, wv));
             }
-        });
-        if let Some(saved_sr) = saved_reg {
-            let is_restore_block = |b: usize| -> bool {
-                p.blocks[b].insts.iter().any(|ins| {
-                    matches!(ins.name(), "s_mov_b32" | "s_mov_b64")
-                        && ins.writes.iter().any(|&(r, _)| r == Reg::S(EXEC))
-                        && ins.reads.iter().any(|&(r, _)| r == Reg::S(saved_sr))
-                })
-            };
-            let mut merge_found: Option<usize> = None;
-            let mut cb_set = HashSet::new();
-            let mut work = vec![cb_entry];
-            let mut ok = true;
-            while let Some(b) = work.pop() {
-                if !loop_blocks.contains(&b) {
-                    ok = false;
-                    break;
-                }
-                if is_restore_block(b) {
-                    match merge_found {
-                        None => merge_found = Some(b),
-                        Some(prev) if prev == b => {}
-                        Some(_) => {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    continue;
-                }
-                if !cb_set.insert(b) {
-                    continue;
-                }
-                match st.exits[b] {
-                    LaneExit::Jump(t) => work.push(t),
-                    LaneExit::Branch { taken: t, not_taken: f, .. } => {
-                        work.push(t);
-                        work.push(f);
-                    }
-                    _ => {
+            // If EXEC was written by an instruction that did not save it, stop looking further back.
+            if ins.writes.iter().any(|&(r, _)| r == Reg::S(EXEC)) {
+                break;
+            }
+        }
+        None
+    };
+
+    // Case 1b: `without_execz_skips` (wave64->wave32 lowering) removed
+    // `s_cbranch_execz` after `v_cmpx_ne_u32`, turning `Branch` into `Jump(cb_entry)`.
+    if ni + 1 == blk.insts.len()
+        && let crate::ir::Exit::Jump(cb_entry) = blk.exit
+        && loop_blocks.contains(&cb_entry)
+        && let Some((saved_sr, saved_val)) = find_saved_exec(&blk.insts[..ni])
+    {
+        let is_restore_block = |b: usize| -> bool {
+            p.blocks[b].insts.iter().any(|ins| {
+                matches!(ins.name(), "s_mov_b32" | "s_mov_b64")
+                    && ins.writes.iter().any(|&(r, _)| r == Reg::S(EXEC))
+                    && ins
+                        .reads
+                        .iter()
+                        .any(|&(r, rv)| r == Reg::S(saved_sr) && rv == saved_val)
+            })
+        };
+        let mut merge_found: Option<usize> = None;
+        let mut cb_set = HashSet::new();
+        let mut work = vec![cb_entry];
+        let mut ok = true;
+        while let Some(b) = work.pop() {
+            if !loop_blocks.contains(&b) {
+                ok = false;
+                break;
+            }
+            if is_restore_block(b) {
+                match merge_found {
+                    None => merge_found = Some(b),
+                    Some(prev) if prev == b => {}
+                    Some(_) => {
                         ok = false;
                         break;
                     }
                 }
+                continue;
             }
-            if ok
-                && let Some(merge_block) = merge_found
-                && !cb_set.is_empty()
-            {
-                let mut blocks: Vec<usize> = cb_set.into_iter().collect();
-                blocks.sort_by_key(|&b| ir.rpo[b]);
-                let mut sites = Vec::new();
-                for &b in &blocks {
-                    for i in 0..p.blocks[b].insts.len() {
-                        sites.push((b, i));
-                    }
+            if b == header || b == latch || b == search_blk {
+                ok = false;
+                break;
+            }
+            if !cb_set.insert(b) {
+                continue;
+            }
+            match st.exits[b] {
+                LaneExit::Jump(t) => work.push(t),
+                LaneExit::Branch { taken: t, not_taken: f, .. } => {
+                    work.push(t);
+                    work.push(f);
                 }
-                return Ok((
-                    CallbackKind::Blocks {
-                        blocks,
-                        merge_block,
-                    },
-                    merge_block,
-                    sites,
-                ));
+                _ => {
+                    ok = false;
+                    break;
+                }
             }
+        }
+        if ok && let Some(merge_block) = merge_found {
+            let blocks = validate_cb_blocks(
+                p,
+                ir,
+                header,
+                latch,
+                search_blk,
+                cb_entry,
+                merge_block,
+                &cb_set,
+            )?;
+            let mut sites = Vec::new();
+            for &b in &blocks {
+                for i in 0..p.blocks[b].insts.len() {
+                    sites.push((b, i));
+                }
+            }
+            return Ok((
+                CallbackKind::Blocks {
+                    entry_block: search_blk,
+                    blocks,
+                    merge_block,
+                },
+                merge_block,
+                sites,
+            ));
         }
     }
 
     // Case 2: Inline predicated callback inside `search_blk` up to the matching
-    // `s_mov_b32/b64 exec, saved`!
-    let end = (ni + 1..blk.insts.len())
-        .find(|&i| {
-            let inst = &blk.insts[i];
-            matches!(inst.name(), "s_mov_b32" | "s_mov_b64")
-                && inst.writes.iter().any(|&(r, _)| r == Reg::S(EXEC))
-        })
-        .ok_or("cannot find exec restore ending inline non-opaque callback")?;
+    // `s_mov_b32/b64 exec, saved` (skipping any inner nested EXEC save/restores!).
+    if search_blk == latch {
+        return Err("inline non-opaque callback inside loop latch block".to_owned());
+    }
+    let saved_exec = find_saved_exec(&blk.insts[..ni]).or_else(|| {
+        if p.blocks[search_blk].preds.len() == 1 {
+            let pr = p.blocks[search_blk].preds[0];
+            find_saved_exec(&p.blocks[pr].insts)
+        } else {
+            None
+        }
+    });
+    let mut exec_depth = 0usize;
+    let mut end_idx = None;
+    for i in ni + 1..blk.insts.len() {
+        let inst = &blk.insts[i];
+        let writes_exec = inst.writes.iter().any(|&(r, _)| r == Reg::S(EXEC));
+        if !writes_exec {
+            continue;
+        }
+        if inst.name().contains("saveexec") {
+            exec_depth += 1;
+            continue;
+        }
+        if matches!(inst.name(), "s_mov_b32" | "s_mov_b64") {
+            if let Some((sr, sv)) = saved_exec {
+                if inst
+                    .reads
+                    .iter()
+                    .any(|&(r, rv)| r == Reg::S(sr) && rv == sv)
+                {
+                    if exec_depth != 0 {
+                        return Err("outer EXEC restored before inner EXEC save/restore closed".to_owned());
+                    }
+                    end_idx = Some(i);
+                    break;
+                }
+                if exec_depth == 0 {
+                    return Err("EXEC overwritten inside inline callback without restoring outer saved EXEC".to_owned());
+                }
+                exec_depth -= 1;
+            } else if exec_depth > 0 {
+                exec_depth -= 1;
+            } else {
+                end_idx = Some(i);
+                break;
+            }
+        } else if exec_depth == 0 && !inst.name().starts_with("v_cmpx") {
+            return Err(format!(
+                "untracked EXEC write {} inside inline callback",
+                inst.name()
+            ));
+        }
+    }
+    let end = end_idx.ok_or("cannot find matching exec restore ending inline non-opaque callback")?;
     let sites: Vec<Site> = (ni + 1..end).map(|i| (search_blk, i)).collect();
     Ok((
         CallbackKind::Inline {
@@ -3733,6 +4832,9 @@ fn classify_live_outs(
     other_skipped: &HashSet<usize>,
     other_dead_sites: &HashSet<Site>,
     other_seeds: &[(Value, usize)],
+    origin_vals: &[Value; 3],
+    dir_vals: &[Value; 3],
+    tmax_val: Value,
     tmax_phi: Option<Value>,
     tri: &TriHitInfo,
 ) -> Result<
@@ -3947,6 +5049,12 @@ fn classify_live_outs(
                 live_outs.push((v, LiveOutKind::DeadZero, None));
                 continue;
             }
+            // Check loop-invariant header PHIs (e.g. `origin`/`dir` carried across the loop)
+            // BEFORE scratch/dead classification so live ray inputs are never zeroed!
+            if is_invariant_header_phi(ir, hp, header, &back_edge_indices, loop_blocks) {
+                live_outs.push((v, LiveOutKind::PreLoopInit(hp), Some(hp)));
+                continue;
+            }
             // Otherwise, if there is a non-opaque callback, check if `hp` is a
             // user callback accumulator (modified inside `callback`!).
             if let Some(cb) = &tri.callback
@@ -3974,6 +5082,23 @@ fn classify_live_outs(
             }
         }
 
+        // Also catch non-PHI copies inside `loop_blocks` of pre-loop values / invariant header PHIs!
+        if let Some(init_v) = find_invariant_preloop_source(ir, v, header, &back_edge_indices, loop_blocks) {
+            live_outs.push((v, LiveOutKind::PreLoopInit(init_v), header_phi));
+            continue;
+        }
+
+        // Collect all values associated with ray inputs so `is_pure_bvh_internal_scratch`
+        // can NEVER classify modified or copied ray inputs as dead BVH scratch!
+        let mut ray_input_vals = HashSet::new();
+        for &rv in origin_vals.iter().chain(dir_vals.iter()).chain(std::iter::once(&tmax_val)) {
+            ray_input_vals.insert(rv);
+            ray_input_vals.insert(ir.strip_mov(rv));
+            if let Some(hp) = ir.trace_to_header_phi(rv, header, loop_blocks) {
+                ray_input_vals.extend(expand_forward_in_loop(ir, hp, header, loop_blocks));
+            }
+        }
+
         // Check if `v` is a scalar lane mask / EXEC-saved register only read by
         // `Structured` (e.g. `s_andn2_b32 s_active, s_active, exec`) — skip if
         // every outside use is in a `Structured` mask or `s_mov_b32 exec, ...`.
@@ -3987,8 +5112,14 @@ fn classify_live_outs(
         // live outside because a post-loop register-allocated array slot like
         // `for (i=0..4) v_cndmask(arr[1], arr[1], x, i==1)` leaves its initial
         // register value uninitialized on iteration 0!).
-        if is_pure_bvh_internal_scratch(ir, v, loop_blocks, &tri.hit_and_cb_blocks)
-            || is_only_implicit_old_dst_outside(ir, v, loop_blocks, other_skipped)
+        if is_pure_bvh_internal_scratch(
+            ir,
+            v,
+            header,
+            loop_blocks,
+            &tri.hit_and_cb_blocks,
+            &ray_input_vals,
+        ) || is_only_implicit_old_dst_outside(ir, v, loop_blocks, other_skipped)
         {
             live_outs.push((v, LiveOutKind::DeadZero, None));
             continue;
@@ -4051,7 +5182,9 @@ fn classify_live_outs(
             if read_in_cb {
                 for &bi in &back_edge_indices {
                     let back_val = phi.args[bi];
-                    if let Some(next_val) = find_callback_accumulator_next(ir, hp, back_val, cb, loop_blocks) {
+                    if let Some(next_val) =
+                        find_callback_accumulator_next(ir, hp, back_val, cb, loop_blocks)
+                    {
                         let idx = accumulators.len();
                         acc_by_phi.insert(hp, idx);
                         let in_loop_vals: Vec<Value> = expanded.into_iter().collect();
@@ -4062,6 +5195,11 @@ fn classify_live_outs(
                             out_vals: Vec::new(),
                         });
                         break;
+                    } else if value_touches_cb_sites(ir, back_val, &cb_sites_set, loop_blocks) {
+                        return Err(format!(
+                            "callback accumulator PHI {:?} update does not dominate callback exit",
+                            hp
+                        ));
                     }
                 }
             }
@@ -4076,28 +5214,174 @@ fn classify_live_outs(
     Ok((live_outs, accumulators, committed_inst_vals, committed_tri_vals))
 }
 
+/// Returns true if `hp` is a `header` PHI whose every back-edge reduces cleanly
+/// back to `hp` (or external entry inputs matching all entry predecessors) without
+/// any in-loop mutation.
+fn is_invariant_header_phi(
+    ir: &IrIndex<'_>,
+    hp: Value,
+    header: usize,
+    back_edge_indices: &[usize],
+    loop_blocks: &HashSet<usize>,
+) -> bool {
+    let Some(&(b, pi)) = ir.def_phi.get(&hp) else {
+        return false;
+    };
+    if b != header {
+        return false;
+    }
+    let phi = &ir.p.blocks[b].phis[pi];
+    let entry_vals: Vec<Value> = ir.p.blocks[b]
+        .preds
+        .iter()
+        .zip(&phi.args)
+        .filter(|&(pr, _)| !loop_blocks.contains(pr) && ir.rpo[*pr] != usize::MAX)
+        .map(|(_, &arg)| ir.strip_mov(arg))
+        .collect();
+    if entry_vals.is_empty() {
+        return false;
+    }
+    let single_entry = entry_vals.iter().all(|&ev| ev == entry_vals[0]).then_some(entry_vals[0]);
+
+    for &bi in back_edge_indices {
+        let mut seen = HashSet::from([hp]);
+        let mut work = vec![phi.args[bi]];
+        while let Some(v) = work.pop() {
+            if v == hp || single_entry == Some(v) || single_entry == Some(ir.strip_mov(v)) {
+                continue;
+            }
+            if !seen.insert(v) || seen.len() > 128 {
+                return false;
+            }
+            if let Some(&site) = ir.def_inst.get(&v) {
+                if !loop_blocks.contains(&site.0) {
+                    return false;
+                }
+                let inst = ir.inst(site);
+                let src = match (inst.name(), &inst.fields) {
+                    ("v_mov_b32", Fields::Valu(val)) if val.src.len() == 1 => {
+                        read_op(inst, &val.src[0])
+                    }
+                    ("s_mov_b32", Fields::Sop { src, .. }) if src.len() == 1 => {
+                        read_op(inst, &src[0])
+                    }
+                    _ => None,
+                };
+                match src {
+                    Some(s) => work.push(s),
+                    None => return false,
+                }
+            } else if let Some(&(pb, pii)) = ir.def_phi.get(&v) {
+                if !loop_blocks.contains(&pb) || pb == header {
+                    return false;
+                }
+                for &arg in &ir.p.blocks[pb].phis[pii].args {
+                    work.push(arg);
+                }
+            } else {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Checks if `start` inside `loop_blocks` (via moves and in-loop PHIs) resolves
+/// uniquely to an invariant `header` PHI or a dominating pre-loop SSA value.
+fn find_invariant_preloop_source(
+    ir: &IrIndex<'_>,
+    start: Value,
+    header: usize,
+    back_edge_indices: &[usize],
+    loop_blocks: &HashSet<usize>,
+) -> Option<Value> {
+    let mut seen = HashSet::new();
+    let mut work = vec![start];
+    let mut resolved: Option<Value> = None;
+    while let Some(v) = work.pop() {
+        if !seen.insert(v) || seen.len() > 128 {
+            continue;
+        }
+        if let Some(&site) = ir.def_inst.get(&v) {
+            if !loop_blocks.contains(&site.0) {
+                if !ir.dominates(site.0, header) {
+                    return None;
+                }
+                match resolved {
+                    None => resolved = Some(v),
+                    Some(prev) if prev == v => {}
+                    Some(_) => return None,
+                }
+                continue;
+            }
+            let inst = ir.inst(site);
+            let src = match (inst.name(), &inst.fields) {
+                ("v_mov_b32", Fields::Valu(val)) if val.src.len() == 1 => {
+                    read_op(inst, &val.src[0])
+                }
+                ("s_mov_b32", Fields::Sop { src, .. }) if src.len() == 1 => read_op(inst, &src[0]),
+                _ => None,
+            }?;
+            work.push(src);
+        } else if let Some(&(pb, pi)) = ir.def_phi.get(&v) {
+            if !loop_blocks.contains(&pb) {
+                if !ir.dominates(pb, header) {
+                    return None;
+                }
+                match resolved {
+                    None => resolved = Some(v),
+                    Some(prev) if prev == v => {}
+                    Some(_) => return None,
+                }
+                continue;
+            }
+            if pb == header {
+                if !is_invariant_header_phi(ir, v, header, back_edge_indices, loop_blocks) {
+                    return None;
+                }
+                match resolved {
+                    None => resolved = Some(v),
+                    Some(prev) if prev == v => {}
+                    Some(_) => return None,
+                }
+                continue;
+            }
+            for &arg in &ir.p.blocks[pb].phis[pi].args {
+                work.push(arg);
+            }
+        } else {
+            return None;
+        }
+    }
+    resolved
+}
+
 /// Returns true if `start` (defined inside `loop_blocks`) is produced solely by
 /// BVH-internal traversal instructions outside `hit_and_cb_blocks` (never written
-/// inside triangle-hit commit or callback blocks), proving its value cannot carry
-/// any HLSL `RayQuery` hit result or user callback state.
+/// inside triangle-hit commit or callback blocks, never touching live ray inputs
+/// or invariant header values), proving its value is dead scratch.
 fn is_pure_bvh_internal_scratch(
     ir: &IrIndex<'_>,
     start: Value,
+    header: usize,
     loop_blocks: &HashSet<usize>,
     hit_and_cb_blocks: &HashSet<usize>,
+    ray_input_vals: &HashSet<Value>,
 ) -> bool {
     let mut visited = HashSet::new();
     let mut work = vec![start];
     let mut saw_bvh_internal_def = false;
+    let mut touches_preloop_or_header = false;
     while let Some(v) = work.pop() {
+        if ray_input_vals.contains(&v) || ray_input_vals.contains(&ir.strip_mov(v)) {
+            return false;
+        }
         if !visited.insert(v) {
             continue;
         }
         if let Some(&site) = ir.def_inst.get(&v) {
             if !loop_blocks.contains(&site.0) {
-                // Incoming pre-loop value flowing into an in-loop PHI: harmless,
-                // because any register clobbered inside the BVH traversal loop
-                // cannot hold a live-across pre-loop variable!
+                touches_preloop_or_header = true;
                 continue;
             }
             if hit_and_cb_blocks.contains(&site.0) {
@@ -4106,6 +5390,7 @@ fn is_pure_bvh_internal_scratch(
             saw_bvh_internal_def = true;
         } else if let Some(&(pb, pi)) = ir.def_phi.get(&v) {
             if !loop_blocks.contains(&pb) {
+                touches_preloop_or_header = true;
                 continue;
             }
             if hit_and_cb_blocks.contains(&pb) {
@@ -4113,6 +5398,11 @@ fn is_pure_bvh_internal_scratch(
             }
             for &arg in &ir.p.blocks[pb].phis[pi].args {
                 work.push(arg);
+            }
+            if pb == header {
+                // Keep scanning back-edges; if ALL back-edges were internal, `saw_bvh_internal_def` becomes true,
+                // EXCEPT if `header` PHI was mutated inside `loop_blocks`, wait: only invariant/unmutated preloop values fail above.
+                let _ = touches_preloop_or_header;
             }
         }
     }
@@ -4169,9 +5459,44 @@ fn is_only_exec_or_dead_outside(
     true
 }
 
+fn value_touches_cb_sites(
+    ir: &IrIndex<'_>,
+    start: Value,
+    cb_sites: &HashSet<Site>,
+    loop_blocks: &HashSet<usize>,
+) -> bool {
+    let mut visited = HashSet::new();
+    let mut work = vec![start];
+    while let Some(v) = work.pop() {
+        if !visited.insert(v) || visited.len() > 256 {
+            continue;
+        }
+        if let Some(&site) = ir.def_inst.get(&v) {
+            if cb_sites.contains(&site) {
+                return true;
+            }
+            if loop_blocks.contains(&site.0) {
+                for &(r, rv) in &ir.inst(site).reads {
+                    if !matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1) && r != Reg::Scc {
+                        work.push(rv);
+                    }
+                }
+            }
+        } else if let Some(&(pb, pi)) = ir.def_phi.get(&v)
+            && loop_blocks.contains(&pb)
+        {
+            for &arg in &ir.p.blocks[pb].phis[pi].args {
+                work.push(arg);
+            }
+        }
+    }
+    false
+}
+
 /// Given a header PHI `hp` and its loop-exit/back-edge value `out_v`, traces
 /// `out_v` back into `callback` to find the SSA value computed inside the
-/// callback that produces the updated accumulator.
+/// callback (or merged at `merge_block` for `CallbackKind::Blocks`) that dominates
+/// the callback exit/commit point.
 fn find_callback_accumulator_next(
     ir: &IrIndex<'_>,
     hp: Value,
@@ -4185,6 +5510,46 @@ fn find_callback_accumulator_next(
         CallbackKind::Inline { block, .. } => HashSet::from([*block]),
     };
 
+    let cb_dominates_merge = |target: usize| -> bool {
+        let CallbackKind::Blocks {
+            entry_block,
+            blocks,
+            merge_block,
+        } = &cb.kind
+        else {
+            return true;
+        };
+        if target == *entry_block {
+            return true;
+        }
+        if !cb_blocks.contains(&target) {
+            return false;
+        }
+        let cb_entry = blocks[0];
+        if target == cb_entry {
+            return true;
+        }
+        let mut vis = HashSet::new();
+        let mut stk = vec![cb_entry];
+        while let Some(b) = stk.pop() {
+            if b == *merge_block {
+                return false;
+            }
+            if b == target || !cb_blocks.contains(&b) || !vis.insert(b) {
+                continue;
+            }
+            match ir.p.blocks[b].exit {
+                crate::ir::Exit::Jump(t) => stk.push(t),
+                crate::ir::Exit::Branch { taken, not_taken } => {
+                    stk.push(taken);
+                    stk.push(not_taken);
+                }
+                _ => {}
+            }
+        }
+        true
+    };
+
     let mut visited = HashSet::new();
     let mut work = vec![out_v];
     let mut found = None;
@@ -4194,8 +5559,11 @@ fn find_callback_accumulator_next(
         }
         if let Some(&site) = ir.def_inst.get(&v) {
             if cb_sites.contains(&site) {
-                found = Some(v);
-                break;
+                if matches!(cb.kind, CallbackKind::Inline { .. }) || cb_dominates_merge(site.0) {
+                    found = Some(v);
+                    break;
+                }
+                continue;
             }
             // Follow `v_mov_b32` outside callback inside `loop_blocks`.
             if loop_blocks.contains(&site.0)
@@ -4207,13 +5575,30 @@ fn find_callback_accumulator_next(
                 work.push(src);
             }
         } else if let Some(&(pb, pi)) = ir.def_phi.get(&v) {
+            if let CallbackKind::Blocks { merge_block, .. } = &cb.kind
+                && pb == *merge_block
+            {
+                let touches_cb = ir.p.blocks[pb]
+                    .preds
+                    .iter()
+                    .zip(&ir.p.blocks[pb].phis[pi].args)
+                    .any(|(pr, &arg)| {
+                        cb_blocks.contains(pr) && value_touches_cb_sites(ir, arg, &cb_sites, loop_blocks)
+                    });
+                if touches_cb {
+                    found = Some(v);
+                    break;
+                }
+                continue;
+            }
             if cb_blocks.contains(&pb)
                 && !matches!(cb.kind, CallbackKind::Inline { .. })
+                && cb_dominates_merge(pb)
             {
                 found = Some(v);
                 break;
             }
-            if loop_blocks.contains(&pb) {
+            if loop_blocks.contains(&pb) && !cb_blocks.contains(&pb) {
                 for &arg in &ir.p.blocks[pb].phis[pi].args {
                     if arg != hp {
                         work.push(arg);

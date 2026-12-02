@@ -32,7 +32,7 @@ use crate::native::{HwStage, RootType};
 use crate::structure::{Atom, Bool, LaneExit};
 
 /// DXR `RAY_FLAG_*` bit definitions (matches HLSL / D3D12).
-pub(super) mod ray_flag {
+pub(in crate::emit) mod ray_flag {
     pub const NONE: u32 = 0x00;
     pub const FORCE_OPAQUE: u32 = 0x01;
     pub const FORCE_NON_OPAQUE: u32 = 0x02;
@@ -50,15 +50,15 @@ fn why_enabled() -> bool {
 }
 
 /// Ray TMin operand.
-#[derive(Debug, Clone, Copy)]
-pub(super) enum TMin {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::emit) enum TMin {
     Zero,
     Value(Value),
 }
 
 /// Instance inclusion mask operand (low 8 bits).
-#[derive(Debug, Clone, Copy)]
-pub(super) enum InstanceMask {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::emit) enum InstanceMask {
     Const(u8),
     /// Dynamic mask already in bits 7:0.
     Value(Value),
@@ -67,38 +67,42 @@ pub(super) enum InstanceMask {
 }
 
 /// Where the query's TLAS handle comes from.
-#[derive(Debug, Clone, Copy)]
-pub(super) enum TlasSource {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::emit) enum TlasSource {
     /// Fixed entry in a descriptor table `(table_root_slot, table_dword)`,
     /// bound via a direct root `RaytracingAccelerationStructure` SRV at `tlas_slot`.
     RootTable {
         tlas_slot: u8,
     },
     /// Dynamic descriptor in `ResourceDescriptorHeap[]` at byte offset `byte_off`
-    /// (`index = (byte_off + const_off) >> 5`).
+    /// (`index = (const_off + dynamic + dynamic2) >> 5`).
     Heap {
         const_off: u32,
         dynamic: Option<Value>,
+        dynamic2: Option<Value>,
+        nonuniform: bool,
     },
 }
 
 /// How an `Atom::Lane(v)` defined inside the skipped BVH traversal before a
 /// non-opaque candidate callback is materialized inside the callback.
 #[derive(Debug, Clone, Copy)]
-pub(super) enum PreboundLane {
+pub(in crate::emit) enum PreboundLane {
     Const(bool),
     CandFrontFace,
 }
 
 /// How a lifted query's live-out SSA value is materialized after `Proceed()`.
-#[derive(Debug, Clone, Copy)]
-pub(super) enum LiveOutKind {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::emit) enum LiveOutKind {
     CommittedRayT,
     CommittedHitSentinel,
     CommittedBaryU,
     CommittedBaryV,
     CommittedFrontFace,
     IterOverflowZero,
+    /// Pre-loop value preserved across the query (e.g. invariant ray `origin`/`dir` header PHI).
+    PreLoopInit(Value),
     /// Provably dead outside the loop (only referenced by non-pruned dead SSA PHIs).
     DeadZero,
     /// Index into `Query::accumulators`.
@@ -108,7 +112,7 @@ pub(super) enum LiveOutKind {
 /// A user-level loop-carried accumulator updated inside a non-opaque candidate
 /// callback (e.g. closest translucent/alpha-tested/front-face distance).
 #[derive(Debug, Clone)]
-pub(super) struct Accumulator {
+pub(in crate::emit) struct Accumulator {
     /// Header PHI value in `H`.
     pub header_phi: Value,
     /// All in-loop copies/PHIs of `header_phi` (outside callback) that should
@@ -123,7 +127,7 @@ pub(super) struct Accumulator {
 
 /// An inlined non-opaque candidate callback subgraph inside a lifted BVH loop.
 #[derive(Debug, Clone)]
-pub(super) struct Callback {
+pub(in crate::emit) struct Callback {
     /// Whether the callback is a separate multi-block CFG starting at
     /// `blocks[0]` and merging at `merge_block`, or an inline guarded slice
     /// `(inline_block, start_inst..end_inst)` inside a single block.
@@ -172,9 +176,10 @@ pub(super) struct Callback {
 }
 
 #[derive(Debug, Clone)]
-pub(super) enum CallbackKind {
-    /// Separate blocks in RPO order, ending by branching to `merge_block`.
+pub(in crate::emit) enum CallbackKind {
+    /// Separate blocks in RPO order entered from `entry_block`, ending at `merge_block`.
     Blocks {
+        entry_block: usize,
         blocks: Vec<usize>,
         merge_block: usize,
     },
@@ -187,19 +192,24 @@ pub(super) enum CallbackKind {
 }
 
 /// How the candidate callback decides whether to commit the candidate triangle.
-#[derive(Debug, Clone, Copy)]
-pub(super) enum CommitDecision {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::emit) enum CommitDecision {
     /// Always commit (`Proceed` body unconditionally commits).
     Always,
-    /// Never commit (side-effect-only callback).
+    /// Never commit (proven zero hit/state modification).
     Never,
     /// Commit when lane mask `mask_val` is `true` (if `!invert`) or `false` (if `invert`).
     Mask { mask_val: Value, invert: bool },
+    /// Commit when structured lane boolean `when` is true at callback end.
+    GuardBool(Bool),
+    /// Commit in `CallbackKind::Blocks` iff the edge entering `merge_block` comes
+    /// from one of `commit_preds`.
+    MergeEdges { commit_preds: Vec<usize> },
 }
 
 /// Which `RayQuery` handle(s) back an attribute load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum AttrSource {
+pub(in crate::emit) enum AttrSource {
     /// Single lifted query index in `Plan::query_list`.
     Single(usize),
     /// Cross-query merge index in `Plan::merged_queries` (e.g. Near + Far TLAS
@@ -209,7 +219,7 @@ pub(super) enum AttrSource {
 
 /// A `global_load_dword*` replaced by a DXIL `RayQuery` attribute intrinsic.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct AttrLoad {
+pub(in crate::emit) struct AttrLoad {
     /// Query or cross-query merge backing this attribute load.
     pub source: AttrSource,
     /// Whether this load reads a candidate attribute (inside callback) or committed attribute.
@@ -220,7 +230,7 @@ pub(super) struct AttrLoad {
 /// A CFG merge block joining the committed hit outputs of 2+ lifted queries
 /// (e.g. Near TLAS hit vs Far TLAS fallback hit).
 #[derive(Debug, Clone)]
-pub(super) struct MergedQuery {
+pub(in crate::emit) struct MergedQuery {
     /// IR block where the queries' committed hit state merges.
     pub merge_block: usize,
     /// Sorted, deduplicated indices into `Plan::query_list`.
@@ -231,7 +241,7 @@ pub(super) struct MergedQuery {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum AttrKind {
+pub(in crate::emit) enum AttrKind {
     InstanceId,
     InstanceContribution,
     InstanceIndex,
@@ -250,7 +260,7 @@ pub(super) enum AttrKind {
 
 /// One lifted BVH traversal loop.
 #[derive(Debug, Clone)]
-pub(super) struct Query {
+pub(in crate::emit) struct Query {
     /// Loop header IR block `H`.
     pub header: usize,
     /// Loop latch IR block `T` (unique predecessor of `exit` inside the loop
@@ -292,7 +302,7 @@ pub(super) struct Query {
 
 /// Complete lifting plan computed before `Lower::new` / `Lower::run`.
 #[derive(Default)]
-pub(super) struct Plan {
+pub(in crate::emit) struct Plan {
     /// All lifted queries in program order.
     pub query_list: Vec<Query>,
     /// Lookup by loop header block `H` -> index into `query_list`.
@@ -301,9 +311,11 @@ pub(super) struct Plan {
     /// and excluded from wave64/LDS analysis; callback blocks are lowered
     /// explicitly inside `emit_ray_query`).
     pub skipped_blocks: HashSet<usize>,
-    /// Blocks inside lifted queries that are actually lowered (callback blocks)
+    /// Blocks inside lifted queries that are actually lowered (multi-block callbacks)
     /// — NOT skipped from wave64/LDS analysis!
     pub callback_blocks: HashSet<usize>,
+    /// Instruction slices `(start..end)` of inline callbacks inside skipped blocks.
+    pub inline_callbacks: HashMap<usize, Vec<(usize, usize)>>,
     /// Instructions outside `skipped_blocks` that become dead once the BVH
     /// loops are lifted (TLAS+48 root load -> 0 or 1, pre-loop stack init
     /// `ds_write_b32`/`v_writelane_b32`/`v_mbcnt` -> 0, dead `[instance + 60]`
@@ -341,7 +353,7 @@ impl Plan {
     }
 
     /// The counters of this plan.
-    pub(super) fn counts(&self) -> super::super::RayQueries {
+    pub(in crate::emit) fn counts(&self) -> super::super::RayQueries {
         super::super::RayQueries {
             tlas_srvs: Vec::new(),
             found: self.found,
@@ -359,12 +371,18 @@ impl Plan {
     }
 
     /// Whether an instruction at `(b, i)` is completely eliminated (either in
-    /// a non-callback skipped loop block, or in `dead_sites`, or a replaced
-    /// `attr_load`). Used by `Lower::new` so lifted software BVH loops don't
-    /// poison wave64/LDS/barrier detection.
-    pub(super) fn is_eliminated(&self, b: usize, i: usize) -> bool {
+    /// a non-callback skipped loop block, outside an inline callback slice, in
+    /// `dead_sites`, or a replaced `attr_load`). Used by `Lower::new` so lifted
+    /// software BVH loops don't poison wave64/LDS/barrier detection while active
+    /// inline callback instructions are preserved.
+    pub(in crate::emit) fn is_eliminated(&self, b: usize, i: usize) -> bool {
         if self.dead_sites.contains_key(&(b, i)) || self.attr_loads.contains_key(&(b, i)) {
             return true;
+        }
+        if let Some(ranges) = self.inline_callbacks.get(&b)
+            && ranges.iter().any(|&(s, e)| i >= s && i < e)
+        {
+            return false;
         }
         if self.by_header.contains_key(&b) {
             return true;
@@ -703,4 +721,15 @@ mod analyze;
 mod attrs;
 mod emit_rq;
 
-pub(super) use analyze::analyze;
+pub(in crate::emit) use analyze::analyze;
+#[cfg(test)]
+pub(in crate::emit) fn select_bvh32_exit_latch(
+    p: &Program,
+    st: &crate::structure::Structured,
+    exit: usize,
+    exit_preds: &[usize],
+    outer_blocks: &HashSet<usize>,
+) -> Result<usize, String> {
+    let ir = IrIndex::build(p);
+    analyze::select_bvh32_exit_latch(&ir, st, exit, exit_preds, outer_blocks)
+}

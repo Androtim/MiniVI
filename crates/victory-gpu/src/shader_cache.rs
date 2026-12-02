@@ -44,7 +44,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// what it was told of the host. Not our executable: a rebuild of anything
 /// else used to translate every shader again.
 /// Normalizes `VICTORY_BVH_BUILDER` when `VICTORY_HW_RT=1` suppresses it so
-/// parallel precompile workers share keys without `std::env::set_var`.
+/// parallel precompile workers share cache keys without `std::env::set_var`.
 fn normalize_env_value<'a>(
     name: &str,
     value: Option<&'a std::ffi::OsStr>,
@@ -76,7 +76,7 @@ fn build() -> [u8; 32] {
         #[cfg(windows)]
         let hw_rt = crate::hwrt::requested();
         #[cfg(not(windows))]
-        let hw_rt = false;
+        let hw_rt = victory_shader::emit::hw_rt();
         // So are the switches that pick the form of a wave64 program:
         // without them here a run with `VICTORY_WAVE_WIDE=0` was
         // served the translations an earlier run of the same
@@ -127,10 +127,13 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
             bytes.push(0);
         }
-        #[cfg(windows)]
         if hw_rt {
             bytes.extend_from_slice(b"VICTORY_HW_RT=1\0");
-            if !crate::hwrt::lift_enabled() {
+            #[cfg(windows)]
+            let lift = crate::hwrt::lift_enabled();
+            #[cfg(not(windows))]
+            let lift = victory_shader::emit::hw_rt_lift();
+            if !lift {
                 bytes.extend_from_slice(b"VICTORY_HW_RT_LIFT=0\0");
             }
         }

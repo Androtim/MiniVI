@@ -16,10 +16,14 @@
 
 use super::bitcode::{Attr, Cast, Term, pred};
 use super::intersect_tests::{WHOLE, native, program};
+use super::lower::rayquery::{
+    self, CommitDecision, InstanceMask, LiveOutKind, Plan, TMin, TlasSource, ray_flag,
+    select_bvh32_exit_latch,
+};
 use super::rayquery::rq_op;
 use super::shader::{SLOT_TLAS_BASE, Shader};
 use super::{HostShader, TEST_HW_RT, lower, validator};
-use crate::native::HwStage;
+use crate::native::{HwStage, NativeProgram, RootParam, RootType};
 use crate::{io, ir, resource, structure};
 
 /// Sets [`TEST_HW_RT`] and 32-lane host wave size for the current scope.
@@ -338,6 +342,13 @@ const fn vop3b_vcc(op: u16, vdst: u8, src0: u16, src1: u16) -> [u32; 2] {
     ]
 }
 
+const fn global_load_dword(vdst: u8, vaddr: u8, offset: u16) -> [u32; 2] {
+    [
+        0x37 << 26 | 0x0C << 18 | 2 << 14 | (offset as u32 & 0xFFF),
+        (vdst as u32) << 24 | 125 << 16 | vaddr as u32,
+    ]
+}
+
 const fn global_load_dwordx4(vdst: u8, vaddr: u8, offset: u16) -> [u32; 2] {
     [
         0x37 << 26 | 0x0E << 18 | 2 << 14 | (offset as u32 & 0xFFF),
@@ -396,7 +407,8 @@ fn synthetic_bvh64_loop_program() -> Vec<u32> {
     w.extend(vop3(0x0C2, 106, c_int(6), vgpr(13), c_int(0))); // v_cmp_eq_u32 vcc_lo, 6, v13
     w.push(vop2(0x01, 29, vgpr(28), 13)); // v_cndmask_b32 cur_inst (s1 = cur_node)
     w.push(vop2(0x01, 30, vgpr(13), 28)); // v_cndmask_b32 cur_tri (s0 = cur_node)
-    w.push(vop2(0x16, 29, c_int(24), 24)); // instance mask test on dw0 >> 24
+    w.push(vop2(0x16, 28, c_int(24), 24)); // instance mask bits 24..31 (dw0 >> 24)
+    w.extend([vop2(0x1B, 28, 255, 28), 0xFF]); // v_and_b32 v28, 0xff, v28
     w.push(vop2(0x09, 29, c_int(1), 25)); // v_mul_i32_i24 v29, 1, v25 (cull back)
     w.push(vop2(0x1B, 30, c_int(3), 29)); // v_and_b32 v30, 3, v29
     w.push(vop2(0x1C, 30, c_int(0), 30)); // v_or_b32 v30, 0, v30
@@ -441,4 +453,873 @@ fn a_synthetic_bvh64_traversal_loop_lifts_and_validates_with_dxil() {
         Ok(mut v) => v.validate(&mut dxil).expect("dxil.dll accepts lifted BVH64 RayQuery shader"),
         Err(e) => eprintln!("no dxil.dll ({e}): skipped"),
     }
+}
+
+const fn sop1(op: u8, sdst: u8, src0: u8) -> u32 {
+    0xBE80_0000 | (sdst as u32) << 16 | (op as u32) << 8 | src0 as u32
+}
+
+const fn vopc(op: u8, src0: u16, vsrc1: u8) -> u32 {
+    0x7C00_0000 | (op as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+}
+
+const fn s_load_dwordx8(dst: u8, base: u8, soff: u8, byte_off: u32) -> [u32; 2] {
+    [
+        0x3D << 26 | 0x03 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+        ((soff as u32) << 25) | (byte_off & 0x1F_FFFF),
+    ]
+}
+
+const fn s_load_dwordx4_soff(dst: u8, base: u8, soff: u8, byte_off: u32) -> [u32; 2] {
+    [
+        0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+        ((soff as u32) << 25) | (byte_off & 0x1F_FFFF),
+    ]
+}
+
+fn analyze_native(native_prog: &NativeProgram) -> Plan {
+    let p = ir::build(&native_prog.code, native_prog.wave64, native_prog.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res =
+        resource::track(&p, &native_prog.layout, native_prog.stage, Some(&st)).expect("resources");
+    let io = io::raise(&p, native_prog).expect("io::raise");
+    rayquery::analyze(&lower::Parts {
+        native: native_prog,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    })
+}
+
+fn lowered_native(native_prog: &NativeProgram) -> (Vec<u8>, super::RayQueries) {
+    let p = ir::build(&native_prog.code, native_prog.wave64, native_prog.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res =
+        resource::track(&p, &native_prog.layout, native_prog.stage, Some(&st)).expect("resources");
+    let io = io::raise(&p, native_prog).expect("io::raise");
+    let l = lower::lower(&lower::Parts {
+        native: native_prog,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    })
+    .expect("lowered");
+    (l.dxil, l.ray_queries)
+}
+
+fn assert_dxil_valid(dxil: &[u8]) {
+    let mut copy = dxil.to_vec();
+    match validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        Ok(mut v) => v.validate(&mut copy).expect("dxil.dll accepts lowered shader"),
+        Err(e) => eprintln!("no dxil.dll ({e}): skipped"),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MaskMode {
+    AndConst(u32),
+    CmpNeZero,
+    DynamicReg,
+}
+
+#[derive(Clone, Copy)]
+enum BvhVariant {
+    Normal,
+    Mask(MaskMode),
+    InvariantTMax {
+        with_tmin: bool,
+    },
+    LiveOutOriginDir,
+    OuterLoopExitBackedge,
+    OpacityCullInverted,
+    PostLoopAttrLoad,
+    InlineNestedSaveExec,
+    ShadowNonOpaqueStateMask,
+    UnrecognizedCallbackCommit,
+    BlocksMergeEdges,
+    BlocksNonDominatingMaskBail,
+}
+
+fn emit_branch_rel(w: &mut Vec<u32>, op: u32, target_word: usize) {
+    let next_word = w.len() + 1;
+    let rel = target_word as isize - next_word as isize;
+    w.push(sopp(op, rel as i16));
+}
+
+fn patch_branch_rel(w: &mut [u32], branch_idx: usize, op: u32, target_word: usize) {
+    let next_word = branch_idx + 1;
+    let rel = target_word as isize - next_word as isize;
+    w[branch_idx] = sopp(op, rel as i16);
+}
+
+fn bvh64_variant_program(variant: BvhVariant) -> Vec<u32> {
+    let mut w = Vec::new();
+    // B0 pre-loop setup
+    w.push(s_mov_b32(5, 128)); // s5 = 0
+    w.extend(s_load_dwordx4(8, 4, 0x0)); // s[8:11] = TLAS
+    w.extend(s_load_dwordx4(12, 4, 0x20)); // s[12:15] = UAV
+    w.extend([sop2(0x0E, 18, 8, 255), 0xFFFF_FF00]); // s_and_b32 s18, s8, 0xffffff00 (`tlas_lo`)
+    w.push(sop2(0x21, 16, 8, 128 + 8)); // s_lshr_b64 s[16:17], s[8:9], 8
+    w.push(vop1(0x01, 14, 16)); // v14 = base_lo
+    w.push(vop1(0x01, 15, 17)); // v15 = base_hi
+    w.push(vop1(0x01, 2, c_int(0))); // v2 = 0
+    w.extend([vop1(0x01, 3, 255), 100.0f32.to_bits()]); // v3 = tmax = 100.0
+    for k in 4..=6 {
+        w.push(vop1(0x01, k, c_int(0))); // origin = 0
+    }
+    for k in 7..=12 {
+        w.push(vop1(0x01, k, 242)); // dir / inv_dir = 1.0
+    }
+    w.push(vop1(0x01, 13, c_int(0))); // v13 = cur_node = 0
+    w.push(vop1(0x01, 31, c_int(0))); // v31 = flags/acc = 0
+    w.push(vop1(0x01, 32, c_int(3))); // v32 = v_state = 3 (traverse)
+    w.push(vop1(0x01, 33, c_int(0))); // v33 = committed hit sentinel = 0
+    w.push(vop1(0x01, 38, c_int(0))); // v38 = committed inst sentinel = 0
+    w.push(s_mov_b32(24, 128));
+    w.push(0xBE99_0B81); // s_brev_b32 s25, 1
+    w.push(s_mov_b32(26, 193)); // -1
+    w.extend([s_mov_b32(27, 255), 0x8900_03FF]);
+    w.push(s_mov_b32(20, 128)); // inner loop counter s20 = 0
+    w.push(s_mov_b32(21, 128)); // outer loop counter s21 = 0
+    if matches!(variant, BvhVariant::OuterLoopExitBackedge) {
+        // Jump from B0 -> outer_hdr after inner loop? Wait: put B_outer right after B1 exit!
+        // Jump from B0 -> B1 (loop_hdr) directly: B_outer will sit AFTER B1 and branch back to B1!
+    }
+
+    // Loop header (B1):
+    let loop_hdr_word = w.len();
+    w.extend(vop3(0x2FF, 16, c_int(5), vgpr(14), c_int(0))); // v_lshlrev_b64 v[16:17], 5, v[14:15]
+    w.extend(vop3b_vcc(0x30F, 1, vgpr(16), vgpr(13))); // v_add_co_u32 v1, vcc_lo, v16, v13
+    w.push(vop1(0x01, 2, vgpr(17))); // v2 = ptr_hi
+    w.extend([0xF19C_9F07, 0x0000_1301 | (24 >> 2) << 16, 0x0504_0302, 0x0908_0706, 0x000C_0B0A]);
+    w.extend(global_load_dwordx4(24, 1, 48)); // v[24:27]
+    w.push(vop2(0x16, 28, c_int(3), 13)); // v_lshrrev_b32 v28, 3, v13
+    w.extend(vop3(0x0C2, 106, c_int(6), vgpr(13), c_int(0))); // v_cmp_eq_u32 vcc_lo, 6, v13
+    w.push(vop2(0x01, 29, vgpr(28), 13)); // cur_inst in v29
+    w.push(vop2(0x01, 30, vgpr(13), 28)); // cur_tri in v30
+
+    // Instance mask variants on dw0 (v24)
+    w.push(vop2(0x16, 28, c_int(24), 24)); // v28 = v24 >> 24
+    match variant {
+        BvhVariant::Mask(MaskMode::AndConst(k)) => {
+            w.extend([vop2(0x1B, 28, 255, 28), k]);
+        }
+        BvhVariant::Mask(MaskMode::CmpNeZero) => {
+            w.push(vopc(0xC5, c_int(0), 28)); // v_cmp_ne_u32 vcc_lo, 0, v28
+        }
+        BvhVariant::Mask(MaskMode::DynamicReg) => {
+            w.push(vop2(0x1B, 28, 0, 28)); // v_and_b32 v28, s0, v28 (pre-loop constant s0)
+        }
+        _ => {
+            w.extend([vop2(0x1B, 28, 255, 28), 0xFF]);
+        }
+    }
+
+    // `v_bfi_b32` cull/flags on v31
+    w.push(vop2(0x09, 34, c_int(1), 25)); // v34 = 1 * v25
+    w.push(vop2(0x1B, 34, c_int(3), 34));
+    w.push(vop2(0x1C, 34, c_int(0), 34));
+    w.push(vop2(0x1A, 34, c_int(2), 34));
+    w.extend(vop3(0x14A, 31, c_int(60), vgpr(34), vgpr(31)));
+    w.extend(vop3(0x149, 28, vgpr(31), c_int(2), c_int(2))); // v_bfe_i32 v28, v31, 2, 2
+
+    // Triangle hit: inv_d in v35, v_t in v28
+    w.push(vop1(0x2A, 35, vgpr(20))); // v_rcp_f32 v35, v20
+    w.push(vop2(0x08, 28, vgpr(35), 19)); // v_mul_f32 v28, v35, v19 (v_t)
+
+    let emit_tmin = !matches!(variant, BvhVariant::InvariantTMax { with_tmin: false });
+    if emit_tmin {
+        w.extend(vop3(0x004, 106, c_int(0), vgpr(28), c_int(0))); // 0 > t -> tmin=0
+    }
+    w.push(vopc(0x01, vgpr(28), 3)); // v_cmp_lt_f32 vcc_lo, v28, v3 (t < tmax)
+
+    // Precompute cur_tri sentinel copy before overwriting v28/v30
+    w.push(vop1(0x01, 36, vgpr(30))); // v36 = cur_tri copy
+    let mut br_to_latch: Option<usize> = None;
+    match variant {
+        BvhVariant::OpacityCullInverted => {
+            // `op = v_and_or_b32(v24, 1, 0)`; `v_cmp_eq_u32 vcc_lo, 1, op`; `s_cbranch_vccnz skip`!
+            w.extend(vop3(0x371, 34, vgpr(24), c_int(1), c_int(0)));
+            w.push(vopc(0xC2, c_int(1), 34)); // v_cmp_eq_u32 vcc_lo, 1, v34
+            let br_skip = w.len();
+            w.push(0); // s_cbranch_vccnz -> skip_commit (falls through on op != 1 -> CULL_OPAQUE!)
+            // Accept block (falls through when op != 1): commit tmax & sentinel
+            w.push(vop1(0x01, 3, vgpr(28)));
+            w.push(vop1(0x01, 33, vgpr(36)));
+            let skip_word = w.len();
+            patch_branch_rel(&mut w, br_skip, 0x07, skip_word); // s_cbranch_vccnz
+        }
+        BvhVariant::InlineNestedSaveExec => {
+            // Split B_tri -> B_tri_accept (`search_blk != header`) -> B_latch
+            let br_skip = w.len();
+            w.push(0); // s_cbranch_vccz -> B_latch
+            br_to_latch = Some(br_skip);
+            w.extend(vop3(0x371, 34, vgpr(24), c_int(1), c_int(0)));
+            w.push(sop1(0x03, 18, 126)); // s_mov_b32 s18, exec_lo (outer save)
+            w.push(vopc(0xD5, c_int(1), 34)); // v_cmpx_ne_u32 exec_lo, 1, v34
+            // Inner nested save/restore around direct v_mov_b32 commit!
+            w.push(sop1(0x3C, 19, 106)); // s_and_saveexec_b32 s19, vcc_lo
+            w.push(vop1(0x01, 3, vgpr(28))); // v_mov_b32 v3, v28 (GuardBool!)
+            w.push(sop1(0x03, 126, 19)); // s_mov_b32 exec_lo, s19 (inner restore!)
+            w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18 (outer restore!)
+        }
+        BvhVariant::ShadowNonOpaqueStateMask => {
+            let br_skip = w.len();
+            w.push(0); // s_cbranch_vccz -> B_latch
+            br_to_latch = Some(br_skip);
+            // Loop-invariant v3 (tmax); non-opaque commits via v_state = 0 (`0 vs 3`) and cur_tri (`v33`).
+            w.extend(vop3(0x371, 34, vgpr(24), c_int(1), c_int(0)));
+            w.push(sop1(0x03, 18, 126)); // s_mov_b32 s18, exec_lo
+            w.push(vopc(0xD5, c_int(1), 34)); // v_cmpx_ne_u32 exec_lo, 1, v34
+            w.push(vop1(0x01, 37, c_int(0))); // v37 = 0
+            w.push(vop2(0x01, 32, c_int(3), 37)); // v_cndmask_b32 v32, 3, v37(0), vcc_lo
+            w.push(vop2(0x01, 33, vgpr(33), 36)); // v_cndmask_b32 v33, v33, v36(cur_tri), vcc_lo
+            w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+        }
+        BvhVariant::UnrecognizedCallbackCommit => {
+            let br_skip = w.len();
+            w.push(0); // s_cbranch_vccz -> B_latch
+            br_to_latch = Some(br_skip);
+            // Computes `v3 = v28 * dir_x` inside inline callback without valid CommitDecision!
+            w.extend(vop3(0x371, 34, vgpr(24), c_int(1), c_int(0)));
+            w.push(sop1(0x03, 18, 126));
+            w.push(vopc(0xD5, c_int(1), 34));
+            w.push(vop2(0x08, 3, vgpr(28), 7));
+            w.push(sop1(0x03, 126, 18));
+        }
+        BvhVariant::BlocksMergeEdges => {
+            let br_skip_hit = w.len();
+            w.push(0); // s_cbranch_vccz -> B_latch (separates B_tri from B_tri_accept!)
+            br_to_latch = Some(br_skip_hit);
+            // B_tri_accept (`search_blk != header`): save EXEC around non-opaque branch so `B_merge`
+            // restores outer EXEC identically on opaque & callback arms!
+            w.extend(vop3(0x371, 34, vgpr(24), c_int(1), c_int(0)));
+            w.push(sop1(0x03, 18, 126)); // s_mov_b32 s18, exec_lo
+            w.push(vopc(0xD5, c_int(1), 34)); // v_cmpx_ne_u32 exec_lo, 1, v34
+            let br_merge = w.len();
+            w.push(0); // s_cbranch_execz -> B_merge
+            // B_cb_entry: compare cur_tri vs 0 -> branch to B_cb_skip vs fall-through to B_cb_commit
+            w.push(vopc(0xC5, c_int(0), 36)); // v_cmp_ne_u32 vcc_lo, 0, v36
+            let br_skip = w.len();
+            w.push(0); // s_cbranch_vccz -> B_cb_skip
+            // B_cb_commit: update v3 = v28 and v32 = 0
+            w.push(vop1(0x01, 3, vgpr(28))); // committed tmax
+            w.push(vop1(0x01, 32, c_int(0))); // abort state 0
+            let br_end_commit = w.len();
+            w.push(0); // s_branch -> B_merge
+            // B_cb_skip: preserve v3 = v3, v32 = v32
+            let skip_word = w.len();
+            patch_branch_rel(&mut w, br_skip, 0x06, skip_word); // s_cbranch_vccz
+            w.push(vop1(0x01, 3, vgpr(3)));
+            w.push(vop1(0x01, 32, vgpr(32)));
+            // B_merge: restore saved outer EXEC BEFORE entering latch / exit!
+            let merge_word = w.len();
+            patch_branch_rel(&mut w, br_merge, 0x08, merge_word); // s_cbranch_execz
+            patch_branch_rel(&mut w, br_end_commit, 0x02, merge_word); // s_branch
+            w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+            w.push(vop1(0x01, 3, vgpr(3)));
+            w.push(vop1(0x01, 32, vgpr(32)));
+        }
+        BvhVariant::BlocksNonDominatingMaskBail => {
+            let br_skip_hit = w.len();
+            w.push(0); // s_cbranch_vccz -> B_latch
+            br_to_latch = Some(br_skip_hit);
+            // B_tri_accept (`search_blk != header`):
+            w.extend(vop3(0x371, 34, vgpr(24), c_int(1), c_int(0)));
+            w.push(vopc(0xD5, c_int(1), 34));
+            let br_merge = w.len();
+            w.push(0); // s_cbranch_execz -> B_merge
+            // B_cb_entry: s_cbranch_vccz B_cb_else
+            w.push(vopc(0xC5, c_int(0), 36));
+            let br_else = w.len();
+            w.push(0);
+            // B_cb_then (non-dominating!): compute mask in vcc_lo & commit via v_cndmask_b32!
+            w.push(vopc(0x01, c_int(0), 28)); // non-dominating vcc_lo!
+            w.push(vop2(0x01, 3, vgpr(3), 28)); // v_cndmask_b32 using non-dominating vcc_lo
+            let br_end_then = w.len();
+            w.push(0);
+            // B_cb_else:
+            let else_word = w.len();
+            patch_branch_rel(&mut w, br_else, 0x06, else_word);
+            w.push(vop1(0x01, 3, vgpr(3)));
+            // B_merge:
+            let merge_word = w.len();
+            patch_branch_rel(&mut w, br_merge, 0x08, merge_word);
+            patch_branch_rel(&mut w, br_end_then, 0x02, merge_word);
+            w.push(vop1(0x01, 3, vgpr(3)));
+        }
+        _ => {
+            // Normal cndmask commits (skipped for Shadow/InvariantTMax on v3!)
+            if !matches!(variant, BvhVariant::InvariantTMax { .. }) {
+                w.push(vop2(0x01, 3, vgpr(3), 28)); // v_cndmask_b32 v3, v3, v28, vcc_lo
+            }
+            w.push(vop2(0x01, 33, vgpr(33), 36)); // v_cndmask_b32 v33, v33, v36(cur_tri), vcc_lo
+            if matches!(variant, BvhVariant::PostLoopAttrLoad) {
+                w.push(vop2(0x01, 38, vgpr(38), 29)); // v_cndmask_b32 v38, v38, v29(cur_inst), vcc_lo
+            }
+        }
+    }
+    if let Some(br_skip) = br_to_latch {
+        let latch_word = w.len();
+        patch_branch_rel(&mut w, br_skip, 0x06, latch_word); // s_cbranch_vccz -> B_latch
+    }
+
+    // Back-edges
+    w.push(vop1(0x01, 14, vgpr(14)));
+    w.push(vop1(0x01, 15, vgpr(15)));
+    w.push(vop1(0x01, 13, vgpr(13)));
+    if matches!(variant, BvhVariant::LiveOutOriginDir) {
+        w.push(vop1(0x01, 4, vgpr(4))); // origin.x header PHI
+        w.push(vop1(0x01, 7, vgpr(7))); // dir.x header PHI
+    }
+    if matches!(
+        variant,
+        BvhVariant::ShadowNonOpaqueStateMask | BvhVariant::BlocksMergeEdges
+    ) {
+        // Latch state check via v_cmp_ne_u32 (keeps outer EXEC active into B_exit!)
+        w.push(vopc(0xC5, c_int(3), 32));
+        w.push(vop1(0x01, 32, vgpr(32)));
+    }
+    w.push(sop2(0x00, 20, 20, 128 + 1)); // s_add_u32 s20, s20, 1
+    w.push(sopc(0x0A, 20, 128 + 2)); // s_cmp_lt_u32 s20, 2
+    emit_branch_rel(&mut w, 0x05, loop_hdr_word); // s_cbranch_scc1 loop_hdr
+
+    if matches!(variant, BvhVariant::OuterLoopExitBackedge) {
+        // Exit of inner BVH loop IS the outer loop's conditional back-edge block (`rpo[exit]`? Wait:
+        // to make `q.exit` have `rpo[exit] < rpo[latch]`, insert `B_outer` BEFORE `B1`!).
+    }
+
+    // Exit (B_exit): store results
+    match variant {
+        BvhVariant::InvariantTMax { .. } | BvhVariant::ShadowNonOpaqueStateMask => {
+            w.extend(buffer_store_dword(33, 12)); // store committed tri sentinel (v33), v3 unused/invariant
+        }
+        BvhVariant::LiveOutOriginDir => {
+            w.extend(buffer_store_dword(3, 12));
+            w.extend(buffer_store_dword(4, 12)); // live-out origin.x
+            w.extend(buffer_store_dword(7, 12)); // live-out dir.x
+        }
+        BvhVariant::PostLoopAttrLoad => {
+            // Committed attribute load: `tlas_lo + ((hit_inst_phi >> 3) << 6) + 48` (`AttrKind::InstanceId`).
+            w.push(vop2(0x16, 40, c_int(3), 38)); // v40 = v38 >> 3
+            w.push(vop1(0x01, 41, c_int(0))); // v41 = 0
+            w.extend(vop3(0x2FF, 40, c_int(6), vgpr(40), c_int(0))); // v[40:41] = v[40:41] << 6
+            w.extend(vop3b_vcc(0x30F, 40, 18, vgpr(40))); // v_add_co_u32 v40, vcc_lo, s18(tlas_lo), v40
+            w.push(vop1(0x01, 41, 9)); // v41 = s9 (tlas_hi)
+            w.extend(global_load_dword(42, 40, 48));
+            w.extend(buffer_store_dword(42, 12));
+        }
+        _ => {
+            w.extend(buffer_store_dword(3, 12));
+        }
+    }
+    w.push(0xBF81_0000); // s_endpgm
+    w
+}
+
+#[test]
+fn callback_blocks_merge_edges_lifts_and_validates_with_dxil() {
+    let words = bvh64_variant_program(BvhVariant::BlocksMergeEdges);
+    let n = NativeProgram { vgprs: 48, ..native(&words) };
+    let _g = HwRt::on(true);
+    let plan = analyze_native(&n);
+    assert_eq!(plan.lifted, [1, 0], "BlocksMergeEdges lifted: {:?}", plan.counts().why);
+    assert!(matches!(
+        &plan.query_list[0].callback.as_ref().unwrap().commit_decision,
+        CommitDecision::MergeEdges { commit_preds } if !commit_preds.is_empty()
+    ));
+    let (dxil, rq) = lowered_native(&n);
+    assert_eq!(rq.lifted, [1, 0]);
+    assert_eq!(rq.why, None);
+    assert_dxil_valid(&dxil);
+}
+
+#[test]
+fn callback_blocks_non_dominating_mask_bails_cleanly() {
+    let words = bvh64_variant_program(BvhVariant::BlocksNonDominatingMaskBail);
+    let n = NativeProgram { vgprs: 48, ..native(&words) };
+    let _g = HwRt::on(true);
+    let (dxil, rq) = lowered_native(&n);
+    assert_eq!(rq.lifted, [0, 0], "non-dominating callback mask must bail cleanly");
+    assert!(rq.why.is_some());
+    assert!(!dxil.is_empty());
+}
+
+#[test]
+fn inline_callback_nested_saveexec_and_guard_bool_validate_with_dxil() {
+    let words = bvh64_variant_program(BvhVariant::InlineNestedSaveExec);
+    let n = NativeProgram { vgprs: 48, ..native(&words) };
+    let _g = HwRt::on(true);
+    let plan = analyze_native(&n);
+    assert_eq!(plan.lifted, [1, 0], "Nested saveexec lifted: {:?}", plan.counts().why);
+    assert!(matches!(
+        &plan.query_list[0].callback.as_ref().unwrap().commit_decision,
+        CommitDecision::GuardBool(_)
+    ));
+    let (dxil, rq) = lowered_native(&n);
+    assert_eq!(rq.lifted, [1, 0]);
+    assert_dxil_valid(&dxil);
+}
+
+#[test]
+fn shadow_ray_non_opaque_state_mask_commits_and_unrecognized_bails() {
+    let words = bvh64_variant_program(BvhVariant::ShadowNonOpaqueStateMask);
+    let n = NativeProgram { vgprs: 48, ..native(&words) };
+    let _g = HwRt::on(true);
+    let plan = analyze_native(&n);
+    assert_eq!(plan.lifted, [1, 0], "Shadow non-opaque lifted: {:?}", plan.counts().why);
+    let cb = plan.query_list[0].callback.as_ref().unwrap();
+    assert!(cb.abort_on_commit, "shadow ray callback must detect abort_on_commit");
+    assert!(matches!(cb.commit_decision, CommitDecision::Mask { .. }));
+    let (dxil, rq) = lowered_native(&n);
+    assert_eq!(rq.lifted, [1, 0]);
+    assert_dxil_valid(&dxil);
+
+    // Unrecognized callback flowing candidate into committed header PHI must bail instead of `Never`.
+    let bad_words = bvh64_variant_program(BvhVariant::UnrecognizedCallbackCommit);
+    let bad_n = NativeProgram { vgprs: 48, ..native(&bad_words) };
+    let (_, bad_rq) = lowered_native(&bad_n);
+    assert_eq!(bad_rq.lifted, [0, 0]);
+    assert!(bad_rq.why.is_some());
+}
+
+#[test]
+fn loop_invariant_tmax_is_not_misidentified_as_tmin() {
+    let words = bvh64_variant_program(BvhVariant::InvariantTMax { with_tmin: true });
+    let n = NativeProgram { vgprs: 48, ..native(&words) };
+    let _g = HwRt::on(true);
+    let plan = analyze_native(&n);
+    assert_eq!(plan.lifted, [1, 0], "InvariantTMax lifted: {:?}", plan.counts().why);
+    assert_eq!(plan.query_list[0].tmin, TMin::Zero);
+    let (dxil, rq) = lowered_native(&n);
+    assert_eq!(rq.lifted, [1, 0]);
+    assert_dxil_valid(&dxil);
+
+    // Without an explicit TMin comparison, invariant `t < tmax` must NOT become `TMin::Value(tmax)`.
+    let bad_words = bvh64_variant_program(BvhVariant::InvariantTMax { with_tmin: false });
+    let bad_n = NativeProgram { vgprs: 48, ..native(&bad_words) };
+    let bad_plan = analyze_native(&bad_n);
+    assert_eq!(bad_plan.lifted, [0, 0]);
+    assert!(bad_plan.counts().why.unwrap().contains("TMin"));
+}
+
+#[test]
+fn instance_inclusion_mask_preserves_multi_bit_and_dynamic_masks() {
+    let _g = HwRt::on(true);
+    for (mode, expected) in [
+        (MaskMode::AndConst(0x0F), InstanceMask::Const(0x0F)),
+        (MaskMode::CmpNeZero, InstanceMask::Const(0xFF)),
+    ] {
+        let words = bvh64_variant_program(BvhVariant::Mask(mode));
+        let n = NativeProgram { vgprs: 48, ..native(&words) };
+        let plan = analyze_native(&n);
+        assert_eq!(plan.lifted, [1, 0], "{:?}", plan.counts().why);
+        assert_eq!(plan.query_list[0].instance_mask, expected);
+        let (dxil, _) = lowered_native(&n);
+        assert_dxil_valid(&dxil);
+    }
+
+    let dyn_words = bvh64_variant_program(BvhVariant::Mask(MaskMode::DynamicReg));
+    let dyn_n = NativeProgram { vgprs: 48, ..native(&dyn_words) };
+    let dyn_plan = analyze_native(&dyn_n);
+    assert_eq!(dyn_plan.lifted, [1, 0], "{:?}", dyn_plan.counts().why);
+    assert!(matches!(dyn_plan.query_list[0].instance_mask, InstanceMask::Value(_)));
+    let (dxil, _) = lowered_native(&dyn_n);
+    assert_dxil_valid(&dxil);
+}
+
+#[test]
+fn live_out_origin_and_dir_phis_preserve_preloop_init() {
+    let words = bvh64_variant_program(BvhVariant::LiveOutOriginDir);
+    let n = NativeProgram { vgprs: 48, ..native(&words) };
+    let _g = HwRt::on(true);
+    let plan = analyze_native(&n);
+    assert_eq!(plan.lifted, [1, 0], "{:?}", plan.counts().why);
+    let preloop_count = plan.query_list[0]
+        .live_outs
+        .iter()
+        .filter(|(_, k, _)| matches!(k, LiveOutKind::PreLoopInit(_)))
+        .count();
+    assert!(preloop_count >= 2, "expected origin/dir live-outs to use PreLoopInit, got {:?}", plan.query_list[0].live_outs);
+    assert!(
+        plan.query_list[0]
+            .live_outs
+            .iter()
+            .all(|(_, k, _)| !matches!(k, LiveOutKind::DeadZero)),
+        "live origin/dir PHIs must never be zeroed via DeadZero"
+    );
+    let (dxil, _) = lowered_native(&n);
+    assert_dxil_valid(&dxil);
+}
+
+#[test]
+fn lifted_query_inside_outer_loop_creates_counter_backedge_and_validates() {
+    // Construct B0 -> B_outer_hdr -> B_bvh_hdr(self-loop) -> B_outer_hdr -> B_exit (`rpo[exit] < rpo[latch]`)!
+    let mut w = Vec::new();
+    w.push(s_mov_b32(5, 128));
+    w.extend(s_load_dwordx4(8, 4, 0x0));
+    w.extend(s_load_dwordx4(12, 4, 0x20));
+    w.push(sop2(0x21, 16, 8, 128 + 8));
+    w.push(vop1(0x01, 14, 16));
+    w.push(vop1(0x01, 15, 17));
+    w.push(vop1(0x01, 2, c_int(0)));
+    w.extend([vop1(0x01, 3, 255), 100.0f32.to_bits()]);
+    for k in 4..=6 {
+        w.push(vop1(0x01, k, c_int(0)));
+    }
+    for k in 7..=12 {
+        w.push(vop1(0x01, k, 242));
+    }
+    w.push(vop1(0x01, 13, c_int(0)));
+    w.push(vop1(0x01, 31, c_int(0)));
+    w.push(s_mov_b32(24, 128));
+    w.push(0xBE99_0B81);
+    w.push(s_mov_b32(26, 193));
+    w.extend([s_mov_b32(27, 255), 0x8900_03FF]);
+    w.push(s_mov_b32(20, 128)); // inner counter s20
+    w.push(s_mov_b32(21, 128)); // outer counter s21
+
+    // Outer loop header (B1): if s21 >= 2 goto B_exit else init ray & enter BVH loop B2!
+    let outer_hdr = w.len();
+    w.push(sopc(0x08, 21, 128 + 2)); // s_cmp_ge_u32 s21, 2
+    let br_exit = w.len();
+    w.push(0); // s_cbranch_scc1 -> B_exit
+    w.push(sop2(0x00, 21, 21, 128 + 1)); // s21 += 1
+    w.push(vop1(0x01, 14, 16)); // re-init v14 from s16 in outer loop body!
+    w.push(vop1(0x01, 15, 17));
+    w.push(vop1(0x01, 13, c_int(0)));
+    w.extend([vop1(0x01, 3, 255), 100.0f32.to_bits()]);
+    w.push(s_mov_b32(20, 128));
+
+    // Inner BVH64 loop (B2): self-loop jumping back to B2, exiting to B1 (`outer_hdr`, RPO < B2)!
+    let inner_hdr = w.len();
+    w.extend(vop3(0x2FF, 16, c_int(5), vgpr(14), c_int(0)));
+    w.extend(vop3b_vcc(0x30F, 1, vgpr(16), vgpr(13)));
+    w.push(vop1(0x01, 2, vgpr(17)));
+    w.extend([0xF19C_9F07, 0x0000_1301 | (24 >> 2) << 16, 0x0504_0302, 0x0908_0706, 0x000C_0B0A]);
+    w.extend(global_load_dwordx4(24, 1, 48));
+    w.push(vop2(0x16, 28, c_int(3), 13));
+    w.extend(vop3(0x0C2, 106, c_int(6), vgpr(13), c_int(0)));
+    w.push(vop2(0x01, 29, vgpr(28), 13));
+    w.push(vop2(0x01, 30, vgpr(13), 28));
+    w.push(vop2(0x16, 28, c_int(24), 24));
+    w.extend([vop2(0x1B, 28, 255, 28), 0xFF]);
+    w.push(vop2(0x09, 29, c_int(1), 25));
+    w.push(vop2(0x1B, 30, c_int(3), 29));
+    w.push(vop2(0x1C, 30, c_int(0), 30));
+    w.push(vop2(0x1A, 30, c_int(2), 30));
+    w.extend(vop3(0x14A, 31, c_int(60), vgpr(30), vgpr(31)));
+    w.extend(vop3(0x149, 28, vgpr(31), c_int(2), c_int(2)));
+    w.push(vop1(0x2A, 29, vgpr(20)));
+    w.push(vop2(0x08, 28, vgpr(29), 19));
+    w.extend(vop3(0x004, 106, c_int(0), vgpr(28), c_int(0)));
+    w.extend(vop3(0x004, 106, vgpr(3), vgpr(28), c_int(0)));
+    w.push(vop2(0x01, 3, vgpr(3), 28));
+    w.push(vop1(0x01, 14, vgpr(14)));
+    w.push(vop1(0x01, 15, vgpr(15)));
+    w.push(vop1(0x01, 13, vgpr(13)));
+    w.push(sop2(0x00, 20, 20, 128 + 1));
+    w.push(sopc(0x08, 20, 128 + 2)); // s_cmp_ge_u32 s20, 2 (done inner -> back to outer_hdr!)
+    emit_branch_rel(&mut w, 0x05, outer_hdr); // s_cbranch_scc1 -> outer_hdr (`exit == B1 < latch`)!
+    emit_branch_rel(&mut w, 0x02, inner_hdr); // s_branch -> inner_hdr (back-edge inside inner loop!)
+
+    // Outer exit:
+    let exit_word = w.len();
+    patch_branch_rel(&mut w, br_exit, 0x05, exit_word);
+    w.extend(buffer_store_dword(3, 12));
+    w.push(0xBF81_0000);
+
+    let n = NativeProgram { vgprs: 48, ..native(&w) };
+    let _g = HwRt::on(true);
+    let plan = analyze_native(&n);
+    assert_eq!(plan.lifted, [1, 0], "{:?}", plan.counts().why);
+    assert!(plan.query_list[0].exit < plan.query_list[0].latch);
+    let (dxil, rq) = lowered_native(&n);
+    assert_eq!(rq.lifted, [1, 0]);
+    assert_dxil_valid(&dxil);
+}
+
+#[test]
+fn bvh32_multi_exit_latch_selects_post_traversal_or_bails_on_conflict() {
+    use std::collections::HashSet;
+
+    // Build a small CFG via `ir::build`: B0 -> B1 (outer_header) -> {B4(exit), B2 -> B3 -> {B4(exit), B1}}.
+    let mut w = Vec::new();
+    w.push(vop1(0x01, 3, c_int(0))); // B0: v3_init = 0
+    w.push(vop1(0x01, 4, c_int(1))); // v4_other = 1
+    w.push(s_mov_b32(20, 128)); // s20 = 0
+    let b1_word = w.len();
+    w.push(sopc(0x08, 20, 128 + 5)); // s_cmp_ge_u32 s20, 5
+    let br_early = w.len();
+    w.push(0); // s_cbranch_scc1 -> B4
+    // B2: update v3 inside outer_blocks
+    w.push(vop1(0x01, 3, c_int(2)));
+    w.push(vop1(0x01, 4, c_int(2)));
+    // B3: latch branching back to B1 or falling through to B4
+    w.push(sop2(0x00, 20, 20, 128 + 1));
+    w.push(sopc(0x0A, 20, 128 + 2));
+    emit_branch_rel(&mut w, 0x05, b1_word);
+    // B4 (exit): read v3 so its exit PHI stays live
+    let b4_word = w.len();
+    patch_branch_rel(&mut w, br_early, 0x05, b4_word);
+    w.push(vop1(0x01, 5, vgpr(3)));
+    w.push(vop1(0x01, 6, vgpr(4)));
+    w.push(0xBF81_0000);
+
+    let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let mut p_ok = ir::build(&bytes, false, 16).expect("ir::build");
+    let v3_init = p_ok.blocks[0]
+        .insts
+        .iter()
+        .find_map(|ins| ins.write(ir::Reg::V(3)))
+        .expect("v3_init");
+    let v4_init = p_ok.blocks[0]
+        .insts
+        .iter()
+        .find_map(|ins| ins.write(ir::Reg::V(4)))
+        .expect("v4_init");
+    let v3_hdr = p_ok.blocks[1]
+        .phis
+        .iter()
+        .find(|ph| ph.reg == ir::Reg::V(3))
+        .expect("v3 header phi")
+        .value;
+    let v4_hdr = p_ok.blocks[1]
+        .phis
+        .iter()
+        .find(|ph| ph.reg == ir::Reg::V(4))
+        .expect("v4 header phi")
+        .value;
+
+    // Find the exit PHIs merging B1 (early) and B2 (post-traversal latch).
+    let exit_b = p_ok.blocks.len() - 1;
+    let idx_b1 = p_ok.blocks[exit_b].preds.iter().position(|&b| b == 1).unwrap();
+    let idx_b2 = p_ok.blocks[exit_b].preds.iter().position(|&b| b == 2).unwrap();
+    for ph in &mut p_ok.blocks[exit_b].phis {
+        if ph.reg == ir::Reg::V(3) {
+            ph.args[idx_b1] = v3_init; // pre-loop miss value
+            ph.args[idx_b2] = v3_hdr; // header PHI traversal result
+        } else if ph.reg == ir::Reg::V(4) {
+            ph.args[idx_b1] = v4_init;
+            ph.args[idx_b2] = v4_hdr;
+        }
+    }
+    let st_ok = structure::structure(&p_ok).expect("structure");
+    let outer_blocks = HashSet::from([1usize, 2]);
+    let chosen = select_bvh32_exit_latch(&p_ok, &st_ok, exit_b, &[1, 2], &outer_blocks)
+        .expect("consistent header PHI / entry val exit should select B2");
+    assert_eq!(chosen, 2);
+
+    // Case B: Incompatible values (`v4_hdr` vs `v3_hdr`) across exit edges MUST bail!
+    let mut p_bad = p_ok;
+    for ph in &mut p_bad.blocks[exit_b].phis {
+        if ph.reg == ir::Reg::V(3) {
+            ph.args[idx_b1] = v4_hdr;
+            ph.args[idx_b2] = v3_hdr;
+        }
+    }
+    let st_bad = structure::structure(&p_bad).expect("structure");
+    assert!(select_bvh32_exit_latch(&p_bad, &st_bad, exit_b, &[1, 2], &outer_blocks).is_err());
+}
+
+#[test]
+fn tlas_coalesced_x8_and_heap_dynamic2_nonuniform_lift_cleanly() {
+    let _g = HwRt::on(true);
+
+    // Case A: `s_load_dwordx8 s[8:15], s[4:5], 0` with TLAS descriptor in `s[12:13]` (`dword_off=4`, offset=16).
+    let mut w_x8 = Vec::new();
+    w_x8.push(s_mov_b32(5, 128));
+    w_x8.extend(s_load_dwordx8(8, 4, 125, 0)); // coalesced x8 into s[8:15]
+    w_x8.extend(s_load_dwordx4(16, 4, 0x20)); // UAV in s[16:19]
+    w_x8.push(sop2(0x21, 18, 12, 128 + 8)); // s_lshr_b64 s[18:19]?, wait UAV in s[16:19], put base in s[20:21]!
+    w_x8.pop();
+    w_x8.push(sop2(0x21, 20, 12, 128 + 8)); // s_lshr_b64 s[20:21], s[12:13], 8
+    w_x8.push(vop1(0x01, 14, 20));
+    w_x8.push(vop1(0x01, 15, 21));
+    // Read remaining words from synthetic BVH64 after `v15` setup (`s_load` block replaced):
+    let base_prog = bvh64_variant_program(BvhVariant::Normal);
+    // Splice loop body from first v_lshlrev_b64 onward, shifting UAV s12 -> s16 via buffer_store_dword below:
+    w_x8.push(vop1(0x01, 2, c_int(0)));
+    w_x8.extend([vop1(0x01, 3, 255), 100.0f32.to_bits()]);
+    for k in 4..=6 {
+        w_x8.push(vop1(0x01, k, c_int(0)));
+    }
+    for k in 7..=12 {
+        w_x8.push(vop1(0x01, k, 242));
+    }
+    w_x8.push(vop1(0x01, 13, c_int(0)));
+    w_x8.push(vop1(0x01, 31, c_int(0)));
+    w_x8.push(s_mov_b32(24, 128));
+    w_x8.push(0xBE99_0B81);
+    w_x8.push(s_mov_b32(26, 193));
+    w_x8.extend([s_mov_b32(27, 255), 0x8900_03FF]);
+    w_x8.push(s_mov_b32(22, 128));
+    let hdr = w_x8.len();
+    w_x8.extend(vop3(0x2FF, 16, c_int(5), vgpr(14), c_int(0)));
+    w_x8.extend(vop3b_vcc(0x30F, 1, vgpr(16), vgpr(13)));
+    w_x8.push(vop1(0x01, 2, vgpr(17)));
+    w_x8.extend([0xF19C_9F07, 0x0000_1301 | (24 >> 2) << 16, 0x0504_0302, 0x0908_0706, 0x000C_0B0A]);
+    w_x8.extend(global_load_dwordx4(24, 1, 48));
+    w_x8.push(vop2(0x16, 28, c_int(3), 13));
+    w_x8.extend(vop3(0x0C2, 106, c_int(6), vgpr(13), c_int(0)));
+    w_x8.push(vop2(0x01, 29, vgpr(28), 13));
+    w_x8.push(vop2(0x01, 30, vgpr(13), 28));
+    w_x8.push(vop2(0x16, 28, c_int(24), 24));
+    w_x8.extend([vop2(0x1B, 28, 255, 28), 0xFF]);
+    w_x8.push(vop2(0x09, 29, c_int(1), 25));
+    w_x8.push(vop2(0x1B, 30, c_int(3), 29));
+    w_x8.push(vop2(0x1C, 30, c_int(0), 30));
+    w_x8.push(vop2(0x1A, 30, c_int(2), 30));
+    w_x8.extend(vop3(0x14A, 31, c_int(60), vgpr(30), vgpr(31)));
+    w_x8.extend(vop3(0x149, 28, vgpr(31), c_int(2), c_int(2)));
+    w_x8.push(vop1(0x2A, 35, vgpr(20)));
+    w_x8.push(vop2(0x08, 28, vgpr(35), 19));
+    w_x8.extend(vop3(0x004, 106, c_int(0), vgpr(28), c_int(0)));
+    w_x8.extend(vop3(0x004, 106, vgpr(3), vgpr(28), c_int(0)));
+    w_x8.push(vop2(0x01, 3, vgpr(3), 28));
+    w_x8.push(vop1(0x01, 14, vgpr(14)));
+    w_x8.push(vop1(0x01, 15, vgpr(15)));
+    w_x8.push(vop1(0x01, 13, vgpr(13)));
+    w_x8.push(sop2(0x00, 22, 22, 128 + 1));
+    w_x8.push(sopc(0x0A, 22, 128 + 2));
+    emit_branch_rel(&mut w_x8, 0x05, hdr);
+    w_x8.extend(buffer_store_dword(3, 16));
+    w_x8.push(0xBF81_0000);
+    let _ = base_prog;
+
+    let n_x8 = NativeProgram { vgprs: 48, ..native(&w_x8) };
+    let plan_x8 = analyze_native(&n_x8);
+    assert_eq!(plan_x8.lifted, [1, 0], "coalesced x8 TLAS lifted: {:?}", plan_x8.counts().why);
+    assert_eq!(plan_x8.tlas_bindings, vec![(super::shader::SLOT_TLAS_BASE, 1, 4)]);
+
+    // Case B: `ResourceHeap` TLAS with `dynamic` + `dynamic2` AND `v_readfirstlane_b32` (`nonuniform=true`)!
+    let mut w_heap = vec![
+        s_mov_b32(5, 128),
+        s_mov_b32(23, 128), // high half of heap pointer s[22:23]
+        // s10 = v_readfirstlane_b32(v0) << 5 -> added to heap base (`s22 = s6 + s10`); s11 = s1 << 5 -> `soff` (`dynamic2`)!
+        0x7E00_0000 | (10 << 17) | (0x02 << 9) | vgpr(0) as u32, // v_readfirstlane_b32 s10, v0
+        sop2(0x1E, 10, 10, 128 + 5), // s_lshl_b32 s10, s10, 5
+        sop2(0x00, 22, 6, 10), // s_add_u32 s22, s6, s10 (`dynamic` in base lo)
+        sop2(0x1E, 11, 1, 128 + 5), // s_lshl_b32 s11, s1, 5 (`dynamic2` in soff)
+    ];
+    w_heap.extend(s_load_dwordx4_soff(8, 22, 11, 0x40)); // heap load at s[22:23] + s11 + 64!
+    w_heap.extend(s_load_dwordx4(12, 4, 0x20)); // UAV
+    w_heap.push(sop2(0x21, 16, 8, 128 + 8));
+    w_heap.push(vop1(0x01, 14, 16));
+    w_heap.push(vop1(0x01, 15, 17));
+    w_heap.push(vop1(0x01, 2, c_int(0)));
+    w_heap.extend([vop1(0x01, 3, 255), 100.0f32.to_bits()]);
+    for k in 4..=6 {
+        w_heap.push(vop1(0x01, k, c_int(0)));
+    }
+    for k in 7..=12 {
+        w_heap.push(vop1(0x01, k, 242));
+    }
+    w_heap.push(vop1(0x01, 13, c_int(0)));
+    w_heap.push(vop1(0x01, 31, c_int(0)));
+    w_heap.push(s_mov_b32(24, 128));
+    w_heap.push(0xBE99_0B81);
+    w_heap.push(s_mov_b32(26, 193));
+    w_heap.extend([s_mov_b32(27, 255), 0x8900_03FF]);
+    w_heap.push(s_mov_b32(20, 128));
+    let hdr_h = w_heap.len();
+    w_heap.extend(vop3(0x2FF, 16, c_int(5), vgpr(14), c_int(0)));
+    w_heap.extend(vop3b_vcc(0x30F, 1, vgpr(16), vgpr(13)));
+    w_heap.push(vop1(0x01, 2, vgpr(17)));
+    w_heap.extend([0xF19C_9F07, 0x0000_1301 | (24 >> 2) << 16, 0x0504_0302, 0x0908_0706, 0x000C_0B0A]);
+    w_heap.extend(global_load_dwordx4(24, 1, 48));
+    w_heap.push(vop2(0x16, 28, c_int(3), 13));
+    w_heap.extend(vop3(0x0C2, 106, c_int(6), vgpr(13), c_int(0)));
+    w_heap.push(vop2(0x01, 29, vgpr(28), 13));
+    w_heap.push(vop2(0x01, 30, vgpr(13), 28));
+    w_heap.push(vop2(0x16, 28, c_int(24), 24));
+    w_heap.extend([vop2(0x1B, 28, 255, 28), 0xFF]);
+    w_heap.push(vop2(0x09, 29, c_int(1), 25));
+    w_heap.push(vop2(0x1B, 30, c_int(3), 29));
+    w_heap.push(vop2(0x1C, 30, c_int(0), 30));
+    w_heap.push(vop2(0x1A, 30, c_int(2), 30));
+    w_heap.extend(vop3(0x14A, 31, c_int(60), vgpr(30), vgpr(31)));
+    w_heap.extend(vop3(0x149, 28, vgpr(31), c_int(2), c_int(2)));
+    w_heap.push(vop1(0x2A, 35, vgpr(20)));
+    w_heap.push(vop2(0x08, 28, vgpr(35), 19));
+    w_heap.extend(vop3(0x004, 106, c_int(0), vgpr(28), c_int(0)));
+    w_heap.extend(vop3(0x004, 106, vgpr(3), vgpr(28), c_int(0)));
+    w_heap.push(vop2(0x01, 3, vgpr(3), 28));
+    w_heap.push(vop1(0x01, 14, vgpr(14)));
+    w_heap.push(vop1(0x01, 15, vgpr(15)));
+    w_heap.push(vop1(0x01, 13, vgpr(13)));
+    w_heap.push(sop2(0x00, 20, 20, 128 + 1));
+    w_heap.push(sopc(0x0A, 20, 128 + 2));
+    emit_branch_rel(&mut w_heap, 0x05, hdr_h);
+    w_heap.extend(buffer_store_dword(3, 12));
+    w_heap.push(0xBF81_0000);
+
+    let mut n_heap = native(&w_heap);
+    n_heap.vgprs = 48;
+    n_heap.layout.push(RootParam {
+        root: RootType::ResourceHeap,
+        table_offset_dwords: 0,
+        sgprs: 1,
+        base_register: 0,
+        user_data: 6,
+        slot: 2,
+    });
+    n_heap.code = w_heap.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let plan_heap = analyze_native(&n_heap);
+    assert_eq!(plan_heap.lifted, [1, 0], "heap dynamic2 TLAS lifted: {:?}", plan_heap.counts().why);
+    assert!(matches!(
+        plan_heap.query_list[0].tlas,
+        TlasSource::Heap {
+            const_off: 64,
+            dynamic: Some(_),
+            dynamic2: Some(_),
+            nonuniform: true,
+        }
+    ));
+    let (dxil_heap, _) = lowered_native(&n_heap);
+    assert_dxil_valid(&dxil_heap);
+}
+
+#[test]
+fn opacity_cull_polarity_postloop_attr_load_and_is_eliminated() {
+    let _g = HwRt::on(true);
+
+    // Inverted opacity cull: `v_cmp_eq_u32 1, op` + `s_cbranch_vccnz skip` => CULL_OPAQUE!
+    let words_op = bvh64_variant_program(BvhVariant::OpacityCullInverted);
+    let n_op = NativeProgram { vgprs: 48, ..native(&words_op) };
+    let plan_op = analyze_native(&n_op);
+    assert_eq!(plan_op.lifted, [1, 0], "{:?}", plan_op.counts().why);
+    let flags = plan_op.query_list[0].const_ray_flags;
+    assert_ne!(flags & ray_flag::CULL_OPAQUE, 0, "expected CULL_OPAQUE, got {flags:#x}");
+    assert_eq!(flags & ray_flag::CULL_NON_OPAQUE, 0, "unexpected CULL_NON_OPAQUE: {flags:#x}");
+    let (dxil_op, _) = lowered_native(&n_op);
+    assert_dxil_valid(&dxil_op);
+
+    // Post-loop attribute load on `hit_inst_phi` (`AttrSource::Single`) validates with COMMITTED_STATUS check.
+    let words_attr = bvh64_variant_program(BvhVariant::PostLoopAttrLoad);
+    let n_attr = NativeProgram { vgprs: 48, ..native(&words_attr) };
+    let plan_attr = analyze_native(&n_attr);
+    assert_eq!(plan_attr.lifted, [1, 0], "{:?}", plan_attr.counts().why);
+    assert!(!plan_attr.attr_loads.is_empty(), "expected post-loop attr_load");
+    let (dxil_attr, _) = lowered_native(&n_attr);
+    assert_dxil_valid(&dxil_attr);
+
+    // Inline Plan::is_eliminated keeps inline callback slices while skipping non-callback loop blocks.
+    let mut plan = Plan::default();
+    plan.skipped_blocks.insert(2);
+    plan.inline_callbacks.insert(2, vec![(4, 7)]);
+    assert!(plan.is_eliminated(2, 3));
+    assert!(!plan.is_eliminated(2, 4));
+    assert!(!plan.is_eliminated(2, 6));
+    assert!(plan.is_eliminated(2, 7));
 }

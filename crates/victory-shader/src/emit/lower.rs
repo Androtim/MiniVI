@@ -31,7 +31,10 @@ mod hdr;
 pub(super) use hdr::code_table_start;
 
 mod minmax;
+#[cfg(not(test))]
 mod rayquery;
+#[cfg(test)]
+pub(in crate::emit) mod rayquery;
 
 type Why = &'static str;
 
@@ -2904,10 +2907,11 @@ impl<'a> Lower<'a> {
             {
                 continue;
             }
-            let header = p.blocks[b]
-                .preds
-                .iter()
-                .any(|&q| self.block[q].is_some() && self.rpo[b] <= self.rpo[q]);
+            let header = p.blocks[b].preds.iter().any(|&q| {
+                (self.block[q].is_some()
+                    || self.rq.query_list.iter().any(|rq| rq.latch == q && rq.exit == b))
+                    && self.rpo[b] <= self.rpo[q]
+            });
             if header {
                 let blk = self.block[b].expect("reachable");
                 let phi = self.s.m.phi(blk, self.s.t.i32);
@@ -6611,8 +6615,9 @@ impl<'a> Lower<'a> {
         let offset = inst.machine.offset;
         if let Some(&val) = self.rq.dead_sites.get(&(b, i)) {
             let c = self.s.m.i32(val);
+            let guard = self.guard(b, i).map_err(|w| unsupported(offset, w))?;
             for &(reg, _) in &inst.writes {
-                self.write(inst, reg, c, None);
+                self.write(inst, reg, c, guard);
             }
             return Ok(());
         }
