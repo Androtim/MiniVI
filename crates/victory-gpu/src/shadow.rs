@@ -7692,7 +7692,9 @@ mod window_tests {
         assert_eq!(super::memory_card_budget(Some(12 * GIB), None), (2048 << 20, 90));
         assert_eq!(super::memory_card_budget(Some(24 * GIB), None), (4096 << 20, 97));
         assert_eq!(super::memory_card_budget(None, None), (4096 << 20, 97));
-        assert_eq!(super::memory_card_budget(Some(8 * GIB), Some(512)), (512 << 20, 97));
+        assert_eq!(super::memory_card_budget(Some(8 * GIB), Some(512)), (512 << 20, 85));
+        assert_eq!(super::memory_card_budget(Some(12 * GIB), Some(512)), (512 << 20, 90));
+        assert_eq!(super::memory_card_budget(Some(24 * GIB), Some(512)), (512 << 20, 97));
 
         assert_eq!(super::snapshot_pool_bytes(true, None), 128 << 20);
         assert_eq!(super::snapshot_pool_bytes(false, None), 512 << 20);
