@@ -322,7 +322,7 @@ fn finish(jobs: Vec<Arc<Job>>) {
         job.staging.uploaded.store(true, Relaxed);
         job.staging.dirty.store(false, Relaxed);
         job.staging.note_held();
-        job.copy.ahead.store(DONE, Relaxed);
+        job.copy.ahead.store(DONE, std::sync::atomic::Ordering::Release);
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
     }
     for job in &jobs {
@@ -361,6 +361,11 @@ fn finish(jobs: Vec<Arc<Job>>) {
 /// it shows.
 pub(crate) fn there(resource: This) -> bool {
     crate::resource::made_copy(resource).is_some_and(|copy| copy.ahead.load(Relaxed) == DONE)
+}
+
+/// Whether `state` records a completed ahead-of-list copy.
+pub(crate) fn is_done(state: &AtomicU8) -> bool {
+    state.load(std::sync::atomic::Ordering::Acquire) == DONE
 }
 
 /// The state of [`HostTexture::ahead`] of a new host copy.

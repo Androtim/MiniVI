@@ -3964,11 +3964,19 @@ impl State {
                 } else {
                     if shows_other && let Some(handle) = heap.handle(index) {
                         shown(2, || {
-                            let _ = host.mirror(index, handle, true);
+                            if crate::descriptor::host::texture_unlanded(resource, false).is_some() {
+                                host.texture_slot_flip(list, index, handle);
+                            } else {
+                                let _ = host.mirror(index, handle, true);
+                            }
                         });
                     }
                     // Its bytes are in, or on the way there in a list before.
-                    if late && texture.is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(resource) {
+                    if late
+                        && (texture.is_some_and(crate::pool::fresh)
+                            || crate::descriptor::host::texture_unlanded(resource, false).is_some())
+                        && !crate::texture::ahead::there(resource)
+                    {
                         if let Some(handle) = heap.handle(index) {
                             shown(1, || host.texture_slot_show_after(list, index, handle));
                         }
