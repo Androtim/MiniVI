@@ -456,6 +456,23 @@ pub(crate) fn round_mark() -> u64 {
     rounds.0 + 1
 }
 
+/// Updates any tracked bindless/dynamic RTAS descriptors whose TLAS was not yet
+/// shown (or was rebuilt/copied/evicted) before command lists execute on GPU.
+#[cfg(windows)]
+pub(crate) fn refresh_rtas_heaps() {
+    if !crate::hwrt::active() {
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live while `SHADER_HEAPS` read lock is held.
+        let heap = unsafe { &*(at as *const Heap) };
+        if let Some(Some(host)) = heap.host.get() {
+            host.refresh_rtas_slots();
+        }
+    }
+}
+
 /// Whether `[at, at + len)` touches the title memory of a placed
 /// shader-visible heap of descriptors.
 #[cfg(windows)]

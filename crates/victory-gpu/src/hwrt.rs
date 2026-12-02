@@ -3167,10 +3167,13 @@ pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64) -> u64 {
     va
 }
 
-/// Returns `(host_tlas_gpu_va, kept_resource)` for a host descriptor heap SRV.
+/// Returns `(host_tlas_gpu_va, kept_resource, kept_as_pin)` for a host descriptor heap SRV.
 /// Reads only submitted (`shown`) TLASes so unsubmitted, unbound, or evicted builds
-/// fall back cleanly to a null RTAS descriptor instead of pinning stale/empty ASes.
-pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Resource)> {
+/// fall back cleanly to a null RTAS descriptor; holding `kept_as_pin` keeps the TLAS
+/// `HostAs` and its `BlasRefs` alive while referenced by any descriptor slot.
+pub(crate) fn tlas_for_descriptor(
+    console_tlas_va: u64,
+) -> Option<(u64, ID3D12Resource, Arc<dyn std::any::Any + Send + Sync>)> {
     let mgr = manager()?;
     if console_tlas_va != 0 {
         let shown = mgr.shown.read().unwrap_or_else(|e| e.into_inner());
@@ -3178,7 +3181,8 @@ pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Re
             && s.entry.kind == AsKind::Tlas
         {
             STATS[6].fetch_add(1, Ordering::Relaxed);
-            return Some((s.entry.gpu_va, s.entry.buffer.clone()));
+            let pin: Arc<dyn std::any::Any + Send + Sync> = s.entry.clone();
+            return Some((s.entry.gpu_va, s.entry.buffer.clone(), pin));
         }
         STATS[7].fetch_add(1, Ordering::Relaxed);
     }

@@ -8156,6 +8156,7 @@ impl Host {
         stage.next("sending: waiting for the heaps' records");
         let heaps_began = std::time::Instant::now();
         drop(h.heaps);
+        crate::descriptor::refresh_rtas_heaps();
         if crate::heap_marks::on() {
             crate::heap_marks::heaps_waited(heaps_began.elapsed().as_nanos() as u64);
         }
@@ -8581,6 +8582,7 @@ impl Host {
         stage.next("submit: waiting for the heaps' records");
         let heaps_began = std::time::Instant::now();
         drop(heaps_synced);
+        crate::descriptor::refresh_rtas_heaps();
         if crate::heap_marks::on() {
             crate::heap_marks::heaps_waited(heaps_began.elapsed().as_nanos() as u64);
         }
