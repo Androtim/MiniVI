@@ -51,7 +51,7 @@ cargo build --locked --profile diag --features diagnostics --bin MiniVI
 
 - Press **`F1`** in-game for `MINIVI SETTINGS` (changes save immediately to `victory-settings.txt` in `VICTORY_HOME` or `%LOCALAPPDATA%\victory`).
 - Press **`F3`** in-game for `MINIVI STATS (F3)` (FPS, CPU/GPU timings, VRAM, and RAM overlay).
-- **Compatibility:** Settings, saves, caches, and logs remain in `%LOCALAPPDATA%\victory` (unless `VICTORY_HOME` is set), and all `VICTORY_*` environment switches remain unchanged so testers switching from other forks keep existing saves and scripts.
+- **Compatibility:** Settings, saves, caches, and logs remain in `%LOCALAPPDATA%\victory` (unless `VICTORY_HOME` is set), and all `VICTORY_*` environment switches remain unchanged so testers switching from other forks keep existing saves and scripts. If you run multiple `VIctory` / `MiniVI` forks on the same machine, set a distinct `VICTORY_HOME` per fork to avoid shader/pipeline cache crosstalk.
 
 ---
 
@@ -77,7 +77,7 @@ cargo build --locked --profile diag --features diagnostics --bin MiniVI
 | AMD Radeon / Other | Title upscaler (`VICTORY_UPSCALER=6`) | **AMD FSR 3 Frame Generation** (`2x`, Series S profile) | Use `scripts\play-minivi.ps1 -Amd` |
 
 - Press **`F1`** in-game for the live settings menu (`MINIVI SETTINGS` — changes save immediately to `victory-settings.txt` in `VICTORY_HOME` or `%LOCALAPPDATA%\victory`).
-- Set `VICTORY_HOME` (e.g., `setx VICTORY_HOME D:\victory`) to relocate settings, saves, caches, and logs off `C:`.
+- Set `VICTORY_HOME` (e.g., `setx VICTORY_HOME D:\victory`, or `$env:VICTORY_HOME = 'D:\victory-minivi'` per shell/shortcut when testing multiple forks on one PC) to relocate settings, saves, caches, and logs off `C:` and isolate shader/pipeline caches per fork.
 - On **Windows 10**, Shader Model 6.6 requires the D3D12 Agility SDK (`.\MiniVI.exe get-d3d12` or `.\scripts\get-d3d12.ps1`).
 
 ---
