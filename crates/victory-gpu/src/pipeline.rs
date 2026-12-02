@@ -361,6 +361,32 @@ pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
 
+/// Whether `this` is a compute pipeline that may dispatch a `[1, 1, 1]`
+/// BVH compacted-size query (`memory::asks_size`), used during thin recording.
+#[cfg(windows)]
+pub(crate) fn maybe_size_query(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let p = pipeline(this);
+    let [shader] = p.shaders.as_slice() else {
+        return false;
+    };
+    if shader.stage != "compute" {
+        return false;
+    }
+    match shader.translated.get() {
+        Some(Some(t)) => {
+            t.threads == Some([1, 1, 1])
+                && t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY)
+                && (p.builder || (t.stores && t.stores_by_address))
+        }
+        Some(None) => false,
+        // Untranslated compute shader on first use: keep conservative until translated.
+        None => true,
+    }
+}
+
 /// A stage of the builder was dropped after all: none runs for the rest of
 /// this frame and the next (what it fed is not there).
 #[cfg(windows)]

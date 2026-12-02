@@ -6967,6 +6967,13 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
 }
 
+/// Ensures any existing copy holding `address` is not muted by `Quiet`.
+pub(crate) fn wake_quiet(address: u64) {
+    if let Some(shadow) = peek(address, 1) {
+        shadow.quiet.wake();
+    }
+}
+
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
