@@ -5850,6 +5850,7 @@ mod lazy;
 mod font;
 mod menu;
 mod panel;
+mod screenshot;
 pub(crate) mod telemetry;
 mod place;
 mod prelude;
@@ -7908,11 +7909,16 @@ impl Host {
     /// submission whose number comes back has finished ([`FINISHED`]); 0 if
     /// it ran and was waited for after all.
     fn execute_own(&self, list: &HostList) -> u64 {
+        self.execute_own_with_fence(list).0
+    }
+
+    fn execute_own_with_fence(&self, list: &HostList) -> (u64, Option<u64>) {
         late_threads();
         let Some((submitted, sent)) = self.submit(&[list], &[], true, false) else {
-            return 0;
+            return (0, None);
         };
         let number = sent.number;
+        let fence_value = *submitted;
         {
             let mut line = line();
             let Line { line: items, written, narrow, lists: flying, target, .. } = &mut *line;
@@ -7942,7 +7948,7 @@ impl Host {
         LINE_MOVED.notify_one();
         RELAY_MOVED.notify_one();
         drop(submitted);
-        number
+        (number, Some(fence_value))
     }
 
     /// Waits for the card to run every flight in the air ([`late`]) and
@@ -13356,10 +13362,16 @@ impl Host {
             p.menu.draw(self, copy, &back, (width, height), format);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
+            let screenshot = screenshot::record(self, copy, &back);
+            let back_from = if screenshot.is_some() {
+                D3D12_RESOURCE_STATE_COPY_SOURCE
+            } else {
+                D3D12_RESOURCE_STATE_COPY_DEST
+            };
             if composed {
                 list.ResourceBarrier(&[transition(
                     &back,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    back_from,
                     D3D12_RESOURCE_STATE_PRESENT,
                 )]);
             } else {
@@ -13369,7 +13381,7 @@ impl Host {
                 }
                 post.push(transition(
                     &back,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    back_from,
                     D3D12_RESOURCE_STATE_PRESENT,
                 ));
                 list.ResourceBarrier(&post);
@@ -13386,17 +13398,27 @@ impl Host {
                 composed && overlay.is_some(),
             );
             copy.close();
-            let flown = match slot {
+            let (flown, fence_value) = match slot {
                 Some(i) => {
-                    let flown = self.execute_own(copy);
+                    let (flown, fence_value) = self.execute_own_with_fence(copy);
                     p.ahead[i].1 = flown;
-                    flown
+                    (flown, fence_value)
                 }
                 None => {
                     self.execute(&[copy]);
-                    0
+                    (0, None)
                 }
             };
+            if let Some(pending) = screenshot {
+                match slot {
+                    Some(_) => {
+                        if let Some(fence_value) = fence_value {
+                            screenshot::submit(pending, Some((self.fence.clone(), fence_value)));
+                        }
+                    }
+                    None => screenshot::submit(pending, None),
+                }
+            }
             #[cfg(feature = "diagnostics")]
             if let Some(taken) = watched {
                 crate::popwatch::sent(taken, flown, frame);
@@ -13531,6 +13553,7 @@ impl Host {
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
             self.log_video_memory("right after the swap chain is made");
+            screenshot::init();
             Ok(Presenter {
                 swap_chain,
                 width,
