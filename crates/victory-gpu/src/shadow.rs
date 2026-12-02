@@ -1762,34 +1762,69 @@ fn snapshot_pressure_cap(critical: bool) -> (usize, usize) {
     if critical { (0, 0) } else { (4, 16 << 20) }
 }
 
+fn snapshot_pressure_budget(pressured: bool, critical: bool) -> Option<(usize, usize)> {
+    if critical {
+        Some((0, 0))
+    } else if pressured {
+        Some(snapshot_pressure_cap(false))
+    } else {
+        None
+    }
+}
+
+/// Retains at most `max_count` largest buffers within `remaining` bytes and
+/// returns the evicted allocations to drop outside [`POOL`]. Under host memory
+/// pressure, buffers exceeding `remaining` are skipped so smaller warm buffers
+/// still fit within the cap.
+fn excess_snapshots(
+    pool: &mut Vec<Vec<u8>>,
+    max_count: usize,
+    mut remaining: usize,
+    under_pressure: bool,
+) -> Vec<Vec<u8>> {
+    if max_count == 0 || remaining == 0 {
+        return std::mem::take(pool);
+    }
+    pool.sort_unstable_by_key(|v| std::cmp::Reverse(v.capacity()));
+    let mut kept = 0usize;
+    for i in 0..pool.len() {
+        if kept == max_count {
+            break;
+        }
+        let size = pool[i].capacity();
+        if size > remaining {
+            if under_pressure {
+                continue;
+            }
+            if kept > 0 {
+                break;
+            }
+        }
+        remaining = remaining.saturating_sub(size);
+        if kept != i {
+            pool.swap(kept, i);
+        }
+        kept += 1;
+    }
+    pool.split_off(kept)
+}
+
 /// Trims cached CPU snapshot buffers under host memory pressure (preserving a
 /// small warm floor unless commit is critically low) and drops them off-thread.
 pub(crate) fn trim_snapshot_pool(critical: bool) {
     let (max_count, max_bytes) = snapshot_pressure_cap(critical);
     let gone = {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        if max_count == 0 {
-            std::mem::take(&mut *pool)
-        } else {
-            let (mut kept, mut total) = (0usize, 0usize);
-            for v in pool.iter().take(max_count) {
-                total = total.saturating_add(v.capacity());
-                if kept > 0 && total > max_bytes {
-                    break;
-                }
-                kept += 1;
-            }
-            pool.split_off(kept)
-        }
+        excess_snapshots(&mut pool, max_count, max_bytes, true)
     };
     if !gone.is_empty() {
         crate::host::drop_aside(gone);
     }
 }
 
-/// Returns a snapshot buffer to the pool: at most [`snapshots_kept`] kept,
-/// the largest, and of those the largest one and the next ones up to the
-/// RAM-scaled cap bytes in all.
+/// Returns a snapshot buffer to the pool, bounding retained allocations by
+/// active host memory pressure and critical commit headroom so completed
+/// submissions do not refill the pool between pressure sweeps.
 fn give_back(v: Vec<u8>) {
     static OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     let override_mb = *OVERRIDE.get_or_init(|| {
@@ -1797,21 +1832,28 @@ fn give_back(v: Vec<u8>) {
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
     });
-    let cap_bytes = snapshot_pool_bytes(crate::residency::limited_host_ram(), override_mb);
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    pool.push(v);
-    pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
-    let (mut kept, mut total) = (0, 0usize);
-    for v in pool.iter().take(snapshots_kept()) {
-        total = total.saturating_add(v.capacity());
-        if kept > 0 && total > cap_bytes {
-            break;
+    let pressure = snapshot_pressure_budget(
+        crate::residency::pressured(),
+        crate::residency::critical_commit(),
+    );
+    let (max_count, cap_bytes, under_pressure) = match pressure {
+        Some((count, bytes)) => (count, bytes, true),
+        None => (
+            snapshots_kept(),
+            snapshot_pool_bytes(crate::residency::limited_host_ram(), override_mb),
+            false,
+        ),
+    };
+    let mut gone = Vec::new();
+    {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if max_count == 0 || cap_bytes == 0 || (under_pressure && v.capacity() > cap_bytes) {
+            gone.push(v);
+        } else {
+            pool.push(v);
         }
-        kept += 1;
+        gone.extend(excess_snapshots(&mut pool, max_count, cap_bytes, under_pressure));
     }
-    // (Given back to the kernel without the lock: milliseconds.)
-    let gone = pool.split_off(kept);
-    drop(pool);
     if !gone.is_empty() {
         crate::host::drop_aside(gone);
     }
@@ -7642,6 +7684,39 @@ mod hash_pool_tests {
     fn snapshot_pressure_cap_keeps_warm_floor_until_critical() {
         assert_eq!(super::snapshot_pressure_cap(false), (4, 16 << 20));
         assert_eq!(super::snapshot_pressure_cap(true), (0, 0));
+    }
+
+    #[test]
+    fn snapshot_pressure_budget_tightens_under_pressure_and_empties_when_critical() {
+        assert_eq!(super::snapshot_pressure_budget(false, false), None);
+        assert_eq!(super::snapshot_pressure_budget(true, false), Some((4, 16 << 20)));
+        assert_eq!(super::snapshot_pressure_budget(false, true), Some((0, 0)));
+        assert_eq!(super::snapshot_pressure_budget(true, true), Some((0, 0)));
+    }
+
+    #[test]
+    fn excess_snapshots_skips_oversized_buffers_under_pressure_and_keeps_smaller_ones() {
+        const MIB: usize = 1 << 20;
+        let alloc = |mb| vec![0u8; mb * MIB];
+        let mut pressured = vec![alloc(4), alloc(64), alloc(8), alloc(6)];
+        let gone = super::excess_snapshots(&mut pressured, 4, 16 * MIB, true);
+        let kept_mb: Vec<usize> = pressured.iter().map(|v| v.capacity() / MIB).collect();
+        let mut gone_mb: Vec<usize> = gone.iter().map(|v| v.capacity() / MIB).collect();
+        gone_mb.sort_unstable();
+        assert_eq!(kept_mb, vec![8, 6]);
+        assert_eq!(gone_mb, vec![4, 64]);
+
+        let mut relaxed = vec![alloc(4), alloc(64), alloc(8), alloc(6)];
+        let gone_relaxed = super::excess_snapshots(&mut relaxed, 4, 16 * MIB, false);
+        assert_eq!(
+            relaxed.iter().map(|v| v.capacity() / MIB).collect::<Vec<_>>(),
+            vec![64]
+        );
+        assert_eq!(gone_relaxed.len(), 3);
+
+        let gone_crit = super::excess_snapshots(&mut pressured, 0, 0, true);
+        assert!(pressured.is_empty());
+        assert_eq!(gone_crit.len(), 2);
     }
 
     #[test]
