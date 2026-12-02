@@ -2093,3 +2093,327 @@ fn multi_wave_wave64_lds_skips_split_lds_and_wave64_on_wave32_host() {
     let single_modes = super::super::bitcode::census::barrier_modes(&single_w32.dxil).expect("barrier modes");
     assert!(single_modes.contains(&9), "single-wave split_lds must insert group barriers, got {single_modes:?}");
 }
+
+#[test]
+fn global_load_cluster_coalesces_contiguous_loads_and_handles_page_cross() {
+    use super::super::bitcode::Module;
+    use super::super::validator;
+    use super::super::{HostShader, USER_MEMORY_BASE};
+
+    // s[0:1] = 0x10_FFF0 (last 16 bytes of page 0x10, then page 0x11),
+    // s[2:3] = 0x12_0000 (output page 0x12).
+    // Stage 1 (threads 0..16): initialize 16 dwords at s[0:1] + 4 * t.
+    // Stage 2 (threads 0..2): compute ptr = s[0:1] + 32 * t, then issue 3
+    // consecutive global_load_* (+0 dwordx4, +16 dwordx2, +24 dword), which
+    // cluster into a single-page fast path (coalesced dwordx4 + dwordx3) and
+    // cross-page slow fallback (thread 0 crosses 0x10->0x11; thread 1 fits in 0x11).
+    let words = [
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0          (v1 = 4 * t)
+        0x4A04_0200, // v_add_nc_u32 v2, s0, v1          (v2 = s0 + 4 * t)
+        0x7E06_0201, // v_mov_b32 v3, s1                 (v3 = s1)
+        0x7E08_02FF,
+        0xCAFE_0000, // v_mov_b32 v4, 0xCAFE_0000
+        0x4A08_0900, // v_add_nc_u32 v4, v0, v4          (v4 = 0xCAFE_0000 + t)
+        0xDC70_8000,
+        0x007D_0402, // global_store_dword v[2:3], v4, off
+        0xBF8C_0070, // s_waitcnt vmcnt(0) lgkmcnt(0)
+        0xBF8A_0000, // s_barrier
+        0x7DA8_0082, // v_cmpx_gt_u32 exec, 2, v0        (keep lanes 0 and 1)
+        0x3402_0085, // v_lshlrev_b32 v1, 5, v0          (v1 = 32 * t)
+        0x4A04_0200, // v_add_nc_u32 v2, s0, v1          (v2 = s0 + 32 * t)
+        0xDC38_8000,
+        0x047D_0002, // global_load_dwordx4 v[4:7], v[2:3], off offset:0
+        0xDC34_8010,
+        0x087D_0002, // global_load_dwordx2 v[8:9], v[2:3], off offset:16
+        0xDC30_8018,
+        0x0A7D_0002, // global_load_dword v10, v[2:3], off offset:24
+        0xBF8C_0F70, // s_waitcnt vmcnt(0)
+        0x4A04_0202, // v_add_nc_u32 v2, s2, v1          (v2 = s2 + 32 * t)
+        0x7E06_0203, // v_mov_b32 v3, s3                 (v3 = s3)
+        0xDC78_8000,
+        0x007D_0402, // global_store_dwordx4 v[2:3], v[4:7], off offset:0
+        0xDC74_8010,
+        0x007D_0802, // global_store_dwordx2 v[2:3], v[8:9], off offset:16
+        0xDC70_8018,
+        0x007D_0A02, // global_store_dword v[2:3], v10, off offset:24
+        S_ENDPGM,
+    ];
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![RootParam {
+            root: RootType::Constants,
+            table_offset_dwords: 0,
+            sgprs: 4,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        used: Vec::new(),
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 4 << 1,
+            threads: [16, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+
+    fn inspect_cluster(m: &Module) {
+        let has_mask_7 = m
+            .call_args("dx.op.rawBufferLoad.f32")
+            .any(|args| m.int_value(args[4]) == Some(7));
+        assert!(
+            has_mask_7,
+            "coalesced dwordx4+dwordx2+dword cluster must emit a 3-dword (mask=7) rawBufferLoad"
+        );
+    }
+
+    INSPECT_OFFSETS.set(Some(inspect_cluster));
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("tracked");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let lowered = lower(&Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    })
+    .expect("lower");
+    assert!(INSPECT_OFFSETS.get().is_none());
+
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = lowered.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+
+    #[cfg(windows)]
+    {
+        use super::super::host::{Dispatch, Host, Root, View};
+        let shader = HostShader {
+            stage: HwStage::Cs,
+            dxil: lowered.dxil,
+            user_data: lowered.user_data,
+            samplers: lowered.samplers,
+            static_samplers: Vec::new(),
+            root_cbvs: lowered.root_cbvs,
+            root_srvs: lowered.root_srvs,
+            root_uavs: lowered.root_uavs,
+            root_indexed_views: res.root_indexed_views,
+            code_table: lowered.code_table,
+        };
+
+        let src_base = 0x0010_FFF0u64;
+        let out_base = 0x0012_0000u64;
+        let mut directory = vec![0u32; 2 * 0x14];
+        directory[2 * 0x10] = 1; // page 0x10 -> view 1
+        directory[2 * 0x11] = 2; // page 0x11 -> view 2
+        directory[2 * 0x12] = 3; // page 0x12 -> view 3
+
+        let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        for u in &shader.user_data {
+            match (u.root, u.slot, u.dword) {
+                (RootType::Constants, 0, 0) => ud[u.index as usize] = src_base as u32,
+                (RootType::Constants, 0, 1) => ud[u.index as usize] = (src_base >> 32) as u32,
+                (RootType::Constants, 0, 2) => ud[u.index as usize] = out_base as u32,
+                (RootType::Constants, 0, 3) => ud[u.index as usize] = (out_base >> 32) as u32,
+                (RootType::Other(USER_MEMORY_BASE), _, _) => ud[u.index as usize] = 0,
+                _ => {}
+            }
+        }
+
+        let _one = crate::emit::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut ran = 0;
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(host) = Host::new(warp) else {
+                eprintln!("no SM 6.6 {label} device; skipped");
+                continue;
+            };
+            let (root, pso) = host
+                .compute_pipeline(&shader)
+                .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![
+                            (0, Root::Constants(ud.clone())),
+                            (2, Root::View { srv: true, data: directory.clone() }),
+                        ],
+                        views: &[
+                            View::RawUav(1),
+                            View::RawUav(16384),
+                            View::RawUav(16384),
+                            View::RawUav(64),
+                        ],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+            let got = &out[3];
+            for k in 0..7usize {
+                assert_eq!(
+                    got[k],
+                    0xCAFE_0000 + k as u32,
+                    "{label}: cross-page lane 0 dword {k}"
+                );
+                assert_eq!(
+                    got[8 + k],
+                    0xCAFE_0008 + k as u32,
+                    "{label}: single-page lane 1 dword {k}"
+                );
+            }
+            assert_eq!(got[16], 0, "{label}: inactive lane 2 must stay zero");
+            ran += 1;
+        }
+        assert!(ran >= 1, "expected at least one SM 6.6 device (hardware or WARP)");
+    }
+}
+
+#[test]
+fn smem_memory_load_uses_uniform_handle_and_validates() {
+    use super::super::validator;
+    use super::super::{SLOT_FAULTS, SLOT_MEMORY};
+
+    let words = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0200, // s_load_dwordx4 s[8:11], s[0:1], 0  (title memory via SGPRs)
+        0xFA00_0000,
+        0xF408_0102, // s_load_dwordx4 s[4:7], s[4:5], 0   (table UAV descriptor)
+        0xFA00_0000,
+        0xBF8C_0070, // s_waitcnt vmcnt(0) lgkmcnt(0)
+        0x7E00_0208, // v_mov_b32 v0, s8
+        0xE070_0000, // buffer_store_dword v0, off, s[4:7], 0
+        0x8001_0000,
+        S_ENDPGM,
+    ];
+    let lowered = lower_with(
+        &words,
+        vec![
+            RootParam {
+                sgprs: 4,
+                ..root(RootType::Constants, 0, 0)
+            },
+            root(RootType::Table, 4, 1),
+        ],
+        vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        }],
+    )
+    .expect("smem load from memory lowers");
+
+    assert_eq!(
+        lowered.nonuniform_handles, 0,
+        "scalar s_load_dword* from MEMORY must use uniform heap handles"
+    );
+    assert!(lowered.root_srvs.contains(&SLOT_MEMORY));
+    assert!(lowered.root_uavs.contains(&SLOT_FAULTS));
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = lowered.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+}
+
+#[test]
+fn smem_memory_load_divergent_sgpr_keeps_nonuniform_handle() {
+    use super::super::validator;
+    use super::super::SLOT_MEMORY;
+
+    let layout = || {
+        vec![
+            RootParam {
+                sgprs: 4,
+                ..root(RootType::Constants, 0, 0)
+            },
+            root(RootType::Table, 4, 1),
+        ]
+    };
+    let used = || {
+        vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        }]
+    };
+
+    // Case 1: address produced via v_readfirstlane_b32 from per-lane VGPR arithmetic.
+    let readfirstlane_words = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0x4A02_0000, // v_add_nc_u32 v1, s0, v0
+        0x7E0C_0501, // v_readfirstlane_b32 s6, v1
+        0xBE87_0301, // s_mov_b32 s7, s1
+        0xF408_0203, // s_load_dwordx4 s[8:11], s[6:7], 0
+        0xFA00_0000,
+        0xF408_0102, // s_load_dwordx4 s[4:7], s[4:5], 0
+        0xFA00_0000,
+        0xBF8C_0070, // s_waitcnt vmcnt(0) lgkmcnt(0)
+        0x7E00_0208, // v_mov_b32 v0, s8
+        0xE070_0000, // buffer_store_dword v0, off, s[4:7], 0
+        0x8001_0000,
+        S_ENDPGM,
+    ];
+    let lowered_rfl = lower_with(&readfirstlane_words, layout(), used())
+        .expect("v_readfirstlane smem load lowers");
+    assert!(lowered_rfl.root_srvs.contains(&SLOT_MEMORY));
+    assert!(
+        lowered_rfl.nonuniform_handles >= 1,
+        "v_readfirstlane-derived s_load_dword* must keep NonUniformIndex = true"
+    );
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = lowered_rfl.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed (readfirstlane)");
+    }
+
+    // Case 2: address joined via a divergent SGPR PHI from a per-lane EXEC branch.
+    let divergent_phi_words = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xBE86_0300, // s_mov_b32 s6, s0
+        0x7D88_0081, // v_cmp_gt_u32 vcc_lo, 1, v0
+        0xBE8C_3C6A, // s_and_saveexec_b32 s12, vcc_lo
+        0xBF88_0001, // s_cbranch_execz +1
+        0x8006_8406, // s_add_u32 s6, s6, 4
+        0xBEFE_030C, // s_mov_b32 exec_lo, s12
+        0xBE87_0301, // s_mov_b32 s7, s1
+        0xF408_0203, // s_load_dwordx4 s[8:11], s[6:7], 0
+        0xFA00_0000,
+        0xF408_0102, // s_load_dwordx4 s[4:7], s[4:5], 0
+        0xFA00_0000,
+        0xBF8C_0070, // s_waitcnt vmcnt(0) lgkmcnt(0)
+        0x7E00_0208, // v_mov_b32 v0, s8
+        0xE070_0000, // buffer_store_dword v0, off, s[4:7], 0
+        0x8001_0000,
+        S_ENDPGM,
+    ];
+    let lowered_phi = lower_with(&divergent_phi_words, layout(), used())
+        .expect("divergent phi smem load lowers");
+    assert!(lowered_phi.root_srvs.contains(&SLOT_MEMORY));
+    assert!(
+        lowered_phi.nonuniform_handles >= 1,
+        "divergent-PHI s_load_dword* must keep NonUniformIndex = true"
+    );
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = lowered_phi.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed (divergent phi)");
+    }
+}
