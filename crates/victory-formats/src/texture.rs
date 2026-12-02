@@ -955,20 +955,25 @@ impl Layout {
         if first >= self.slices {
             return Err(Error::Invalid);
         }
-        if !self.addressable() {
+        if !self.addressable() || self.render_xor.is_some() {
             return Err(Error::Unsupported);
         }
         let n = self.desc.element_bytes as usize;
         let bytes = m.width as usize * n;
-        let need = (depth as usize - 1)
-            .checked_mul(depth_pitch)
-            .zip((m.height as usize - 1).checked_mul(row_pitch))
-            .and_then(|(depth_offset, row_offset)| depth_offset.checked_add(row_offset))
-            .and_then(|offset| offset.checked_add(bytes))
-            .ok_or(Error::TooSmall)?;
         if row_pitch < bytes {
             return Err(Error::TooSmall);
         }
+        let slice_bytes = (m.height as usize - 1)
+            .checked_mul(row_pitch)
+            .and_then(|offset| offset.checked_add(bytes))
+            .ok_or(Error::TooSmall)?;
+        if depth > 1 && depth_pitch < slice_bytes {
+            return Err(Error::TooSmall);
+        }
+        let need = (depth as usize - 1)
+            .checked_mul(depth_pitch)
+            .and_then(|offset| offset.checked_add(slice_bytes))
+            .ok_or(Error::TooSmall)?;
         let run = |tiled: u64, linear: usize, len: usize| CopyRun {
             tiled,
             linear: linear as u32,
@@ -2225,5 +2230,54 @@ mod tests {
                 .unwrap();
             assert_eq!(round_trip, linear);
         }
+    }
+
+    #[test]
+    fn copy_table_rejects_render_xor_layout() {
+        let d = Desc {
+            dimension: Dimension::Tex2d,
+            width: 256,
+            height: 256,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_R_X,
+        };
+        let mut layout = Layout::new(&d).unwrap();
+        layout.configure_render_xor(RenderPipeConfig::Pipes8Packers4);
+        assert!(layout.addressable());
+        assert!(matches!(
+            layout.copy_table(0, 0, 256 * 4, 0),
+            Err(Error::Unsupported)
+        ));
+    }
+
+    #[test]
+    fn copy_table_rejects_overlapping_depth_slices() {
+        let d = Desc {
+            dimension: Dimension::Tex3d,
+            width: 16,
+            height: 16,
+            depth: 4,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_S,
+        };
+        let layout = Layout::new(&d).unwrap();
+        let row_pitch = 16 * 4;
+        let slice_bytes = 16 * row_pitch;
+        assert!(matches!(
+            layout.copy_table(0, 0, row_pitch, 0),
+            Err(Error::TooSmall)
+        ));
+        assert!(matches!(
+            layout.copy_table(0, 0, row_pitch, slice_bytes - 1),
+            Err(Error::TooSmall)
+        ));
+        assert!(layout.copy_table(0, 0, row_pitch, slice_bytes).is_ok());
     }
 }
