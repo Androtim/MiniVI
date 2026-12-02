@@ -3802,6 +3802,7 @@ static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        crate::host::lazy::forget(self.id);
         if self.place.is_some() {
             // Never counted with the copies (`Shadow::placed`).
             crate::inplace::gone(self.window, self.len);
@@ -6628,10 +6629,10 @@ pub(crate) fn register_with_flags(resource: usize, start: u64, len: u64, unorder
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    if let Some(entry) = buffers().remove(&(start, resource))
-        && let Some(shadow) = entry.shadow
-    {
+    let shadow = buffers().remove(&(start, resource)).and_then(|e| e.shadow);
+    if let Some(shadow) = shadow {
         shadow.mark_retired();
+        crate::host::retire(shadow);
     }
 }
 
@@ -7782,6 +7783,41 @@ mod hash_pool_tests {
         super::unregister(fake_resource, start);
         assert!(shadow.is_retired());
         drop(shadow);
+    }
+
+    #[test]
+    fn unregister_retires_shadow_via_host_retire_instead_of_dropping_synchronously() {
+        let Some(_) = host() else { return };
+        if crate::host::bury_lag() == 0 {
+            return;
+        }
+        let mut backing = vec![0u8; 4096];
+        let start = backing.as_mut_ptr() as u64;
+        let fake_resource = 0xDEAD_C0DE_8888usize;
+        super::register_with_flags(fake_resource, start, 4096, false);
+        let shadow = super::find(start, 64).expect("registered buffer gets shadow");
+        let weak = std::sync::Arc::downgrade(&shadow);
+        drop(shadow);
+        super::unregister(fake_resource, start);
+        let retired = weak
+            .upgrade()
+            .expect("unregister must queue shadow in host::retire rather than dropping synchronously");
+        assert!(retired.is_retired());
+        drop(retired);
+    }
+
+    #[test]
+    fn drop_forgets_lazy_compare_state() {
+        let Some(host) = host() else { return };
+        let Some((buffer, data)) = host.shared_buffer(4096) else {
+            return;
+        };
+        let shadow = super::Shadow::new(buffer, data, 0, 0x1000_0000, 4096);
+        let id = shadow.id();
+        crate::host::lazy::insert_test_state(&shadow);
+        assert!(crate::host::lazy::has_state(id));
+        drop(shadow);
+        assert!(!crate::host::lazy::has_state(id));
     }
 
     #[test]

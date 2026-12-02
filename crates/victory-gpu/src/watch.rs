@@ -153,11 +153,13 @@ struct Journal {
     /// the parts are known ([`parts_on`]); a page that is not here was
     /// written whole, as far as anyone knows.
     parts: std::collections::HashMap<usize, [u64; PARTS], std::hash::BuildHasherDefault<PageHash>>,
-    /// Page ranges asked ahead for a submission's refreshes ([`ask_ahead`])
-    /// and the asking that did: `writes` answers for a range inside one
-    /// from the journal, without another kernel call.
-    ahead: Vec<(usize, usize)>,
-    ahead_asked: u64,
+    /// Page ranges asked ahead for a submission's refreshes ([`ask_ahead`],
+    /// [`ask_once`]) as `(first, last, asked_at)`: `writes` answers for a
+    /// range covered by one or more adjacent entries from the journal with
+    /// the oldest covering `asked_at`, without another kernel call.
+    ahead: Vec<(usize, usize, u64)>,
+    /// Monotonic generation incremented whenever `ahead` is replaced or cleared.
+    ahead_epoch: u64,
     /// The ahead asking stands for a whole submission ([`ask_once`]): no
     /// other ahead asking is made, and `ahead` stays, until
     /// [`ask_once_end`].
@@ -177,8 +179,7 @@ pub(crate) fn is_kept() -> bool {
 /// Snapshot of the current `ahead` page ranges into a reusable buffer so
 /// batched `nothing_new_with` checks avoid locking [`JOURNAL`] or allocating.
 pub(crate) fn ahead_snapshot_into(out: &mut Vec<(usize, usize)>) {
-    out.clear();
-    out.extend_from_slice(&journal().ahead);
+    coalesce_ahead_ranges_into(&journal().ahead, out);
 }
 
 /// 3-level lock-free page-write epoch table mirroring [`Journal::written`] for 128 TiB of 64 KiB pages.
@@ -326,7 +327,7 @@ static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     written: BTreeMap::new(),
     parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
     ahead: Vec::new(),
-    ahead_asked: 0,
+    ahead_epoch: 0,
     kept: false,
     sync_epochs: true,
 });
@@ -596,6 +597,120 @@ fn contains_interval(intervals: &[(usize, usize)], first: usize, last: usize) ->
     idx > 0 && intervals[idx - 1].1 >= last
 }
 
+/// Returns the conservative `asked_at` timestamp when sorted, non-overlapping
+/// `ahead` intervals completely cover `[first, last)`.
+fn ahead_asked_at(intervals: &[(usize, usize, u64)], first: usize, last: usize) -> Option<u64> {
+    if first >= last {
+        return intervals
+            .iter()
+            .find(|&&(a, b, _)| a <= first && last <= b)
+            .map(|&(_, _, asked)| asked);
+    }
+    let mut idx = intervals.partition_point(|&(a, _, _)| a <= first);
+    if idx == 0 {
+        return None;
+    }
+    idx -= 1;
+    let mut pos = first;
+    let mut min_asked = u64::MAX;
+    while idx < intervals.len() {
+        let (a, b, asked) = intervals[idx];
+        if a > pos {
+            return None;
+        }
+        if b > pos {
+            min_asked = min_asked.min(asked);
+            pos = b;
+            if pos >= last {
+                return Some(min_asked);
+            }
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn coalesce_ahead_ranges_into(ahead: &[(usize, usize, u64)], out: &mut Vec<(usize, usize)>) {
+    out.clear();
+    for &(first, last, _) in ahead {
+        match out.last_mut() {
+            Some(prev) if first <= prev.1 => prev.1 = prev.1.max(last),
+            _ => out.push((first, last)),
+        }
+    }
+}
+
+fn coalesced_ahead_ranges(ahead: &[(usize, usize, u64)]) -> Vec<(usize, usize)> {
+    let mut out = Vec::with_capacity(ahead.len());
+    coalesce_ahead_ranges_into(ahead, &mut out);
+    out
+}
+
+fn coalesce_ahead_intervals(intervals: &mut Vec<(usize, usize, u64)>) {
+    if intervals.len() < 2 {
+        return;
+    }
+    intervals.sort_unstable_by_key(|&(a, b, _)| (a, b));
+    let mut write = 0usize;
+    for read in 1..intervals.len() {
+        let next = intervals[read];
+        if next.0 <= intervals[write].1 && next.2 == intervals[write].2 {
+            intervals[write].1 = intervals[write].1.max(next.1);
+        } else {
+            write += 1;
+            intervals[write] = next;
+        }
+    }
+    intervals.truncate(write + 1);
+}
+
+/// Inserts a newly-queried `[first, last)` interval with `asked_at` into `ahead`,
+/// preserving existing intervals' timestamps outside `[first, last)`.
+fn insert_ahead_interval(ahead: &mut Vec<(usize, usize, u64)>, first: usize, last: usize, asked_at: u64) {
+    if first >= last {
+        return;
+    }
+    let mut next = Vec::with_capacity(ahead.len() + 2);
+    for (a, b, t) in ahead.drain(..) {
+        if b <= first || a >= last {
+            next.push((a, b, t));
+        } else {
+            if a < first {
+                next.push((a, first, t));
+            }
+            if b > last {
+                next.push((last, b, t));
+            }
+        }
+    }
+    next.push((first, last, asked_at));
+    coalesce_ahead_intervals(&mut next);
+    *ahead = next;
+}
+
+/// Advances `asked_at` to at least `now` only on the portions of `ahead` overlapping `[first, last)`.
+fn advance_ahead_range(ahead: &mut Vec<(usize, usize, u64)>, first: usize, last: usize, now: u64) {
+    if first >= last || ahead.is_empty() {
+        return;
+    }
+    let mut next = Vec::with_capacity(ahead.len() + 2);
+    for (a, b, t) in ahead.drain(..) {
+        if b <= first || a >= last {
+            next.push((a, b, t));
+        } else {
+            if a < first {
+                next.push((a, first, t));
+            }
+            next.push((a.max(first), b.min(last), t.max(now)));
+            if b > last {
+                next.push((last, b, t));
+            }
+        }
+    }
+    coalesce_ahead_intervals(&mut next);
+    *ahead = next;
+}
+
 /// Asks the kernel about many ranges `(start, end)` at once, before the
 /// [`writes`] of each: ranges close together are one asking, and `writes`
 /// then answers from the journal until [`ask_ahead_done`]. The world's
@@ -650,12 +765,15 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     coalesce_intervals(&mut asked);
     note_hot(&written);
     let mut j = journal_mut();
-    j.ahead_asked = next_asking();
-    j.ahead = asked;
-    let now = j.ahead_asked;
+    let now = next_asking();
     for (page, parts) in written {
         j.note(page, parts, now);
     }
+    if j.kept {
+        return;
+    }
+    j.ahead_epoch += 1;
+    j.ahead = asked.into_iter().map(|(first, last)| (first, last, now)).collect();
 }
 
 /// Since the last frame line: the kernel askings that took a millisecond
@@ -797,8 +915,9 @@ fn ask_early(every: std::time::Duration) {
 /// The submission's refreshes are done: `writes` asks the kernel again.
 pub(crate) fn ask_ahead_done() {
     let mut j = journal_mut();
-    if !j.kept {
+    if !j.kept && !j.ahead.is_empty() {
         j.ahead.clear();
+        j.ahead_epoch += 1;
     }
 }
 
@@ -941,7 +1060,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     }
     ask_once_end();
     ask_ahead(ranges);
-    ask_rest(ranges);
+    ask_rest_with(ranges, false);
 }
 
 /// Extends an already-begun `ask_once` pass with additional ranges produced
@@ -953,87 +1072,125 @@ pub(crate) fn ask_once_extend(extra_ranges: &[(usize, usize)]) {
     if !KEPT.load(std::sync::atomic::Ordering::Acquire) {
         ask_once(extra_ranges);
     } else {
-        ask_rest(extra_ranges);
+        ask_rest_with(extra_ranges, true);
     }
 }
 
-fn collect_rest_candidates(ranges: &[(usize, usize)], ahead: &[(usize, usize)]) -> Vec<(usize, usize)> {
+fn collect_rest_candidates(ranges: &[(usize, usize)], ahead: &[(usize, usize, u64)]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     for &(start, end) in ranges {
         if start >= end || published(start, end) {
             continue;
         }
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        if !contains_interval(ahead, first, last) {
+        if ahead_asked_at(ahead, first, last).is_none() {
             out.push((first, last));
         }
     }
     out
 }
 
-fn record_rest_pages(candidates: &[(usize, usize)], mut ahead: Vec<(usize, usize)>) {
+fn record_rest_pages(candidates: &[(usize, usize)], expected_epoch: u64, require_kept: bool) {
+    let already_ahead = {
+        let j = journal();
+        if j.ahead_epoch != expected_epoch || (require_kept && !j.kept) {
+            return;
+        }
+        coalesced_ahead_ranges(&j.ahead)
+    };
+    let mut queried = Vec::new();
     let mut written = Vec::new();
     for &(first, last) in candidates {
-        if !ahead.iter().any(|&(a, b)| a <= first && last <= b)
+        if !contains_interval(&already_ahead, first, last)
+            && !queried.iter().any(|&(a, b)| a <= first && last <= b)
             && let Some(pages) = kernel_written(first, last)
         {
             written.extend(pages);
-            ahead.push((first, last));
+            queried.push((first, last));
         }
     }
-    coalesce_intervals(&mut ahead);
+    coalesce_intervals(&mut queried);
     note_hot(&written);
     let mut j = journal_mut();
-    // A number of its own, and the one this asking stands under: between
-    // the two parts another thread may have asked about a range of the
-    // second, copied it, and the title written it since. Under the first
-    // part's number that write was older than the copy, and never copied.
+    // Always note any pages reset by `GetWriteWatch` even if the `ask_once` session
+    // ended concurrently, so dirty bits are never lost.
     let now = next_asking();
-    j.ahead_asked = now;
     for (page, parts) in written {
         j.note(page, parts, now);
     }
-    j.kept = !ahead.is_empty();
+    if j.ahead_epoch != expected_epoch || (require_kept && !j.kept) {
+        return;
+    }
+    // Merge only the newly queried ranges under `now` without advancing timestamps
+    // on unheld pre-existing intervals in `j.ahead`.
+    for (first, last) in queried {
+        insert_ahead_interval(&mut j.ahead, first, last, now);
+    }
+    j.kept = !j.ahead.is_empty();
     KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
-    j.ahead = ahead;
+}
+
+#[cfg(test)]
+fn ask_rest(ranges: &[(usize, usize)]) {
+    ask_rest_with(ranges, false);
 }
 
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
 /// asking stands.
-fn ask_rest(ranges: &[(usize, usize)]) {
+fn ask_rest_with(ranges: &[(usize, usize)], require_kept: bool) {
     if !hold_pages() {
-        return ask_rest_all(ranges);
+        return ask_rest_all_with(ranges, require_kept);
     }
-    let ahead = journal().ahead.clone();
+    let (epoch, kept, ahead) = {
+        let j = journal();
+        (j.ahead_epoch, j.kept, j.ahead.clone())
+    };
+    if require_kept && !kept {
+        return;
+    }
     let alone = collect_rest_candidates(ranges, &ahead);
     if alone.is_empty() {
         let mut j = journal_mut();
-        j.kept = !j.ahead.is_empty();
-        KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
+        if j.ahead_epoch == epoch && (!require_kept || j.kept) {
+            j.kept = !j.ahead.is_empty();
+            KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
+        }
         return;
     }
     let mut to_hold = alone.clone();
     coalesce_intervals(&mut to_hold);
     let _held = Askings::hold(to_hold);
-    record_rest_pages(&alone, ahead);
+    record_rest_pages(&alone, epoch, require_kept);
 }
 
 /// Legacy `ask_rest` path holding all memory when `VICTORY_ASK_HOLD_PAGES=0`.
-fn ask_rest_all(ranges: &[(usize, usize)]) {
+fn ask_rest_all_with(ranges: &[(usize, usize)], require_kept: bool) {
     let _all = Asking::hold_all();
-    let ahead = {
-        let mut j = journal_mut();
-        std::mem::take(&mut j.ahead)
+    let (epoch, kept, ahead) = {
+        let j = journal();
+        (j.ahead_epoch, j.kept, j.ahead.clone())
     };
+    if require_kept && !kept {
+        return;
+    }
     let candidates = collect_rest_candidates(ranges, &ahead);
-    record_rest_pages(&candidates, ahead);
+    if candidates.is_empty() {
+        let mut j = journal_mut();
+        if j.ahead_epoch == epoch && (!require_kept || j.kept) {
+            j.kept = !j.ahead.is_empty();
+            KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
+        }
+        return;
+    }
+    record_rest_pages(&candidates, epoch, require_kept);
 }
 
 /// The submission's one asking stands no longer: its refreshes are done,
 /// or title memory was written in a way the journal was not told.
 pub(crate) fn ask_once_end() {
     let mut j = journal_mut();
-    if j.kept {
+    j.ahead_epoch += 1;
+    if j.kept || !j.ahead.is_empty() {
         j.kept = false;
         KEPT.store(false, std::sync::atomic::Ordering::Release);
         j.ahead.clear();
@@ -1049,16 +1206,19 @@ pub(crate) fn wrote(at: usize, len: usize) {
         return;
     }
     let now = next_asking();
+    let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
     // What is copied from now on counts as copied after these writes (fork
     // PR 410): answers older than the writes in them made every refresh
     // until the next asking copy the pages again.
-    j.ahead_asked = now;
-    for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
+    advance_ahead_range(&mut j.ahead, first, last, now);
+    for page in first..last {
         j.note(page, WHOLE, now);
     }
     for (_, others) in elsewhere(at, len) {
         for other in others {
-            j.note(other / PAGE, WHOLE, now);
+            let p = other / PAGE;
+            j.note(p, WHOLE, now);
+            advance_ahead_range(&mut j.ahead, p, p + 1, now);
         }
     }
 }
@@ -1100,8 +1260,8 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
-    contains_interval(&j.ahead, first, last)
-        .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
+    ahead_asked_at(&j.ahead, first, last)
+        .map(|asked| (asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
 }
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages
@@ -1134,7 +1294,7 @@ fn writes_with<T>(
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let of = |j: &Journal| project(j.written.range(first..last));
     // Asked ahead with the submission's other ranges: the journal has it.
-    let ahead = |j: &Journal| contains_interval(&j.ahead, first, last).then(|| (j.ahead_asked, of(j)));
+    let ahead = |j: &Journal| ahead_asked_at(&j.ahead, first, last).map(|asked| (asked, of(j)));
     if let Some(known) = ahead(&journal()) {
         return Some(known);
     }
@@ -1250,7 +1410,7 @@ pub(crate) fn nothing_new_single(
     if known {
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
-    if !known && !contains_interval(&journal().ahead, first, last) {
+    if !known && ahead_asked_at(&journal().ahead, first, last).is_none() {
         return false;
     }
     let Some(taken) = first.checked_sub(base).and_then(|from| copied_at.get(from..last - base)) else {
@@ -4118,8 +4278,8 @@ pub fn title_memory_decommitted(at: usize, len: usize) {
     {
         let mut j = journal_mut();
         let now = next_asking();
-        j.ahead_asked = j.ahead_asked.max(now);
         for (a, b) in ranges {
+            advance_ahead_range(&mut j.ahead, a, b, now);
             for page in a..b {
                 j.note(page, WHOLE, now);
                 noted += 1;
@@ -4573,7 +4733,7 @@ mod parts_tests {
             written: BTreeMap::new(),
             parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
             ahead: Vec::new(),
-            ahead_asked: 0,
+            ahead_epoch: 0,
             kept: false,
             sync_epochs: false,
         };
@@ -6909,6 +7069,96 @@ mod many_askers_tests {
         super::ask_once_end();
         // Also verify Drop waits cleanly without panic.
         let _dropped = super::begin_ask_once(std::sync::Arc::new(vec![(0x3000, 0x4000)]));
+    }
+
+    #[test]
+    fn ahead_per_interval_timestamps_and_splitting_preserve_unqueried_ages() {
+        let mut ahead = Vec::new();
+        super::insert_ahead_interval(&mut ahead, 10, 20, 5);
+        super::insert_ahead_interval(&mut ahead, 30, 40, 12);
+        assert_eq!(ahead, vec![(10, 20, 5), (30, 40, 12)]);
+        assert_eq!(super::ahead_asked_at(&ahead, 10, 20), Some(5));
+        assert_eq!(super::ahead_asked_at(&ahead, 30, 40), Some(12));
+        assert_eq!(super::ahead_asked_at(&ahead, 15, 35), None);
+
+        // Adjacent intervals with different timestamps are not merged in `ahead`, report the
+        // conservative older timestamp when spanned, and coalesce in `coalesced_ahead_ranges`.
+        super::insert_ahead_interval(&mut ahead, 20, 30, 9);
+        assert_eq!(ahead, vec![(10, 20, 5), (20, 30, 9), (30, 40, 12)]);
+        assert_eq!(super::ahead_asked_at(&ahead, 20, 30), Some(9));
+        assert_eq!(super::ahead_asked_at(&ahead, 15, 25), Some(5));
+        assert_eq!(super::ahead_asked_at(&ahead, 25, 35), Some(9));
+        assert_eq!(super::coalesced_ahead_ranges(&ahead), vec![(10, 40)]);
+
+        // Advancing a sub-range updates only that slice, leaving surrounding pages at their original timestamp.
+        super::advance_ahead_range(&mut ahead, 12, 14, 20);
+        assert_eq!(
+            ahead,
+            vec![(10, 12, 5), (12, 14, 20), (14, 20, 5), (20, 30, 9), (30, 40, 12)]
+        );
+        assert_eq!(super::ahead_asked_at(&ahead, 12, 14), Some(20));
+        assert_eq!(super::ahead_asked_at(&ahead, 14, 20), Some(5));
+    }
+
+    #[test]
+    fn ask_rest_preserves_unheld_ahead_timestamps_and_respects_epoch_end() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        // SAFETY: fresh write-watched allocations freed before returning.
+        let p = unsafe {
+            VirtualAlloc(std::ptr::null(), 5 * super::PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        let r = unsafe {
+            VirtualAlloc(std::ptr::null(), 2 * super::PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert!(p != 0 && r != 0);
+
+        super::ask_once_end();
+        // Two pieces in `p` cause `ask_ahead` to record `[p, p + 4*PAGE)` in `j.ahead` at `t_ahead`.
+        super::ask_ahead(&[(p, p + super::PAGE), (p + 2 * super::PAGE, p + 4 * super::PAGE)]);
+        let (t_ahead, _) = super::asked(p, p + 4 * super::PAGE).expect("ask_ahead populated p");
+
+        // Concurrent `writes` on a wider overlapping range `[p, p + 5*PAGE)` bypasses `j.ahead`
+        // and resets kernel write-watch on `p` at `t_other > t_ahead`, then the title writes `p + PAGE`.
+        let (t_other, _) = super::writes(p, p + 5 * super::PAGE, false).expect("watched p");
+        assert!(t_other > t_ahead);
+        // SAFETY: committed write-watched page inside `p`.
+        unsafe { ((p + super::PAGE) as *mut u8).write_volatile(0x77) };
+
+        // `ask_rest` queries disjoint `r` without holding `p`: `p`'s timestamp must remain `t_ahead`,
+        // while `r` receives `t_rest > t_other`.
+        super::ask_rest(&[(r, r + super::PAGE)]);
+        let (t_p_after, _) = super::asked(p, p + 4 * super::PAGE).expect("p stays in ahead");
+        let (t_r_after, _) = super::asked(r, r + super::PAGE).expect("r added by ask_rest");
+        assert_eq!(t_p_after, t_ahead, "ask_rest must not advance unheld ahead interval timestamp");
+        assert!(t_r_after > t_other);
+
+        // Ending `ask_once` lets subsequent `writes` pick up the write to `p + PAGE` after `t_other`.
+        super::ask_once_end();
+        let (_, written) = super::writes(p, p + 4 * super::PAGE, false).expect("watched p");
+        assert!(
+            written.iter().any(|&(page, stamp)| page == p / super::PAGE + 1 && stamp > t_other),
+            "write at p + PAGE must not be masked by ask_rest"
+        );
+
+        // Race B: stale epoch abort + `ask_rest_with(..., true)` after `ask_once_end` must never resurrect `kept`/`ahead`.
+        let stale_epoch = super::journal().ahead_epoch;
+        super::ask_once_end();
+        super::record_rest_pages(&[(r / super::PAGE, r / super::PAGE + 1)], stale_epoch, false);
+        assert!(!super::is_kept());
+        assert!(super::journal().ahead.is_empty());
+
+        super::ask_rest_with(&[(r, r + super::PAGE)], true);
+        assert!(!super::is_kept());
+        assert!(super::journal().ahead.is_empty());
+
+        // SAFETY: allocations created above.
+        unsafe {
+            VirtualFree(p as *mut _, 0, MEM_RELEASE);
+            VirtualFree(r as *mut _, 0, MEM_RELEASE);
+        }
     }
 }
 
