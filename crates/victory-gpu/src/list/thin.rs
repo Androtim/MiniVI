@@ -110,6 +110,7 @@ impl Front {
             recording.abandoned.store(true, Release);
             recording.moved.notify_all();
         }
+        drop_untranslated_uploads(&self.words);
         self.words.clear();
         self.here = false;
     }
@@ -555,9 +556,14 @@ impl Recording {
 
 impl Drop for Recording {
     fn drop(&mut self) {
+        /// Maximum idle closed backing lists retained in [`BACKS`].
+        const BACKS_CAP: usize = 256;
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
         if std::mem::take(&mut inner.pending) {
             PENDING.fetch_sub(1, Relaxed);
+        }
+        for chunk in &inner.chunks {
+            drop_untranslated_uploads(chunk);
         }
         give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
         if inner.back != 0 {
@@ -566,8 +572,28 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
-            held(&BACKS).push(inner.back);
+            let mut backs = held(&BACKS);
+            if backs.len() < BACKS_CAP {
+                backs.push(inner.back);
+            } else {
+                drop(backs);
+                crate::object::release_boxed::<List>(inner.back as This);
+            }
         }
+    }
+}
+
+/// Drops any untranslated boxed `UPLOAD` ops in an abandoned or reset chunk so
+/// their `Upload` arena slots return immediately instead of leaking.
+fn drop_untranslated_uploads(stream: &[u64]) {
+    let mut i = 0;
+    while i < stream.len() {
+        let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+        if op == UPLOAD && len >= 1 && i + 1 < stream.len() {
+            // SAFETY: boxed by `allocate_upload` and never consumed by `translate`.
+            drop(unsafe { Box::from_raw(stream[i + 1] as *mut Upload) });
+        }
+        i += 1 + len;
     }
 }
 
@@ -1623,5 +1649,19 @@ mod tests {
                 std::thread::yield_now();
             }
         });
+    }
+
+    #[test]
+    fn abandoned_upload_ops_reclaim_arena_slots() {
+        let mut block = Upload::new(64 << 10).expect("upload block");
+        let addr = block.start() as usize;
+        let words = [UPLOAD | (1u64 << 16), Box::into_raw(Box::new(block)) as u64];
+        drop_untranslated_uploads(&words);
+        let mut reused = Upload::new(64 << 10).expect("reused upload block");
+        assert_eq!(
+            reused.start() as usize,
+            addr,
+            "dropped untranslated UPLOAD op should return its slot to upload::ARENAS"
+        );
     }
 }

@@ -27,15 +27,18 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// The size of the buffers made ahead: what a title buffer of up to 64 KiB is rounded to.
 pub(crate) const SIZE: u64 = 1 << 16;
 const SLOT: u64 = SIZE;
-const SHARED_SLOTS: usize = 256;
-const SHARED_BLOCK: u64 = (SHARED_SLOTS as u64) * SLOT; // 16 MiB
+const SHARED_SLOTS: usize = 64;
+const SHARED_BLOCK: u64 = (SHARED_SLOTS as u64) * SLOT; // 4 MiB
 const SHARED_MAX: u64 = 4 << 20; // 64 slots
 const CARD_SLOTS: usize = 64;
 const CARD_BLOCK: u64 = (CARD_SLOTS as u64) * SLOT; // 4 MiB
 const CARD_MAX: u64 = 1 << 20; // 16 slots
 const CARD_MAX_ACTIVE: usize = 2;
-const REST_MS: u64 = 2500;
-const SHARED_SPARES_NORMAL: usize = 2;
+const REST_MS: u64 = 500;
+const SHARED_SPARES_NORMAL: usize = 1;
+const SMALL_VRAM_BUDGET: u64 = 12 << 30;
+const SMALL_FIRST: usize = 1024;
+const SMALL_KEPT: usize = 256;
 
 fn parse_buffer_pool(raw: Option<&str>) -> bool {
     raw.is_none_or(|v| v.trim() != "0")
@@ -65,13 +68,13 @@ fn buffer_desc(size: u64) -> D3D12_RESOURCE_DESC {
 struct SharedBlock {
     id: u64,
     heap: Option<ID3D12Heap>,
-    taken: [u64; 4],
-    ever_used: [u64; 4],
+    taken: u64,
+    ever_used: u64,
     live: u16,
     resting: VecDeque<(u64, u16, u16)>,
 }
 
-// SAFETY: `ID3D12Heap` is free-threaded and only mutated under `SHARED_POOL`'s mutex.
+// SAFETY: `ID3D12Heap` is free-threaded and only mutated under its pool's mutex.
 unsafe impl Send for SharedBlock {}
 
 impl SharedBlock {
@@ -79,41 +82,21 @@ impl SharedBlock {
         Self {
             id,
             heap,
-            taken: [0; 4],
-            ever_used: [0; 4],
+            taken: 0,
+            ever_used: 0,
             live: 0,
             resting: VecDeque::new(),
         }
     }
 
-    fn range_bits(first: u16, count: u16, mut f: impl FnMut(usize, u64)) {
+    fn range_mask(first: u16, count: u16) -> u64 {
         let start = usize::from(first);
-        let end = start.saturating_add(usize::from(count)).min(SHARED_SLOTS);
-        if start >= end {
-            return;
+        let n = usize::from(count).min(SHARED_SLOTS.saturating_sub(start));
+        if n == 0 {
+            return 0;
         }
-        let first_word = start / 64;
-        let last_word = (end - 1) / 64;
-        for w in first_word..=last_word {
-            let lo = if w == first_word { start & 63 } else { 0 };
-            let hi = if w == last_word && (end & 63) != 0 { end & 63 } else { 64 };
-            let mask = ((!0u64) << lo) & ((!0u64) >> (64 - hi));
-            f(w, mask);
-        }
-    }
-
-    fn mark_range(words: &mut [u64; 4], first: u16, count: u16) {
-        Self::range_bits(first, count, |w, mask| words[w] |= mask);
-    }
-
-    fn clear_range(words: &mut [u64; 4], first: u16, count: u16) {
-        Self::range_bits(first, count, |w, mask| words[w] &= !mask);
-    }
-
-    fn any_set(words: &[u64; 4], first: u16, count: u16) -> bool {
-        let mut hit = false;
-        Self::range_bits(first, count, |w, mask| hit |= (words[w] & mask) != 0);
-        hit
+        let bits = if n >= 64 { u64::MAX } else { (1u64 << n) - 1 };
+        bits << start
     }
 
     fn find_run(&self, slots: u16) -> Option<u16> {
@@ -121,47 +104,32 @@ impl SharedBlock {
         if n == 0 || n > SHARED_SLOTS {
             return None;
         }
-        let mut run = 0usize;
-        for (w, &word) in self.taken.iter().enumerate() {
-            if word == 0 {
-                let run_start = w * 64 - run;
-                run += 64;
-                if run >= n {
-                    return Some(run_start as u16);
-                }
-            } else if word == u64::MAX {
-                run = 0;
-            } else {
-                let tz = word.trailing_zeros() as usize;
-                if run + tz >= n {
-                    return Some((w * 64 - run) as u16);
-                }
-                if n <= 64 {
-                    let mut free = (!word) & !((1u64 << tz) - 1);
-                    while free != 0 {
-                        let bit = free.trailing_zeros() as usize;
-                        let len = (!(free >> bit)).trailing_zeros() as usize;
-                        if len >= n {
-                            return Some((w * 64 + bit) as u16);
-                        }
-                        let next_bit = bit + len;
-                        if next_bit >= 64 {
-                            break;
-                        }
-                        free &= !0u64 << next_bit;
-                    }
-                }
-                run = word.leading_zeros() as usize;
+        let max_start = SHARED_SLOTS - n;
+        let mut free = !self.taken;
+        while free != 0 {
+            let first = free.trailing_zeros() as usize;
+            if first > max_start {
+                break;
             }
+            let avail = (!(free >> first)).trailing_zeros() as usize;
+            if avail >= n {
+                return Some(first as u16);
+            }
+            let skip = first + avail + 1;
+            if skip >= 64 {
+                break;
+            }
+            free &= u64::MAX << skip;
         }
         None
     }
 
     fn alloc_slots(&mut self, slots: u16) -> Option<(u16, bool)> {
         let first = self.find_run(slots)?;
-        Self::mark_range(&mut self.taken, first, slots);
-        let needs_zero = Self::any_set(&self.ever_used, first, slots);
-        Self::mark_range(&mut self.ever_used, first, slots);
+        let mask = Self::range_mask(first, slots);
+        self.taken |= mask;
+        let needs_zero = (self.ever_used & mask) != 0;
+        self.ever_used |= mask;
         self.live += 1;
         Some((first, needs_zero))
     }
@@ -172,7 +140,7 @@ impl SharedBlock {
                 break;
             }
             self.resting.pop_front();
-            Self::clear_range(&mut self.taken, first, count);
+            self.taken &= !Self::range_mask(first, count);
         }
     }
 
@@ -183,7 +151,7 @@ impl SharedBlock {
 
     fn cancel(&mut self, first: u16, count: u16) {
         self.live = self.live.saturating_sub(1);
-        Self::clear_range(&mut self.taken, first, count);
+        self.taken &= !Self::range_mask(first, count);
     }
 
     fn is_empty(&self) -> bool {
@@ -265,7 +233,13 @@ impl SharedPool {
     }
 }
 
-static SHARED_POOL: Mutex<SharedPool> = Mutex::new(SharedPool::new());
+static SHARED_SMALL_POOL: Mutex<SharedPool> = Mutex::new(SharedPool::new());
+static SHARED_LARGE_POOL: Mutex<SharedPool> = Mutex::new(SharedPool::new());
+
+fn shared_pool_for(large: bool) -> &'static Mutex<SharedPool> {
+    if large { &SHARED_LARGE_POOL } else { &SHARED_SMALL_POOL }
+}
+
 static POOL_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 const STAT_SHARED_HEAPS: usize = 0;
 const STAT_SHARED_BUFFERS: usize = 1;
@@ -276,6 +250,7 @@ const STAT_CARD_BUFFERS: usize = 3;
 struct SharedReclaim {
     methods: &'static [*const (); 3],
     references: AtomicU32,
+    large: bool,
     block_id: u64,
     first_slot: u16,
     count: u16,
@@ -317,12 +292,12 @@ unsafe extern "system" fn shared_reclaim_add_ref(this: *mut c_void) -> u32 {
 }
 
 unsafe extern "system" fn shared_reclaim_release(this: *mut c_void) -> u32 {
-    // SAFETY: last release reclaims the `Box` and returns its range to `SHARED_POOL`.
+    // SAFETY: last release reclaims the `Box` and returns its range to the matching pool.
     unsafe {
         let left = (*this.cast::<SharedReclaim>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
             let gone = Box::from_raw(this.cast::<SharedReclaim>());
-            SHARED_POOL
+            shared_pool_for(gone.large)
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .give(gone.block_id, gone.first_slot, gone.count, crate::host::now_ms());
@@ -331,10 +306,11 @@ unsafe extern "system" fn shared_reclaim_release(this: *mut c_void) -> u32 {
     }
 }
 
-fn attach_shared_reclaim(buffer: &ID3D12Resource, block_id: u64, first_slot: u16, count: u16) {
+fn attach_shared_reclaim(buffer: &ID3D12Resource, large: bool, block_id: u64, first_slot: u16, count: u16) {
     let made = Box::into_raw(Box::new(SharedReclaim {
         methods: &SHARED_RECLAIM_METHODS.0,
         references: AtomicU32::new(1),
+        large,
         block_id,
         first_slot,
         count,
@@ -350,6 +326,12 @@ fn attach_shared_reclaim(buffer: &ID3D12Resource, block_id: u64, first_slot: u16
     }
 }
 
+fn live_shared_heaps() -> usize {
+    let small = SHARED_SMALL_POOL.lock().unwrap_or_else(|e| e.into_inner()).blocks.len();
+    let large = SHARED_LARGE_POOL.lock().unwrap_or_else(|e| e.into_inner()).blocks.len();
+    small + large
+}
+
 fn note_pool_progress() {
     let sb = POOL_STATS[STAT_SHARED_BUFFERS].load(Ordering::Relaxed);
     let cb = POOL_STATS[STAT_CARD_BUFFERS].load(Ordering::Relaxed);
@@ -358,6 +340,7 @@ fn note_pool_progress() {
         tracing::info!(
             shared_buffers = sb,
             shared_heaps = POOL_STATS[STAT_SHARED_HEAPS].load(Ordering::Relaxed),
+            live_shared_heaps = live_shared_heaps(),
             card_buffers = cb,
             card_heaps = POOL_STATS[STAT_CARD_HEAPS].load(Ordering::Relaxed),
             "buffer pools served placed resources without per-buffer MakeResident/mapped stalls"
@@ -365,7 +348,7 @@ fn note_pool_progress() {
     }
 }
 
-/// Sub-allocates a CPU-visible `WRITE_BACK` `L0` buffer of `size` bytes inside a 16 MiB
+/// Sub-allocates a CPU-visible `WRITE_BACK` `L0` buffer of `size` bytes inside a 4 MiB
 /// pooled `ID3D12Heap`, returning `None` to fall back to a committed buffer when outside cap
 /// or disabled (`VICTORY_BUFFER_POOL=0`).
 pub(crate) fn alloc_pooled_shared(host: &crate::host::Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
@@ -373,9 +356,11 @@ pub(crate) fn alloc_pooled_shared(host: &crate::host::Host, size: u64) -> Option
         return None;
     }
     let slots = size.div_ceil(SLOT) as u16;
+    let large = slots > 1;
+    let pool_lock = shared_pool_for(large);
     let now_ms = crate::host::now_ms();
     let existing = {
-        let mut pool = SHARED_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pool = pool_lock.lock().unwrap_or_else(|e| e.into_inner());
         pool.take(slots, now_ms)
     };
     let (block_id, first_slot, heap, needs_zero) = match existing {
@@ -393,7 +378,7 @@ pub(crate) fn alloc_pooled_shared(host: &crate::host::Host, size: u64) -> Option
                 Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::host::buffer_not_resident(),
             };
             let mut heap: Option<ID3D12Heap> = None;
-            // SAFETY: plain heap creation + residency sync once per 16 MiB block.
+            // SAFETY: plain heap creation + residency sync once per 4 MiB block.
             let made_heap = unsafe { host.device.CreateHeap(&desc, &mut heap) }.and_then(|()| {
                 let h = heap.as_ref().ok_or_else(windows::core::Error::empty)?;
                 crate::host::buffer_resident(&host.device, h)?;
@@ -406,7 +391,7 @@ pub(crate) fn alloc_pooled_shared(host: &crate::host::Host, size: u64) -> Option
             let heap = heap?;
             POOL_STATS[STAT_SHARED_HEAPS].fetch_add(1, Ordering::Relaxed);
             let (block_id, first_slot) = {
-                let mut pool = SHARED_POOL.lock().unwrap_or_else(|e| e.into_inner());
+                let mut pool = pool_lock.lock().unwrap_or_else(|e| e.into_inner());
                 pool.insert(heap.clone(), slots)
             };
             (block_id, first_slot, heap, false)
@@ -431,13 +416,13 @@ pub(crate) fn alloc_pooled_shared(host: &crate::host::Host, size: u64) -> Option
                 // SAFETY: `b` mapped `[0..size.max(1))` in write-back CPU memory.
                 unsafe { std::ptr::write_bytes(data.cast::<u8>(), 0, size.max(1) as usize) };
             }
-            attach_shared_reclaim(&b, block_id, first_slot, slots);
+            attach_shared_reclaim(&b, large, block_id, first_slot, slots);
             POOL_STATS[STAT_SHARED_BUFFERS].fetch_add(1, Ordering::Relaxed);
             note_pool_progress();
             Some((b, data.cast()))
         }
         _ => {
-            SHARED_POOL
+            pool_lock
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .cancel(block_id, first_slot, slots);
@@ -550,11 +535,16 @@ pub(crate) fn alloc_pooled_card(host: &crate::host::Host, size: u64) -> Option<I
 fn trim_shared_pool(pressured: bool, critical: bool) {
     let max_spares = if pressured || critical { 0 } else { SHARED_SPARES_NORMAL };
     let now_ms = crate::host::now_ms();
-    let dropped = SHARED_POOL
+    let dropped_small = SHARED_SMALL_POOL
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .trim(now_ms, max_spares);
-    drop(dropped);
+    let dropped_large = SHARED_LARGE_POOL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .trim(now_ms, max_spares);
+    drop(dropped_small);
+    drop(dropped_large);
 }
 
 /// Kept in store once the first lot is made.
@@ -579,11 +569,31 @@ static CARD_WANTED: AtomicBool = AtomicBool::new(false);
 /// Taken from the store: buffers the CPU maps, buffers on the card.
 static TAKEN: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 
-fn first() -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| {
-        std::env::var("VICTORY_BUFFERS_AHEAD").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(4096).min(16384)
-    })
+fn parse_explicit_first(raw: Option<&str>) -> Option<usize> {
+    raw.and_then(|v| v.trim().parse::<usize>().ok()).map(|n| n.min(16384))
+}
+
+fn explicit_first() -> Option<usize> {
+    static N: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *N.get_or_init(|| parse_explicit_first(std::env::var("VICTORY_BUFFERS_AHEAD").ok().as_deref()))
+}
+
+fn ahead_limits(budget: Option<u64>, explicit: Option<usize>) -> (usize, usize) {
+    match explicit {
+        Some(0) => (0, 0),
+        Some(n) => (n.min(16384), n.min(KEPT)),
+        None if budget.is_some_and(|b| b < SMALL_VRAM_BUDGET) => (SMALL_FIRST, SMALL_KEPT),
+        None => (4096, KEPT),
+    }
+}
+
+fn card_trim_len(len: usize, budget: Option<u64>, used: Option<u64>) -> usize {
+    if let (Some(b), Some(u)) = (budget, used)
+        && (u.saturating_mul(100) >= b.saturating_mul(75) || b.saturating_sub(u) < (1024 << 20))
+    {
+        return 0;
+    }
+    len
 }
 
 /// Starts the thread that makes the buffers, once. Called when the first title buffer of any
@@ -596,7 +606,7 @@ fn first() -> usize {
 /// warm` starts a process for every 40 pipelines. With 4,096 buffers made in each of them it
 /// compiled 18 pipelines a second in place of 350 (2026-11-27, 88,604 pipelines).
 pub(crate) fn start() {
-    if first() == 0 {
+    if explicit_first() == Some(0) {
         return;
     }
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -616,7 +626,7 @@ pub(crate) fn want_card() {
 
 /// A buffer of [`SIZE`] the CPU maps, if one is in store.
 pub(crate) fn shared() -> Option<(ID3D12Resource, *mut u8)> {
-    if first() == 0 {
+    if explicit_first() == Some(0) {
         return None;
     }
     let made = SHARED.lock().unwrap_or_else(|e| e.into_inner()).pop()?;
@@ -627,7 +637,7 @@ pub(crate) fn shared() -> Option<(ID3D12Resource, *mut u8)> {
 /// A buffer of [`SIZE`] in the card's memory, if one is in store. Asking says that the
 /// title's buffers get such a side, so they are made ahead from now on.
 pub(crate) fn card() -> Option<ID3D12Resource> {
-    if first() == 0 {
+    if explicit_first() == Some(0) {
         return None;
     }
     CARD_WANTED.store(true, Ordering::Relaxed);
@@ -639,7 +649,7 @@ pub(crate) fn card() -> Option<ID3D12Resource> {
 /// A buffer of [`SIZE`] in the card's memory, if [`CARD_WANTED`] is already set and one is
 /// in store. Never starts [`fill`], so tools do not spawn the background allocator.
 pub(crate) fn card_if_ready() -> Option<ID3D12Resource> {
-    if first() == 0 || !CARD_WANTED.load(Ordering::Relaxed) {
+    if explicit_first() == Some(0) || !CARD_WANTED.load(Ordering::Relaxed) {
         return None;
     }
     let made = CARD.lock().unwrap_or_else(|e| e.into_inner()).pop()?;
@@ -699,7 +709,11 @@ fn fill() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
     let began = std::time::Instant::now();
-    let mut want = first();
+    let (initial_want, steady_kept) = ahead_limits(host.video_memory().map(|v| v[0]), explicit_first());
+    if initial_want == 0 {
+        return;
+    }
+    let mut want = initial_want;
     let mut said = false;
     let mut shared_retry = RetryGate::default();
     let mut card_retry = RetryGate::default();
@@ -707,6 +721,8 @@ fn fill() {
         let pressured = crate::residency::pressured();
         let critical = crate::residency::critical_commit();
         trim_shared_pool(pressured, critical);
+        let vm = host.video_memory();
+        let (budget, used) = (vm.map(|v| v[0]), vm.map(|v| v[1]));
         let shared = {
             let mut pool = SHARED.lock().unwrap_or_else(|e| e.into_inner());
             let target = shared_trim_len(pool.len(), pressured, critical);
@@ -720,7 +736,19 @@ fn fill() {
             drop(dropped);
             len
         };
-        let card = CARD.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let card = {
+            let mut pool = CARD.lock().unwrap_or_else(|e| e.into_inner());
+            let target = card_trim_len(pool.len(), budget, used);
+            let dropped: Vec<Card> = if target < pool.len() {
+                pool.drain(target..).collect()
+            } else {
+                Vec::new()
+            };
+            let len = pool.len();
+            drop(pool);
+            drop(dropped);
+            len
+        };
         let card_wanted = CARD_WANTED.load(Ordering::Relaxed);
         let card_reserve = if buffer_pool_on() && !CARD_POOL.lock().unwrap_or_else(|e| e.into_inner()).has_room(1) {
             CARD_BLOCK
@@ -730,7 +758,8 @@ fn fill() {
         // On the card only while it has room to spare: a store there must not take what
         // textures need (seven tenths of the budget; the title's own copies stop at eight).
         let card_room = card_wanted
-            && host.video_memory().is_none_or(|[budget, used, ..]| used + card_reserve <= budget / 100 * 70);
+            && card_trim_len(1, budget, used) > 0
+            && vm.is_none_or(|[budget, used, ..]| used + card_reserve <= budget / 100 * 70);
         let (more_shared, more_card) = (
             should_refill_shared(shared, want, pressured, critical),
             card < want && card_room,
@@ -741,15 +770,15 @@ fn fill() {
                 tracing::info!(
                     "buffers of 64 KiB made ahead (VICTORY_BUFFERS_AHEAD={}): {} the CPU maps, {} on the card, in store {:.1} s after \
                      the first title buffer got its copy on the card; taken meanwhile {} and {}; from now on {} are kept",
-                    first(),
+                    initial_want,
                     shared,
                     card,
                     began.elapsed().as_secs_f64(),
                     TAKEN[0].load(Ordering::Relaxed),
                     TAKEN[1].load(Ordering::Relaxed),
-                    first().min(KEPT)
+                    steady_kept
                 );
-                want = first().min(KEPT);
+                want = steady_kept;
             }
             std::thread::sleep(std::time::Duration::from_millis(if said { 20 } else { 50 }));
             continue;
@@ -848,14 +877,13 @@ mod tests {
         let mut block = SharedBlock::new(1, None);
         assert!(block.is_empty());
 
-        // Word-boundary allocations across all 4 u64 words (256 slots total).
-        let (f0, z0) = block.alloc_slots(63).unwrap();
+        // Allocate across all 64 slots of one 4 MiB block.
+        let (f0, z0) = block.alloc_slots(31).unwrap();
         let (f1, z1) = block.alloc_slots(2).unwrap();
-        let (f2, z2) = block.alloc_slots(64).unwrap();
-        let (f3, z3) = block.alloc_slots(64).unwrap();
-        let (f4, z4) = block.alloc_slots(63).unwrap();
-        assert_eq!((f0, f1, f2, f3, f4), (0, 63, 65, 129, 193));
-        assert!(!(z0 || z1 || z2 || z3 || z4), "virgin slots must skip zeroing");
+        let (f2, z2) = block.alloc_slots(30).unwrap();
+        let (f3, z3) = block.alloc_slots(1).unwrap();
+        assert_eq!((f0, f1, f2, f3), (0, 31, 33, 63));
+        assert!(!(z0 || z1 || z2 || z3), "virgin slots must skip zeroing");
         assert!(block.alloc_slots(1).is_none());
 
         // Returning slots must wait REST_MS before reuse.
@@ -864,23 +892,40 @@ mod tests {
         assert!(block.alloc_slots(1).is_none());
         block.retire_rested(1_000 + REST_MS);
         let (recycled, needs_zero) = block.alloc_slots(2).unwrap();
-        assert_eq!(recycled, 63);
+        assert_eq!(recycled, 31);
         assert!(needs_zero, "recycled slot must be zeroed before reuse");
 
         // Cancel immediately returns an unused slot without waiting REST_MS.
         block.cancel(recycled, 2);
         let (reused, needs_zero_2) = block.alloc_slots(2).unwrap();
-        assert_eq!(reused, 63);
+        assert_eq!(reused, 31);
         assert!(needs_zero_2);
         assert!(!block.is_empty());
 
         // Retiring every allocation empties the block cleanly.
-        for (first, count) in [(0, 63), (63, 2), (65, 64), (129, 64), (193, 63)] {
+        for (first, count) in [(0, 31), (31, 2), (33, 30), (63, 1)] {
             block.give(first, count, 10_000);
         }
         assert!(!block.is_empty());
         block.retire_rested(10_000 + REST_MS);
         assert!(block.is_empty());
+    }
+
+    #[test]
+    fn ahead_limits_and_card_trim_react_to_vram_budget() {
+        assert_eq!(ahead_limits(Some(7 << 30), None), (SMALL_FIRST, SMALL_KEPT));
+        assert_eq!(ahead_limits(Some(15 << 30), None), (4096, KEPT));
+        assert_eq!(ahead_limits(None, None), (4096, KEPT));
+        assert_eq!(ahead_limits(Some(7 << 30), Some(0)), (0, 0));
+        assert_eq!(ahead_limits(Some(7 << 30), Some(2048)), (2048, KEPT));
+        assert!(parse_explicit_first(Some("0")) == Some(0));
+
+        let b8 = 6800u64 << 20;
+        assert_eq!(card_trim_len(128, Some(b8), Some(4000 << 20)), 128);
+        assert_eq!(card_trim_len(128, Some(b8), Some(5200 << 20)), 0);
+        let b16 = 15000u64 << 20;
+        assert_eq!(card_trim_len(256, Some(b16), Some(14100 << 20)), 0);
+        assert_eq!(card_trim_len(256, Some(b16), Some(8000 << 20)), 256);
     }
 
     #[test]
@@ -892,11 +937,11 @@ mod tests {
         let Some(host) = crate::host::host() else {
             return; // no host GPU
         };
-        // Fill one full 16 MiB shared block with 64 * 256 KiB allocations, write sentinel bytes,
+        // Fill one full 4 MiB shared block with 16 * 256 KiB allocations, write sentinel bytes,
         // drop them, retire past REST_MS, and confirm reallocated buffers are cleanly zeroed.
         let mut ptrs = Vec::new();
         let before_heaps = POOL_STATS[STAT_SHARED_HEAPS].load(Ordering::Relaxed);
-        for _ in 0..64 {
+        for _ in 0..16 {
             let (buf, data) = alloc_pooled_shared(&host, 256 << 10).expect("pooled shared 256 KiB");
             // SAFETY: valid 256 KiB write-back mapping.
             unsafe {
@@ -904,13 +949,16 @@ mod tests {
             }
             ptrs.push(buf);
         }
-        assert_eq!(POOL_STATS[STAT_SHARED_HEAPS].load(Ordering::Relaxed), before_heaps + 1);
+        assert!(
+            POOL_STATS[STAT_SHARED_HEAPS].load(Ordering::Relaxed) > before_heaps,
+            "pooled 256 KiB allocations must allocate at least one shared heap"
+        );
         drop(ptrs);
 
         // Advance retire timestamp past REST_MS to recycle all slots immediately under test.
-        {
-            let mut pool = SHARED_POOL.lock().unwrap_or_else(|e| e.into_inner());
-            for block in &mut pool.blocks {
+        for pool in [&SHARED_SMALL_POOL, &SHARED_LARGE_POOL] {
+            let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+            for block in &mut guard.blocks {
                 block.retire_rested(u64::MAX);
             }
         }

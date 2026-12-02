@@ -233,6 +233,10 @@ struct Card {
     me: std::sync::OnceLock<std::sync::Weak<Shadow>>,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
+    /// Whether this card side is counted against `CARD_BYTES[0]` / `WINDOW_CARD_BYTES`.
+    vram_counted: bool,
+    /// Whether this card side reserved space in `BY_ADDRESS_USED`.
+    by_address_vram: bool,
 }
 
 /// Whether the host copies of big title buffers are in the card's own
@@ -727,6 +731,8 @@ fn default_window_card_mb(local_vram_budget: Option<u64>) -> u64 {
 
 /// Bytes alive of windows' card sides ([`window_card_most`]).
 static WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Bytes alive of card-side buffers allocated by [`by_address`].
+static BY_ADDRESS_USED: AtomicU64 = AtomicU64::new(0);
 
 /// A buffer in the card's memory for a window of `size` bytes, if it is to
 /// be there ([`window_card_most`]).
@@ -3814,10 +3820,15 @@ impl Drop for Shadow {
             CARD_BYTES[0].fetch_sub(self.width(), Ordering::Relaxed);
         }
         if let Some(card) = &mut self.card {
-            if window {
-                WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
-            } else {
-                CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
+            if card.vram_counted {
+                if window {
+                    WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+                } else {
+                    CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
+                }
+            }
+            if card.by_address_vram {
+                BY_ADDRESS_USED.fetch_sub(card.size, Ordering::Relaxed);
             }
             if let Some(before) = card.before.take() {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
@@ -4205,6 +4216,10 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
+    CARDED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|w| w.strong_count() > 0);
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -6179,6 +6194,8 @@ impl Shadow {
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
                 size: len.next_multiple_of(PIECE as u64),
+                vram_counted: false,
+                by_address_vram: false,
             });
         }
         let shadow = Arc::new(shadow);
@@ -6349,6 +6366,8 @@ mod land_tests {
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
             size: len as u64,
+            vram_counted: false,
+            by_address_vram: false,
         });
         Some(shadow)
     }
@@ -6788,11 +6807,22 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(Arc::new(shadow));
             return entry.shadow.clone();
         }
-        let (buffer, data) = host()?.shared_buffer(size)?;
-        crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
         // A big one, with `cards`: shaders get a buffer in the card's own
-        // memory, and the one just made is the CPU's side.
-        let (buffer, card) = match card_for(size) {
+        // memory, and the CPU-side staging buffer skips per-buffer `mapped()`.
+        let on_card = card_for(size);
+        let host = host()?;
+        let Some((buffer, data)) = (if on_card.is_some() {
+            host.shared_buffer_staging(size)
+        } else {
+            host.shared_buffer(size)
+        }) else {
+            if on_card.is_some() {
+                CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+            }
+            return None;
+        };
+        crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
+        let (buffer, card) = match on_card {
             Some(on_card) => {
                 crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
                 tracing::info!(
@@ -6809,6 +6839,8 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
                     size,
+                    vram_counted: true,
+                    by_address_vram: false,
                 };
                 (on_card, Some(card))
             }
@@ -7017,7 +7049,6 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // `VICTORY_MEMORY_CARD_MB` says otherwise), and while it has room; past
     // that the side shaders see is in the PC's memory.
     static OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    static USED: AtomicU64 = AtomicU64::new(0);
     let override_mb = *OVERRIDE.get_or_init(|| {
         std::env::var("VICTORY_MEMORY_CARD_MB")
             .ok()
@@ -7026,24 +7057,29 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let video_memory = host.video_memory();
     let (most, pct) = memory_card_budget(video_memory.map(|[budget, ..]| budget), override_mb);
     let room = video_memory.is_none_or(|[budget, used, ..]| crate::resource::by_address_room(budget, used, len, pct));
-    let (staging, data) = host.shared_buffer(len)?;
-    let on_card = if room && USED.load(Ordering::Relaxed).saturating_add(len) <= most {
-        let made = host.uav_buffer(len);
-        if made.is_some() {
-            USED.fetch_add(len, Ordering::Relaxed);
+    let (staging, data) = host.shared_buffer_staging(len)?;
+    let mut on_card = None;
+    if room {
+        let prev = BY_ADDRESS_USED.fetch_add(len, Ordering::Relaxed);
+        if prev.saturating_add(len) <= most {
+            on_card = host.uav_buffer(len);
         }
-        made
-    } else {
-        None
-    };
+        if on_card.is_none() {
+            BY_ADDRESS_USED.fetch_sub(len, Ordering::Relaxed);
+        }
+    }
+    let has_vram = on_card.is_some();
     let buffer = match on_card {
         Some(buffer) => buffer,
         None => host.shared_buffer(len)?.0,
     };
     crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address"));
-    // (Counted down with the windows' on the card when it goes.)
-    WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+    // Count only actual VRAM-backed allocations in `WINDOW_CARD_BYTES` so RAM
+    // fallbacks never poison VRAM window budgeting.
+    if has_vram {
+        WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+    }
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
@@ -7058,6 +7094,8 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         touched: Default::default(),
         me: std::sync::OnceLock::new(),
         size: len,
+        vram_counted: has_vram,
+        by_address_vram: has_vram,
     });
     let shadow = Arc::new(shadow);
     carded(&shadow);
@@ -7133,11 +7171,22 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         map.insert((start, len), shadow.clone());
         return Some(shadow);
     }
-    let (buffer, data) = host()?.shared_buffer(len)?;
-    crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // With room for windows on the card (`window_card_most`): shaders get a
-    // buffer there, and the one just made is the CPU's side.
-    let (buffer, card) = match window_card_for(len) {
+    // buffer there, and the CPU-side staging buffer skips per-buffer `mapped()`.
+    let on_card = window_card_for(len);
+    let host = host()?;
+    let Some((buffer, data)) = (if on_card.is_some() {
+        host.shared_buffer_staging(len)
+    } else {
+        host.shared_buffer(len)
+    }) else {
+        if on_card.is_some() {
+            WINDOW_CARD_BYTES.fetch_sub(len, Ordering::Relaxed);
+        }
+        return None;
+    };
+    crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
+    let (buffer, card) = match on_card {
         Some(on_card) => {
             crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
             let card = Card {
@@ -7149,6 +7198,8 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
                 size: len,
+                vram_counted: true,
+                by_address_vram: false,
             };
             (on_card, Some(card))
         }
