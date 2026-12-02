@@ -134,10 +134,17 @@ pub(super) fn give_uavs(buffers: Vec<(ID3D12Resource, u64)>) {
     drop(freed);
 }
 
+/// Reads `queued` strictly before `started` so a concurrent submit worker that
+/// increments `STARTED` before decrementing `QUEUED` can never be under-counted.
+fn current_started_with(queued: impl FnOnce() -> u64, started: impl FnOnce() -> u64) -> u64 {
+    let queued = queued();
+    started() + queued
+}
+
 /// Returns `buffers` to [`UAV_SPARE`] once all currently started or queued GPU
 /// submissions have completed, or immediately when none are in flight.
 pub(super) fn retire_uavs(buffers: Vec<(ID3D12Resource, u64)>) {
-    let started = STARTED.load(Ordering::Acquire) + crate::queue::queued();
+    let started = current_started_with(crate::queue::queued, || STARTED.load(Ordering::Acquire));
     let finished = FINISHED.load(Ordering::Acquire);
     retire_uavs_at(buffers, started, finished);
 }
@@ -339,9 +346,31 @@ mod tests {
             .any(|(b, s)| b.as_raw() as usize == raw && *s == size)
     }
 
+    #[test]
+    fn current_started_reads_queued_before_started() {
+        let started = AtomicU64::new(10);
+        let queued = AtomicU64::new(1);
+        let step = AtomicU64::new(0);
+        let total = current_started_with(
+            || {
+                assert_eq!(step.fetch_add(1, Ordering::SeqCst), 0, "queued must be read first");
+                let q = queued.load(Ordering::Acquire);
+                // Submit worker runs between the two reads: STARTED 10 -> 11, then QUEUED 1 -> 0.
+                started.fetch_add(1, Ordering::AcqRel);
+                queued.fetch_sub(1, Ordering::Release);
+                q
+            },
+            || {
+                assert_eq!(step.fetch_add(1, Ordering::SeqCst), 1, "started must be read second");
+                started.load(Ordering::Acquire)
+            },
+        );
+        assert_eq!(total, 12);
+    }
+
     fn wait_submissions_idle() {
         let start = Instant::now();
-        while STARTED.load(Ordering::Acquire) + crate::queue::queued()
+        while current_started_with(crate::queue::queued, || STARTED.load(Ordering::Acquire))
             > FINISHED.load(Ordering::Acquire)
             && start.elapsed().as_millis() < 500
         {

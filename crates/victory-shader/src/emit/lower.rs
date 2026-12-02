@@ -350,6 +350,10 @@ struct Lower<'a> {
     /// loop a lane can be cut out of): the barrier there keeps its fences
     /// and does not wait for the group ([`super::group_sync`]).
     fence_only: HashSet<usize>,
+    /// Under `pairs` (`with_pair_meetings`) with no cut-short plain-jump loops: per IR block,
+    /// whether every thread of the thread group is guaranteed to reach it, making hardware
+    /// `group_sync` safe instead of the per-console-wave LDS spin-poll.
+    group_uniform_blocks: Option<Vec<bool>>,
     /// A group barrier before every LDS access (a console wave run as two host waves).
     split_lds: bool,
     /// With `split_lds`, LDS accesses in lane branches: per IR block whether every lane runs
@@ -2003,37 +2007,48 @@ impl<'a> Lower<'a> {
         // do not run, and all of them in a program with a loop closed by a
         // plain jump (a lane still in it at the iteration limit leaves the
         // program there, `abort_block`).
-        let fence_only: HashSet<usize> = if insts().any(|i| i.name() == "s_barrier") {
-            let order = crate::ir::reverse_postorder(&p.blocks);
-            let mut place = vec![usize::MAX; p.blocks.len()];
-            for (n, &b) in order.iter().enumerate() {
-                place[b] = n;
-            }
-            let back = |from: usize, to: usize| {
-                let at = |b: usize| place.get(b).copied().unwrap_or(usize::MAX);
-                at(from) != usize::MAX && at(to) <= at(from)
+        let (group_uniform_blocks, fence_only) =
+            if pairs.is_some() || insts().any(|i| i.name() == "s_barrier") {
+                let order = crate::ir::reverse_postorder(&p.blocks);
+                let mut place = vec![usize::MAX; p.blocks.len()];
+                for (n, &b) in order.iter().enumerate() {
+                    place[b] = n;
+                }
+                let back = |from: usize, to: usize| {
+                    let at = |b: usize| place.get(b).copied().unwrap_or(usize::MAX);
+                    at(from) != usize::MAX && at(to) <= at(from)
+                };
+                let cut_short = x
+                    .st
+                    .exits
+                    .iter()
+                    .enumerate()
+                    .any(|(b, e)| matches!(*e, LaneExit::Jump(t) if back(b, t)));
+                // (with console waves meeting on their own, a branch one takes wave-wide may be
+                // taken another way by the others)
+                let all = all_lane_blocks_of(x.st, pairs.is_some());
+                let group_uniform_blocks = if pairs.is_some() && !cut_short {
+                    all.clone()
+                } else {
+                    None
+                };
+                let fence_only = if insts().any(|i| i.name() == "s_barrier") {
+                    (0..p.blocks.len())
+                        .filter(|&b| p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier"))
+                        .filter(|&b| {
+                            cut_short
+                                || all
+                                    .as_ref()
+                                    .is_none_or(|all| !all.get(b).copied().unwrap_or(false))
+                        })
+                        .collect()
+                } else {
+                    HashSet::new()
+                };
+                (group_uniform_blocks, fence_only)
+            } else {
+                (None, HashSet::new())
             };
-            let cut_short = x
-                .st
-                .exits
-                .iter()
-                .enumerate()
-                .any(|(b, e)| matches!(*e, LaneExit::Jump(t) if back(b, t)));
-            // (with console waves meeting on their own, a branch one takes wave-wide may be
-            // taken another way by the others)
-            let all = all_lane_blocks_of(x.st, pairs.is_some());
-            (0..p.blocks.len())
-                .filter(|&b| p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier"))
-                .filter(|&b| {
-                    cut_short
-                        || all
-                            .as_ref()
-                            .is_none_or(|all| !all.get(b).copied().unwrap_or(false))
-                })
-                .collect()
-        } else {
-            HashSet::new()
-        };
         let mut no_barrier = HashSet::new();
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
@@ -2182,6 +2197,7 @@ impl<'a> Lower<'a> {
             flat: None,
             no_barrier,
             fence_only,
+            group_uniform_blocks,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
@@ -4898,9 +4914,22 @@ impl<'a> Lower<'a> {
         NEEDS.with_borrow_mut(|n| *n = needs);
     }
 
+    /// Whether `self.cur_ir` is guaranteed to be reached by every thread in the thread group
+    /// under `pairs` mode (outside per-lane branches, wave-wide branches, divergent loops, and
+    /// cut-short plain-jump loops), so a hardware `GroupMemoryBarrierWithGroupSync` is safe
+    /// instead of the per-console-wave LDS spin-poll.
+    fn group_uniform_meet(&self) -> bool {
+        self.pairs.is_some()
+            && self
+                .group_uniform_blocks
+                .as_ref()
+                .is_some_and(|all| all.get(self.cur_ir).copied().unwrap_or(false))
+    }
+
     /// The two host waves of this thread's console wave meet: what either wrote to LDS
     /// before is seen by both after. A group barrier with an LDS fence; with
-    /// [`with_pair_meetings`], the console wave's own meeting: the first lane of each host
+    /// [`with_pair_meetings`], threadgroup-uniform blocks still use `group_sync` directly,
+    /// while divergent blocks use the console wave's own meeting: the first lane of each host
     /// wave counts it in on the console wave's LDS counter (two a meeting), and the wave reads
     /// the counter (one load every lane shares, behind a fence so that it is read again)
     /// until it reaches the next even number, at most [`MEETING_POLLS`] times. (The first
@@ -4908,7 +4937,7 @@ impl<'a> Lower<'a> {
     /// 11.9 ms a frame for `CS_DefragHeap_ComputeRelocations` alone, run 184458.) The code
     /// after it is in a new block ([`Self::cur`]).
     fn meet(&mut self) {
-        if self.pairs.is_none() {
+        if self.pairs.is_none() || self.group_uniform_meet() {
             let c = self.cur;
             self.group_sync(c);
             return;
@@ -5026,10 +5055,11 @@ impl<'a> Lower<'a> {
             let ptr = self.s.m.element(c, lds, dword);
             self.s.m.store(c, ptr, x);
         }
+        let uniform_pair = self.group_uniform_meet();
         self.meet();
         let c = self.cur;
         let two = self.s.m.i32(2);
-        (0..mine.len())
+        let out: Vec<(V, V)> = (0..mine.len())
             .map(|w| {
                 let k = self.s.m.i32(w as u32);
                 let lo = self.s.m.bin(c, Bin::Add, at, k);
@@ -5037,7 +5067,13 @@ impl<'a> Lower<'a> {
                 let (p0, p1) = (self.s.m.element(c, lds, lo), self.s.m.element(c, lds, hi));
                 (self.s.m.load(c, p0), self.s.m.load(c, p1))
             })
-            .collect()
+            .collect();
+        if uniform_pair {
+            // A uniform `group_sync` does not advance the LDS meeting counter, so emit a second
+            // barrier before any later exchange reuses the same buffer slot.
+            self.meet();
+        }
+        out
     }
 
     /// A group barrier with an LDS fence in `block`.
@@ -9957,11 +9993,12 @@ impl<'a> Lower<'a> {
                     let ptr = self.s.m.element(self.cur, lds, k);
                     self.s.m.store(self.cur, ptr, a);
                     self.end_guarded(at, &[]);
+                    let uniform_pair = self.group_uniform_meet();
                     self.meet();
                     let c2 = self.cur;
                     let ptr = self.s.m.element(c2, lds, k);
                     let r = self.s.m.load(c2, ptr);
-                    if self.pairs.is_none() {
+                    if self.pairs.is_none() || uniform_pair {
                         self.meet();
                     }
                     return int(self, r);

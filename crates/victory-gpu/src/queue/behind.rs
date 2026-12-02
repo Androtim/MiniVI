@@ -45,7 +45,7 @@
 //! line.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -549,7 +549,7 @@ impl Work for Job {
         // It stood for one submission not begun.
         let runs = jobs.iter().filter(|j| j.runs()).count() as u64;
         QUEUED.fetch_add(runs, Relaxed);
-        QUEUED.fetch_sub(1, Relaxed);
+        QUEUED.fetch_sub(1, Release);
         STATS[RUNS].fetch_add(runs, Relaxed);
         jobs
     }
@@ -696,7 +696,7 @@ impl Work for Job {
                     Some(host) => host.execute_late(lists, order),
                     None => drop(lists),
                 });
-                QUEUED.fetch_sub(1, Relaxed);
+                QUEUED.fetch_sub(1, Release);
             }
             Job::Joined(queue, lists, order, parts, signals) => {
                 #[cfg(feature = "diagnostics")]
@@ -709,7 +709,7 @@ impl Work for Job {
                     None => drop(lists),
                 });
                 // (A part that had no list is one all the same.)
-                QUEUED.fetch_sub(1 + parts.len() as u64, Relaxed);
+                QUEUED.fetch_sub(1 + parts.len() as u64, Release);
                 for (fence, value) in signals {
                     if !crate::host::late_signal(fence, value) {
                         crate::fence::set(fence as This, value);
@@ -732,7 +732,7 @@ impl Work for Job {
                     });
                     super::show_planes(&texture.texture, state, over, shown);
                 }
-                QUEUED.fetch_sub(1, Relaxed);
+                QUEUED.fetch_sub(1, Release);
                 // The lists behind it are the ones sent next: none is held
                 // back any more.
                 PRESENTS_GONE[1].fetch_add(1, Relaxed);
@@ -872,7 +872,7 @@ fn started() -> bool {
 /// Submissions in the line that the host has not begun
 /// (`crate::host::retire` waits for them too).
 pub(super) fn queued() -> u64 {
-    QUEUED.load(Relaxed)
+    QUEUED.load(Acquire)
 }
 
 /// Something a queue may stand at moved.

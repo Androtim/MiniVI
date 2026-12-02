@@ -146,19 +146,28 @@ fn parse(line: &str) -> Option<Words> {
     given.next().is_none().then_some(words)
 }
 
-/// The list's file, open for this process alone (others wait in their own
-/// call of this), or `None` without a folder or after ten seconds.
-fn open_alone() -> Option<std::fs::File> {
+/// The list's file in `dir`, open for this process alone (others wait while
+/// `ERROR_SHARING_VIOLATION` persists), or `None` on permanent errors or after
+/// ten seconds.
+fn open_alone_in(dir: &std::path::Path) -> Option<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
-    let dir = DIR.get()?;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
     let _ = std::fs::create_dir_all(dir);
     let began = Instant::now();
     loop {
-        match std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).share_mode(0).open(dir.join(FILE)) {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(dir.join(FILE))
+        {
             Ok(file) => return Some(file),
-            Err(e) if began.elapsed() < Duration::from_secs(10) => {
-                // (32: another process has it open.)
-                let _ = e;
+            Err(e)
+                if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
+                    && began.elapsed() < Duration::from_secs(10) =>
+            {
                 std::thread::sleep(Duration::from_millis(5));
             }
             Err(e) => {
@@ -167,6 +176,12 @@ fn open_alone() -> Option<std::fs::File> {
             }
         }
     }
+}
+
+/// The list's file, open for this process alone (others wait in their own
+/// call of this), or `None` without a folder or after ten seconds.
+fn open_alone() -> Option<std::fs::File> {
+    open_alone_in(DIR.get()?)
 }
 
 /// Makes what the list holds and this process has not made yet, in the
@@ -265,5 +280,19 @@ mod tests {
         assert_eq!(parse("15 3 3"), None);
         assert_eq!(parse("15 3 3 3 0 1 1 0 0 41400000 7"), None);
         assert_eq!(parse(""), None);
+    }
+
+    #[test]
+    fn open_alone_fails_fast_on_non_sharing_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // A directory at `FILE` triggers ERROR_ACCESS_DENIED (5), not
+        // ERROR_SHARING_VIOLATION (32), so open_alone_in must not stall 10 s.
+        std::fs::create_dir(dir.path().join(FILE)).expect("blocking dir");
+        let start = Instant::now();
+        assert!(open_alone_in(dir.path()).is_none());
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "non-sharing I/O error must not stall for 10s"
+        );
     }
 }
