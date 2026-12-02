@@ -2958,15 +2958,15 @@ fn parse_slot_evict_settings(
     if enabled.is_some_and(|v| v.trim() == "0") {
         return None;
     }
-    let high = high.unwrap_or(85).clamp(50, 97);
-    let low = low.unwrap_or(high.saturating_sub(10)).clamp(40, high - 1);
+    let high = high.unwrap_or(92).clamp(50, 97);
+    let low = low.unwrap_or(high.saturating_sub(4)).clamp(40, high - 1);
     Some((high, low, cap_mb.unwrap_or(256).clamp(16, 2048) << 20))
 }
 
 /// Budget-reactive slot eviction: enabled by default (`VICTORY_SLOT_EVICT=0` disables).
-/// Eviction starts above `VICTORY_SLOT_EVICT_PERCENT` of the card's budget (85, 50 to 97)
+/// Eviction starts above `VICTORY_SLOT_EVICT_PERCENT` of the card's budget (92, 50 to 97)
 /// and evicts up to `VICTORY_SLOT_EVICT_MB` (256, 16 to 2048) per sweep until usage
-/// drops below `VICTORY_SLOT_EVICT_LOW_PERCENT` (default `high - 10`, 40 to `high - 1`).
+/// drops below `VICTORY_SLOT_EVICT_LOW_PERCENT` (default `high - 4`, 40 to `high - 1`).
 #[cfg(windows)]
 fn slot_evict_settings() -> Option<(u64, u64, u64)> {
     static S: std::sync::OnceLock<Option<(u64, u64, u64)>> = std::sync::OnceLock::new();
@@ -3044,6 +3044,28 @@ fn oldest_covering(copies: Vec<(usize, u64, u64)>, need: u64) -> Vec<usize> {
     evict_covering(wrapped, need, 0)
 }
 
+/// Maximum idle cutoffs for `slot_evict`, clamped well inside `RING`'s 120 s history
+/// so `frame_at` never returns `None` while `vram_keep_below` holds `KEPT_MS = 600_000`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn slot_evict_idle_ms(budget: u64, used: u64, high: u64) -> u64 {
+    const MAX_MS: u64 = 60_000;
+    const MIN_MS: u64 = 5_000;
+    const TIGHT_PCT: u64 = 96;
+    if budget == 0 {
+        return MAX_MS;
+    }
+    let pct_x100 = ((u128::from(used) * 10_000) / u128::from(budget)).min(10_000) as u64;
+    let start = high.min(TIGHT_PCT.saturating_sub(1)) * 100;
+    let end = TIGHT_PCT * 100;
+    if pct_x100 <= start {
+        MAX_MS
+    } else if pct_x100 >= end {
+        MIN_MS
+    } else {
+        MAX_MS - ((MAX_MS - MIN_MS) * (pct_x100 - start)) / (end - start)
+    }
+}
+
 /// With [`slot_evict_settings`], under pressure: lets go of idle host
 /// copies of textures the title fills that only title slots hold, the ones
 /// a draw reads through a table (`crate::descriptor::evictable_slots`).
@@ -3075,6 +3097,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
     let (Some((high, low, cap)), Some([budget, used, ..])) = (slot_evict_settings(), video) else {
         return;
     };
+    let evict_idle_ms = idle_ms.min(slot_evict_idle_ms(budget, used, high));
     static RING: std::sync::Mutex<std::collections::VecDeque<(u64, u64)>> =
         std::sync::Mutex::new(std::collections::VecDeque::new());
     let now_ms = crate::host::now_ms();
@@ -3088,12 +3111,12 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
         while ring.len() > 120 {
             ring.pop_front();
         }
-        frame_at(&ring, now_ms.saturating_sub(idle_ms))
+        frame_at(&ring, now_ms.saturating_sub(evict_idle_ms))
     };
     static EVICTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    // Above 92% of budget, lift the per-sweep cap so scene-transition bursts
+    // Above 96% of budget, lift the per-sweep cap so scene-transition bursts
     // drain the full excess over `low` in one sweep rather than trailing behind.
-    let effective_cap = if used >= budget / 100 * 92 { u64::MAX } else { cap };
+    let effective_cap = if used >= budget / 100 * 96 { u64::MAX } else { cap };
     let (on, need) = slot_plan(EVICTING.load(Relaxed), budget, used, high, low, effective_cap);
     EVICTING.store(on, Relaxed);
     SLOT_STATE[0].store(u64::from(on), Relaxed);
@@ -3119,7 +3142,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
             let r = unsafe { &*(at as *const Resource) };
             let stamp = r.host.used.load(Relaxed);
             if stamp == 0
-                || !crate::host::long_ago(stamp, idle_ms, frames)
+                || !crate::host::long_ago(stamp, evict_idle_ms, frames)
                 || !fills(&r.desc)
                 || written.contains(&at)
             {
@@ -6282,8 +6305,8 @@ float4 lit() : SV_Target { return 1.0; }
 
     #[test]
     fn slot_evict_defaults_on_and_honors_zero_override() {
-        assert_eq!(super::parse_slot_evict_settings(None, None, None, None), Some((85, 75, 256 << 20)));
-        assert_eq!(super::parse_slot_evict_settings(Some("1"), None, None, None), Some((85, 75, 256 << 20)));
+        assert_eq!(super::parse_slot_evict_settings(None, None, None, None), Some((92, 88, 256 << 20)));
+        assert_eq!(super::parse_slot_evict_settings(Some("1"), None, None, None), Some((92, 88, 256 << 20)));
         assert_eq!(super::parse_slot_evict_settings(Some("0"), None, None, None), None);
         assert_eq!(super::parse_slot_evict_settings(Some(" 0 "), Some(82), Some(75), Some(512)), None);
         assert_eq!(
@@ -6292,6 +6315,17 @@ float4 lit() : SV_Target { return 1.0; }
         );
         // Above 90%, passing u64::MAX drains the entire excess over `low` in one pass.
         assert_eq!(super::slot_plan(true, 10_000, 9_200, 80, 74, u64::MAX), (true, 1_800));
+    }
+
+    #[test]
+    fn slot_evict_idle_ms_stays_within_ring_and_scales_under_pressure() {
+        let budget = 10_000;
+        assert_eq!(super::slot_evict_idle_ms(budget, 8_500, 92), 60_000);
+        assert_eq!(super::slot_evict_idle_ms(budget, 9_200, 92), 60_000);
+        assert_eq!(super::slot_evict_idle_ms(budget, 9_400, 92), 32_500);
+        assert_eq!(super::slot_evict_idle_ms(budget, 9_600, 92), 5_000);
+        assert_eq!(super::slot_evict_idle_ms(budget, 10_500, 92), 5_000);
+        assert!(600_000u64.min(super::slot_evict_idle_ms(budget, 9_300, 92)) <= 60_000);
     }
 
     #[test]
