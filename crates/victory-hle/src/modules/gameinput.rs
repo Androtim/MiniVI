@@ -212,11 +212,7 @@ trait Source: Send {
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
 }
 
-fn fallback(keys: &[KeyState]) -> PadState {
-    #[cfg(windows)]
-    if let Some(state) = mnk::sample() {
-        return state;
-    }
+fn keyboard_fallback(keys: &[KeyState]) -> PadState {
     let on = |vk: u8| {
         if keys.iter().any(|k| pad_key(k) == vk) {
             1.0
@@ -236,6 +232,19 @@ fn fallback(keys: &[KeyState]) -> PadState {
         right_x: on(b'L') - on(b'J'),
         right_y: on(b'I') - on(b'K'),
     }
+}
+
+fn sample_mnk_and_fallback(keys: &[KeyState]) -> (PadState, Option<PadState>) {
+    #[cfg(windows)]
+    if let Some(state) = mnk::sample() {
+        return (state, Some(state));
+    }
+    (keyboard_fallback(keys), None)
+}
+
+#[cfg(test)]
+fn fallback(keys: &[KeyState]) -> PadState {
+    sample_mnk_and_fallback(keys).0
 }
 
 /// Two pads as one: buttons of both, and of each axis and trigger the one
@@ -856,9 +865,18 @@ impl Hub {
                 let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
                 (pads, source.keys(), source.mouse())
             };
-            let recorded_pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
+            let (fallback_pad, mnk_pad) = sample_mnk_and_fallback(&keys);
+            let recorded_pad = pads.into_iter().flatten().fold(fallback_pad, merged);
             script::record_observe(gameplay_ms, recorded_pad);
-            self.state().poll(&self.devices, self.one_pad, pads, keys, mouse)
+            self.state().poll_with_fallback(
+                &self.devices,
+                self.one_pad,
+                pads,
+                keys,
+                mouse,
+                fallback_pad,
+                mnk_pad,
+            )
         };
         self.deliver(events);
     }
@@ -899,6 +917,7 @@ impl Hub {
 }
 
 impl State {
+    #[allow(dead_code)]
     fn poll(
         &mut self,
         devices: &[Device; DEVICES],
@@ -907,20 +926,43 @@ impl State {
         keys: Vec<KeyState>,
         mouse: Option<MouseState>,
     ) -> Vec<Event> {
+        let (fallback_pad, mnk_pad) = sample_mnk_and_fallback(&keys);
+        self.poll_with_fallback(devices, one_pad, pads, keys, mouse, fallback_pad, mnk_pad)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn poll_with_fallback(
+        &mut self,
+        devices: &[Device; DEVICES],
+        one_pad: bool,
+        pads: [Option<PadState>; PADS],
+        keys: Vec<KeyState>,
+        mouse: Option<MouseState>,
+        fallback_pad: PadState,
+        mnk_pad: Option<PadState>,
+    ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
+            let pad = pads.into_iter().flatten().fold(fallback_pad, merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
         }
         let any_pad = pads.iter().any(Option::is_some);
+        let mut merged_mnk = mnk_pad;
         for (slot, pad) in pads.into_iter().enumerate() {
-            self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
+            let value = pad.map(|p| {
+                let combined = match merged_mnk.take() {
+                    Some(mnk) => merged(p, mnk),
+                    None => p,
+                };
+                Value::Pad(combined)
+            });
+            self.update(devices, slot, value, now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
+        let fallback = (!any_pad).then_some(Value::Pad(fallback_pad));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -1643,9 +1685,6 @@ mod host {
 
     impl Host {
         fn xinput(&mut self, slot: usize) -> Option<PadState> {
-            if super::mnk::enabled() {
-                return None;
-            }
             if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
                 return None;
             }
@@ -2471,5 +2510,98 @@ mod tests {
             assert_eq!(count(kb), 0);
             release(kb);
         }
+    }
+
+    #[test]
+    fn mnk_and_physical_gamepad_coexist_in_one_pad_and_multi_pad_modes() {
+        let physical = PadState {
+            buttons: A,
+            left_trigger: 0.4,
+            left_x: -0.75,
+            right_y: 0.2,
+            ..Default::default()
+        };
+        let mnk_active = PadState {
+            buttons: B,
+            right_trigger: 1.0,
+            right_x: 0.9,
+            right_y: -0.6,
+            ..Default::default()
+        };
+
+        // `one_pad = true`: physical gamepad and active M&K merge into FALLBACK.
+        let (hub, _host) = fake_with(true);
+        let mut pads = [None; PADS];
+        pads[1] = Some(physical);
+        let events = hub.state().poll_with_fallback(
+            &hub.devices,
+            true,
+            pads,
+            Vec::new(),
+            None,
+            mnk_active,
+            Some(mnk_active),
+        );
+        hub.deliver(events);
+        let reading = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        let got = pad(reading);
+        assert_eq!(got.buttons, A | B);
+        assert_eq!(got.left_trigger, 0.4);
+        assert_eq!(got.right_trigger, 1.0);
+        assert_eq!(got.left_x, -0.75);
+        assert_eq!(got.right_x, 0.9);
+        assert_eq!(got.right_y, -0.6);
+        release(reading);
+
+        // When M&K is idle (`PadState::default()`), physical gamepad passes through unchanged.
+        let events = hub.state().poll_with_fallback(
+            &hub.devices,
+            true,
+            pads,
+            Vec::new(),
+            None,
+            PadState::default(),
+            Some(PadState::default()),
+        );
+        hub.deliver(events);
+        let reading = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(reading), physical);
+        release(reading);
+
+        // `one_pad = false` (`VICTORY_ONE_PAD=0`): slot 1 gets merged physical + M&K, FALLBACK disconnects.
+        let (hub_multi, _host_multi) = fake_with(false);
+        let events = hub_multi.state().poll_with_fallback(
+            &hub_multi.devices,
+            false,
+            pads,
+            Vec::new(),
+            None,
+            mnk_active,
+            Some(mnk_active),
+        );
+        hub_multi.deliver(events);
+        let reading = current(hub_multi, GAMEPAD_KIND, 1).unwrap();
+        let got_multi = pad(reading);
+        assert_eq!(got_multi.buttons, A | B);
+        assert_eq!(got_multi.right_trigger, 1.0);
+        assert_eq!(got_multi.left_x, -0.75);
+        release(reading);
+        assert_eq!(current(hub_multi, GAMEPAD_KIND, FALLBACK), Err(DEVICE_DISCONNECTED));
+
+        // With `mnk_pad = None` and physical pad in slot 1, existing multi-pad behavior is unchanged.
+        let events = hub_multi.state().poll_with_fallback(
+            &hub_multi.devices,
+            false,
+            pads,
+            Vec::new(),
+            None,
+            PadState::default(),
+            None,
+        );
+        hub_multi.deliver(events);
+        let reading = current(hub_multi, GAMEPAD_KIND, 1).unwrap();
+        assert_eq!(pad(reading), physical);
+        release(reading);
+        assert_eq!(current(hub_multi, GAMEPAD_KIND, FALLBACK), Err(DEVICE_DISCONNECTED));
     }
 }
