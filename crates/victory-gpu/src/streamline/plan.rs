@@ -159,9 +159,10 @@ pub fn aligned_scale(scale: f32, output: [u32; 2], align: u32) -> f32 {
 }
 
 /// `VICTORY_DLSS_PRESET`: the DLSS model for every mode (`sl::DLSSPreset`).
+/// Accepts `"auto"` as a case-insensitive alias for `"default"` (0).
 pub fn preset(name: &str) -> Option<u32> {
     Some(match name.trim().to_ascii_lowercase().as_str() {
-        "" | "default" => 0,
+        "" | "default" | "auto" => 0,
         "e" => 5,
         "f" => 6,
         "j" => 10,
@@ -543,6 +544,8 @@ mod tests {
         assert_eq!(Mode::Balanced.ffx_mode(), 2);
         assert_eq!(preset("K"), Some(11));
         assert_eq!(preset("default"), Some(0));
+        assert_eq!(preset("auto"), Some(0));
+        assert_eq!(preset(" AUTO "), Some(0));
         assert_eq!(preset("a"), None);
         assert_eq!(sl_mode_name(abi::DLSS_DLAA), "DLAA");
     }
