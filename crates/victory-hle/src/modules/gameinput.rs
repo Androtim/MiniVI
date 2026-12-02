@@ -264,6 +264,316 @@ fn one_pad() -> bool {
     std::env::var_os("VICTORY_ONE_PAD").is_none_or(|v| v != "0")
 }
 
+/// Recorded and replayed controller stream (`VICTORY_INPUT_RECORD` /
+/// `VICTORY_INPUT_PLAY`), split into `menu` (pre-3D boot/menus) and `play`
+/// (anchored to `t = 0 ms` when sustained 3D gameplay starts).
+mod script {
+    use std::fs::File;
+    use std::io::{BufWriter, Write};
+    use std::path::Path;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    use super::{A, PadState};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Phase {
+        Menu,
+        Play,
+    }
+
+    impl Phase {
+        fn as_str(self) -> &'static str {
+            match self {
+                Self::Menu => "menu",
+                Self::Play => "play",
+            }
+        }
+    }
+
+    #[inline]
+    fn pad_approx_eq(a: PadState, b: PadState) -> bool {
+        let q = |v: f32| (v * 10_000.0).round() as i32;
+        a.buttons == b.buttons
+            && q(a.left_trigger) == q(b.left_trigger)
+            && q(a.right_trigger) == q(b.right_trigger)
+            && q(a.left_x) == q(b.left_x)
+            && q(a.left_y) == q(b.left_y)
+            && q(a.right_x) == q(b.right_x)
+            && q(a.right_y) == q(b.right_y)
+    }
+
+    pub(super) struct InputRecorder {
+        start: Instant,
+        last_flush: Instant,
+        writer: BufWriter<File>,
+        last_phase: Option<Phase>,
+        last_pad: Option<PadState>,
+        pending_rows: u32,
+    }
+
+    impl InputRecorder {
+        pub(super) fn create(path: &Path) -> std::io::Result<Self> {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            let file = File::create(path)?;
+            let mut writer = BufWriter::with_capacity(32 * 1024, file);
+            writer.write_all(b"phase,t_ms,buttons,lt,rt,lx,ly,rx,ry\n")?;
+            writer.flush()?;
+            let now = Instant::now();
+            Ok(Self {
+                start: now,
+                last_flush: now,
+                writer,
+                last_phase: None,
+                last_pad: None,
+                pending_rows: 0,
+            })
+        }
+
+        pub(super) fn observe(&mut self, gameplay_ms: Option<u64>, pad: PadState, now: Instant) {
+            let (phase, t_ms) = match gameplay_ms {
+                Some(ms) => (Phase::Play, ms),
+                None => (Phase::Menu, now.duration_since(self.start).as_millis() as u64),
+            };
+            let phase_changed = self.last_phase != Some(phase);
+            let pad_changed = self.last_pad.is_none_or(|prev| !pad_approx_eq(prev, pad));
+            if phase_changed || pad_changed {
+                let _ = writeln!(
+                    self.writer,
+                    "{},{},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}",
+                    phase.as_str(),
+                    t_ms,
+                    pad.buttons,
+                    pad.left_trigger,
+                    pad.right_trigger,
+                    pad.left_x,
+                    pad.left_y,
+                    pad.right_x,
+                    pad.right_y,
+                );
+                self.last_phase = Some(phase);
+                self.last_pad = Some(pad);
+                self.pending_rows += 1;
+            }
+            if phase_changed
+                || self.pending_rows >= 16
+                || (self.pending_rows > 0 && now.duration_since(self.last_flush) >= Duration::from_millis(500))
+            {
+                let _ = self.writer.flush();
+                self.pending_rows = 0;
+                self.last_flush = now;
+            }
+        }
+    }
+
+    impl Drop for InputRecorder {
+        fn drop(&mut self) {
+            let _ = self.writer.flush();
+        }
+    }
+
+    pub(super) struct InputReplayer {
+        menu: Vec<(u64, PadState)>,
+        play: Vec<(u64, PadState)>,
+        start: Option<Instant>,
+        menu_idx: usize,
+        play_idx: usize,
+        last_menu_ms: u64,
+        last_play_ms: u64,
+        pub(super) finish_logged: bool,
+    }
+
+    impl InputReplayer {
+        pub(super) fn parse(text: &str) -> Result<Self, String> {
+            let mut menu = Vec::new();
+            let mut play = Vec::new();
+            for (line_no, raw) in text.lines().enumerate() {
+                let line = raw.trim();
+                if line.is_empty() || line.starts_with("phase,") || line.starts_with('#') {
+                    continue;
+                }
+                let cols: Vec<&str> = line.split(',').collect();
+                if cols.len() != 9 {
+                    return Err(format!("line {}: expected 9 CSV columns, got {}", line_no + 1, cols.len()));
+                }
+                let t_ms: u64 = cols[1]
+                    .trim()
+                    .parse()
+                    .map_err(|e| format!("line {}: bad t_ms: {e}", line_no + 1))?;
+                let buttons: u32 = cols[2]
+                    .trim()
+                    .parse()
+                    .map_err(|e| format!("line {}: bad buttons: {e}", line_no + 1))?;
+                let pf = |idx: usize| -> Result<f32, String> {
+                    let value: f32 = cols[idx]
+                        .trim()
+                        .parse()
+                        .map_err(|e| format!("line {}: bad float col {idx}: {e}", line_no + 1))?;
+                    if !value.is_finite() {
+                        return Err(format!("line {}: non-finite float col {idx}", line_no + 1));
+                    }
+                    Ok(value)
+                };
+                let pad = PadState {
+                    buttons,
+                    left_trigger: pf(3)?,
+                    right_trigger: pf(4)?,
+                    left_x: pf(5)?,
+                    left_y: pf(6)?,
+                    right_x: pf(7)?,
+                    right_y: pf(8)?,
+                };
+                match cols[0].trim() {
+                    "menu" => menu.push((t_ms, pad)),
+                    "play" => play.push((t_ms, pad)),
+                    other => return Err(format!("line {}: unknown phase {other:?}", line_no + 1)),
+                }
+            }
+            if menu.is_empty() && play.is_empty() {
+                return Err("input recording CSV contains no menu or play events".to_owned());
+            }
+            let last_menu_ms = menu.last().map_or(0, |e| e.0);
+            let last_play_ms = play.last().map_or(0, |e| e.0);
+            Ok(Self {
+                menu,
+                play,
+                start: None,
+                menu_idx: 0,
+                play_idx: 0,
+                last_menu_ms,
+                last_play_ms,
+                finish_logged: false,
+            })
+        }
+
+        pub(super) fn sample(&mut self, gameplay_ms: Option<u64>, now: Instant) -> PadState {
+            let start = *self.start.get_or_insert(now);
+            if let Some(ms) = gameplay_ms {
+                if self.play.is_empty() {
+                    if !self.finish_logged && ms > 3000 {
+                        self.finish_logged = true;
+                        tracing::info!(duration_ms = ms, "input replay finished");
+                    }
+                    return PadState::default();
+                }
+                while self.play.get(self.play_idx + 1).is_some_and(|e| e.0 <= ms) {
+                    self.play_idx += 1;
+                }
+                if ms > self.last_play_ms.saturating_add(3000) {
+                    if !self.finish_logged {
+                        self.finish_logged = true;
+                        tracing::info!(duration_ms = ms, "input replay finished");
+                    }
+                    return PadState::default();
+                }
+                return if self.play[self.play_idx].0 <= ms {
+                    self.play[self.play_idx].1
+                } else {
+                    PadState::default()
+                };
+            }
+
+            let elapsed = now.duration_since(start).as_millis() as u64;
+            if !self.menu.is_empty() {
+                while self.menu.get(self.menu_idx + 1).is_some_and(|e| e.0 <= elapsed) {
+                    self.menu_idx += 1;
+                }
+                if elapsed <= self.last_menu_ms.saturating_add(1500) {
+                    return if self.menu[self.menu_idx].0 <= elapsed {
+                        self.menu[self.menu_idx].1
+                    } else {
+                        PadState::default()
+                    };
+                }
+            }
+            // Menu/shader load exceeded the recorded menu window: pulse A to advance.
+            let over = elapsed.saturating_sub(self.last_menu_ms.saturating_add(1500));
+            if over % 3500 < 180 {
+                PadState {
+                    buttons: A,
+                    ..Default::default()
+                }
+            } else {
+                PadState::default()
+            }
+        }
+    }
+
+    enum ScriptMode {
+        Record(InputRecorder),
+        Replay(InputReplayer),
+    }
+
+    static SCRIPT: OnceLock<Option<Mutex<ScriptMode>>> = OnceLock::new();
+
+    fn script() -> Option<&'static Mutex<ScriptMode>> {
+        SCRIPT
+            .get_or_init(|| {
+                if let Some(play_path) = std::env::var_os("VICTORY_INPUT_PLAY")
+                    && !play_path.is_empty()
+                {
+                    let p = Path::new(&play_path);
+                    match std::fs::read_to_string(p).map_err(|e| e.to_string()).and_then(|s| InputReplayer::parse(&s)) {
+                        Ok(replayer) => {
+                            tracing::info!(
+                                path = %p.display(),
+                                menu_events = replayer.menu.len(),
+                                play_events = replayer.play.len(),
+                                last_play_ms = replayer.last_play_ms,
+                                "replaying gameinput stream (VICTORY_INPUT_PLAY)"
+                            );
+                            return Some(Mutex::new(ScriptMode::Replay(replayer)));
+                        }
+                        Err(e) => {
+                            tracing::error!(path = %p.display(), error = %e, "failed to load VICTORY_INPUT_PLAY");
+                            return None;
+                        }
+                    }
+                }
+                if let Some(rec_path) = std::env::var_os("VICTORY_INPUT_RECORD")
+                    && !rec_path.is_empty()
+                {
+                    let p = Path::new(&rec_path);
+                    match InputRecorder::create(p) {
+                        Ok(rec) => {
+                            tracing::info!(path = %p.display(), "recording gameinput stream (VICTORY_INPUT_RECORD)");
+                            return Some(Mutex::new(ScriptMode::Record(rec)));
+                        }
+                        Err(e) => {
+                            tracing::error!(path = %p.display(), error = %e, "failed to create VICTORY_INPUT_RECORD");
+                            return None;
+                        }
+                    }
+                }
+                None
+            })
+            .as_ref()
+    }
+
+    pub(super) fn replay_sample(gameplay_ms: Option<u64>) -> Option<PadState> {
+        let m = script()?;
+        let mut guard = m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &mut *guard {
+            ScriptMode::Replay(replayer) => Some(replayer.sample(gameplay_ms, Instant::now())),
+            ScriptMode::Record(_) => None,
+        }
+    }
+
+    pub(super) fn record_observe(gameplay_ms: Option<u64>, pad: PadState) {
+        let Some(m) = script() else {
+            return;
+        };
+        let mut guard = m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let ScriptMode::Record(recorder) = &mut *guard {
+            recorder.observe(gameplay_ms, pad, Instant::now());
+        }
+    }
+}
+
 #[repr(C)]
 struct Table<const N: usize>([*const (); N]);
 // SAFETY: function addresses only.
@@ -534,12 +844,22 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys, mouse) = {
-            let mut source = lock(&self.source);
-            let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            (pads, source.keys(), source.mouse())
+        #[cfg(windows)]
+        let gameplay_ms = victory_gpu::gameplay_elapsed_ms();
+        #[cfg(not(windows))]
+        let gameplay_ms = None;
+        let events = if let Some(pad) = script::replay_sample(gameplay_ms) {
+            self.state().poll_replayed(&self.devices, self.one_pad, pad)
+        } else {
+            let (pads, keys, mouse) = {
+                let mut source = lock(&self.source);
+                let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+                (pads, source.keys(), source.mouse())
+            };
+            let recorded_pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
+            script::record_observe(gameplay_ms, recorded_pad);
+            self.state().poll(&self.devices, self.one_pad, pads, keys, mouse)
         };
-        let events = self.state().poll(&self.devices, self.one_pad, pads, keys, mouse);
         self.deliver(events);
     }
 
@@ -603,6 +923,29 @@ impl State {
         let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+        events
+    }
+
+    fn poll_replayed(
+        &mut self,
+        devices: &[Device; DEVICES],
+        one_pad: bool,
+        pad: PadState,
+    ) -> Vec<Event> {
+        let now = now();
+        let mut events = std::mem::take(&mut self.pending);
+        self.update(devices, MOUSE, None, now, &mut events);
+        if one_pad {
+            self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
+            self.update(devices, KEYBOARD, Some(Value::Keys(Vec::new())), now, &mut events);
+            return events;
+        }
+        self.update(devices, 0, Some(Value::Pad(pad)), now, &mut events);
+        for slot in 1..PADS {
+            self.update(devices, slot, None, now, &mut events);
+        }
+        self.update(devices, FALLBACK, None, now, &mut events);
+        self.update(devices, KEYBOARD, Some(Value::Keys(Vec::new())), now, &mut events);
         events
     }
 
@@ -2037,5 +2380,96 @@ mod tests {
         rumble(&hub.devices[FALLBACK], &[1.0; 4]);
         rumble(device, std::ptr::null());
         assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
+    }
+
+    #[test]
+    fn input_record_and_replay_roundtrip_with_gameplay_anchoring() {
+        let dir = tempfile::tempdir().unwrap();
+        let csv_path = dir.path().join("input_script.csv");
+        let t0 = Instant::now();
+
+        let p_menu = PadState {
+            buttons: A,
+            ..Default::default()
+        };
+        let p_drive = PadState {
+            buttons: RIGHT_SHOULDER,
+            right_trigger: 1.0,
+            left_x: -0.35,
+            ..Default::default()
+        };
+        let p_brake = PadState {
+            left_trigger: 0.75,
+            left_x: 0.5,
+            ..Default::default()
+        };
+
+        {
+            let mut rec = script::InputRecorder::create(&csv_path).unwrap();
+            rec.observe(None, PadState::default(), t0 + Duration::from_millis(10));
+            rec.observe(None, p_menu, t0 + Duration::from_millis(120));
+            // Duplicate state should be delta-compressed away.
+            rec.observe(None, p_menu, t0 + Duration::from_millis(200));
+            rec.observe(Some(0), PadState::default(), t0 + Duration::from_millis(400));
+            rec.observe(Some(500), p_drive, t0 + Duration::from_millis(900));
+            rec.observe(Some(2000), p_brake, t0 + Duration::from_millis(2400));
+        }
+
+        let text = std::fs::read_to_string(&csv_path).unwrap();
+        let mut rep = script::InputReplayer::parse(&text).unwrap();
+
+        let r0 = rep.sample(None, t0);
+        assert_eq!(r0, PadState::default());
+        let r_menu = rep.sample(None, t0 + Duration::from_millis(130));
+        assert_eq!(r_menu.buttons, A);
+        // Past last_menu_ms + 1500 ms -> pulses A at start of 3500 ms cycle.
+        let r_tap = rep.sample(None, t0 + Duration::from_millis(120 + 1550));
+        assert_eq!(r_tap.buttons, A);
+        let r_rest = rep.sample(None, t0 + Duration::from_millis(120 + 1800));
+        assert_eq!(r_rest, PadState::default());
+
+        // Play phase anchored to gameplay_ms = Some(ms).
+        assert_eq!(rep.sample(Some(600), t0 + Duration::from_secs(9)), p_drive);
+        assert_eq!(rep.sample(Some(2100), t0 + Duration::from_secs(11)), p_brake);
+        assert!(!rep.finish_logged);
+        // Past last_play_ms + 3000 ms -> finishes cleanly and releases sticks/triggers.
+        assert_eq!(
+            rep.sample(Some(5100), t0 + Duration::from_secs(14)),
+            PadState::default()
+        );
+        assert!(rep.finish_logged);
+    }
+
+    #[test]
+    fn replayer_rejects_malformed_or_non_finite_csv() {
+        assert!(script::InputReplayer::parse("phase,t_ms,buttons,lt,rt,lx,ly,rx,ry\n").is_err());
+        assert!(script::InputReplayer::parse("menu,0,4,0,0").is_err());
+        assert!(script::InputReplayer::parse("cutscene,0,4,0,0,0,0,0,0").is_err());
+        assert!(script::InputReplayer::parse("play,0,4,NaN,0,0,0,0,0").is_err());
+        assert!(script::InputReplayer::parse("play,0,4,0,inf,0,0,0,0").is_err());
+    }
+
+    #[test]
+    fn replayed_poll_bypasses_fallback_and_populates_expected_slot() {
+        let drive = PadState {
+            buttons: RIGHT_SHOULDER,
+            right_trigger: 0.9,
+            left_x: -0.25,
+            ..Default::default()
+        };
+        for one_pad in [true, false] {
+            let (hub, _host) = fake_with(one_pad);
+            let events = hub.state().poll_replayed(&hub.devices, one_pad, drive);
+            hub.deliver(events);
+            let target = if one_pad { FALLBACK } else { 0 };
+            let reading = current(hub, GAMEPAD_KIND, target).unwrap();
+            assert_eq!(pad(reading), drive);
+            release(reading);
+            assert_eq!(current(hub, MOUSE_KIND, MOUSE), Err(DEVICE_DISCONNECTED));
+            let kb = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
+            let count = slot::<extern "system" fn(*const Reading) -> u32, _>(kb, 0x70);
+            assert_eq!(count(kb), 0);
+            release(kb);
+        }
     }
 }

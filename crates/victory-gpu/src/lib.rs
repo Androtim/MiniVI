@@ -123,6 +123,16 @@ mod texback;
 pub use ds_hold::{PendingWrite as PendingTitleWrite, enabled as ds_hold_enabled, register as title_memory_write_pending};
 #[cfg(windows)]
 pub use host::on_failure;
+#[cfg(windows)]
+pub use host::telemetry::{gameplay_elapsed_ms, in_gameplay};
+#[cfg(not(windows))]
+pub fn in_gameplay() -> bool {
+    false
+}
+#[cfg(not(windows))]
+pub fn gameplay_elapsed_ms() -> Option<u64> {
+    None
+}
 /// Reserves the address space for memory shaders read by address; call it
 /// first thing, before the process's other allocations can fill [4 GiB, 2^37).
 #[cfg(windows)]

@@ -201,7 +201,7 @@ impl Counters {
 
 /// The process's memory in bytes: in physical memory, and committed
 /// (private bytes).
-fn process_memory() -> (u64, u64) {
+pub(super) fn process_memory() -> (u64, u64) {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut c = PROCESS_MEMORY_COUNTERS {
@@ -215,7 +215,7 @@ fn process_memory() -> (u64, u64) {
 
 /// The PC's memory in bytes: physical free and in all, and what is left to
 /// commit before the system's limit.
-fn pc_memory() -> (u64, u64, u64) {
+pub(super) fn pc_memory() -> (u64, u64, u64) {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };

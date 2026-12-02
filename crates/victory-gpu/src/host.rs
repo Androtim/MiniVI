@@ -5807,6 +5807,7 @@ pub(crate) mod indirects;
 mod font;
 mod menu;
 mod panel;
+pub(crate) mod telemetry;
 mod place;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
@@ -12467,6 +12468,8 @@ impl Meter {
 
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
+        let drawn = crate::draw::drawn();
+        telemetry::observe_gameplay_draws(drawn);
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
@@ -12480,7 +12483,6 @@ impl Meter {
         if elapsed < std::time::Duration::from_secs(1) {
             return;
         }
-        let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
@@ -12595,6 +12597,7 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
+            telemetry::log_memory(host());
             tracing::info!(
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
