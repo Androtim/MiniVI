@@ -4031,6 +4031,8 @@ struct Deferred {
     between_uavs: Vec<(ID3D12Resource, u64)>,
     /// Device-local scratch buffers already in `COMMON`, recycled on reset/drop.
     retired_uavs: Vec<(ID3D12Resource, u64)>,
+    /// Arbitrary payloads kept until this list resets (after its GPU work runs).
+    held: Vec<Box<dyn std::any::Any + Send>>,
 }
 
 impl Deferred {
@@ -4166,6 +4168,7 @@ impl Deferred {
         }
         self.budget_zeroed = false;
         self.indirect_readable = 0;
+        clamp_vec(&mut self.held, 1024, 256);
     }
 }
 
@@ -9733,7 +9736,8 @@ impl HostList {
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
-                && deferred.texture_backs.is_empty())
+                && deferred.texture_backs.is_empty()
+                && deferred.held.is_empty())
             {
                 return false;
             }
@@ -10206,6 +10210,11 @@ impl HostList {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
         }
+    }
+
+    /// Keeps `item` alive until the list is reset after its last execution.
+    pub(crate) fn hold(&self, item: Box<dyn std::any::Any + Send>) {
+        self.deferred().held.push(item);
     }
 
     /// Keeps host texture copies alive until the list is reset so idle sweeps
@@ -13016,6 +13025,7 @@ impl Meter {
                     per_frame(6) / 1e3
                 );
             }
+            crate::hwrt::report_line(frames);
             let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \

@@ -41,6 +41,8 @@ pub mod xgameui;
 #[cfg(windows)]
 pub mod xaudio2;
 #[cfg(windows)]
+pub mod xboxbvh;
+#[cfg(windows)]
 pub mod xmem;
 pub mod xnetworking;
 pub mod xpackage;
@@ -75,6 +77,10 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(rpcrt4::module());
     #[cfg(windows)]
     all.push(xaudio2::module());
+    #[cfg(windows)]
+    if victory_gpu::hwrt::requested() {
+        all.push(xboxbvh::module());
+    }
     #[cfg(windows)]
     all.push(xmem::module());
     #[cfg(windows)]

@@ -109,6 +109,13 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
             bytes.push(0);
         }
+        #[cfg(windows)]
+        if crate::hwrt::requested() {
+            bytes.extend_from_slice(b"VICTORY_HW_RT=1\0");
+            if !crate::hwrt::lift_enabled() {
+                bytes.extend_from_slice(b"VICTORY_HW_RT_LIFT=0\0");
+            }
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         bytes
