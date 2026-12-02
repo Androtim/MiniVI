@@ -1160,7 +1160,7 @@ fn pair_meetings_use_group_sync_in_uniform_blocks_and_spin_in_divergent_loops() 
     let mixed_modes =
         super::super::bitcode::census::barrier_modes(&mixed_lowered.dxil).expect("barrier modes");
     assert!(
-        mixed_modes.iter().any(|&m| m == 8),
+        mixed_modes.contains(&8),
         "divergent loop must keep LDS spin-poll barrier(8), got {mixed_modes:?}"
     );
     assert!(
