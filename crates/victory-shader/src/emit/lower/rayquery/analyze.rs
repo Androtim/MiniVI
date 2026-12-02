@@ -434,16 +434,13 @@ pub(in crate::emit) fn analyze(parts: &Parts<'_>) -> Plan {
     for load_site in heap_tlas_loads {
         let inst = ir.inst(load_site);
         let no_external_uses = inst.writes.iter().all(|&(_, w)| {
-            ir.inst_uses.get(&w).is_none_or(|us| {
-                us.iter().all(|&u| {
-                    all_lifted_blocks.contains(&u.0)
-                        || plan.dead_sites.contains_key(&u)
-                        || plan.attr_loads.contains_key(&u)
-                })
-            }) && ir
-                .phi_uses
+            ir.inst_uses
                 .get(&w)
-                .is_none_or(|ps| ps.iter().all(|&(pb, _)| all_lifted_blocks.contains(&pb)))
+                .is_none_or(|us| us.iter().all(|&u| plan.is_eliminated(u.0, u.1)))
+                && ir.phi_uses.get(&w).is_none_or(|ps| {
+                    ps.iter()
+                        .all(|&(pb, _)| plan.skipped_blocks.contains(&pb) && !plan.callback_blocks.contains(&pb))
+                })
         });
         if no_external_uses {
             plan.dead_sites.insert(load_site, 0);
@@ -2900,12 +2897,12 @@ fn find_triangle_hit_info(
         let mut hit_u_phi = None;
         let mut hit_v_phi = None;
         let mut hit_ff_phi = None;
-        let mut commit_conds: Vec<(crate::structure::Bool, Option<(crate::structure::Bool, bool)>)> =
+        let mut commit_conds: Vec<(crate::structure::Bool, Option<crate::structure::Bool>, Option<(crate::structure::Bool, bool)>)> =
             Vec::new();
 
         for (ci, inst) in p.blocks[search_blk].insts.iter().enumerate() {
             let Some(w) = primary_write(inst) else { continue };
-            let inst_g = st.guards[search_blk][ci].unwrap_or(st.reach[search_blk]);
+            let inst_g = st.guards[search_blk][ci];
 
             // Direct or conditional `v_state = 0` (`accept_first_hit`).
             if inst.name() == "v_mov_b32"
@@ -2915,7 +2912,7 @@ fn find_triangle_hit_info(
                 && feeds_latch_state_direct(ir, w, loop_blocks)
             {
                 opaque_sets_state_zero = true;
-                commit_conds.push((inst_g, None));
+                commit_conds.push((st.reach[search_blk], inst_g, None));
             } else if inst.name() == "v_cndmask_b32"
                 && let Fields::Valu(v) = &inst.fields
                 && v.src.len() >= 3
@@ -2931,7 +2928,7 @@ fn find_triangle_hit_info(
                     && let Some(mv) = read_op(inst, &v.src[2])
                     && let Some(&mb) = st.masks.get(&mv)
                 {
-                    commit_conds.push((inst_g, Some((mb, z3_k0))));
+                    commit_conds.push((st.reach[search_blk], inst_g, Some((mb, z3_k0))));
                 }
             }
 
@@ -2958,7 +2955,7 @@ fn find_triangle_hit_info(
                 } else {
                     None
                 };
-                commit_conds.push((inst_g, extra));
+                commit_conds.push((st.reach[search_blk], inst_g, extra));
                 continue;
             }
             // Check what value `inst` assigns to `phi_v` on hit!
@@ -2997,7 +2994,7 @@ fn find_triangle_hit_info(
                 false
             };
             if matched {
-                commit_conds.push((inst_g, extra));
+                commit_conds.push((st.reach[search_blk], inst_g, extra));
             }
         }
 
@@ -3054,9 +3051,13 @@ fn find_triangle_hit_info(
                         let mut saw_true_only = false;
                         let mut saw_false_only = false;
                         let mut saw_ambiguous = false;
-                        for &(g, extra) in &commit_conds {
-                            let mut q_true = vec![(g, true), (cmp_bool, true)];
-                            let mut q_false = vec![(g, true), (cmp_bool, false)];
+                        for &(reach_g, inst_g, extra) in &commit_conds {
+                            let mut q_true = vec![(reach_g, true), (cmp_bool, true)];
+                            let mut q_false = vec![(reach_g, true), (cmp_bool, false)];
+                            if let Some(ig) = inst_g {
+                                q_true.push((ig, true));
+                                q_false.push((ig, true));
+                            }
                             if let Some(ex) = extra {
                                 q_true.push(ex);
                                 q_false.push(ex);
@@ -3205,7 +3206,7 @@ fn find_triangle_hit_info(
 
     let bool_dominates_cb_commit = |b: Bool| -> bool {
         st.bools.support(b).into_iter().all(|atom| match atom {
-            Atom::Lane(av) | Atom::Opaque(av) => val_dominates_cb_commit(av),
+            Atom::Lane(av) | Atom::Opaque(av) | Atom::Uniform(av) => val_dominates_cb_commit(av),
             Atom::Phi(ap) => val_dominates_cb_commit(ap),
             _ => true,
         })
@@ -3294,10 +3295,10 @@ fn find_triangle_hit_info(
                             && prev_k != k
                         {
                             invalid = true;
-                            break;
+                        } else {
+                            phi_kind = Some(k);
+                            commits.push(pred_b);
                         }
-                        phi_kind = Some(k);
-                        commits.push(pred_b);
                     } else if updated_hp.is_some()
                         && (ir.trace_to_header_phi(arg, header, loop_blocks) == updated_hp
                             || (tmax_phi == updated_hp && (arg == tmax_old || is_tmax_val(arg))))
@@ -3306,7 +3307,6 @@ fn find_triangle_hit_info(
                         skips.push(pred_b);
                     } else {
                         invalid = true;
-                        break;
                     }
                 }
                 if invalid || (commits.is_empty() && skips.is_empty()) || commits.is_empty() {
@@ -3487,8 +3487,9 @@ fn find_triangle_hit_info(
     // Pattern C: Direct `v_mov_b32` writes (inside dominating callback instructions
     // or at `tri_merge_block[merge_start..]`), tracking inner EXEC guards for `Inline`.
     let inline_entry_guard = match &cb_kind {
-        CallbackKind::Inline { block, start, end } if *start < *end => st.guards[*block][*start],
-        CallbackKind::Inline { block, .. } => Some(st.reach[*block]),
+        CallbackKind::Inline { block, start, .. } => {
+            st.guards[*block].get(*start).copied().flatten()
+        }
         CallbackKind::Blocks { .. } => None,
     };
     let mut merge_mov_sites: Vec<Site> = Vec::new();
@@ -3500,6 +3501,77 @@ fn find_triangle_hit_info(
     for j in merge_start..p.blocks[tri_merge_block].insts.len() {
         merge_mov_sites.push((tri_merge_block, j));
     }
+    enum SiteDecision {
+        Commit(CommitDecision),
+        OpaqueOnly,
+        NonDominating,
+    }
+    let blocks_site_decision = |site: Site| -> Result<SiteDecision, String> {
+        let CallbackKind::Blocks { blocks, .. } = &cb_kind else {
+            unreachable!();
+        };
+        let Some(&cb_head) = blocks.first() else {
+            return Err("CallbackKind::Blocks has no blocks".to_owned());
+        };
+        if !cb_dominates_merge(site.0) {
+            return Ok(SiteDecision::NonDominating);
+        }
+        if st.reach[site.0] != st.reach[cb_head] {
+            return Err("CallbackKind::Blocks move reach differs from entry".to_owned());
+        }
+        match st.guards[site.0][site.1] {
+            None => Ok(SiteDecision::Commit(CommitDecision::Always)),
+            Some(gb) if bool_dominates_cb_commit(gb) => {
+                Ok(SiteDecision::Commit(CommitDecision::GuardBool(gb)))
+            }
+            Some(_) => Err(
+                "CallbackKind::Blocks EXEC-masked commit does not dominate callback commit"
+                    .to_owned(),
+            ),
+        }
+    };
+    let ni_exec_val = p.blocks[search_blk].insts[ni].write(Reg::S(crate::ir::EXEC));
+    let ni_exec_bool = ni_exec_val.and_then(|v| st.masks.get(&v).copied());
+    let cb_active_bool = match &cb_kind {
+        CallbackKind::Blocks { blocks, .. } => blocks.first().map(|&b| st.reach[b]),
+        CallbackKind::Inline { .. } => inline_entry_guard.or(ni_exec_bool),
+    };
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SimpleArg {
+        Const(u32),
+        Val(Value),
+    }
+    let simple_eq_cmp = |b: Bool| -> Option<(bool, SimpleArg, SimpleArg)> {
+        let (atom, lo, hi) = st.bools.node(b)?;
+        let (flipped, mv) = match (atom, lo, hi) {
+            (Atom::Lane(mv), Bool::FALSE, Bool::TRUE) => (false, mv),
+            (Atom::Lane(mv), Bool::TRUE, Bool::FALSE) => (true, mv),
+            _ => return None,
+        };
+        let site = ir.def_inst.get(&mv).copied()?;
+        let inst = ir.inst(site);
+        let Fields::Valu(v) = &inst.fields else {
+            return None;
+        };
+        if v.src.len() < 2 {
+            return None;
+        }
+        let arg_of = |op: &Operand| -> Option<SimpleArg> {
+            const_u32(op)
+                .map(SimpleArg::Const)
+                .or_else(|| read_op(inst, op).map(|x| SimpleArg::Val(ir.strip_mov(x))))
+        };
+        let a = arg_of(&v.src[0])?;
+        let b_arg = arg_of(&v.src[1])?;
+        let is_eq = match inst.name() {
+            "v_cmp_eq_u32" | "v_cmpx_eq_u32" | "v_cmp_eq_i32" | "v_cmpx_eq_i32" => !flipped,
+            "v_cmp_ne_u32" | "v_cmpx_ne_u32" | "v_cmp_ne_i32" | "v_cmpx_ne_i32" => flipped,
+            _ => return None,
+        };
+        Some((is_eq, a, b_arg))
+    };
+
     for site in merge_mov_sites {
         let inst = ir.inst(site);
         if inst.name() != "v_mov_b32" {
@@ -3518,36 +3590,92 @@ fn find_triangle_hit_info(
                 CallbackKind::Inline { .. } => {
                     let g = st.guards[site.0][site.1];
                     if g == inline_entry_guard {
-                        Some(CommitDecision::Always)
+                        SiteDecision::Commit(CommitDecision::Always)
                     } else if let Some(gb) = g {
-                        Some(CommitDecision::GuardBool(gb))
+                        if !bool_dominates_cb_commit(gb) {
+                            return Err("inline EXEC-masked commit does not dominate callback commit".to_owned());
+                        }
+                        SiteDecision::Commit(CommitDecision::GuardBool(gb))
                     } else {
-                        Some(CommitDecision::Always)
+                        SiteDecision::Commit(CommitDecision::Always)
                     }
                 }
-                CallbackKind::Blocks { .. } => Some(CommitDecision::Always),
+                CallbackKind::Blocks { .. } => blocks_site_decision(site)?,
             }
         } else {
-            // `tri_merge_block[merge_start..]`: if it copies a value produced inside `Inline` cb, inherit that guard!
+            // `tri_merge_block[merge_start..]`: ensure uniform reach and resolve guard polarity
+            // against non-opaque callback entry so opaque-only / ambiguous conditions never miscompile!
+            if st.reach[site.0] != st.reach[search_blk] {
+                return Err("tri_merge_block move reach differs from search_blk".to_owned());
+            }
+            let merge_g = st.guards[site.0][site.1];
             let src_guard = read_op(inst, &v.src[0])
                 .map(|sv| ir.strip_mov(sv))
                 .and_then(|sv| ir.def_inst.get(&sv).copied())
                 .filter(|s| cb_site_set.contains(s));
-            if let Some(ds) = src_guard {
-                if matches!(cb_kind, CallbackKind::Inline { .. }) {
-                    let g = st.guards[ds.0][ds.1];
-                    if g == inline_entry_guard {
-                        Some(CommitDecision::Always)
-                    } else {
-                        g.map(CommitDecision::GuardBool)
+
+            let resolve_src_guard = |ds: Site| -> Result<SiteDecision, String> {
+                match &cb_kind {
+                    CallbackKind::Inline { .. } => {
+                        let g = st.guards[ds.0][ds.1];
+                        if g == inline_entry_guard {
+                            Ok(SiteDecision::Commit(CommitDecision::Always))
+                        } else if let Some(gb) = g {
+                            if !bool_dominates_cb_commit(gb) {
+                                return Err("inline source guard does not dominate callback commit".to_owned());
+                            }
+                            Ok(SiteDecision::Commit(CommitDecision::GuardBool(gb)))
+                        } else {
+                            Ok(SiteDecision::Commit(CommitDecision::Always))
+                        }
                     }
-                } else if cb_dominates_merge(ds.0) {
-                    Some(CommitDecision::Always)
-                } else {
-                    None
+                    CallbackKind::Blocks { .. } => blocks_site_decision(ds),
                 }
+            };
+
+            if let Some(mg) = merge_g {
+                let Some(cb_g) = cb_active_bool else {
+                    return Err("ambiguous guarded move in tri_merge_block".to_owned());
+                };
+                let mut tri_merge_meets = crate::structure::Meets::default();
+                let can_nonop_bdd = st.bools.meet_seen(
+                    &[(st.reach[search_blk], true), (cb_g, true), (mg, true)],
+                    &mut tri_merge_meets,
+                );
+                let complementary_ni = ni_exec_bool.and_then(|nb| {
+                    let (n_eq, na, nb_arg) = simple_eq_cmp(nb)?;
+                    let (m_eq, ma, mb_arg) = simple_eq_cmp(mg)?;
+                    Some(n_eq != m_eq && ((na == ma && nb_arg == mb_arg) || (na == mb_arg && nb_arg == ma)))
+                }) == Some(true);
+                let can_nonop = can_nonop_bdd && !complementary_ni;
+                let can_nonop_skip = st.bools.meet_seen(
+                    &[(st.reach[search_blk], true), (cb_g, true), (mg, false)],
+                    &mut tri_merge_meets,
+                );
+                let can_op = st.bools.meet_seen(
+                    &[(st.reach[search_blk], true), (cb_g, false), (mg, true)],
+                    &mut tri_merge_meets,
+                );
+                if !can_nonop {
+                    if src_guard.is_some() {
+                        return Err("opaque-only tri_merge_block move reads callback value".to_owned());
+                    }
+                    SiteDecision::OpaqueOnly
+                } else if !can_nonop_skip {
+                    if let Some(ds) = src_guard {
+                        resolve_src_guard(ds)?
+                    } else {
+                        SiteDecision::Commit(CommitDecision::Always)
+                    }
+                } else if src_guard.is_none() && !can_op && bool_dominates_cb_commit(mg) {
+                    SiteDecision::Commit(CommitDecision::GuardBool(mg))
+                } else {
+                    return Err("ambiguous guarded move in tri_merge_block".to_owned());
+                }
+            } else if let Some(ds) = src_guard {
+                resolve_src_guard(ds)?
             } else {
-                Some(CommitDecision::Always)
+                SiteDecision::Commit(CommitDecision::Always)
             }
         };
 
@@ -3555,7 +3683,13 @@ fn find_triangle_hit_info(
             && feeds_latch_state_direct(ir, w, loop_blocks)
         {
             if cb_site_set.contains(&site) {
-                let dec = site_decision.ok_or("unguarded state write in callback")?;
+                let dec = match site_decision {
+                    SiteDecision::Commit(dec) => dec,
+                    SiteDecision::OpaqueOnly => continue,
+                    SiteDecision::NonDominating => {
+                        return Err("unguarded state write in callback".to_owned());
+                    }
+                };
                 match &guard_commit_decision {
                     None => guard_commit_decision = Some(dec),
                     Some(prev) if *prev == dec => {}
@@ -3612,23 +3746,27 @@ fn find_triangle_hit_info(
             _ => {}
         }
         if !from_merge_phi {
-            if let Some(dec) = site_decision {
-                // Do not override `Mask` or `MergeEdges` if this just forwards a `cndmask`/`phi` output!
-                let src_is_cndmask = ir
-                    .def_inst
-                    .get(&ir.strip_mov(src_v))
-                    .is_some_and(|s| ir.inst(*s).name() == "v_cndmask_b32" && cb_site_set.contains(s));
-                if !src_is_cndmask {
-                    match &guard_commit_decision {
-                        None => guard_commit_decision = Some(dec),
-                        Some(prev) if *prev == dec => {}
-                        Some(_) => {
-                            return Err("conflicting commit guards across direct callback moves".to_owned());
+            match site_decision {
+                SiteDecision::Commit(dec) => {
+                    // Do not override `Mask` or `MergeEdges` if this just forwards a `cndmask`/`phi` output!
+                    let src_is_cndmask = ir
+                        .def_inst
+                        .get(&ir.strip_mov(src_v))
+                        .is_some_and(|s| ir.inst(*s).name() == "v_cndmask_b32" && cb_site_set.contains(s));
+                    if !src_is_cndmask {
+                        match &guard_commit_decision {
+                            None => guard_commit_decision = Some(dec),
+                            Some(prev) if *prev == dec => {}
+                            Some(_) => {
+                                return Err("conflicting commit guards across direct callback moves".to_owned());
+                            }
                         }
                     }
                 }
-            } else {
-                return Err("callback write originates in non-dominating block".to_owned());
+                SiteDecision::OpaqueOnly => {}
+                SiteDecision::NonDominating => {
+                    return Err("callback write originates in non-dominating block".to_owned());
+                }
             }
         }
     }
@@ -4383,11 +4521,13 @@ fn extract_callback_region(
                     return Err("EXEC overwritten inside inline callback without restoring outer saved EXEC".to_owned());
                 }
                 exec_depth -= 1;
-            } else if exec_depth > 0 {
+            } else if saved_exec.is_some() && exec_depth > 0 {
                 exec_depth -= 1;
-            } else {
+            } else if saved_exec.is_some() {
                 end_idx = Some(i);
                 break;
+            } else {
+                return Err("EXEC restored inside inline callback without an identified outer save register".to_owned());
             }
         } else if exec_depth == 0 && !inst.name().starts_with("v_cmpx") {
             return Err(format!(
@@ -5098,6 +5238,18 @@ fn classify_live_outs(
                 ray_input_vals.extend(expand_forward_in_loop(ir, hp, header, loop_blocks));
             }
         }
+        // Any mutated back-edge input to a ray-input header PHI (`origin`/`dir`/`tmax`)
+        // is also a live ray state value, never dead BVH-internal scratch.
+        for phi in &p.blocks[header].phis {
+            if ray_input_vals.contains(&phi.value) {
+                for &bi in &back_edge_indices {
+                    if let Some(&arg) = phi.args.get(bi) {
+                        ray_input_vals.insert(arg);
+                        ray_input_vals.insert(ir.strip_mov(arg));
+                    }
+                }
+            }
+        }
 
         // Check if `v` is a scalar lane mask / EXEC-saved register only read by
         // `Structured` (e.g. `s_andn2_b32 s_active, s_active, exec`) — skip if
@@ -5112,14 +5264,15 @@ fn classify_live_outs(
         // live outside because a post-loop register-allocated array slot like
         // `for (i=0..4) v_cndmask(arr[1], arr[1], x, i==1)` leaves its initial
         // register value uninitialized on iteration 0!).
-        if is_pure_bvh_internal_scratch(
-            ir,
-            v,
-            header,
-            loop_blocks,
-            &tri.hit_and_cb_blocks,
-            &ray_input_vals,
-        ) || is_only_implicit_old_dst_outside(ir, v, loop_blocks, other_skipped)
+        if header_phi.is_none_or(|hp| !ray_input_vals.contains(&hp))
+            && (is_pure_bvh_internal_scratch(
+                ir,
+                v,
+                header,
+                loop_blocks,
+                &tri.hit_and_cb_blocks,
+                &ray_input_vals,
+            ) || is_only_implicit_old_dst_outside(ir, v, loop_blocks, other_skipped))
         {
             live_outs.push((v, LiveOutKind::DeadZero, None));
             continue;
@@ -5299,8 +5452,11 @@ fn find_invariant_preloop_source(
     let mut work = vec![start];
     let mut resolved: Option<Value> = None;
     while let Some(v) = work.pop() {
-        if !seen.insert(v) || seen.len() > 128 {
+        if !seen.insert(v) {
             continue;
+        }
+        if seen.len() > 128 {
+            return None;
         }
         if let Some(&site) = ir.def_inst.get(&v) {
             if !loop_blocks.contains(&site.0) {
@@ -5386,6 +5542,19 @@ fn is_pure_bvh_internal_scratch(
             }
             if hit_and_cb_blocks.contains(&site.0) {
                 return false;
+            }
+            let inst = ir.inst(site);
+            if matches!(
+                inst.name(),
+                "v_mov_b32" | "s_mov_b32" | "s_mov_b64" | "v_cndmask_b32" | "s_cselect_b32" | "s_cselect_b64"
+            ) {
+                for &(r, rv) in &inst.reads {
+                    if !matches!(r, Reg::Scc)
+                        && !matches!(r, Reg::S(c) if c == crate::ir::VCC || c == crate::ir::VCC + 1 || c == crate::ir::EXEC || c == crate::ir::EXEC + 1)
+                    {
+                        work.push(rv);
+                    }
+                }
             }
             saw_bvh_internal_def = true;
         } else if let Some(&(pb, pi)) = ir.def_phi.get(&v) {
