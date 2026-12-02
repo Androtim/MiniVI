@@ -1656,8 +1656,8 @@ fn non_waterfall_readfirstlane_and_multi_wave_lds_set_wave64_on_native_host() {
     assert_eq!(lowered.wave_size, Some(64));
 
     // 2. Multi-wave Wave64 LDS compute shader (group = 128 > 64) with no barrier
-    //    or other cross-lane instruction: emits WaveSize(64) on Wave64 hosts and
-    //    enters split_lds on Wave32-only hosts.
+    //    or other cross-lane instruction: emits WaveSize(64) on Wave64 hosts, while
+    //    Wave32-only hosts skip split_lds and do not emit WaveSize(64).
     let lds_native = wave64_cs_program(
         &[
             0x3402_0082, // v_lshlrev_b32 v1, 2, v0
@@ -1692,14 +1692,16 @@ fn non_waterfall_readfirstlane_and_multi_wave_lds_set_wave64_on_native_host() {
     };
     let w64 = lower(&parts).expect("lower multi-wave lds on wave64 host");
     assert_eq!(w64.wave_size, Some(64));
+    assert!(!w64.split_lds);
 
     let _guard32 = HostWaveGuard(super::TEST_HOST_WAVE.replace(Some(32)));
-    let w32 = lower(&parts).expect("lower multi-wave lds via split_lds on wave32 host");
-    assert_eq!(w32.wave_size, Some(32));
+    let w32 = lower(&parts).expect("lower multi-wave lds without split_lds on wave32 host");
+    assert_eq!(w32.wave_size, None);
+    assert!(!w32.split_lds);
     let modes = super::super::bitcode::census::barrier_modes(&w32.dxil).expect("barrier modes");
     assert!(
-        modes.contains(&9),
-        "split_lds must insert group barriers on Wave32 host, got {modes:?}"
+        !modes.contains(&9),
+        "multi-wave LDS without console_lanes must not insert split_lds barriers on Wave32 host, got {modes:?}"
     );
 
     // 3. Waterfall-only v_readfirstlane_b32 must NOT force WaveSize(64) on a Wave64 host.
@@ -1961,4 +1963,133 @@ fn native_wave64_vcc_branch_with_inactive_bits_widens_and_emits_wave_check() {
         let mut copy = shader.dxil.clone();
         v.validate(&mut copy).expect("DXIL validation failed");
     }
+}
+
+#[test]
+fn multi_wave_wave64_lds_skips_split_lds_and_wave64_on_wave32_host() {
+    let lower_with_wave = |native: &NativeProgram, host_wave: u32, pair_meetings: bool| {
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let io = io::raise(&p, native).expect("io::raise");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+        let _guard = HostWaveGuard(super::TEST_HOST_WAVE.replace(Some(host_wave)));
+        let parts = Parts {
+            native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        };
+        if pair_meetings {
+            super::with_pair_meetings(|| lower(&parts))
+        } else {
+            lower(&parts)
+        }
+    };
+
+    // 1. Full 32 KiB (8192 dwords = HOST_LDS_DWORDS) multi-wave Wave64 compute shader
+    //    with console_lanes == false (explicit s_barrier around LDS access).
+    let full_lds_native = wave64_cs_program(
+        &[
+            0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+            0x3A06_00BF, // v_xor_b32 v3, 63, v0
+            0x3406_0682, // v_lshlrev_b32 v3, 2, v3
+            0x4A04_0000, // v_add_nc_u32 v2, s0, v0
+            0xD834_0000,
+            0x0000_0201, // ds_write_b32 v1, v2
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xBF8A_0000, // s_barrier
+            0xD8D8_0000,
+            0x0400_0003, // ds_read_b32 v4, v3
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE070_1000,
+            0x8002_0401, // buffer_store_dword v4, v1, s[8:11], 0 offen
+        ],
+        128,
+        64, // 64 * 512 = 32768 bytes = 8192 dwords = HOST_LDS_DWORDS
+    );
+
+    // On Wave32-only host (even with pair meetings active), multi-wave LDS without
+    // console_lanes must not force split_lds + halves/pairs (which would exceed 32 KiB)
+    // and must not emit WaveSize(64).
+    for pair_meetings in [false, true] {
+        let w32 = lower_with_wave(&full_lds_native, 32, pair_meetings)
+            .expect("32 KiB multi-wave LDS shader must lower on Wave32 host");
+        assert!(!w32.split_lds, "pair_meetings={pair_meetings}: split_lds must stay false");
+        assert_ne!(w32.wave_size, Some(64), "pair_meetings={pair_meetings}: never emit WaveSize(64) on Wave32 host");
+        assert_eq!(w32.wave_size, None);
+        assert_eq!(
+            w32.lds_dwords,
+            super::HOST_LDS_DWORDS,
+            "pair_meetings={pair_meetings}: halves/pairs must not inflate 32 KiB LDS"
+        );
+    }
+
+    // On RDNA 4 / Wave64 host, multi-wave Wave64 LDS compute shader emits WaveSize(64).
+    let w64 = lower_with_wave(&full_lds_native, 64, false)
+        .expect("32 KiB multi-wave LDS shader must lower on Wave64 host");
+    assert_eq!(w64.wave_size, Some(64));
+    assert!(!w64.split_lds);
+
+    // 2. Multi-wave Wave64 LDS shader with divergent LDS access (console_lanes == false):
+    //    must still avoid split_lds and WaveSize(64) on Wave32-only host, while emitting
+    //    WaveSize(64) on Wave64 host.
+    let divergent_lds_native = wave64_cs_program(
+        &[
+            0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+            0x3A06_00BF, // v_xor_b32 v3, 63, v0
+            0x3406_0682, // v_lshlrev_b32 v3, 2, v3
+            0x4A04_0000, // v_add_nc_u32 v2, s0, v0
+            0x7E08_0280, // v_mov_b32 v4, 0
+            0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+            0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+            0xBF88_0005, // s_cbranch_execz +5 -> restore
+            0xD834_0000,
+            0x0000_0201, // ds_write_b32 v1, v2
+            0xD8D8_0000,
+            0x0400_0003, // ds_read_b32 v4, v3
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+            0xE070_1000,
+            0x8002_0401, // buffer_store_dword v4, v1, s[8:11], 0 offen
+        ],
+        128,
+        1,
+    );
+    let div_w32 = lower_with_wave(&divergent_lds_native, 32, false)
+        .expect("multi-wave divergent LDS without console_lanes lowers on Wave32 host");
+    assert!(!div_w32.split_lds);
+    assert_eq!(div_w32.wave_size, None);
+    let div_w64 = lower_with_wave(&divergent_lds_native, 64, false)
+        .expect("multi-wave divergent LDS lowers on Wave64 host");
+    assert_eq!(div_w64.wave_size, Some(64));
+
+    // 3. Single-wave (one_wave && s.lds_dwords > 0) behavior stays unchanged on Wave32 hosts.
+    let one_wave_lds = wave64_cs_program(
+        &[
+            0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+            0x3A06_00BF, // v_xor_b32 v3, 63, v0
+            0x3406_0682, // v_lshlrev_b32 v3, 2, v3
+            0x4A04_0000, // v_add_nc_u32 v2, s0, v0
+            0xD834_0000,
+            0x0000_0201, // ds_write_b32 v1, v2
+            0xD8D8_0000,
+            0x0400_0003, // ds_read_b32 v4, v3
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE070_1000,
+            0x8002_0401, // buffer_store_dword v4, v1, s[8:11], 0 offen
+        ],
+        64,
+        1,
+    );
+    let single_w32 = lower_with_wave(&one_wave_lds, 32, false)
+        .expect("single-wave LDS keeps split_lds on Wave32 host");
+    assert!(single_w32.split_lds);
+    assert_eq!(single_w32.wave_size, Some(32));
+    let single_modes = super::super::bitcode::census::barrier_modes(&single_w32.dxil).expect("barrier modes");
+    assert!(single_modes.contains(&9), "single-wave split_lds must insert group barriers, got {single_modes:?}");
 }

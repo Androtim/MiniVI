@@ -76,6 +76,12 @@ pub(crate) struct Lowered {
     /// Whether the program declares D3D12's early depth-stencil test.
     #[cfg(test)]
     pub early_depth: bool,
+    /// Whether Wave32 split-LDS group barriers were enabled.
+    #[cfg(test)]
+    pub split_lds: bool,
+    /// Final LDS allocation in dwords (including any lowering scratch).
+    #[cfg(test)]
+    pub lds_dwords: u32,
 }
 
 pub(crate) struct Parts<'a> {
@@ -1919,7 +1925,10 @@ impl<'a> Lower<'a> {
             }) || lane_constant_masks(x.st)
                 // (a branch the wave takes together asks the wave)
                 || !x.st.wide.is_empty();
-            let lds_wave = s.lds_dwords > 0 && (one_wave || x.native.wave64);
+            // Multi-wave Wave64 LDS compute shaders without intra-wave barriers only
+            // require explicit WaveSize(64) on hosts supporting 64-lane waves (RDNA 4);
+            // Wave32-only hosts only enter `split_lds` for single-wave LDS sharing.
+            let lds_wave = s.lds_dwords > 0 && (one_wave || (x.native.wave64 && host_max_wave() >= 64));
             // A host whose waves are at most 32 lanes (NVIDIA) refuses `WaveSize(64)`. A console
             // wave64 program whose cross-lane code stays inside 32-lane halves – DPP rows,
             // `ds_swizzle`, `v_permlane16` / `v_permlanex16`, which the ISA confines there – runs
@@ -2943,6 +2952,10 @@ impl<'a> Lower<'a> {
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
             #[cfg(test)]
             early_depth: self.s.flags & flags::EARLY_DEPTH_STENCIL != 0,
+            #[cfg(test)]
+            split_lds: self.split_lds,
+            #[cfg(test)]
+            lds_dwords: self.s.lds_dwords,
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
