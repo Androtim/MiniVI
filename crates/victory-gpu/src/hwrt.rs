@@ -37,7 +37,7 @@ use budget::{
     table_entries,
 };
 use sanitize::{
-    OwnedBuild, OwnedGeometry, PostbuildAnswer, SANITIZE_HLSL, TITLE_MESHLET_IFMT,
+    OwnedBuild, OwnedGeometry, POSTBUILD_HLSL, PostbuildAnswer, SANITIZE_HLSL, TITLE_MESHLET_IFMT,
     TITLE_QUANT24_VFMT, align_stage, dxr_vertex_align, format_bytes, input_bytes, pc_build_flags,
     pc_index_format, pc_vertex_format, postbuild_answer, read_geometries, read_value, read_values,
     sanitize_chunks, told_size,
@@ -182,7 +182,6 @@ struct PreparedBlas<'a> {
     geoms: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
     topology: Vec<u64>,
     patches: Vec<(usize, u8)>,
-    input_shadows: Vec<ID3D12Resource>,
     postbuild: &'a [(u64, u32)],
 }
 
@@ -196,7 +195,6 @@ struct ReadyBlas<'a> {
     src_as: Option<Arc<HostAs>>,
     source_gpu_va: u64,
     scratch_off: u64,
-    input_shadows: Vec<ID3D12Resource>,
     postbuild: &'a [(u64, u32)],
 }
 
@@ -444,6 +442,8 @@ struct HwRtManager {
     sanitize_root: ID3D12RootSignature,
     clamp_ib_pso: ID3D12PipelineState,
     copy_vb_pso: ID3D12PipelineState,
+    postbuild_root: ID3D12RootSignature,
+    postbuild_pso: ID3D12PipelineState,
     inactive: ID3D12Resource,
     leases: Mutex<LeasePool<ID3D12Resource>>,
     as_pool: Mutex<AsPool<ID3D12Resource>>,
@@ -539,6 +539,21 @@ impl HwRtManager {
             let clamp = pso(&clamp_code)?;
             let copy = pso(&copy_code)?;
             (root, clamp, copy)
+        };
+        let pb_code = crate::host::compile(POSTBUILD_HLSL, s!("write_postbuild"), s!("cs_5_1"))?;
+        // SAFETY: compiled shader carries its own root signature.
+        let (postbuild_root, postbuild_pso) = unsafe {
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, &pb_code)?;
+            let pso: ID3D12PipelineState =
+                device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: pb_code.as_ptr().cast(),
+                        BytecodeLength: pb_code.len(),
+                    },
+                    ..Default::default()
+                })?;
+            (root, pso)
         };
         let inactive = {
             let mut res: Option<ID3D12Resource> = None;
@@ -645,6 +660,8 @@ impl HwRtManager {
             sanitize_root,
             clamp_ib_pso,
             copy_vb_pso,
+            postbuild_root,
+            postbuild_pso,
             inactive,
             leases: Mutex::new(LeasePool::new()),
             as_pool: Mutex::new(AsPool::new()),
@@ -1216,6 +1233,7 @@ impl HwRtManager {
         &self,
         list: &HostList,
         list4: &ID3D12GraphicsCommandList4,
+        bound: &mut bool,
         wave: &mut Vec<ReadyBlas<'_>>,
         wave_scratch: u64,
     ) {
@@ -1232,9 +1250,6 @@ impl HwRtManager {
         };
 
         for r in wave.iter() {
-            for buf in &r.input_shadows {
-                list.shadow_to(buf, D3D12_RESOURCE_STATE_GENERIC_READ);
-            }
             list.hold(Box::new(r.dest_as.clone()));
             if let Some(ref src) = r.src_as {
                 list.hold(Box::new(src.clone()));
@@ -1279,6 +1294,7 @@ impl HwRtManager {
                 self.emit_postbuild(
                     list,
                     list4,
+                    bound,
                     r.dest_as.gpu_va,
                     r.dest_as.result_size,
                     r.postbuild,
@@ -1307,6 +1323,7 @@ impl HwRtManager {
         &self,
         list: &HostList,
         list4: &ID3D12GraphicsCommandList4,
+        bound: &mut bool,
         stage: &mut Vec<u8>,
         prepared: &mut Vec<PreparedBlas<'_>>,
         work: &mut Work,
@@ -1330,7 +1347,7 @@ impl HwRtManager {
             // SAFETY: open list, work buffers held by `list`.
             unsafe { list4.ResourceBarrier(&to_read) };
         }
-        self.flush_blas_waves(list, list4, stage, prepared);
+        self.flush_blas_waves(list, list4, bound, stage, prepared);
         let to_uav: Vec<D3D12_RESOURCE_BARRIER> = touched
             .iter()
             .map(|b| {
@@ -1351,6 +1368,7 @@ impl HwRtManager {
         &self,
         list: &HostList,
         list4: &ID3D12GraphicsCommandList4,
+        bound: &mut bool,
         stage: &mut Vec<u8>,
         prepared: &mut Vec<PreparedBlas<'_>>,
     ) {
@@ -1516,7 +1534,7 @@ impl HwRtManager {
                     || (w.source_gpu_va != 0 && w.source_gpu_va == dest_gpu)
             });
             if !wave.is_empty() && (hazard || wave_scratch + need_aligned > MAX_WAVE_SCRATCH) {
-                self.emit_blas_wave(list, list4, &mut wave, wave_scratch);
+                self.emit_blas_wave(list, list4, bound, &mut wave, wave_scratch);
                 wave_scratch = 0;
             }
             let scratch_off = wave_scratch;
@@ -1531,11 +1549,10 @@ impl HwRtManager {
                 src_as,
                 source_gpu_va,
                 scratch_off,
-                input_shadows: pb.input_shadows,
                 postbuild: pb.postbuild,
             });
         }
-        self.emit_blas_wave(list, list4, &mut wave, wave_scratch);
+        self.emit_blas_wave(list, list4, bound, &mut wave, wave_scratch);
     }
 
     fn job_of(&self, b: &OwnedBuild) -> BlasJob {
@@ -1755,7 +1772,6 @@ impl HwRtManager {
                 Vec::with_capacity(b.geometries.len());
             let mut topology: Vec<u64> = Vec::with_capacity(b.geometries.len());
             let mut patches: Vec<(usize, u8)> = Vec::new();
-            let mut input_shadows: Vec<ID3D12Resource> = Vec::new();
 
             for g in &b.geometries {
                 let gi = host_geoms.len();
@@ -1774,8 +1790,7 @@ impl HwRtManager {
                             &mut stage,
                             &mut work,
                         ) {
-                            Some((desc, staged, inputs)) => {
-                                input_shadows.extend(inputs);
+                            Some((desc, staged)) => {
                                 for (bit, kind) in [(1u8, 1u8), (2, 2), (4, 3)] {
                                     if staged & bit != 0 {
                                         patches.push((gi, kind));
@@ -1798,19 +1813,9 @@ impl HwRtManager {
                         start_address,
                         stride,
                     } => {
-                        let desc = match self.prepare_aabbs(
-                            list,
-                            gflags,
-                            count,
-                            start_address,
-                            stride,
-                        ) {
-                            Some((desc, sh_buf)) => {
-                                input_shadows.push(sh_buf);
-                                desc
-                            }
-                            None => self.inactive_geometry(false, gflags),
-                        };
+                        let desc = self
+                            .prepare_aabbs(list, gflags, count, start_address, stride)
+                            .unwrap_or_else(|| self.inactive_geometry(false, gflags));
                         host_geoms.push(desc);
                         topology.push(0);
                     }
@@ -1826,13 +1831,13 @@ impl HwRtManager {
                     geoms: host_geoms,
                     topology,
                     patches,
-                    input_shadows,
                     postbuild: &b.postbuild,
                 });
                 if stage.len() >= (16 << 20) {
                     self.flush_blas_batch(
                         list,
                         &list4,
+                        bound,
                         &mut stage,
                         &mut prepared,
                         &mut work,
@@ -1843,6 +1848,7 @@ impl HwRtManager {
         self.flush_blas_batch(
             list,
             &list4,
+            bound,
             &mut stage,
             &mut prepared,
             &mut work,
@@ -1857,7 +1863,7 @@ impl HwRtManager {
         count: u64,
         start_address: u64,
         stride: u64,
-    ) -> Option<(D3D12_RAYTRACING_GEOMETRY_DESC, ID3D12Resource)> {
+    ) -> Option<D3D12_RAYTRACING_GEOMETRY_DESC> {
         if start_address == 0 || count == 0 || stride < 24 || !stride.is_multiple_of(8) {
             return None;
         }
@@ -1869,22 +1875,19 @@ impl HwRtManager {
         if host_aabb == 0 || !host_aabb.is_multiple_of(8) {
             return None;
         }
-        Some((
-            D3D12_RAYTRACING_GEOMETRY_DESC {
-                Type: D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS,
-                Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(gflags as i32),
-                Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
-                    AABBs: D3D12_RAYTRACING_GEOMETRY_AABBS_DESC {
-                        AABBCount: count,
-                        AABBs: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
-                            StartAddress: host_aabb,
-                            StrideInBytes: stride,
-                        },
+        Some(D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS,
+            Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(gflags as i32),
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                AABBs: D3D12_RAYTRACING_GEOMETRY_AABBS_DESC {
+                    AABBCount: count,
+                    AABBs: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                        StartAddress: host_aabb,
+                        StrideInBytes: stride,
                     },
                 },
             },
-            sh.buffer.clone(),
-        ))
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1897,7 +1900,7 @@ impl HwRtManager {
         g: &OwnedGeometry,
         stage: &mut Vec<u8>,
         work: &mut Work,
-    ) -> Option<(D3D12_RAYTRACING_GEOMETRY_DESC, u8, Vec<ID3D12Resource>)> {
+    ) -> Option<(D3D12_RAYTRACING_GEOMETRY_DESC, u8)> {
         let OwnedGeometry::Triangles {
             flags: gflags,
             transform3x4,
@@ -1916,7 +1919,6 @@ impl HwRtManager {
             return None;
         }
         let mut staged = 0u8;
-        let mut inputs: Vec<ID3D12Resource> = Vec::new();
         let actual_stride = vertex_stride & 0x7FFF;
 
         if vertex_format == TITLE_QUANT24_VFMT {
@@ -1994,7 +1996,6 @@ impl HwRtManager {
                 let tris = icount / 3;
                 let dst_bytes = u64::from(tris).checked_mul(12)?;
                 let dst = self.work(list, work, dst_bytes)?;
-                list.shadow_to(&sh_ib.buffer, D3D12_RESOURCE_STATE_GENERIC_READ);
                 #[cfg(feature = "diagnostics")]
                 list.note_op(|| {
                     format!("hardware RT: index clamp, {tris} triangles, {vertex_count} vertices")
@@ -2031,7 +2032,6 @@ impl HwRtManager {
             } else {
                 2
             };
-            list.shadow_to(&sh.buffer, D3D12_RESOURCE_STATE_GENERIC_READ);
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("hardware RT: vertex copy, {vcount_eff} vertices"));
             self.sanitize(
@@ -2047,8 +2047,6 @@ impl HwRtManager {
             *bound = true;
             SANITY[1].fetch_add(1, Ordering::Relaxed);
             (vfmt, host_vb, vstride) = (DXGI_FORMAT_R32G32B32_FLOAT, dst, 12);
-        } else {
-            inputs.push(sh.buffer.clone());
         }
 
         let host_tx = if transform3x4 != 0 {
@@ -2057,7 +2055,6 @@ impl HwRtManager {
                 list.keep(&sh_tx.buffer);
                 let tx = sh_tx.gpu(transform3x4);
                 if tx.is_multiple_of(16) {
-                    inputs.push(sh_tx.buffer.clone());
                     tx
                 } else {
                     let mut buf = [0u8; 48];
@@ -2097,7 +2094,6 @@ impl HwRtManager {
                 },
             },
             staged,
-            inputs,
         ))
     }
 
@@ -2252,7 +2248,6 @@ impl HwRtManager {
         {
             src_shadow.refresh(list, b.instance_descs_va, ibytes);
             list.keep(&src_shadow.buffer);
-            list.shadow_to(&src_shadow.buffer, D3D12_RESOURCE_STATE_GENERIC_READ);
             let src_gpu = src_shadow.gpu(b.instance_descs_va);
             let src_bias = (src_gpu & 15) as u32;
             let src_aligned = src_gpu & !15;
@@ -2358,6 +2353,7 @@ impl HwRtManager {
         self.emit_postbuild(
             list,
             &list4,
+            bound,
             dest_as.gpu_va,
             dest_as.result_size,
             &b.postbuild,
@@ -2425,6 +2421,7 @@ impl HwRtManager {
         &self,
         list: &HostList,
         list4: &ID3D12GraphicsCommandList4,
+        bound: &mut bool,
         as_gpu_va: u64,
         told: u64,
         descs: &[(u64, u32)],
@@ -2437,65 +2434,68 @@ impl HwRtManager {
             list.keep(&pool.postbuild);
             pool.postbuild.clone()
         };
+        // SAFETY: live internal postbuild buffer kept in `UNORDERED_ACCESS`.
+        let pb_va = unsafe { pb_buf.GetGPUVirtualAddress() };
+        let uav_barrier = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            ..Default::default()
+        };
         for &(dest_va, info_type) in descs {
             if dest_va == 0 {
                 continue;
             }
-            let (pc_type, bytes) = match postbuild_answer(info_type, told) {
+            let (mut params, bytes, native_pb) = match postbuild_answer(info_type, told) {
                 PostbuildAnswer::Skip => continue,
                 PostbuildAnswer::Size(size) => {
-                    let Some(sh) = crate::shadow::find(dest_va, 8) else {
+                    ([size as u32, (size >> 32) as u32, 0, 0], 8u64, None)
+                }
+                PostbuildAnswer::Host(t, bytes) => {
+                    let Ok(dwords) = u32::try_from(bytes / 4) else {
                         continue;
                     };
-                    sh.refresh(list, dest_va, 8);
-                    sh.gpu_writes(list, dest_va, 8);
-                    list.keep(&sh.buffer);
-                    // SAFETY: live shadow resource.
-                    let at = unsafe { sh.buffer.GetGPUVirtualAddress() } + sh.offset(dest_va);
-                    let words = [(0u64, size as u32), (4, (size >> 32) as u32)].map(|(k, v)| {
-                        D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
-                            Dest: at + k,
-                            Value: v,
-                        }
-                    });
-                    list.shadow_to(&sh.buffer, D3D12_RESOURCE_STATE_COPY_DEST);
-                    // SAFETY: open list; shadow is kept in `COPY_DEST` and returned to `COMMON`.
-                    unsafe {
-                        list4.WriteBufferImmediate(2, words.as_ptr(), None);
+                    if dwords == 0 {
+                        continue;
                     }
-                    list.shadow_to(&sh.buffer, D3D12_RESOURCE_STATE_COMMON);
-                    continue;
+                    ([0u32, 0, 0, dwords], bytes, Some(t))
                 }
-                PostbuildAnswer::Host(t, bytes) => (t, bytes),
             };
             let Some(sh) = crate::shadow::find(dest_va, bytes) else {
                 continue;
             };
+            let dst_gpu = sh.gpu(dest_va);
+            if dst_gpu == 0 || !dst_gpu.is_multiple_of(4) {
+                continue;
+            }
             sh.refresh(list, dest_va, bytes);
             sh.gpu_writes(list, dest_va, bytes);
             list.keep(&sh.buffer);
-            let pb_desc = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
-                // SAFETY: live postbuild buffer.
-                DestBuffer: unsafe { pb_buf.GetGPUVirtualAddress() },
-                InfoType: pc_type,
-            };
-            list.shadow_to(&sh.buffer, D3D12_RESOURCE_STATE_COPY_DEST);
-            // SAFETY: open list, live postbuild & shadow buffers kept on list.
-            unsafe {
-                list4.EmitRaytracingAccelerationStructurePostbuildInfo(&pb_desc, &[as_gpu_va]);
-                list4.ResourceBarrier(&[crate::host::transition(
-                    &pb_buf,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                )]);
-                list4.CopyBufferRegion(&sh.buffer, sh.offset(dest_va), &pb_buf, 0, bytes);
-                list4.ResourceBarrier(&[crate::host::transition(
-                    &pb_buf,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                )]);
+            params[2] = (dst_gpu & 15) as u32;
+            let dst_aligned = dst_gpu & !15;
+            if let Some(pc_type) = native_pb {
+                let pb_desc = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                    DestBuffer: pb_va,
+                    InfoType: pc_type,
+                };
+                // SAFETY: open list4; `pb_buf` stays in `UNORDERED_ACCESS` and `uav_barrier`
+                // sequences the AS postbuild write before `write_postbuild` reads it.
+                unsafe {
+                    list4.EmitRaytracingAccelerationStructurePostbuildInfo(&pb_desc, &[as_gpu_va]);
+                    list4.ResourceBarrier(std::slice::from_ref(&uav_barrier));
+                }
             }
-            list.shadow_to(&sh.buffer, D3D12_RESOURCE_STATE_COMMON);
+            // SAFETY: open list4; `Shadow::buffer` has `ALLOW_UNORDERED_ACCESS`, implicitly
+            // promotes from `COMMON` with zero `BEFORE_AFTER` mismatch, and `pb_buf` stays in
+            // `UNORDERED_ACCESS`; trailing `uav_barrier` publishes the write cleanly.
+            unsafe {
+                list4.SetComputeRootSignature(&self.postbuild_root);
+                list4.SetPipelineState(&self.postbuild_pso);
+                list4.SetComputeRoot32BitConstants(0, 4, params.as_ptr().cast(), 0);
+                list4.SetComputeRootUnorderedAccessView(1, dst_aligned);
+                list4.SetComputeRootUnorderedAccessView(2, pb_va);
+                list4.Dispatch(1, 1, 1);
+                list4.ResourceBarrier(std::slice::from_ref(&uav_barrier));
+            }
+            *bound = true;
         }
     }
 
@@ -3068,7 +3068,7 @@ mod tests {
     }
 
     #[test]
-    fn host_list_shadow_states_survive_multi_wave_cross_chunk_and_close_under_debug_layer() {
+    fn postbuild_uav_shader_writes_after_reads_and_copies_under_debug_layer() {
         let Some(host) = crate::host::host() else {
             return;
         };
@@ -3076,51 +3076,175 @@ mod tests {
         let Ok(list) = host.new_list() else {
             return;
         };
-        let Some((src_upload, src_ptr)) = host.shared_buffer(4096) else {
-            return;
-        };
-        let Some(dst_default) = host.uav_buffer(4096) else {
+        let Some((shared_buf, shared_ptr)) = host.shared_buffer(4096) else {
             return;
         };
         let Some(default_buf) = host.uav_buffer(4096) else {
             return;
         };
-        // SAFETY: mapped host buffer.
-        unsafe { (src_ptr as *mut u32).write_volatile(0xA5A5_5A5A) };
+        let Some((pb_src_up, pb_src_ptr)) = host.shared_buffer(256) else {
+            return;
+        };
+        let pb_buf = match create_default_buffer(
+            &host.device,
+            256,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        ) {
+            Ok(b) => b,
+            Err(_) => return,
+        };
+        let Ok(pb_code) = crate::host::compile(POSTBUILD_HLSL, s!("write_postbuild"), s!("cs_5_1"))
+        else {
+            return;
+        };
+        let Ok(san_code) = crate::host::compile(SANITIZE_HLSL, s!("copy_vb"), s!("cs_5_1")) else {
+            return;
+        };
+        // SAFETY: compiled shaders carry their own root signatures.
+        let (pb_root, pb_pso, san_root, san_pso) = unsafe {
+            let pr: ID3D12RootSignature = host.device.CreateRootSignature(0, &pb_code).unwrap();
+            let pp: ID3D12PipelineState = host
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&pr),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: pb_code.as_ptr().cast(),
+                        BytecodeLength: pb_code.len(),
+                    },
+                    ..Default::default()
+                })
+                .unwrap();
+            let sr: ID3D12RootSignature = host.device.CreateRootSignature(0, &san_code).unwrap();
+            let sp: ID3D12PipelineState = host
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&sr),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: san_code.as_ptr().cast(),
+                        BytecodeLength: san_code.len(),
+                    },
+                    ..Default::default()
+                })
+                .unwrap();
+            (pr, pp, sr, sp)
+        };
+        list.keep(&shared_buf);
+        list.keep(&default_buf);
+        list.keep(&pb_src_up);
+        list.keep(&pb_buf);
 
-        // Wave 1: prior read + UAV + postbuild write cycle on the same buffer.
-        list.shadow_to(&default_buf, D3D12_RESOURCE_STATE_GENERIC_READ);
-        list.shadow_to(&default_buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        list.shadow_to(&default_buf, D3D12_RESOURCE_STATE_GENERIC_READ);
-        list.shadow_to(&default_buf, D3D12_RESOURCE_STATE_COPY_DEST);
-        // SAFETY: open list; `src_upload` in GENERIC_READ, `default_buf` in COPY_DEST.
-        unsafe { list.list.CopyBufferRegion(&default_buf, 0, &src_upload, 0, 64) };
-        list.shadow_to(&default_buf, D3D12_RESOURCE_STATE_COMMON);
-
-        // Wave 2: re-read after COMMON return -> second postbuild write cycle (tests Finding #2 Paths 1/3).
-        list.shadow_to(&default_buf, D3D12_RESOURCE_STATE_GENERIC_READ);
-        list.shadow_to(&default_buf, D3D12_RESOURCE_STATE_COPY_DEST);
-        if let Ok(list4) = list.list.cast::<ID3D12GraphicsCommandList4>() {
-            // SAFETY: live default buffer in COPY_DEST; 8-byte aligned GPU VA.
-            let gpu = unsafe { default_buf.GetGPUVirtualAddress() };
-            let params = [
-                D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
-                    Dest: gpu,
-                    Value: 0x1234_5678,
-                },
-                D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
-                    Dest: gpu + 4,
-                    Value: 0x9ABC_DEF0,
-                },
-            ];
-            // SAFETY: open list4; valid GPU VA in COPY_DEST.
-            unsafe { list4.WriteBufferImmediate(2, params.as_ptr(), None) };
+        // Seed `pb_src_up` for 16-byte serialization header copy and clear target words in `shared_buf`.
+        // SAFETY: persistently mapped shared buffers.
+        unsafe {
+            let p = pb_src_ptr.cast::<u32>();
+            for i in 0..4 {
+                p.add(i).write_volatile(0x1111_0000 + i as u32);
+            }
+            let s = shared_ptr.cast::<u32>();
+            for i in 0..16 {
+                s.add(i).write_volatile(0);
+            }
         }
-        list.shadow_to(&default_buf, D3D12_RESOURCE_STATE_COMMON);
+        let uav = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            ..Default::default()
+        };
+        // SAFETY: live D3D12 resources.
+        let (shared_va, default_va, pb_va) = unsafe {
+            (
+                shared_buf.GetGPUVirtualAddress(),
+                default_buf.GetGPUVirtualAddress(),
+                pb_buf.GetGPUVirtualAddress(),
+            )
+        };
 
-        // If WARP supports DXR, verify real BuildRaytracingAccelerationStructure
-        // reads `default_buf` in GENERIC_READ across two waves with postbuild writes
-        // to the exact same buffer between waves without debug layer errors.
+        // Prior SRV reads + CopyBufferRegion on `default_buf` and `shared_buf` (both stay in COMMON),
+        // followed by 8-byte (`mode=0` at +8) and 16-byte (`mode=4` at +12) `write_postbuild` UAV writes.
+        // SAFETY: open list; all resources kept on `list` and valid alignments.
+        unsafe {
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &pb_buf,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )]);
+            list.list.CopyBufferRegion(&pb_buf, 0, &pb_src_up, 0, 16);
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &pb_buf,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+
+            // Wave 1: prior SRV read of `default_buf`, then 8-byte `write_postbuild` at +8.
+            list.list.SetComputeRootSignature(&san_root);
+            list.list.SetPipelineState(&san_pso);
+            list.list.SetComputeRoot32BitConstants(0, 4, [1u32, 12, 0, 3].as_ptr().cast(), 0);
+            list.list.SetComputeRootShaderResourceView(1, default_va);
+            list.list.SetComputeRootUnorderedAccessView(2, pb_va);
+            list.list.Dispatch(1, 1, 1);
+            list.list.ResourceBarrier(std::slice::from_ref(&uav));
+
+            list.list.SetComputeRootSignature(&pb_root);
+            list.list.SetPipelineState(&pb_pso);
+            list.list.SetComputeRoot32BitConstants(
+                0,
+                4,
+                [0x1234_5678u32, 0x9ABC_DEF0, 8, 0].as_ptr().cast(),
+                0,
+            );
+            list.list.SetComputeRootUnorderedAccessView(1, default_va);
+            list.list.SetComputeRootUnorderedAccessView(2, pb_va);
+            list.list.Dispatch(1, 1, 1);
+            list.list.ResourceBarrier(std::slice::from_ref(&uav));
+
+            // Wave 2: re-read `default_buf` as SRV + copy to `shared_buf`, then write 8-byte and 16-byte
+            // postbuild payloads into `shared_buf` at non-16-byte offsets (+8 and +28 -> aligned+12).
+            list.list.SetComputeRootSignature(&san_root);
+            list.list.SetPipelineState(&san_pso);
+            list.list.SetComputeRoot32BitConstants(0, 4, [1u32, 12, 0, 3].as_ptr().cast(), 0);
+            list.list.SetComputeRootShaderResourceView(1, default_va);
+            list.list.SetComputeRootUnorderedAccessView(2, pb_va);
+            list.list.Dispatch(1, 1, 1);
+            list.list.ResourceBarrier(std::slice::from_ref(&uav));
+
+            list.list.CopyBufferRegion(&shared_buf, 0, &default_buf, 0, 16);
+
+            list.list.SetComputeRootSignature(&pb_root);
+            list.list.SetPipelineState(&pb_pso);
+            list.list.SetComputeRoot32BitConstants(
+                0,
+                4,
+                [0xDEAD_BEEFu32, 0xCAFE_BABE, 8, 0].as_ptr().cast(),
+                0,
+            );
+            list.list.SetComputeRootUnorderedAccessView(1, shared_va);
+            list.list.SetComputeRootUnorderedAccessView(2, pb_va);
+            list.list.Dispatch(1, 1, 1);
+            list.list.ResourceBarrier(std::slice::from_ref(&uav));
+
+            // Reload `pb_buf[0..16]` and write 16-byte `mode=4` at `shared_va + 28` (`aligned = +16`, `bias = 12`).
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &pb_buf,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )]);
+            list.list.CopyBufferRegion(&pb_buf, 0, &pb_src_up, 0, 16);
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &pb_buf,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+            list.list.SetComputeRootSignature(&pb_root);
+            list.list.SetPipelineState(&pb_pso);
+            list.list.SetComputeRoot32BitConstants(0, 4, [0u32, 0, 12, 4].as_ptr().cast(), 0);
+            list.list.SetComputeRootUnorderedAccessView(1, shared_va + 16);
+            list.list.SetComputeRootUnorderedAccessView(2, pb_va);
+            list.list.Dispatch(1, 1, 1);
+            list.list.ResourceBarrier(std::slice::from_ref(&uav));
+        }
+
+        // If WARP supports DXR, verify BuildRaytracingAccelerationStructure + EmitPostbuildInfo
+        // + write_postbuild across two waves into `default_buf` with zero barriers on `default_buf`.
         if let Ok(device5) = host.device.cast::<ID3D12Device5>()
             && let Ok(list4) = list.list.cast::<ID3D12GraphicsCommandList4>()
             && raytracing_tier(&host.device) != D3D12_RAYTRACING_TIER_NOT_SUPPORTED
@@ -3137,8 +3261,7 @@ mod tests {
                         VertexCount: 3,
                         IndexBuffer: 0,
                         VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
-                            // SAFETY: live default buffer.
-                            StartAddress: unsafe { default_buf.GetGPUVirtualAddress() },
+                            StartAddress: default_va,
                             StrideInBytes: 12,
                         },
                     },
@@ -3156,121 +3279,77 @@ mod tests {
             let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
             // SAFETY: valid device5 + inputs.
             unsafe { device5.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
-            let make_buf = |bytes: u64, state: D3D12_RESOURCE_STATES| -> Option<ID3D12Resource> {
-                let mut res: Option<ID3D12Resource> = None;
-                let props = D3D12_HEAP_PROPERTIES {
-                    Type: D3D12_HEAP_TYPE_DEFAULT,
-                    ..Default::default()
-                };
-                let desc = D3D12_RESOURCE_DESC {
-                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                    Width: bytes.max(256),
-                    Height: 1,
-                    DepthOrArraySize: 1,
-                    MipLevels: 1,
-                    SampleDesc: DXGI_SAMPLE_DESC {
-                        Count: 1,
-                        Quality: 0,
-                    },
-                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                    ..Default::default()
-                };
-                // SAFETY: valid device5 + descriptors.
-                unsafe {
-                    device5
-                        .CreateCommittedResource(
-                            &props,
-                            D3D12_HEAP_FLAG_NONE,
-                            &desc,
-                            state,
-                            None,
-                            &mut res,
-                        )
-                        .ok()?;
-                }
-                res
-            };
-            if let (Some(as_buf), Some(scratch_buf), Some(pb_buf)) = (
-                make_buf(
+            if let (Ok(as_buf), Ok(scratch_buf)) = (
+                create_default_buffer(
+                    &host.device,
                     info.ResultDataMaxSizeInBytes,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
                 ),
-                make_buf(
+                create_default_buffer(
+                    &host.device,
                     info.ScratchDataSizeInBytes,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 ),
-                make_buf(256, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
             ) {
                 list.keep(&as_buf);
                 list.keep(&scratch_buf);
-                list.keep(&pb_buf);
+                // SAFETY: live default buffers.
+                let (as_va, scratch_va) = unsafe {
+                    (
+                        as_buf.GetGPUVirtualAddress(),
+                        scratch_buf.GetGPUVirtualAddress(),
+                    )
+                };
                 let build_desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
-                    // SAFETY: live default buffers.
-                    DestAccelerationStructureData: unsafe { as_buf.GetGPUVirtualAddress() },
+                    DestAccelerationStructureData: as_va,
                     Inputs: inputs,
                     SourceAccelerationStructureData: 0,
-                    // SAFETY: live default scratch buffer.
-                    ScratchAccelerationStructureData: unsafe { scratch_buf.GetGPUVirtualAddress() },
+                    ScratchAccelerationStructureData: scratch_va,
                 };
-                let uav = D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
+                let pb_desc = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                    DestBuffer: pb_va,
+                    InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_SERIALIZATION,
                 };
                 for _ in 0..2 {
-                    list.shadow_to(&default_buf, D3D12_RESOURCE_STATE_GENERIC_READ);
-                    // SAFETY: open list4; `default_buf` in GENERIC_READ, AS in RAYTRACING_AS, scratch in UAV.
+                    // SAFETY: open list4; `default_buf` implicitly promotes from COMMON.
                     unsafe {
                         list4.BuildRaytracingAccelerationStructure(&build_desc, None);
-                        list4.ResourceBarrier(&[uav.clone()]);
+                        list4.ResourceBarrier(std::slice::from_ref(&uav));
+                        list4.EmitRaytracingAccelerationStructurePostbuildInfo(&pb_desc, &[as_va]);
+                        list4.ResourceBarrier(std::slice::from_ref(&uav));
+                        list4.SetComputeRootSignature(&pb_root);
+                        list4.SetPipelineState(&pb_pso);
+                        list4.SetComputeRoot32BitConstants(0, 4, [0u32, 0, 8, 4].as_ptr().cast(), 0);
+                        list4.SetComputeRootUnorderedAccessView(1, default_va);
+                        list4.SetComputeRootUnorderedAccessView(2, pb_va);
+                        list4.Dispatch(1, 1, 1);
+                        list4.ResourceBarrier(std::slice::from_ref(&uav));
                     }
-                    let pb_desc = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
-                        // SAFETY: live postbuild buffer.
-                        DestBuffer: unsafe { pb_buf.GetGPUVirtualAddress() },
-                        InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
-                    };
-                    list.shadow_to(&default_buf, D3D12_RESOURCE_STATE_COPY_DEST);
-                    // SAFETY: open list4; valid postbuild + CopyBufferRegion buffers.
-                    unsafe {
-                        list4.EmitRaytracingAccelerationStructurePostbuildInfo(
-                            &pb_desc,
-                            &[as_buf.GetGPUVirtualAddress()],
-                        );
-                        list4.ResourceBarrier(&[crate::host::transition(
-                            &pb_buf,
-                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                            D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        )]);
-                        list4.CopyBufferRegion(&default_buf, 0, &pb_buf, 0, 8);
-                        list4.ResourceBarrier(&[crate::host::transition(
-                            &pb_buf,
-                            D3D12_RESOURCE_STATE_COPY_SOURCE,
-                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                        )]);
-                    }
-                    list.shadow_to(&default_buf, D3D12_RESOURCE_STATE_COMMON);
                 }
             }
         }
 
-        // Cross-chunk / prior-read path: read without postbuild, then copy out, then postbuild write,
-        // leaving `default_buf` non-COMMON when `close()` runs `shadows_common()`.
-        list.shadow_to(&default_buf, D3D12_RESOURCE_STATE_GENERIC_READ);
-        list.shadow_to(&dst_default, D3D12_RESOURCE_STATE_COPY_DEST);
-        // SAFETY: `default_buf` is in GENERIC_READ (includes COPY_SOURCE); `dst_default` is COPY_DEST.
-        unsafe { list.list.CopyBufferRegion(&dst_default, 0, &default_buf, 0, 8) };
-        list.shadow_to(&default_buf, D3D12_RESOURCE_STATE_COPY_DEST);
-        // Leave in COPY_DEST intentionally so `list.close()` transitions it back to COMMON.
         list.close();
-        assert_eq!(host.log_messages(), None, "debug layer reported barrier mismatch on first list");
+        assert_eq!(host.log_messages(), None, "debug layer reported mismatch on record");
         host.execute(&[&list]);
+        assert_eq!(host.log_messages(), None, "debug layer reported mismatch on execute");
         list.reset();
 
-        // Next submission on the reset list starts cleanly from COMMON.
-        list.shadow_to(&default_buf, D3D12_RESOURCE_STATE_GENERIC_READ);
-        list.close();
-        assert_eq!(host.log_messages(), None, "debug layer reported mismatch after list reset");
-        host.execute(&[&list]);
-        list.reset();
+        // SAFETY: GPU execution finished; read persistently mapped shared buffer outputs.
+        let (w2, w3, s7, s8, s9, s10) = unsafe {
+            let s = shared_ptr.cast::<u32>();
+            (
+                s.add(2).read_volatile(),
+                s.add(3).read_volatile(),
+                s.add(7).read_volatile(),
+                s.add(8).read_volatile(),
+                s.add(9).read_volatile(),
+                s.add(10).read_volatile(),
+            )
+        };
+        assert_eq!((w2, w3), (0xDEAD_BEEF, 0xCAFE_BABE));
+        assert_eq!((s7, s8, s9, s10), (0x1111_0000, 0x1111_0001, 0x1111_0002, 0x1111_0003));
     }
 }
