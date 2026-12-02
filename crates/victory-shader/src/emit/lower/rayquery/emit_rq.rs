@@ -57,17 +57,22 @@ impl<'a> Lower<'a> {
         self.rq_handles.insert(qidx, rq);
         let tlas_handle = match q.tlas {
             TlasSource::RootTable { tlas_slot, .. } => self.s.root_tlas_handle(tlas_slot),
-            TlasSource::Heap { const_off, dynamic } => {
+            TlasSource::Heap {
+                const_off,
+                dynamic,
+                dynamic2,
+                nonuniform,
+            } => {
                 let c = self.cur;
                 let mut byte = self.s.m.i32(const_off);
-                if let Some(dv) = dynamic {
+                for dv in [dynamic, dynamic2].into_iter().flatten() {
                     let d = self.i32_of(dv).map_err(fail)?;
                     byte = self.s.m.bin(c, Bin::Add, byte, d);
                 }
                 let k5 = self.s.m.i32(5);
                 let idx = self.s.m.bin(c, Bin::LShr, byte, k5);
                 // DXIL ResourceKind::RTAccelerationStructure = 16, props1 = 0.
-                self.s.heap_handle(c, idx, false, false, (16, 0))
+                self.s.heap_handle(c, idx, false, nonuniform, (16, 0))
             }
         };
 
@@ -132,6 +137,7 @@ impl<'a> Lower<'a> {
             for &(_, kind, init_phi) in &q.live_outs {
                 let iv = match kind {
                     LiveOutKind::IterOverflowZero | LiveOutKind::DeadZero => zero,
+                    LiveOutKind::PreLoopInit(v) => self.i32_of(v).map_err(fail)?,
                     LiveOutKind::Accumulator(ai) => acc_inits[ai],
                     LiveOutKind::CommittedRayT => tmax_i32,
                     _ => init_phi
@@ -333,21 +339,30 @@ impl<'a> Lower<'a> {
             }
 
             // Lower the callback instructions!
-            let cb_end_dxil = match &cb.kind {
+            let (cb_end_dxil, merge_commit_phi) = match &cb.kind {
                 CallbackKind::Inline { block, start, end } => {
                     self.cur_ir = *block;
                     for i in *start..*end {
                         self.inst(*block, i)?;
                     }
-                    self.cur
+                    (self.cur, None)
                 }
-                CallbackKind::Blocks { blocks, merge_block } => {
+                CallbackKind::Blocks {
+                    entry_block,
+                    blocks,
+                    merge_block,
+                } => {
                     // Allocate DXIL blocks for the callback blocks & redirect `merge_block`
                     // temporarily to `cb_commit_blk` so callback branches into `merge_block`
-                    // land at our commit check!
+                    // land at our commit check.
                     let cb_commit_blk = self.s.m.new_block();
                     let saved_merge = self.block[*merge_block];
+                    let saved_entry_tail = self.tail[*entry_block];
                     self.block[*merge_block] = Some(cb_commit_blk);
+                    self.tail[*entry_block] = Some(cb_body);
+
+                    let dp_start = self.data_phis.len();
+                    let pm_start = self.pending_masks.len();
 
                     // Pre-create loop counters for any inner waterfall loops inside callback!
                     let cb_set: HashSet<usize> = blocks.iter().copied().collect();
@@ -364,7 +379,7 @@ impl<'a> Lower<'a> {
                     }
 
                     let cb_entry_dxil = self.block[blocks[0]].expect("reachable");
-                    self.enter_loop(header_block, blocks[0], cb_body);
+                    self.enter_loop(*entry_block, blocks[0], cb_body);
                     self.s.m.terminate(cb_body, Term::Br(cb_entry_dxil));
 
                     for &b in blocks {
@@ -372,7 +387,9 @@ impl<'a> Lower<'a> {
                         self.cur_ir = b;
                         for (pi, phi) in p.blocks[b].phis.iter().enumerate() {
                             let val = match phi.reg {
-                                Reg::S(c) if c == EXEC || c == EXEC + 1 => Val::Missing("a lane mask"),
+                                Reg::S(c) if c == EXEC || c == EXEC + 1 => {
+                                    Val::Missing("a lane mask")
+                                }
                                 _ if self.bad.contains_key(&phi.value) => {
                                     Val::Missing(self.bad[&phi.value])
                                 }
@@ -415,9 +432,181 @@ impl<'a> Lower<'a> {
                         self.tail[b] = Some(self.cur);
                     }
 
-                    // Restore `self.block[*merge_block]` (unused since `merge_block` is skipped).
+                    // Resolve any pending callback mask PHIs (`pending_masks[pm_start..]`)
+                    // and data PHIs (`data_phis[dp_start..]`) BEFORE filling `merge_block` PHIs.
+                    let st = self.x.st;
+                    let mut outer_pending = Vec::new();
+                    while self.pending_masks.len() > pm_start {
+                        let (v, b, i) = self.pending_masks.pop().unwrap();
+                        if !cb_set.contains(&b) && b != *merge_block {
+                            outer_pending.push((v, b, i));
+                            continue;
+                        }
+                        let phi = &p.blocks[b].phis[i];
+                        let args = st
+                            .phi_masks
+                            .get(&phi.value)
+                            .ok_or_else(|| fail("callback lane-mask join untracked"))?;
+                        let mut incoming = Vec::new();
+                        for (n, &q_pred) in p.blocks[b].preds.iter().enumerate() {
+                            if b == *merge_block && !cb_set.contains(&q_pred) {
+                                continue;
+                            }
+                            let Some(qb) = self.tail[q_pred] else {
+                                continue;
+                            };
+                            let qb = self.edges.get(&(q_pred, b)).copied().unwrap_or(qb);
+                            let x = self.boolean(args[n], qb).map_err(fail)?;
+                            incoming.push((x, qb));
+                        }
+                        if incoming.is_empty() {
+                            return Err(fail("callback mask phi has no incoming callback edge"));
+                        }
+                        self.s.m.set_phi(v, incoming);
+                    }
+                    self.pending_masks.extend(outer_pending);
+
+                    let cb_data_phis: Vec<_> = self.data_phis.drain(dp_start..).collect();
+                    for (v, b, i) in cb_data_phis {
+                        if !cb_set.contains(&b) {
+                            self.data_phis.push((v, b, i));
+                            continue;
+                        }
+                        let phi = &p.blocks[b].phis[i];
+                        let bit = phi.reg == Reg::Scc;
+                        let numbers = !bit
+                            && !st.masks.contains_key(&phi.value)
+                            && !st.highs.contains_key(&phi.value)
+                            && phi
+                                .args
+                                .iter()
+                                .any(|a| matches!(self.vals.get(a), Some(Val::I32(_))));
+                        let mut incoming = Vec::new();
+                        for (n, &q_pred) in p.blocks[b].preds.iter().enumerate() {
+                            let Some(qb) = self.tail[q_pred] else {
+                                continue;
+                            };
+                            let qb = self.edges.get(&(q_pred, b)).copied().unwrap_or(qb);
+                            let arg = phi.args[n];
+                            let x = match (self.vals.get(&arg).copied(), bit) {
+                                (Some(Val::I32(x)), false) | (Some(Val::Bit(x)), true) => x,
+                                (Some(Val::Missing(_)) | None, false) if numbers => {
+                                    self.s.m.i32(0)
+                                }
+                                (Some(Val::Missing(w)), _) => return Err(fail(w)),
+                                (None, _) => return Err(fail("callback phi missing incoming value")),
+                                (Some(_), _) => {
+                                    return Err(fail("callback phi kind mismatch"));
+                                }
+                            };
+                            incoming.push((x, qb));
+                        }
+                        self.s.m.set_phi(v, incoming);
+                    }
+
+                    // Materialize `merge_block` data PHIs in `cb_commit_blk` (only from
+                    // predecessors in `cb_set`) so `acc.next_val` and `CommitDecision`
+                    // dominate `cb_commit_blk` without leaking dead branch arms.
+                    for phi in &p.blocks[*merge_block].phis {
+                        if matches!(phi.reg, Reg::S(c) if c == EXEC || c == EXEC + 1) {
+                            continue;
+                        }
+                        let bit = phi.reg == Reg::Scc;
+                        let numbers = !bit
+                            && !st.masks.contains_key(&phi.value)
+                            && !st.highs.contains_key(&phi.value)
+                            && phi
+                                .args
+                                .iter()
+                                .enumerate()
+                                .any(|(n, a)| {
+                                    cb_set.contains(&p.blocks[*merge_block].preds[n])
+                                        && matches!(self.vals.get(a), Some(Val::I32(_)))
+                                });
+                        let mut incoming = Vec::new();
+                        for (n, &q_pred) in p.blocks[*merge_block].preds.iter().enumerate() {
+                            if !cb_set.contains(&q_pred) {
+                                continue;
+                            }
+                            let Some(qb) = self.tail[q_pred] else {
+                                continue;
+                            };
+                            let qb = self
+                                .edges
+                                .get(&(q_pred, *merge_block))
+                                .copied()
+                                .unwrap_or(qb);
+                            let arg = phi.args[n];
+                            let x = match (self.vals.get(&arg).copied(), bit) {
+                                (Some(Val::I32(x)), false) | (Some(Val::Bit(x)), true) => x,
+                                (Some(Val::Missing(_)) | None, false) if numbers => {
+                                    self.s.m.i32(0)
+                                }
+                                (Some(Val::Missing(w)), _) => return Err(fail(w)),
+                                (None, _) => {
+                                    return Err(fail("merge phi missing callback arm value"));
+                                }
+                                (Some(_), _) => return Err(fail("merge phi kind mismatch")),
+                            };
+                            incoming.push((x, qb));
+                        }
+                        if incoming.is_empty() {
+                            continue;
+                        }
+                        let val = if incoming.len() == 1 {
+                            if bit {
+                                Val::Bit(incoming[0].0)
+                            } else {
+                                Val::I32(incoming[0].0)
+                            }
+                        } else if bit {
+                            let v = self.s.m.phi(cb_commit_blk, self.s.t.i1);
+                            self.s.m.set_phi(v, incoming);
+                            Val::Bit(v)
+                        } else {
+                            let v = self.s.m.phi(cb_commit_blk, self.s.t.i32);
+                            self.s.m.set_phi(v, incoming);
+                            Val::I32(v)
+                        };
+                        self.vals.insert(phi.value, val);
+                    }
+
+                    let edge_commit_phi = if let CommitDecision::MergeEdges { commit_preds } =
+                        &cb.commit_decision
+                    {
+                        let mut inc = Vec::new();
+                        for &q_pred in &p.blocks[*merge_block].preds {
+                            if !cb_set.contains(&q_pred) {
+                                continue;
+                            }
+                            let Some(qb) = self.tail[q_pred] else {
+                                continue;
+                            };
+                            let qb = self
+                                .edges
+                                .get(&(q_pred, *merge_block))
+                                .copied()
+                                .unwrap_or(qb);
+                            inc.push((self.s.m.bool(commit_preds.contains(&q_pred)), qb));
+                        }
+                        if inc.is_empty() {
+                            return Err(fail("MergeEdges commit has no callback edges"));
+                        } else if inc.len() == 1 {
+                            Some(inc[0].0)
+                        } else {
+                            let phi = self.s.m.phi(cb_commit_blk, self.s.t.i1);
+                            self.s.m.set_phi(phi, inc);
+                            Some(phi)
+                        }
+                    } else {
+                        None
+                    };
+
+                    // Also resolve any `pending_masks` newly created by filling `merge_block`? None expected,
+                    // wait: restore `block` & `entry_block`'s tail cleanly!
                     self.block[*merge_block] = saved_merge;
-                    cb_commit_blk
+                    self.tail[*entry_block] = saved_entry_tail;
+                    (cb_commit_blk, edge_commit_phi)
                 }
             };
 
@@ -434,7 +623,7 @@ impl<'a> Lower<'a> {
                 acc_nexts.push(nv);
             }
 
-            let commit_cond = match cb.commit_decision {
+            let commit_cond = match &cb.commit_decision {
                 CommitDecision::Always => Some(self.s.m.bool(true)),
                 CommitDecision::Never => None,
                 CommitDecision::Mask { mask_val, invert } => {
@@ -442,15 +631,20 @@ impl<'a> Lower<'a> {
                         .x
                         .st
                         .masks
-                        .get(&mask_val)
+                        .get(mask_val)
                         .ok_or_else(|| fail("callback commit mask not tracked"))?;
                     let mut cond = self.boolean(b_node, cb_end_dxil).map_err(fail)?;
-                    if invert {
+                    if *invert {
                         let t = self.s.m.bool(true);
                         cond = self.s.m.bin(cb_end_dxil, Bin::Xor, cond, t);
                     }
                     Some(cond)
                 }
+                CommitDecision::GuardBool(b_node) => {
+                    let cond = self.boolean(*b_node, cb_end_dxil).map_err(fail)?;
+                    Some(cond)
+                }
+                CommitDecision::MergeEdges { .. } => merge_commit_phi,
             };
 
             if let Some(cond) = commit_cond {
@@ -555,6 +749,7 @@ impl<'a> Lower<'a> {
                     self.s.m.select(done_blk, ff, k_fe, k_ff)
                 }),
                 LiveOutKind::IterOverflowZero | LiveOutKind::DeadZero => zero,
+                LiveOutKind::PreLoopInit(init_v) => self.i32_of(init_v).map_err(fail)?,
                 LiveOutKind::Accumulator(idx) => acc_phis[idx],
             };
             rq_live_vals.push(v);
@@ -588,11 +783,18 @@ impl<'a> Lower<'a> {
 
         // 7. Connect `final_blk` directly to `q.exit`, masquerading as `q.latch` for `q.exit`'s PHIs!
         self.tail[q.latch] = Some(final_blk);
+        let exit_dxil = self.block[q.exit].expect("reachable exit");
         if self.rpo[q.exit] > self.rpo[q.latch] {
             self.enter_loop(q.latch, q.exit, final_blk);
+            self.s.m.terminate(final_blk, Term::Br(exit_dxil));
+        } else if self.counters.contains_key(&q.exit) {
+            self.cur = final_blk;
+            let ok = self.count_iteration(q.exit, pred::IULT);
+            let abort = self.abort_block();
+            self.s.m.terminate(final_blk, Term::CondBr(ok, exit_dxil, abort));
+        } else {
+            self.s.m.terminate(final_blk, Term::Br(exit_dxil));
         }
-        let exit_dxil = self.block[q.exit].expect("reachable exit");
-        self.s.m.terminate(final_blk, Term::Br(exit_dxil));
         Ok(())
     }
 
@@ -754,9 +956,63 @@ impl<'a> Lower<'a> {
                     .rq_handles
                     .get(&qidx)
                     .ok_or("RayQuery handle not yet allocated for attribute load")?;
-                let words = self.emit_rq_attr_words(rq, al.candidate, al.kind);
-                for (comp, w) in words.into_iter().enumerate() {
-                    self.write(inst, Reg::V(reg + comp as u8), w, guard);
+                if al.candidate {
+                    let words = self.emit_rq_attr_words(rq, true, al.kind);
+                    for (comp, w) in words.into_iter().enumerate() {
+                        self.write(inst, Reg::V(reg + comp as u8), w, guard);
+                    }
+                } else {
+                    // Guard both active lanes and `CommittedStatus() == COMMITTED_TRIANGLE_HIT` (1)
+                    // before calling `Committed*()` getters.
+                    let word_count = match al.kind {
+                        AttrKind::ObjToWorldRow(_) => 4,
+                        AttrKind::SynthTriVertex(_) => 3,
+                        _ => 1,
+                    };
+                    let zero = self.s.m.i32(0);
+                    let join_blk = self.s.m.new_block();
+                    let mut incoming: Vec<Vec<(V, usize)>> = vec![Vec::new(); word_count];
+                    if let Some(g) = guard {
+                        let pre_blk = self.cur;
+                        let active_blk = self.s.m.new_block();
+                        self.s
+                            .m
+                            .terminate(pre_blk, Term::CondBr(g, active_blk, join_blk));
+                        for inc in &mut incoming {
+                            inc.push((zero, pre_blk));
+                        }
+                        self.cur = active_blk;
+                    }
+                    let check_blk = self.cur;
+                    let hit_blk = self.s.m.new_block();
+                    let st_i =
+                        self.s
+                            .ray_query_state_i32(check_blk, rq, rq_op::COMMITTED_STATUS);
+                    let k1 = self.s.m.i32(1);
+                    let is_hit = self.s.m.cmp(check_blk, pred::EQ, st_i, k1);
+                    self.s
+                        .m
+                        .terminate(check_blk, Term::CondBr(is_hit, hit_blk, join_blk));
+                    for inc in &mut incoming {
+                        inc.push((zero, check_blk));
+                    }
+                    self.cur = hit_blk;
+                    let words = self.emit_rq_attr_words(rq, false, al.kind);
+                    let end_blk = self.cur;
+                    self.s.m.terminate(end_blk, Term::Br(join_blk));
+                    for (c, w) in words.into_iter().enumerate() {
+                        incoming[c].push((w, end_blk));
+                    }
+                    self.cur = join_blk;
+                    let mut phis = Vec::with_capacity(word_count);
+                    for inc in incoming {
+                        let phi = self.s.m.phi(join_blk, self.s.t.i32);
+                        self.s.m.set_phi(phi, inc);
+                        phis.push(phi);
+                    }
+                    for (comp, phi) in phis.into_iter().enumerate() {
+                        self.write(inst, Reg::V(reg + comp as u8), phi, guard);
+                    }
                 }
             }
             AttrSource::Merged(midx) => {

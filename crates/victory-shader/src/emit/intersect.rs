@@ -102,7 +102,8 @@ fn no_hit() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var_os("VICTORY_BVH_NO_HIT").is_some_and(|v| v == "1")
-            && !std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")
+            && (crate::emit::hw_rt()
+                || !std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
     })
 }
 
