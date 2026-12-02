@@ -1188,6 +1188,9 @@ impl<'a> Lower<'a> {
                     phi.args.clone()
                 };
                 phi_args.insert(phi.value, args);
+                if self.read_phis.contains(&phi.value) && needed.insert(phi.value) {
+                    work.push(phi.value);
+                }
             }
         }
         while let Some(v) = work.pop() {
@@ -1226,7 +1229,12 @@ impl<'a> Lower<'a> {
     ) -> Result<V, Stop> {
         let fail = |w: Why| Stop::Fail(crate::ShaderError::Unsupported { offset, what: w });
         match (self.vals.get(&arg).copied(), bit) {
-            (Some(Val::I32(x)), false) | (Some(Val::Bit(x)), true) => Ok(x),
+            (Some(Val::I32(x)), false) | (Some(Val::Bit(x)), true) => {
+                if self.phi_at.contains_key(&arg) {
+                    self.read_phis.insert(arg);
+                }
+                Ok(x)
+            }
             (Some(Val::Missing(_)) | None, false) if numbers && self.dead(arg, &mut Vec::new()) => {
                 Ok(self.s.m.i32(0))
             }
