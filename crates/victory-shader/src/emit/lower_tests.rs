@@ -1325,3 +1325,1096 @@ fn legacy_mul_data_mode_elides_zero_guards_for_finite_data_and_guards_rcp() {
     let rcp_data_census = lower_cs(&rcp_words, super::LegacyForm::Data);
     assert_eq!(rcp_data_census.counts[select_idx], 1, "rcp * finite_data keeps 1 select guard");
 }
+
+fn pr2_cs_program(wave64: bool, body: &[u32], threads: [u32; 3], lds_granules: u32) -> NativeProgram {
+    let mut words = vec![
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
+        0xFA00_0000,
+    ];
+    words.extend_from_slice(body);
+    words.push(S_ENDPGM);
+    NativeProgram {
+        stage: HwStage::Cs,
+        wave64,
+        vgprs: 16,
+        layout: vec![
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 1,
+            },
+        ],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        }],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: (5 << 1) | (lds_granules << 15),
+            threads,
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    }
+}
+
+#[test]
+fn full_32kib_tgsm_skips_ticket_when_linear_and_guards_lds_overflow() {
+    let body = [
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0xD760_0006,
+        0x0001_0100, // v_readlane_b32 s6, v0, 0 (forces console_lanes on group > wave)
+        0x4A04_0006, // v_add_nc_u32 v2, s6, v0
+        0xD834_0000,
+        0x0000_0201, // ds_write_b32 v1, v2
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xD8D8_0000,
+        0x0300_0001, // ds_read_b32 v3, v1
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xE070_0000,
+        0x8002_0300, // buffer_store_dword v3, off, s[8:11], 0
+    ];
+    let try_lower = |wave64, threads, lds_granules, host_wave| {
+        let _guard = HostWaveGuard(super::TEST_HOST_WAVE.replace(Some(host_wave)));
+        let native = pr2_cs_program(wave64, &body, threads, lds_granules);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+        lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        })
+    };
+
+    // 1D multiple-of-wave group using all 32 KiB (64 * 512B = 8192 dwords) must omit ticket and succeed.
+    INSPECT_OFFSETS.set(Some(|m| {
+        assert_eq!(m.tgsm_array_len(), Some(super::HOST_LDS_DWORDS));
+    }));
+    let ok = try_lower(true, [128, 1, 1], 64, 64).expect("32 KiB 1D linear TGSM lowers");
+    assert!(INSPECT_OFFSETS.get().is_none());
+    assert_eq!(ok.wave_size, Some(64));
+    #[cfg(windows)]
+    if let Ok(mut v) = super::super::validator::Validator::load(
+        super::super::validator::Validator::default_path().as_deref(),
+    ) {
+        let mut copy = ok.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+
+    // Program TGSM already above 32 KiB (even without pair meetings) must be rejected.
+    assert!(matches!(
+        try_lower(true, [128, 1, 1], 65, 64),
+        Err(crate::ShaderError::Unsupported { .. })
+    ));
+
+    // 2D multi-wave 32 KiB TGSM needs a ticket (+1 dword > 8192) and must be rejected.
+    assert!(matches!(
+        try_lower(true, [64, 2, 1], 64, 64),
+        Err(crate::ShaderError::Unsupported { .. })
+    ));
+
+    // Wave64-on-Wave32 32 KiB TGSM (group = 64 => pairs = None) needing halves/exchange (> 8192) must be rejected too.
+    assert!(matches!(
+        try_lower(true, [64, 1, 1], 64, 32),
+        Err(crate::ShaderError::Unsupported { .. })
+    ));
+}
+
+#[test]
+fn float_inclusive_wave_prefix_sum_passes_signed_flag_and_fadd() {
+    let sop1 = |sdst: u8, op: u8, ssrc0: u8| 0xBE80_0000 | (sdst as u32) << 16 | (op as u32) << 8 | ssrc0 as u32;
+    let vop1 = |vdst: u8, op: u8, src0: u16| (0x3F << 25) | (vdst as u32) << 17 | (op as u32) << 9 | (src0 as u32 & 0x1FF);
+    let vop2 = |vdst: u8, op: u8, src0: u16, vsrc1: u8| {
+        (op as u32) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+    };
+    let dpp16 = |vsrc0: u8, ctrl: u16| (0xF << 28) | (0xF << 24) | ((ctrl as u32) << 8) | vsrc0 as u32;
+    let vop3 = |vdst: u8, op: u16, src0: u16, src1: u16, src2: u16| {
+        [
+            0xD400_0000 | (op as u32) << 16 | vdst as u32,
+            (src0 as u32 & 0x1FF) | ((src1 as u32 & 0x1FF) << 9) | ((src2 as u32 & 0x1FF) << 18),
+        ]
+    };
+
+    let mut body = Vec::new();
+    body.push(vop1(0, 0x06, 256)); // v_cvt_f32_u32 v0, v0
+    body.push(sop1(12, 0x3D, 193)); // s_or_saveexec_b32 s12, -1
+    body.extend(vop3(1, 0x101, 128, 256, 12)); // v_cndmask_b32 v1, 0, v0, s12
+    for shift in [1u16, 2, 4, 8] {
+        body.push(vop2(1, 0x03, 0xFA, 1)); // v_add_f32 v1, v1, v1 row_shr:shift
+        body.push(dpp16(1, 0x110 + shift));
+    }
+    body.extend(vop3(13, 0x360, 257, 128 + 15, 0)); // v_readlane_b32 s13, v1, 15
+    body.push(sop1(126, 0x03, 255)); // s_mov_b32 exec_lo, 0xFFFF_0000
+    body.push(0xFFFF_0000);
+    body.push(vop2(1, 0x03, 13, 1)); // v_add_f32 v1, s13, v1
+    body.push(sop1(126, 0x03, 12)); // s_mov_b32 exec_lo, s12
+    body.extend([
+        0xE070_0000,
+        0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
+    ]);
+
+    let _guard = HostWaveGuard(super::TEST_HOST_WAVE.replace(Some(32)));
+    let native = pr2_cs_program(false, &body, [32, 1, 1], 0);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+    INSPECT_OFFSETS.set(Some(|m| {
+        let prefixes: Vec<_> = m.call_args("dx.op.wavePrefixOp.f32").collect();
+        assert_eq!(prefixes.len(), 1);
+        assert_eq!(m.int_value(prefixes[0][2]), Some(0), "prefix op must be Sum (0)");
+        assert_eq!(
+            m.int_value(prefixes[0][3]),
+            Some(0),
+            "float prefix must pass unsigned = 0"
+        );
+        assert!(
+            m.has_float_add_of_call("dx.op.wavePrefixOp.f32"),
+            "inclusive float prefix must emit fadd"
+        );
+    }));
+    let lowered = lower(&Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+    })
+    .expect("lower float inclusive prefix");
+    assert!(INSPECT_OFFSETS.get().is_none());
+    #[cfg(windows)]
+    if let Ok(mut v) = super::super::validator::Validator::load(
+        super::super::validator::Validator::default_path().as_deref(),
+    ) {
+        let mut copy = lowered.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+}
+
+#[test]
+fn dpp_row_shifts_clamp_lane_index_before_wave_read_lane_at() {
+    let vop2_dpp = |vdst: u8, vsrc1: u8, vsrc0: u8, ctrl: u16| {
+        [
+            (0x25u32 << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | 0xFA,
+            (0xFu32 << 28) | (0xFu32 << 24) | ((ctrl as u32) << 8) | vsrc0 as u32,
+        ]
+    };
+    let mut body = Vec::new();
+    body.extend(vop2_dpp(1, 0, 0, 0x101)); // v_add_nc_u32 v1, v0, v0 row_shl:1
+    body.extend(vop2_dpp(2, 1, 1, 0x111)); // v_add_nc_u32 v2, v1, v1 row_shr:1
+    body.extend([
+        0xE070_0000,
+        0x8002_0200, // buffer_store_dword v2, off, s[8:11], 0
+    ]);
+
+    let _guard = HostWaveGuard(super::TEST_HOST_WAVE.replace(Some(32)));
+    let native = pr2_cs_program(false, &body, [32, 1, 1], 0);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+    INSPECT_OFFSETS.set(Some(|m| {
+        let reads: Vec<_> = m.call_args("dx.op.waveReadLaneAt.i32").collect();
+        assert_eq!(reads.len(), 2);
+        for args in reads {
+            assert!(
+                m.is_select_lane_clamp(args[2]),
+                "row_shl/row_shr lane index must be clamped with select(_, _, lane)"
+            );
+        }
+    }));
+    let lowered = lower(&Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+    })
+    .expect("lower dpp row shifts");
+    assert!(INSPECT_OFFSETS.get().is_none());
+    #[cfg(windows)]
+    if let Ok(mut v) = super::super::validator::Validator::load(
+        super::super::validator::Validator::default_path().as_deref(),
+    ) {
+        let mut copy = lowered.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+}
+
+fn wave64_cs_program(body: &[u32], threads: u32, lds_granules: u32) -> NativeProgram {
+    let mut words = vec![
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
+        0xFA00_0000,
+    ];
+    words.extend_from_slice(body);
+    words.push(S_ENDPGM);
+    NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 16,
+        layout: vec![
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 1,
+            },
+        ],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        }],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: (5 << 1) | (lds_granules << 15),
+            threads: [threads, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    }
+}
+
+#[test]
+fn non_waterfall_readfirstlane_and_multi_wave_lds_set_wave64_on_native_host() {
+    // 1. Non-waterfall v_readfirstlane_b32 on a Wave64 host must emit [WaveSize(64)].
+    let native = wave64_cs_program(
+        &[
+            0x4A02_0000, // v_add_nc_u32 v1, s0, v0
+            0x7E0C_0501, // v_readfirstlane_b32 s6, v1
+            0x7E04_0206, // v_mov_b32 v2, s6
+            0xE070_0000,
+            0x8002_0200, // buffer_store_dword v2, off, s[8:11], 0
+        ],
+        64,
+        0,
+    );
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+    assert!(res.waterfall.reads.is_empty());
+    let _guard = HostWaveGuard(super::TEST_HOST_WAVE.replace(Some(64)));
+    let lowered = lower(&Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+    })
+    .expect("lower readfirstlane");
+    assert_eq!(lowered.wave_size, Some(64));
+
+    // 2. Multi-wave Wave64 LDS compute shader (group = 128 > 64) with no barrier
+    //    or other cross-lane instruction: emits WaveSize(64) on Wave64 hosts, while
+    //    Wave32-only hosts skip split_lds and do not emit WaveSize(64).
+    let lds_native = wave64_cs_program(
+        &[
+            0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+            0x3A06_00BF, // v_xor_b32 v3, 63, v0
+            0x3406_0682, // v_lshlrev_b32 v3, 2, v3
+            0x4A04_0000, // v_add_nc_u32 v2, s0, v0
+            0xD834_0000,
+            0x0000_0201, // ds_write_b32 v1, v2
+            0xD8D8_0000,
+            0x0400_0003, // ds_read_b32 v4, v3
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE070_1000,
+            0x8002_0401, // buffer_store_dword v4, v1, s[8:11], 0 offen
+        ],
+        128,
+        1,
+    );
+    let lp = ir::build(&lds_native.code, lds_native.wave64, lds_native.vgprs).expect("ir::build");
+    let lst = structure::structure(&lp).expect("structure");
+    let lio = io::raise(&lp, &lds_native).expect("io::raise");
+    let lres = resource::track(&lp, &lds_native.layout, lds_native.stage, Some(&lst)).expect("track");
+    let parts = Parts {
+        native: &lds_native,
+        p: &lp,
+        st: &lst,
+        io: &lio,
+        res: &lres,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+    };
+    let w64 = lower(&parts).expect("lower multi-wave lds on wave64 host");
+    assert_eq!(w64.wave_size, Some(64));
+    assert!(!w64.split_lds);
+
+    let _guard32 = HostWaveGuard(super::TEST_HOST_WAVE.replace(Some(32)));
+    let w32 = lower(&parts).expect("lower multi-wave lds without split_lds on wave32 host");
+    assert_eq!(w32.wave_size, None);
+    assert!(!w32.split_lds);
+    let modes = super::super::bitcode::census::barrier_modes(&w32.dxil).expect("barrier modes");
+    assert!(
+        !modes.contains(&9),
+        "multi-wave LDS without console_lanes must not insert split_lds barriers on Wave32 host, got {modes:?}"
+    );
+
+    // 3. Waterfall-only v_readfirstlane_b32 must NOT force WaveSize(64) on a Wave64 host.
+    let _guard64_wf = HostWaveGuard(super::TEST_HOST_WAVE.replace(Some(64)));
+    let table = |user_data: u8| RootParam {
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        sgprs: 1,
+        base_register: 0,
+        user_data,
+        slot: user_data,
+    };
+    let range = |kind, table_offset_dwords, dwords, user_data| UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords,
+        lower_bound: 0,
+        stride: 0,
+        dwords,
+        user_data,
+        slot: user_data,
+    };
+    let mut wf_words = crate::resource::tests::cmpx_waterfall(true, false);
+    assert_eq!(wf_words[wf_words.len() - 3..], [0xD834_0000, 0x0000_0C00, S_ENDPGM]);
+    wf_words.splice(
+        wf_words.len() - 3..,
+        [
+            0xF408_0202,
+            0xFA00_0040, // s_load_dwordx4 s[8:11], s[4:5], 0x40
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE070_0000,
+            0x8002_0C00, // buffer_store_dword v12, off, s[8:11], 0
+            S_ENDPGM,
+        ],
+    );
+    let wf_native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 32,
+        layout: vec![table(0), table(1)],
+        used: vec![
+            range(ResourceType::Srv, 0, 8, 0),
+            range(ResourceType::Uav, 16, 4, 0),
+            range(ResourceType::Sampler, 0, 4, 1),
+        ],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 2 << 1,
+            threads: [64, 1, 1],
+        }),
+        code: wf_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let wp = ir::build(&wf_native.code, true, wf_native.vgprs).expect("ir::build waterfall");
+    let wst = structure::structure(&wp).expect("structure waterfall");
+    let wio = io::raise(&wp, &wf_native).expect("io::raise waterfall");
+    let wres = resource::track(&wp, &wf_native.layout, wf_native.stage, Some(&wst)).expect("track waterfall");
+    assert!(!wres.waterfall.reads.is_empty());
+    let wf_lowered = lower(&Parts {
+        native: &wf_native,
+        p: &wp,
+        st: &wst,
+        io: &wio,
+        res: &wres,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+    })
+    .expect("lower waterfall");
+    assert_eq!(wf_lowered.wave_size, None);
+}
+
+#[test]
+fn native_wave64_scc_some_with_inactive_bits_in_branch_or_loop_widens() {
+    let _guard = HostWaveGuard(super::TEST_HOST_WAVE.replace(Some(64)));
+    // Per-lane branch: s_not_b64 sets SCC with !EXEC bits set inside branch.
+    let branch_native = wave64_cs_program(
+        &[
+            0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+            0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+            0xBF88_0006, // s_cbranch_execz +6 -> restore
+            0xBE86_086A, // s_not_b64 s[6:7], vcc
+            0x850E_8281, // s_cselect_b32 s14, 1, 2
+            0x7E04_020E, // v_mov_b32 v2, s14
+            0xE070_0000,
+            0x8002_0200, // buffer_store_dword v2, off, s[8:11], 0
+            0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        ],
+        64,
+        0,
+    );
+    let p = ir::build(&branch_native.code, true, 16).expect("ir::build");
+    let branch = (0..p.blocks.len())
+        .find(|&b| p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz"))
+        .expect("branch");
+    let st = structure::structure(&p).expect("structure");
+    let io = io::raise(&p, &branch_native).expect("io::raise");
+    let res = resource::track(&p, &branch_native.layout, branch_native.stage, Some(&st)).expect("track");
+    super::take_needs();
+    let per_lane = lower(&Parts {
+        native: &branch_native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+    });
+    assert!(
+        matches!(&per_lane, Err(crate::ShaderError::Unsupported { what, .. }) if *what == super::MASK_ELSEWHERE),
+        "expected MASK_ELSEWHERE, got {:?}",
+        per_lane.err()
+    );
+    assert_eq!(
+        super::branches_around_native(&st, &super::take_needs()),
+        Some(vec![branch])
+    );
+    let c = crate::dxbc::Container {
+        digest: [0; 16],
+        version: (1, 0),
+        parts: Vec::new(),
+    };
+    let shader = crate::emit::emit(&c, &branch_native, &p, &st, &io, &res).expect("emit widened");
+    #[cfg(windows)]
+    if let Ok(mut v) = crate::emit::validator::Validator::load(
+        crate::emit::validator::Validator::default_path().as_deref(),
+    ) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+
+    // Per-lane loop latch: s_not_b64 + s_cselect inside a divergent loop latch.
+    let loop_native = wave64_cs_program(
+        &[
+            0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+            0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+            0xBE86_086A, // loop: s_not_b64 s[6:7], vcc
+            0x850E_8281, // s_cselect_b32 s14, 1, 2
+            0x7E04_020E, // v_mov_b32 v2, s14
+            0xE070_0000,
+            0x8002_0200, // buffer_store_dword v2, off, s[8:11], 0
+            0xBF89_FFF9, // s_cbranch_execnz loop
+            0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        ],
+        64,
+        0,
+    );
+    let lp = ir::build(&loop_native.code, true, 16).expect("ir::build");
+    let latch = (0..lp.blocks.len())
+        .find(|&b| lp.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execnz"))
+        .expect("latch");
+    let lst = structure::structure(&lp).expect("structure");
+    let lio = io::raise(&lp, &loop_native).expect("io::raise");
+    let lres = resource::track(&lp, &loop_native.layout, loop_native.stage, Some(&lst)).expect("track");
+    super::take_needs();
+    let per_lane = lower(&Parts {
+        native: &loop_native,
+        p: &lp,
+        st: &lst,
+        io: &lio,
+        res: &lres,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+    });
+    assert!(
+        matches!(&per_lane, Err(crate::ShaderError::Unsupported { what, .. }) if *what == super::MASK_ELSEWHERE),
+        "expected MASK_ELSEWHERE in loop latch, got {:?}",
+        per_lane.err()
+    );
+    assert_eq!(
+        super::branches_around_native(&lst, &super::take_needs()),
+        Some(vec![latch])
+    );
+    let loop_shader = crate::emit::emit(&c, &loop_native, &lp, &lst, &lio, &lres).expect("emit widened loop");
+    #[cfg(windows)]
+    if let Ok(mut v) = crate::emit::validator::Validator::load(
+        crate::emit::validator::Validator::default_path().as_deref(),
+    ) {
+        let mut copy = loop_shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+}
+
+#[test]
+fn native_wave64_vcc_branch_with_inactive_bits_widens_and_emits_wave_check() {
+    let _guard = HostWaveGuard(super::TEST_HOST_WAVE.replace(Some(64)));
+    let native = wave64_cs_program(
+        &[
+            0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+            0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+            0xBF88_0005, // s_cbranch_execz +5 -> restore
+            0xBEEA_087E, // s_not_b64 vcc, exec (sets bits in !EXEC lanes)
+            0xBF86_0003, // s_cbranch_vccz +3 -> restore
+            0x7E04_0281, // v_mov_b32 v2, 1
+            0xE070_0000,
+            0x8002_0200, // buffer_store_dword v2, off, s[8:11], 0
+            0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        ],
+        64,
+        0,
+    );
+    let p = ir::build(&native.code, true, 16).expect("ir::build");
+    let outer = (0..p.blocks.len())
+        .find(|&b| p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz"))
+        .expect("outer branch");
+    let vcc_blk = (0..p.blocks.len())
+        .find(|&b| p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_vccz"))
+        .expect("vccz branch");
+    let st = structure::structure(&p).expect("structure");
+    assert!(st.vcc_outside_exec.contains(&vcc_blk));
+    let io = io::raise(&p, &native).expect("io::raise");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+    super::take_needs();
+    let per_lane = lower(&Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+    });
+    assert!(
+        matches!(&per_lane, Err(crate::ShaderError::Unsupported { what, .. }) if *what == super::MASK_ELSEWHERE),
+        "expected MASK_ELSEWHERE, got {:?}",
+        per_lane.err()
+    );
+    assert_eq!(
+        super::branches_around_native(&st, &super::take_needs()),
+        Some(vec![outer])
+    );
+
+    let c = crate::dxbc::Container {
+        digest: [0; 16],
+        version: (1, 0),
+        parts: Vec::new(),
+    };
+    let wave_idx = super::super::bitcode::census::KINDS
+        .iter()
+        .position(|&k| k == "wave_op")
+        .unwrap();
+    let shader = super::super::bitcode::census::counting(|| {
+        crate::emit::emit(&c, &native, &p, &st, &io, &res).expect("emit widened vcc branch")
+    });
+    let census = super::super::bitcode::census::take(&shader.dxil).expect("census");
+    assert!(
+        census.counts[wave_idx] >= 1,
+        "widened vcc branch must emit waveAllTrue/waveAnyTrue, got {census:?}"
+    );
+    #[cfg(windows)]
+    if let Ok(mut v) = crate::emit::validator::Validator::load(
+        crate::emit::validator::Validator::default_path().as_deref(),
+    ) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+}
+
+#[test]
+fn multi_wave_wave64_lds_skips_split_lds_and_wave64_on_wave32_host() {
+    let lower_with_wave = |native: &NativeProgram, host_wave: u32, pair_meetings: bool| {
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let io = io::raise(&p, native).expect("io::raise");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+        let _guard = HostWaveGuard(super::TEST_HOST_WAVE.replace(Some(host_wave)));
+        let parts = Parts {
+            native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        };
+        if pair_meetings {
+            super::with_pair_meetings(|| lower(&parts))
+        } else {
+            lower(&parts)
+        }
+    };
+
+    // 1. Full 32 KiB (8192 dwords = HOST_LDS_DWORDS) multi-wave Wave64 compute shader
+    //    with console_lanes == false (explicit s_barrier around LDS access).
+    let full_lds_native = wave64_cs_program(
+        &[
+            0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+            0x3A06_00BF, // v_xor_b32 v3, 63, v0
+            0x3406_0682, // v_lshlrev_b32 v3, 2, v3
+            0x4A04_0000, // v_add_nc_u32 v2, s0, v0
+            0xD834_0000,
+            0x0000_0201, // ds_write_b32 v1, v2
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xBF8A_0000, // s_barrier
+            0xD8D8_0000,
+            0x0400_0003, // ds_read_b32 v4, v3
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE070_1000,
+            0x8002_0401, // buffer_store_dword v4, v1, s[8:11], 0 offen
+        ],
+        128,
+        64, // 64 * 512 = 32768 bytes = 8192 dwords = HOST_LDS_DWORDS
+    );
+
+    // On Wave32-only host (even with pair meetings active), multi-wave LDS without
+    // console_lanes must not force split_lds + halves/pairs (which would exceed 32 KiB)
+    // and must not emit WaveSize(64).
+    for pair_meetings in [false, true] {
+        let w32 = lower_with_wave(&full_lds_native, 32, pair_meetings)
+            .expect("32 KiB multi-wave LDS shader must lower on Wave32 host");
+        assert!(!w32.split_lds, "pair_meetings={pair_meetings}: split_lds must stay false");
+        assert_ne!(w32.wave_size, Some(64), "pair_meetings={pair_meetings}: never emit WaveSize(64) on Wave32 host");
+        assert_eq!(w32.wave_size, None);
+        assert_eq!(
+            w32.lds_dwords,
+            super::HOST_LDS_DWORDS,
+            "pair_meetings={pair_meetings}: halves/pairs must not inflate 32 KiB LDS"
+        );
+    }
+
+    // On RDNA 4 / Wave64 host, multi-wave Wave64 LDS compute shader emits WaveSize(64).
+    let w64 = lower_with_wave(&full_lds_native, 64, false)
+        .expect("32 KiB multi-wave LDS shader must lower on Wave64 host");
+    assert_eq!(w64.wave_size, Some(64));
+    assert!(!w64.split_lds);
+
+    // 2. Multi-wave Wave64 LDS shader with divergent LDS access (console_lanes == false):
+    //    must still avoid split_lds and WaveSize(64) on Wave32-only host, while emitting
+    //    WaveSize(64) on Wave64 host.
+    let divergent_lds_native = wave64_cs_program(
+        &[
+            0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+            0x3A06_00BF, // v_xor_b32 v3, 63, v0
+            0x3406_0682, // v_lshlrev_b32 v3, 2, v3
+            0x4A04_0000, // v_add_nc_u32 v2, s0, v0
+            0x7E08_0280, // v_mov_b32 v4, 0
+            0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+            0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+            0xBF88_0005, // s_cbranch_execz +5 -> restore
+            0xD834_0000,
+            0x0000_0201, // ds_write_b32 v1, v2
+            0xD8D8_0000,
+            0x0400_0003, // ds_read_b32 v4, v3
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+            0xE070_1000,
+            0x8002_0401, // buffer_store_dword v4, v1, s[8:11], 0 offen
+        ],
+        128,
+        1,
+    );
+    let div_w32 = lower_with_wave(&divergent_lds_native, 32, false)
+        .expect("multi-wave divergent LDS without console_lanes lowers on Wave32 host");
+    assert!(!div_w32.split_lds);
+    assert_eq!(div_w32.wave_size, None);
+    let div_w64 = lower_with_wave(&divergent_lds_native, 64, false)
+        .expect("multi-wave divergent LDS lowers on Wave64 host");
+    assert_eq!(div_w64.wave_size, Some(64));
+
+    // 3. Single-wave (one_wave && s.lds_dwords > 0) behavior stays unchanged on Wave32 hosts.
+    let one_wave_lds = wave64_cs_program(
+        &[
+            0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+            0x3A06_00BF, // v_xor_b32 v3, 63, v0
+            0x3406_0682, // v_lshlrev_b32 v3, 2, v3
+            0x4A04_0000, // v_add_nc_u32 v2, s0, v0
+            0xD834_0000,
+            0x0000_0201, // ds_write_b32 v1, v2
+            0xD8D8_0000,
+            0x0400_0003, // ds_read_b32 v4, v3
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE070_1000,
+            0x8002_0401, // buffer_store_dword v4, v1, s[8:11], 0 offen
+        ],
+        64,
+        1,
+    );
+    let single_w32 = lower_with_wave(&one_wave_lds, 32, false)
+        .expect("single-wave LDS keeps split_lds on Wave32 host");
+    assert!(single_w32.split_lds);
+    assert_eq!(single_w32.wave_size, Some(32));
+    let single_modes = super::super::bitcode::census::barrier_modes(&single_w32.dxil).expect("barrier modes");
+    assert!(single_modes.contains(&9), "single-wave split_lds must insert group barriers, got {single_modes:?}");
+}
+
+#[test]
+fn global_load_cluster_coalesces_contiguous_loads_and_handles_page_cross() {
+    use super::super::bitcode::Module;
+    use super::super::validator;
+    use super::super::{HostShader, USER_MEMORY_BASE};
+
+    // s[0:1] = 0x10_FFF0 (last 16 bytes of page 0x10, then page 0x11),
+    // s[2:3] = 0x12_0000 (output page 0x12).
+    // Stage 1 (threads 0..16): initialize 16 dwords at s[0:1] + 4 * t.
+    // Stage 2 (threads 0..2): compute ptr = s[0:1] + 32 * t, then issue 3
+    // consecutive global_load_* (+0 dwordx4, +16 dwordx2, +24 dword), which
+    // cluster into a single-page fast path (coalesced dwordx4 + dwordx3) and
+    // cross-page slow fallback (thread 0 crosses 0x10->0x11; thread 1 fits in 0x11).
+    let words = [
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0          (v1 = 4 * t)
+        0x4A04_0200, // v_add_nc_u32 v2, s0, v1          (v2 = s0 + 4 * t)
+        0x7E06_0201, // v_mov_b32 v3, s1                 (v3 = s1)
+        0x7E08_02FF,
+        0xCAFE_0000, // v_mov_b32 v4, 0xCAFE_0000
+        0x4A08_0900, // v_add_nc_u32 v4, v0, v4          (v4 = 0xCAFE_0000 + t)
+        0xDC70_8000,
+        0x007D_0402, // global_store_dword v[2:3], v4, off
+        0xBF8C_0070, // s_waitcnt vmcnt(0) lgkmcnt(0)
+        0xBF8A_0000, // s_barrier
+        0x7DA8_0082, // v_cmpx_gt_u32 exec, 2, v0        (keep lanes 0 and 1)
+        0x3402_0085, // v_lshlrev_b32 v1, 5, v0          (v1 = 32 * t)
+        0x4A04_0200, // v_add_nc_u32 v2, s0, v1          (v2 = s0 + 32 * t)
+        0xDC38_8000,
+        0x047D_0002, // global_load_dwordx4 v[4:7], v[2:3], off offset:0
+        0xDC34_8010,
+        0x087D_0002, // global_load_dwordx2 v[8:9], v[2:3], off offset:16
+        0xDC30_8018,
+        0x0A7D_0002, // global_load_dword v10, v[2:3], off offset:24
+        0xBF8C_0F70, // s_waitcnt vmcnt(0)
+        0x4A04_0202, // v_add_nc_u32 v2, s2, v1          (v2 = s2 + 32 * t)
+        0x7E06_0203, // v_mov_b32 v3, s3                 (v3 = s3)
+        0xDC78_8000,
+        0x007D_0402, // global_store_dwordx4 v[2:3], v[4:7], off offset:0
+        0xDC74_8010,
+        0x007D_0802, // global_store_dwordx2 v[2:3], v[8:9], off offset:16
+        0xDC70_8018,
+        0x007D_0A02, // global_store_dword v[2:3], v10, off offset:24
+        S_ENDPGM,
+    ];
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![RootParam {
+            root: RootType::Constants,
+            table_offset_dwords: 0,
+            sgprs: 4,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        used: Vec::new(),
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 4 << 1,
+            threads: [16, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+
+    fn inspect_cluster(m: &Module) {
+        let has_mask_7 = m
+            .call_args("dx.op.rawBufferLoad.f32")
+            .any(|args| m.int_value(args[4]) == Some(7));
+        assert!(
+            has_mask_7,
+            "coalesced dwordx4+dwordx2+dword cluster must emit a 3-dword (mask=7) rawBufferLoad"
+        );
+    }
+
+    INSPECT_OFFSETS.set(Some(inspect_cluster));
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("tracked");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let lowered = lower(&Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    })
+    .expect("lower");
+    assert!(INSPECT_OFFSETS.get().is_none());
+
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = lowered.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+
+    #[cfg(windows)]
+    {
+        use super::super::host::{Dispatch, Host, Root, View};
+        let shader = HostShader {
+            stage: HwStage::Cs,
+            dxil: lowered.dxil,
+            user_data: lowered.user_data,
+            samplers: lowered.samplers,
+            static_samplers: Vec::new(),
+            root_cbvs: lowered.root_cbvs,
+            root_srvs: lowered.root_srvs,
+            root_uavs: lowered.root_uavs,
+            root_indexed_views: res.root_indexed_views,
+            code_table: lowered.code_table,
+            ray_queries: lowered.ray_queries,
+        };
+
+        let src_base = 0x0010_FFF0u64;
+        let out_base = 0x0012_0000u64;
+        let mut directory = vec![0u32; 2 * 0x14];
+        directory[2 * 0x10] = 1; // page 0x10 -> view 1
+        directory[2 * 0x11] = 2; // page 0x11 -> view 2
+        directory[2 * 0x12] = 3; // page 0x12 -> view 3
+
+        let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        for u in &shader.user_data {
+            match (u.root, u.slot, u.dword) {
+                (RootType::Constants, 0, 0) => ud[u.index as usize] = src_base as u32,
+                (RootType::Constants, 0, 1) => ud[u.index as usize] = (src_base >> 32) as u32,
+                (RootType::Constants, 0, 2) => ud[u.index as usize] = out_base as u32,
+                (RootType::Constants, 0, 3) => ud[u.index as usize] = (out_base >> 32) as u32,
+                (RootType::Other(USER_MEMORY_BASE), _, _) => ud[u.index as usize] = 0,
+                _ => {}
+            }
+        }
+
+        let _one = crate::emit::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut ran = 0;
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(host) = Host::new(warp) else {
+                eprintln!("no SM 6.6 {label} device; skipped");
+                continue;
+            };
+            let (root, pso) = host
+                .compute_pipeline(&shader)
+                .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![
+                            (0, Root::Constants(ud.clone())),
+                            (2, Root::View { srv: true, data: directory.clone() }),
+                        ],
+                        views: &[
+                            View::RawUav(1),
+                            View::RawUav(16384),
+                            View::RawUav(16384),
+                            View::RawUav(64),
+                        ],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+            let got = &out[3];
+            for k in 0..7usize {
+                assert_eq!(
+                    got[k],
+                    0xCAFE_0000 + k as u32,
+                    "{label}: cross-page lane 0 dword {k}"
+                );
+                assert_eq!(
+                    got[8 + k],
+                    0xCAFE_0008 + k as u32,
+                    "{label}: single-page lane 1 dword {k}"
+                );
+            }
+            assert_eq!(got[16], 0, "{label}: inactive lane 2 must stay zero");
+            ran += 1;
+        }
+        assert!(ran >= 1, "expected at least one SM 6.6 device (hardware or WARP)");
+    }
+}
+
+#[test]
+fn smem_memory_load_uses_uniform_handle_and_validates() {
+    use super::super::validator;
+    use super::super::{SLOT_FAULTS, SLOT_MEMORY};
+
+    let words = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0200, // s_load_dwordx4 s[8:11], s[0:1], 0  (title memory via SGPRs)
+        0xFA00_0000,
+        0xF408_0102, // s_load_dwordx4 s[4:7], s[4:5], 0   (table UAV descriptor)
+        0xFA00_0000,
+        0xBF8C_0070, // s_waitcnt vmcnt(0) lgkmcnt(0)
+        0x7E00_0208, // v_mov_b32 v0, s8
+        0xE070_0000, // buffer_store_dword v0, off, s[4:7], 0
+        0x8001_0000,
+        S_ENDPGM,
+    ];
+    let lowered = lower_with(
+        &words,
+        vec![
+            RootParam {
+                sgprs: 4,
+                ..root(RootType::Constants, 0, 0)
+            },
+            root(RootType::Table, 4, 1),
+        ],
+        vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        }],
+    )
+    .expect("smem load from memory lowers");
+
+    assert_eq!(
+        lowered.nonuniform_handles, 0,
+        "scalar s_load_dword* from MEMORY must use uniform heap handles"
+    );
+    assert!(lowered.root_srvs.contains(&SLOT_MEMORY));
+    assert!(lowered.root_uavs.contains(&SLOT_FAULTS));
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = lowered.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+}
+
+#[test]
+fn smem_memory_load_divergent_sgpr_keeps_nonuniform_handle() {
+    use super::super::validator;
+    use super::super::SLOT_MEMORY;
+
+    let layout = || {
+        vec![
+            RootParam {
+                sgprs: 4,
+                ..root(RootType::Constants, 0, 0)
+            },
+            root(RootType::Table, 4, 1),
+        ]
+    };
+    let used = || {
+        vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        }]
+    };
+
+    // Case 1: address produced via v_readfirstlane_b32 from per-lane VGPR arithmetic.
+    let readfirstlane_words = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0x4A02_0000, // v_add_nc_u32 v1, s0, v0
+        0x7E0C_0501, // v_readfirstlane_b32 s6, v1
+        0xBE87_0301, // s_mov_b32 s7, s1
+        0xF408_0203, // s_load_dwordx4 s[8:11], s[6:7], 0
+        0xFA00_0000,
+        0xF408_0102, // s_load_dwordx4 s[4:7], s[4:5], 0
+        0xFA00_0000,
+        0xBF8C_0070, // s_waitcnt vmcnt(0) lgkmcnt(0)
+        0x7E00_0208, // v_mov_b32 v0, s8
+        0xE070_0000, // buffer_store_dword v0, off, s[4:7], 0
+        0x8001_0000,
+        S_ENDPGM,
+    ];
+    let lowered_rfl = lower_with(&readfirstlane_words, layout(), used())
+        .expect("v_readfirstlane smem load lowers");
+    assert!(lowered_rfl.root_srvs.contains(&SLOT_MEMORY));
+    assert!(
+        lowered_rfl.nonuniform_handles >= 1,
+        "v_readfirstlane-derived s_load_dword* must keep NonUniformIndex = true"
+    );
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = lowered_rfl.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed (readfirstlane)");
+    }
+
+    // Case 2: address joined via a divergent SGPR PHI from a per-lane EXEC branch.
+    let divergent_phi_words = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xBE86_0300, // s_mov_b32 s6, s0
+        0x7D88_0081, // v_cmp_gt_u32 vcc_lo, 1, v0
+        0xBE8C_3C6A, // s_and_saveexec_b32 s12, vcc_lo
+        0xBF88_0001, // s_cbranch_execz +1
+        0x8006_8406, // s_add_u32 s6, s6, 4
+        0xBEFE_030C, // s_mov_b32 exec_lo, s12
+        0xBE87_0301, // s_mov_b32 s7, s1
+        0xF408_0203, // s_load_dwordx4 s[8:11], s[6:7], 0
+        0xFA00_0000,
+        0xF408_0102, // s_load_dwordx4 s[4:7], s[4:5], 0
+        0xFA00_0000,
+        0xBF8C_0070, // s_waitcnt vmcnt(0) lgkmcnt(0)
+        0x7E00_0208, // v_mov_b32 v0, s8
+        0xE070_0000, // buffer_store_dword v0, off, s[4:7], 0
+        0x8001_0000,
+        S_ENDPGM,
+    ];
+    let lowered_phi = lower_with(&divergent_phi_words, layout(), used())
+        .expect("divergent phi smem load lowers");
+    assert!(lowered_phi.root_srvs.contains(&SLOT_MEMORY));
+    assert!(
+        lowered_phi.nonuniform_handles >= 1,
+        "divergent-PHI s_load_dword* must keep NonUniformIndex = true"
+    );
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = lowered_phi.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed (divergent phi)");
+    }
+}

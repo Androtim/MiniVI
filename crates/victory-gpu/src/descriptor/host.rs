@@ -4917,6 +4917,91 @@ impl HostHeap {
         self.keep_ref(index, holds.then_some(buffer));
     }
 
+    /// Coalesced CBV writer for [`crate::descriptor::constant_slots`]: stages
+    /// up to 64 distinct slots in thread-local CPU-only descriptors and copies
+    /// them into the heap with a single `CopyDescriptors` / `CopyDescriptorsSimple`.
+    pub(crate) fn constant_slots_batch(
+        &self,
+        host: &crate::host::Host,
+        stage_batch: Option<(D3D12_CPU_DESCRIPTOR_HANDLE, usize, usize)>,
+        slots: &[(u32, u64, u32)],
+        buffer: &ID3D12Resource,
+        base_gpu: u64,
+    ) {
+        if self.sampler || !self.twins.is_empty() || stage_batch.is_none() || slots.len() < 2 {
+            for &(index, gpu, size) in slots {
+                self.constant_at_settled(index, buffer, base_gpu, gpu, size);
+            }
+            return;
+        }
+        let Some((stage_base, stage_step, batch_cap)) = stage_batch else {
+            return;
+        };
+        static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
+        let cap = batch_cap.min(64);
+        let mut start_indices = [0u32; 64];
+        let mut dst_starts = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 64];
+        let mut dst_sizes = [0u32; 64];
+        let mut offset = 0usize;
+        while offset < slots.len() {
+            let take = cbv_chunk_len(&slots[offset..], cap);
+            let chunk = &slots[offset..offset + take];
+            offset += take;
+            if chunk.len() < 2 {
+                let (index, gpu, size) = chunk[0];
+                self.constant_at_settled(index, buffer, base_gpu, gpu, size);
+                continue;
+            }
+            for (k, &(_, gpu, size)) in chunk.iter().enumerate() {
+                let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                    BufferLocation: gpu,
+                    SizeInBytes: constant_bytes(size),
+                };
+                let dst = D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: stage_base.ptr + k * stage_step,
+                };
+                // SAFETY: `dst` belongs to this thread's disjoint CPU-only staging slice.
+                unsafe { host.device.CreateConstantBufferView(Some(&desc), dst) };
+            }
+            let ranges = coalesce_cbv_ranges(chunk, &mut start_indices, &mut dst_sizes);
+            for (r, &idx) in start_indices[..ranges].iter().enumerate() {
+                dst_starts[r] = self.cpu_inner(idx, true);
+            }
+            let total = chunk.len() as u32;
+            // SAFETY: destination slot indices in `chunk` are unique and `stage_base` holds `total` valid CBVs.
+            unsafe {
+                if ranges == 1 {
+                    host.device.CopyDescriptorsSimple(
+                        total,
+                        dst_starts[0],
+                        stage_base,
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    );
+                } else {
+                    host.device.CopyDescriptors(
+                        ranges as u32,
+                        dst_starts.as_ptr(),
+                        Some(dst_sizes.as_ptr()),
+                        1,
+                        &stage_base,
+                        Some(&total),
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    );
+                }
+            }
+            for &(index, _, _) in chunk {
+                #[cfg(feature = "diagnostics")]
+                if let Some(written) = self.written.get(index as usize) {
+                    written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+                }
+                self.write_stride(index, 0);
+                self.write_address(index, 0);
+                self.keep_ref(index, holds.then_some(buffer));
+            }
+        }
+    }
+
     /// Where a descriptor for slot `index` is made, then [`HostHeap::put`]:
     /// a slot of this thread's in a heap the card does not see
     /// ([`staged`]), or the slot itself.
@@ -5459,6 +5544,110 @@ fn staged(sampler: bool, which: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
     Some(D3D12_CPU_DESCRIPTOR_HANDLE {
         ptr: stage.starts[kind] + (2 * place + which) as usize * stage.steps[kind],
     })
+}
+
+/// Thread-local 64-slot CPU-only CBV staging slice for coalesced
+/// `CopyDescriptors` batches in [`HostHeap::constant_slots_batch`].
+pub(crate) fn staged_cbv_batch() -> Option<(D3D12_CPU_DESCRIPTOR_HANDLE, usize, usize)> {
+    const THREADS: u32 = 128;
+    const CBV_BATCH: usize = 64;
+    struct BatchStage {
+        start: usize,
+        step: usize,
+        _heap: ID3D12DescriptorHeap,
+    }
+    // SAFETY: CPU-only descriptor heap; every live thread receives a disjoint slice.
+    unsafe impl Send for BatchStage {}
+    // SAFETY: as above.
+    unsafe impl Sync for BatchStage {}
+    static STAGE: std::sync::OnceLock<Option<BatchStage>> = std::sync::OnceLock::new();
+    static PLACES: Mutex<(Vec<u32>, u32)> = Mutex::new((Vec::new(), 0));
+    struct Place(Option<u32>);
+    impl Drop for Place {
+        fn drop(&mut self) {
+            if let Some(place) = self.0 {
+                PLACES.lock().unwrap_or_else(|e| e.into_inner()).0.push(place);
+            }
+        }
+    }
+    thread_local! {
+        static PLACE: Place = {
+            let mut places = PLACES.lock().unwrap_or_else(|e| e.into_inner());
+            Place(places.0.pop().or_else(|| {
+                (places.1 < THREADS).then(|| {
+                    places.1 += 1;
+                    places.1 - 1
+                })
+            }))
+        };
+    }
+    let stage = STAGE
+        .get_or_init(|| {
+            if std::env::var_os("VICTORY_VIEW_COPY").is_some_and(|v| v == "0") {
+                return None;
+            }
+            let host = host()?;
+            // SAFETY: plain CPU-only descriptor heap allocation.
+            let heap: ID3D12DescriptorHeap = unsafe {
+                host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: THREADS * CBV_BATCH as u32,
+                    ..Default::default()
+                })
+            }
+            .ok()?;
+            // SAFETY: live heap, plain handle and increment queries.
+            let (start, step) = unsafe {
+                (
+                    heap.GetCPUDescriptorHandleForHeapStart().ptr,
+                    host.device
+                        .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize,
+                )
+            };
+            Some(BatchStage {
+                start,
+                step,
+                _heap: heap,
+            })
+        })
+        .as_ref()?;
+    let place = PLACE.try_with(|p| p.0).ok().flatten()? as usize;
+    Some((
+        D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: stage.start + place * CBV_BATCH * stage.step,
+        },
+        stage.step,
+        CBV_BATCH,
+    ))
+}
+
+fn cbv_chunk_len(slots: &[(u32, u64, u32)], cap: usize) -> usize {
+    let limit = slots.len().min(cap);
+    let mut n = 0usize;
+    while n < limit {
+        let idx = slots[n].0;
+        if slots[..n].iter().any(|&(seen, _, _)| seen == idx) {
+            break;
+        }
+        n += 1;
+    }
+    n
+}
+
+fn coalesce_cbv_ranges(slots: &[(u32, u64, u32)], starts: &mut [u32; 64], sizes: &mut [u32; 64]) -> usize {
+    let mut ranges = 0usize;
+    let mut prev = 0u32;
+    for &(index, _, _) in slots {
+        if ranges > 0 && prev.checked_add(1) == Some(index) {
+            sizes[ranges - 1] += 1;
+        } else {
+            starts[ranges] = index;
+            sizes[ranges] = 1;
+            ranges += 1;
+        }
+        prev = index;
+    }
+    ranges
 }
 
 /// Logs `what` the first time it happens.
@@ -9315,5 +9504,30 @@ mod texture_safe_show_policy_tests {
         assert_eq!(requeue_flip_after(50, 40, SAFE_SHOW_MAX_WAIT_FRAMES), None);
         assert_eq!(requeue_flip_after(0, 40, 0), None);
         assert_eq!(requeue_flip_after(40, 40, 0), None);
+    }
+}
+
+#[cfg(test)]
+mod cbv_batch_tests {
+    use super::{cbv_chunk_len, coalesce_cbv_ranges};
+
+    #[test]
+    fn cbv_chunk_splits_on_duplicate_slot_and_coalesces_runs() {
+        let slots = [
+            (10u32, 0x1000u64, 64u32),
+            (11, 0x1100, 64),
+            (12, 0x1200, 64),
+            (20, 0x2000, 128),
+            (21, 0x2100, 128),
+            (11, 0x1300, 64), // duplicate of slot 11 must flush prior chunk
+        ];
+        assert_eq!(cbv_chunk_len(&slots, 64), 5);
+        assert_eq!(cbv_chunk_len(&slots, 2), 2);
+        let mut starts = [0u32; 64];
+        let mut sizes = [0u32; 64];
+        let ranges = coalesce_cbv_ranges(&slots[..5], &mut starts, &mut sizes);
+        assert_eq!(ranges, 2);
+        assert_eq!(&starts[..2], &[10, 20]);
+        assert_eq!(&sizes[..2], &[3, 2]);
     }
 }

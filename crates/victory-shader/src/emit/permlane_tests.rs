@@ -142,6 +142,33 @@ fn permlane_fetch_inactive_outside_the_host_branch_is_rejected() {
 }
 
 #[test]
+fn permlane_fetch_inactive_inside_divergent_loop_latch_is_rejected() {
+    for (wave64, host_wave) in [(false, 32), (true, 64)] {
+        let mut prog = native(true, true, false, false, wave64);
+        let mut words: Vec<u32> = prog
+            .code
+            .chunks_exact(4)
+            .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+            .collect();
+        let save = if wave64 { 0xBE8C_246A } else { 0xBE8C_3C6A }; // s_and_saveexec s12, vcc
+        let restore = if wave64 { 0xBEFE_040C } else { 0xBEFE_030C }; // s_mov exec, s12
+        // Wrap the fi:1 v_permlanex16_b32 (2 words at index 8..10) in a per-lane loop latch.
+        words[7] = 0x7D88_0000; // v_cmp_gt_u32 vcc, s0, v0
+        words.insert(8, save);
+        words.insert(11, 0xBF89_FFFD); // s_cbranch_execnz -3 (back to v_permlanex16_b32)
+        words[12] = restore;
+        prog.code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert!(matches!(
+            lowered(&prog, host_wave),
+            Err(ShaderError::Unsupported {
+                what: "a permlane fetch from lanes outside the host branch",
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
 fn permlane_rows_and_inactive_sources() {
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()

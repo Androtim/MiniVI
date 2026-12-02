@@ -66,6 +66,9 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_UPLOAD_AHEAD", "1"),
     ("VICTORY_SHOW_AFTER", "1"),
     ("VICTORY_MAP_THREADS", "1"),
+    // The title's present goes on once the frame ahead has at most two submissions left to
+    // send (in-run A/B: the frame's p90 4.2 +- 1.4 ms shorter, its median 1.0 +- 0.6)
+    ("VICTORY_PRESENT_RELEASE", "2"),
     // A frame's texture passes within 8 ms together; helpers woken at each submission's start
     // (foxhound 0.2.0-pre.4, from its PR #13; its launcher sets 8 and 1)
     ("VICTORY_TEXSPK_PASS_MS", "8"),

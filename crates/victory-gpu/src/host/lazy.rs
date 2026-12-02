@@ -250,6 +250,28 @@ pub(super) fn presented() {
     }
 }
 
+/// Removes tracked lazy-compare state for a destroyed `Shadow` so `STATES` stays bounded.
+pub(crate) fn forget(shadow_id: u64) {
+    let mut states = STATES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = states.as_mut() {
+        map.remove(&shadow_id);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn has_state(shadow_id: u64) -> bool {
+    STATES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|map| map.contains_key(&shadow_id))
+}
+
+#[cfg(test)]
+pub(crate) fn insert_test_state(shadow: &Shadow) {
+    with(shadow, |_| {});
+}
+
 fn with<R>(shadow: &Shadow, f: impl FnOnce(&mut State) -> R) -> R {
     let pieces = pieces_of(shadow);
     let mut states = STATES.lock().unwrap_or_else(|e| e.into_inner());
@@ -455,5 +477,28 @@ mod tests {
         let (hits2, late2) = s.record_found(0, 3, 3, |i| i == 2);
         assert_eq!((hits2, late2), (1, 0));
         assert_eq!(s.hot, vec![0, 0, 3]);
+    }
+
+    #[test]
+    fn forget_removes_shadow_entry_without_disturbing_peers() {
+        const ID_A: u64 = u64::MAX - 101;
+        const ID_B: u64 = u64::MAX - 102;
+        forget(ID_A);
+        {
+            let mut states = STATES.lock().unwrap_or_else(|e| e.into_inner());
+            let map = states.get_or_insert_with(HashMap::new);
+            let mut a = State::default();
+            a.sized(4);
+            let mut b = State::default();
+            b.sized(2);
+            map.insert(ID_A, a);
+            map.insert(ID_B, b);
+        }
+        assert!(has_state(ID_A) && has_state(ID_B));
+        forget(ID_A);
+        assert!(!has_state(ID_A));
+        assert!(has_state(ID_B));
+        forget(ID_B);
+        assert!(!has_state(ID_B));
     }
 }

@@ -33,7 +33,6 @@ const SHARED_MAX: u64 = 4 << 20; // 64 slots
 const CARD_SLOTS: usize = 64;
 const CARD_BLOCK: u64 = (CARD_SLOTS as u64) * SLOT; // 4 MiB
 const CARD_MAX: u64 = 1 << 20; // 16 slots
-const CARD_MAX_ACTIVE: usize = 2;
 const REST_MS: u64 = 500;
 const SHARED_SPARES_NORMAL: usize = 1;
 const SMALL_VRAM_BUDGET: u64 = 12 << 30;
@@ -65,6 +64,41 @@ fn buffer_desc(size: u64) -> D3D12_RESOURCE_DESC {
     }
 }
 
+fn slot_range_mask(total_slots: usize, first: u16, count: u16) -> u64 {
+    let start = usize::from(first);
+    let n = usize::from(count).min(total_slots.saturating_sub(start));
+    if n == 0 {
+        return 0;
+    }
+    let bits = if n >= 64 { u64::MAX } else { (1u64 << n) - 1 };
+    bits << start
+}
+
+fn find_free_slots(taken: u64, total_slots: usize, slots: u16) -> Option<u16> {
+    let n = usize::from(slots);
+    if n == 0 || n > total_slots {
+        return None;
+    }
+    let max_start = total_slots - n;
+    let mut free = !taken;
+    while free != 0 {
+        let first = free.trailing_zeros() as usize;
+        if first > max_start {
+            break;
+        }
+        let avail = (!(free >> first)).trailing_zeros() as usize;
+        if avail >= n {
+            return Some(first as u16);
+        }
+        let skip = first + avail + 1;
+        if skip >= 64 {
+            break;
+        }
+        free &= u64::MAX << skip;
+    }
+    None
+}
+
 struct SharedBlock {
     id: u64,
     heap: Option<ID3D12Heap>,
@@ -89,44 +123,9 @@ impl SharedBlock {
         }
     }
 
-    fn range_mask(first: u16, count: u16) -> u64 {
-        let start = usize::from(first);
-        let n = usize::from(count).min(SHARED_SLOTS.saturating_sub(start));
-        if n == 0 {
-            return 0;
-        }
-        let bits = if n >= 64 { u64::MAX } else { (1u64 << n) - 1 };
-        bits << start
-    }
-
-    fn find_run(&self, slots: u16) -> Option<u16> {
-        let n = usize::from(slots);
-        if n == 0 || n > SHARED_SLOTS {
-            return None;
-        }
-        let max_start = SHARED_SLOTS - n;
-        let mut free = !self.taken;
-        while free != 0 {
-            let first = free.trailing_zeros() as usize;
-            if first > max_start {
-                break;
-            }
-            let avail = (!(free >> first)).trailing_zeros() as usize;
-            if avail >= n {
-                return Some(first as u16);
-            }
-            let skip = first + avail + 1;
-            if skip >= 64 {
-                break;
-            }
-            free &= u64::MAX << skip;
-        }
-        None
-    }
-
     fn alloc_slots(&mut self, slots: u16) -> Option<(u16, bool)> {
-        let first = self.find_run(slots)?;
-        let mask = Self::range_mask(first, slots);
+        let first = find_free_slots(self.taken, SHARED_SLOTS, slots)?;
+        let mask = slot_range_mask(SHARED_SLOTS, first, slots);
         self.taken |= mask;
         let needs_zero = (self.ever_used & mask) != 0;
         self.ever_used |= mask;
@@ -140,7 +139,7 @@ impl SharedBlock {
                 break;
             }
             self.resting.pop_front();
-            self.taken &= !Self::range_mask(first, count);
+            self.taken &= !slot_range_mask(SHARED_SLOTS, first, count);
         }
     }
 
@@ -151,7 +150,7 @@ impl SharedBlock {
 
     fn cancel(&mut self, first: u16, count: u16) {
         self.live = self.live.saturating_sub(1);
-        self.taken &= !Self::range_mask(first, count);
+        self.taken &= !slot_range_mask(SHARED_SLOTS, first, count);
     }
 
     fn is_empty(&self) -> bool {
@@ -332,6 +331,10 @@ fn live_shared_heaps() -> usize {
     small + large
 }
 
+fn live_card_heaps() -> usize {
+    CARD_POOL.lock().unwrap_or_else(|e| e.into_inner()).blocks.len()
+}
+
 fn note_pool_progress() {
     let sb = POOL_STATS[STAT_SHARED_BUFFERS].load(Ordering::Relaxed);
     let cb = POOL_STATS[STAT_CARD_BUFFERS].load(Ordering::Relaxed);
@@ -343,6 +346,7 @@ fn note_pool_progress() {
             live_shared_heaps = live_shared_heaps(),
             card_buffers = cb,
             card_heaps = POOL_STATS[STAT_CARD_HEAPS].load(Ordering::Relaxed),
+            live_card_heaps = live_card_heaps(),
             "buffer pools served placed resources without per-buffer MakeResident/mapped stalls"
         );
     }
@@ -431,55 +435,236 @@ pub(crate) fn alloc_pooled_shared(host: &crate::host::Host, size: u64) -> Option
     }
 }
 
-struct CardBumpPool {
-    active: Vec<(ID3D12Heap, u16)>,
+/// Tracks live and fence+rest-gated retired 64 KiB slot ranges in one 4 MiB card heap.
+struct CardBlock {
+    id: u64,
+    heap: Option<ID3D12Heap>,
+    taken: u64,
+    live: u16,
+    resting: VecDeque<(u64, u64, u16, u16)>,
 }
 
-// SAFETY: `ID3D12Heap` is free-threaded; entries are accessed only under `CARD_POOL`.
-unsafe impl Send for CardBumpPool {}
+// SAFETY: `ID3D12Heap` is free-threaded and only mutated under `CARD_POOL`.
+unsafe impl Send for CardBlock {}
 
-impl CardBumpPool {
-    const fn new() -> Self {
-        Self { active: Vec::new() }
+impl CardBlock {
+    fn new(id: u64, heap: Option<ID3D12Heap>) -> Self {
+        Self {
+            id,
+            heap,
+            taken: 0,
+            live: 0,
+            resting: VecDeque::new(),
+        }
     }
 
-    fn take(&mut self, slots: u16) -> Option<(ID3D12Heap, u16)> {
-        for (heap, next) in &mut self.active {
-            if *next + slots <= CARD_SLOTS as u16 {
-                let first = *next;
-                *next += slots;
-                return Some((heap.clone(), first));
+    fn alloc_slots(&mut self, slots: u16) -> Option<u16> {
+        let first = find_free_slots(self.taken, CARD_SLOTS, slots)?;
+        self.taken |= slot_range_mask(CARD_SLOTS, first, slots);
+        self.live += 1;
+        Some(first)
+    }
+
+    fn retire_rested(&mut self, finished_sub: u64, now_ms: u64) {
+        while let Some(&(freed_sub, freed_ms, first, count)) = self.resting.front() {
+            if finished_sub < freed_sub || now_ms.saturating_sub(freed_ms) < REST_MS {
+                break;
+            }
+            self.resting.pop_front();
+            self.taken &= !slot_range_mask(CARD_SLOTS, first, count);
+        }
+    }
+
+    fn give(&mut self, first: u16, count: u16, started_sub: u64, now_ms: u64) {
+        self.live = self.live.saturating_sub(1);
+        self.resting.push_back((started_sub, now_ms, first, count));
+    }
+
+    fn cancel(&mut self, first: u16, count: u16) {
+        self.live = self.live.saturating_sub(1);
+        self.taken &= !slot_range_mask(CARD_SLOTS, first, count);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.live == 0 && self.resting.is_empty()
+    }
+}
+
+struct CardPool {
+    next_id: u64,
+    blocks: Vec<CardBlock>,
+}
+
+impl CardPool {
+    const fn new() -> Self {
+        Self {
+            next_id: 1,
+            blocks: Vec::new(),
+        }
+    }
+
+    fn take(&mut self, slots: u16, finished_sub: u64, now_ms: u64) -> Option<(u64, u16, ID3D12Heap)> {
+        // Retire rested/fenced slots first and prefer non-empty blocks so empty heaps drain cleanly.
+        for block in &mut self.blocks {
+            block.retire_rested(finished_sub, now_ms);
+        }
+        for empty_pass in [false, true] {
+            for block in &mut self.blocks {
+                if block.is_empty() != empty_pass {
+                    continue;
+                }
+                if let Some(first) = block.alloc_slots(slots) {
+                    let heap = block.heap.clone()?;
+                    return Some((block.id, first, heap));
+                }
             }
         }
         None
     }
 
-    fn has_room(&self, slots: u16) -> bool {
-        self.active.iter().any(|(_, next)| *next + slots <= CARD_SLOTS as u16)
+    fn has_room(&mut self, slots: u16, finished_sub: u64, now_ms: u64) -> bool {
+        for block in &mut self.blocks {
+            block.retire_rested(finished_sub, now_ms);
+        }
+        self.blocks
+            .iter()
+            .any(|block| find_free_slots(block.taken, CARD_SLOTS, slots).is_some())
     }
 
-    fn install(&mut self, heap: ID3D12Heap, taken_slots: u16) {
-        if self.active.len() >= CARD_MAX_ACTIVE
-            && let Some((idx, _)) = self.active.iter().enumerate().max_by_key(|(_, (_, next))| *next)
-        {
-            self.active.swap_remove(idx);
+    fn insert(&mut self, heap: ID3D12Heap, slots: u16) -> (u64, u16) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut block = CardBlock::new(id, Some(heap));
+        let first = block
+            .alloc_slots(slots)
+            .expect("fresh card block must fit requested slot run");
+        self.blocks.push(block);
+        (id, first)
+    }
+
+    fn give(&mut self, block_id: u64, first: u16, count: u16, started_sub: u64, now_ms: u64) {
+        if let Some(block) = self.blocks.iter_mut().find(|b| b.id == block_id) {
+            block.give(first, count, started_sub, now_ms);
         }
-        self.active.push((heap, taken_slots));
+    }
+
+    fn cancel(&mut self, block_id: u64, first: u16, count: u16) {
+        if let Some(block) = self.blocks.iter_mut().find(|b| b.id == block_id) {
+            block.cancel(first, count);
+        }
+    }
+
+    fn trim(&mut self, finished_sub: u64, now_ms: u64, max_spares: usize) -> Vec<CardBlock> {
+        let mut empty = 0usize;
+        let mut dropped = Vec::new();
+        let mut i = 0;
+        while i < self.blocks.len() {
+            self.blocks[i].retire_rested(finished_sub, now_ms);
+            if self.blocks[i].is_empty() {
+                if empty >= max_spares {
+                    dropped.push(self.blocks.swap_remove(i));
+                    continue;
+                }
+                empty += 1;
+            }
+            i += 1;
+        }
+        dropped
     }
 }
 
-static CARD_POOL: Mutex<CardBumpPool> = Mutex::new(CardBumpPool::new());
+#[repr(C)]
+struct CardReclaim {
+    methods: &'static [*const (); 3],
+    references: AtomicU32,
+    block_id: u64,
+    first_slot: u16,
+    count: u16,
+}
 
-/// Sub-allocates a device-local UAV buffer of `size` bytes inside a zero-initialized 4 MiB
-/// `ID3D12Heap`, attaching the heap to each placed resource so the heap frees automatically
-/// when the last buffer placed on it drops.
+static CARD_RECLAIM_METHODS: SharedReclaimMethods = SharedReclaimMethods([
+    card_reclaim_query as *const (),
+    card_reclaim_add_ref as *const (),
+    card_reclaim_release as *const (),
+]);
+
+unsafe extern "system" fn card_reclaim_query(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    const E_NOINTERFACE: HRESULT = HRESULT(0x8000_4002_u32 as i32);
+    // SAFETY: COM query arguments follow D3D12's `SetPrivateDataInterface` contract.
+    unsafe {
+        if out.is_null() {
+            return HRESULT(0x8000_4003_u32 as i32);
+        }
+        if iid.as_ref().is_some_and(|iid| *iid == IUnknown::IID) {
+            card_reclaim_add_ref(this);
+            *out = this;
+            return HRESULT(0);
+        }
+        *out = std::ptr::null_mut();
+    }
+    E_NOINTERFACE
+}
+
+unsafe extern "system" fn card_reclaim_add_ref(this: *mut c_void) -> u32 {
+    // SAFETY: `this` stays alive while any COM reference remains.
+    unsafe { (*this.cast::<CardReclaim>()).references.fetch_add(1, Ordering::Relaxed) + 1 }
+}
+
+unsafe extern "system" fn card_reclaim_release(this: *mut c_void) -> u32 {
+    // SAFETY: last release reclaims the `Box` and retires its card slot behind the active GPU fence.
+    unsafe {
+        let left = (*this.cast::<CardReclaim>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
+        if left == 0 {
+            let gone = Box::from_raw(this.cast::<CardReclaim>());
+            let (started_sub, _) = crate::host::submissions();
+            CARD_POOL
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .give(gone.block_id, gone.first_slot, gone.count, started_sub, crate::host::now_ms());
+        }
+        left
+    }
+}
+
+fn attach_card_reclaim(buffer: &ID3D12Resource, block_id: u64, first_slot: u16, count: u16) -> bool {
+    let made = Box::into_raw(Box::new(CardReclaim {
+        methods: &CARD_RECLAIM_METHODS.0,
+        references: AtomicU32::new(1),
+        block_id,
+        first_slot,
+        count,
+    }));
+    // SAFETY: `made` is a valid `IUnknown` COM object with refcount 1; `buffer` retains
+    // one ref on success and the local stack handle is forgotten on error before freeing.
+    unsafe {
+        let object = IUnknown::from_raw(made.cast());
+        if buffer.SetPrivateDataInterface(&CARD_HEAP_KEY, &object).is_ok() {
+            true
+        } else {
+            std::mem::forget(object);
+            drop(Box::from_raw(made));
+            false
+        }
+    }
+}
+
+static CARD_POOL: Mutex<CardPool> = Mutex::new(CardPool::new());
+
+/// Sub-allocates a device-local UAV buffer of `size` bytes inside a pooled 4 MiB
+/// `ID3D12Heap`, attaching a COM drop hook so retired ranges recycle after their
+/// GPU fence and rest delay and empty heaps trim back to D3D12.
 pub(crate) fn alloc_pooled_card(host: &crate::host::Host, size: u64) -> Option<ID3D12Resource> {
     if !buffer_pool_on() || size == 0 || size > CARD_MAX {
         return None;
     }
     let slots = size.div_ceil(SLOT) as u16;
-    let existing = CARD_POOL.lock().unwrap_or_else(|e| e.into_inner()).take(slots);
-    let (heap, first_slot) = match existing {
+    let (_, finished_sub) = crate::host::submissions();
+    let now_ms = crate::host::now_ms();
+    let existing = CARD_POOL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take(slots, finished_sub, now_ms);
+    let (block_id, first_slot, heap) = match existing {
         Some(found) => found,
         None => {
             let desc = D3D12_HEAP_DESC {
@@ -492,7 +677,7 @@ pub(crate) fn alloc_pooled_card(host: &crate::host::Host, size: u64) -> Option<I
                 Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::host::buffer_not_resident(),
             };
             let mut heap: Option<ID3D12Heap> = None;
-            // SAFETY: plain heap creation (zero-initialized by D3D12) + residency sync once per 64 slots.
+            // SAFETY: plain heap creation + residency sync once per 64 slots.
             let made_heap = unsafe { host.device.CreateHeap(&desc, &mut heap) }.and_then(|()| {
                 let h = heap.as_ref().ok_or_else(windows::core::Error::empty)?;
                 if crate::host::wait_resident_buffers() {
@@ -503,37 +688,45 @@ pub(crate) fn alloc_pooled_card(host: &crate::host::Host, size: u64) -> Option<I
             let Ok(()) = made_heap else {
                 return None;
             };
-            let heap = heap?;
-            POOL_STATS[STAT_CARD_HEAPS].fetch_add(1, Ordering::Relaxed);
-            CARD_POOL.lock().unwrap_or_else(|e| e.into_inner()).install(heap.clone(), slots);
-            (heap, 0)
+            let new_heap = heap?;
+            // Re-check after releasing the lock across `CreateHeap` so concurrent threads share one heap.
+            let mut pool = CARD_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(found) = pool.take(slots, finished_sub, crate::host::now_ms()) {
+                drop(pool);
+                drop(new_heap);
+                found
+            } else {
+                POOL_STATS[STAT_CARD_HEAPS].fetch_add(1, Ordering::Relaxed);
+                let (block_id, first_slot) = pool.insert(new_heap.clone(), slots);
+                (block_id, first_slot, new_heap)
+            }
         }
     };
     let offset = u64::from(first_slot) * SLOT;
     let desc = buffer_desc(size);
     let mut buffer: Option<ID3D12Resource> = None;
-    // SAFETY: disjoint 64 KiB-aligned slot inside `heap`; `heap_unk` keeps `heap` alive until `b` drops.
+    // SAFETY: `offset..offset + slots*SLOT` lies exclusively inside `heap` and is 64 KiB aligned.
     let made = unsafe {
         host.device
             .CreatePlacedResource(&heap, offset, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
     };
-    let (Ok(()), Some(b)) = (made, buffer) else {
-        return None;
-    };
-    let Ok(heap_unk) = heap.cast::<IUnknown>() else {
-        return None;
-    };
-    // SAFETY: `b` holds a direct reference to `heap_unk` until `b` is destroyed.
-    if unsafe { b.SetPrivateDataInterface(&CARD_HEAP_KEY, &heap_unk) }.is_err() {
-        return None;
+    if let (Ok(()), Some(b)) = (made, buffer)
+        && attach_card_reclaim(&b, block_id, first_slot, slots)
+    {
+        POOL_STATS[STAT_CARD_BUFFERS].fetch_add(1, Ordering::Relaxed);
+        note_pool_progress();
+        return Some(b);
     }
-    POOL_STATS[STAT_CARD_BUFFERS].fetch_add(1, Ordering::Relaxed);
-    note_pool_progress();
-    Some(b)
+    CARD_POOL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .cancel(block_id, first_slot, slots);
+    None
 }
 
-fn trim_shared_pool(pressured: bool, critical: bool) {
+fn trim_buffer_pools(pressured: bool, critical: bool) {
     let max_spares = if pressured || critical { 0 } else { SHARED_SPARES_NORMAL };
+    let (_, finished_sub) = crate::host::submissions();
     let now_ms = crate::host::now_ms();
     let dropped_small = SHARED_SMALL_POOL
         .lock()
@@ -543,8 +736,13 @@ fn trim_shared_pool(pressured: bool, critical: bool) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .trim(now_ms, max_spares);
+    let dropped_card = CARD_POOL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .trim(finished_sub, now_ms, max_spares);
     drop(dropped_small);
     drop(dropped_large);
+    drop(dropped_card);
 }
 
 /// Kept in store once the first lot is made.
@@ -720,7 +918,7 @@ fn fill() {
     loop {
         let pressured = crate::residency::pressured();
         let critical = crate::residency::critical_commit();
-        trim_shared_pool(pressured, critical);
+        trim_buffer_pools(pressured, critical);
         let vm = host.video_memory();
         let (budget, used) = (vm.map(|v| v[0]), vm.map(|v| v[1]));
         let shared = {
@@ -750,7 +948,14 @@ fn fill() {
             len
         };
         let card_wanted = CARD_WANTED.load(Ordering::Relaxed);
-        let card_reserve = if buffer_pool_on() && !CARD_POOL.lock().unwrap_or_else(|e| e.into_inner()).has_room(1) {
+        let (_, finished_sub) = crate::host::submissions();
+        let now_ms = crate::host::now_ms();
+        let card_reserve = if buffer_pool_on()
+            && !CARD_POOL
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .has_room(1, finished_sub, now_ms)
+        {
             CARD_BLOCK
         } else {
             SIZE
@@ -978,5 +1183,46 @@ mod tests {
         }
         assert!(POOL_STATS[STAT_CARD_HEAPS].load(Ordering::Relaxed) >= before_card_heaps + 2);
         drop(cards);
+    }
+
+    #[test]
+    fn card_pool_recycles_after_fence_and_rest_and_avoids_heap_pinning() {
+        let mut pool = CardPool::new();
+        assert!(!pool.has_room(1, 0, 0));
+
+        // Block 1 has slot 0 pinned long-term (`live == 1`), slots 1..64 given back at sub=10, ms=1_000.
+        let mut block1 = CardBlock::new(1, None);
+        assert_eq!(block1.alloc_slots(1), Some(0));
+        let transient = block1.alloc_slots(63).unwrap();
+        assert_eq!(transient, 1);
+        assert!(block1.alloc_slots(1).is_none());
+        block1.give(transient, 63, 10, 1_000);
+        pool.blocks.push(block1);
+
+        // Neither before fence completion (finished_sub < 10) nor before REST_MS can slots recycle.
+        assert!(!pool.has_room(1, 9, 1_000 + REST_MS + 100));
+        assert!(!pool.has_room(1, 10, 1_000 + REST_MS - 1));
+
+        // Once BOTH finished_sub >= freed_sub AND elapsed >= REST_MS, the 63 non-pinned slots recycle!
+        assert!(pool.has_room(63, 10, 1_000 + REST_MS));
+        pool.blocks[0].retire_rested(10, 1_000 + REST_MS);
+        assert_eq!(pool.blocks[0].alloc_slots(63), Some(1));
+        assert!(!pool.blocks[0].is_empty());
+
+        // Block 2 (all slots given & rested) trims away while live Block 1 is preserved.
+        let mut block2 = CardBlock::new(2, None);
+        let b2 = block2.alloc_slots(4).unwrap();
+        block2.give(b2, 4, 12, 2_000);
+        pool.blocks.push(block2);
+
+        let dropped_early = pool.trim(12, 2_000 + REST_MS - 1, 0);
+        assert!(dropped_early.is_empty());
+        assert_eq!(pool.blocks.len(), 2);
+
+        let dropped = pool.trim(12, 2_000 + REST_MS, 0);
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0].id, 2);
+        assert_eq!(pool.blocks.len(), 1);
+        assert_eq!(pool.blocks[0].id, 1);
     }
 }

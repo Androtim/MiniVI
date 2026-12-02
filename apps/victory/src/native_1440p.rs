@@ -135,6 +135,10 @@ const UPSCALER_SCALE: u32 = 0x0615_d95c;
 /// Makes the title render through its FidelityFX upscaler path (renderer 7,
 /// as Series S does) with the scene at `mode`'s scale of the output, so that
 /// DLSS can take its upscale dispatches over (`victory_hle::modules::fidelityfx`).
+/// `output`: the size the scene is scaled up to (2560x1440 after `prepare`,
+/// else the title's own output); the scale is the nearest under the mode's
+/// that gives the scene sides the title draws everything at
+/// (`Mode::scale_for`, `VICTORY_FFX_RENDER_ALIGN`).
 /// On Series X the stock title uses its own temporal pass instead and never
 /// loads its upscaler. The FidelityFX quality mode the title notes is
 /// `mode`'s; the temporal scene scale (the title's own pass, and
@@ -145,7 +149,7 @@ const UPSCALER_SCALE: u32 = 0x0615_d95c;
 /// From DexNom's fork (DexNom/VIctory, `apps/victory/src/native_1440p.rs`,
 /// `prepare_fsr_4k`, GPL-3.0-or-later), there for a 4K output; kept here
 /// with the 1440p one.
-pub(super) fn prepare_upscaler(image: &mut PreparedImage, mode: Mode) -> Result<()> {
+pub(super) fn prepare_upscaler(image: &mut PreparedImage, mode: Mode, output: [u32; 2]) -> Result<()> {
     ensure!(
         image.original_hash.to_hex().as_str() == RETAIL_BUILD,
         "the upscaler path is only known for the retail build {RETAIL_BUILD}"
@@ -164,15 +168,18 @@ pub(super) fn prepare_upscaler(image: &mut PreparedImage, mode: Mode) -> Result<
     *field::<8>(image, RENDERER_SELECTION)? = [0xb8, 7, 0, 0, 0, 0x90, 0x90, 0x90];
     // `mov eax, mode; mov [r14+0x90], eax; jmp scaled`.
     *field::<14>(image, UPSCALER_SIZING)? = [0xb8, mode.ffx_mode(), 0, 0, 0, 0x41, 0x89, 0x86, 0x90, 0, 0, 0, 0xeb, 0x0a];
-    if mode != Mode::Quality {
+    // (At quality the stock constant, 2/3, is loaded only while it gives
+    // aligned sides already.)
+    let scale = mode.scale_for(output);
+    if mode != Mode::Quality || scale != mode.scale() {
         // The jump leaves the native branch unreached: its load's operand
         // becomes a literal of ours, which the scaled branch loads.
         let literal = NATIVE_LOAD + 4;
-        *field::<4>(image, literal)? = mode.scale().to_le_bytes();
+        *field::<4>(image, literal)? = scale.to_le_bytes();
         let displacement = literal as i32 - (SCALED_LOAD as i32 + 8);
         *field::<4>(image, SCALED_LOAD + 4)? = displacement.to_le_bytes();
     }
-    *field::<4>(image, TEMPORAL_SCALE)? = mode.scale().to_le_bytes();
+    *field::<4>(image, TEMPORAL_SCALE)? = scale.to_le_bytes();
     Ok(())
 }
 
@@ -222,8 +229,8 @@ mod tests {
 
     /// With the retail executable (as above): the upscaler path at each
     /// scale, alone (4K output) and after the 1440p patch; the scaled
-    /// branch then loads the mode's scale and the noted mode is its
-    /// FidelityFX mode.
+    /// branch then loads the mode's scale for that output (aligned,
+    /// `Mode::scale_for`) and the noted mode is its FidelityFX mode.
     #[test]
     fn patches_the_upscaler_path() {
         let Some(path) = std::env::var_os("VICTORY_DISPLAY_PROFILE_TEST_IMAGE") else {
@@ -236,7 +243,8 @@ mod tests {
                 if native {
                     prepare(&mut image, false).unwrap();
                 }
-                prepare_upscaler(&mut image, mode).unwrap();
+                let output = if native { [WIDTH, HEIGHT] } else { [3840, 2160] };
+                prepare_upscaler(&mut image, mode, output).unwrap();
                 assert_eq!(*field::<8>(&mut image, RENDERER_SELECTION).unwrap(), [0xb8, 7, 0, 0, 0, 0x90, 0x90, 0x90]);
                 let sizing = *field::<14>(&mut image, UPSCALER_SIZING).unwrap();
                 assert_eq!(sizing[1], mode.ffx_mode());
@@ -245,12 +253,12 @@ mod tests {
                 assert_eq!(UPSCALER_SIZING + 14 + 0x0a, SCALED_LOAD);
                 let disp = i32::from_le_bytes(*field::<4>(&mut image, SCALED_LOAD + 4).unwrap());
                 let loaded = (SCALED_LOAD + 8).wrapping_add_signed(disp);
-                assert_eq!(f32::from_le_bytes(*field::<4>(&mut image, loaded).unwrap()), mode.scale());
-                assert_eq!(f32::from_le_bytes(*field::<4>(&mut image, TEMPORAL_SCALE).unwrap()), mode.scale());
+                assert_eq!(f32::from_le_bytes(*field::<4>(&mut image, loaded).unwrap()), mode.scale_for(output));
+                assert_eq!(f32::from_le_bytes(*field::<4>(&mut image, TEMPORAL_SCALE).unwrap()), mode.scale_for(output));
                 // The shared constant stays as it was.
                 assert_eq!(*field::<4>(&mut image, UPSCALER_SCALE).unwrap(), (2.0f32 / 3.0).to_le_bytes());
                 // Patched once, refused.
-                assert!(prepare_upscaler(&mut image, mode).is_err());
+                assert!(prepare_upscaler(&mut image, mode, output).is_err());
             }
         }
     }

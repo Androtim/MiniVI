@@ -95,6 +95,18 @@ const COPIES: u32 = (1 << 12) - 1;
 const PAGE: u64 = 1 << 16;
 /// An arena's bytes.
 const ARENA: u64 = 64 << 20;
+/// Chunks of [`ARENA`] backed into a single reserved buffer (`32 * 64 MiB = 2 GiB`).
+/// Keeping all arenas in one descriptor heap slot eliminates multi-iteration
+/// non-uniform descriptor waterfall loops on ray-tracing node loads.
+const ARENA_POOL_CHUNKS: usize = 32;
+const ARENA_POOL_BYTES: u64 = ARENA * ARENA_POOL_CHUNKS as u64;
+
+/// Whether BVH arenas are mapped as 64 MiB tiles into a shared 2 GiB reserved
+/// raw-UAV buffer (`VICTORY_BVH_ONE_ARENA`, on; `0`: one buffer per arena).
+fn one_arena() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_ONE_ARENA").is_none_or(|v| v != "0"))
+}
 /// What is compared at a time.
 const PIECE: usize = 4096;
 /// Pages held, at most (3 GiB on > 9 GiB GPUs).
@@ -108,19 +120,28 @@ const YOUNG: u64 = 4;
 /// Free pages there are, at least, when a list is recorded on > 9 GiB GPUs.
 const SPARE: usize = 1024;
 
-/// Maximum resident address-indexed RT/BVH pages for `vram_budget` and
-/// optional `VICTORY_RT_MEMORY_MB` override (clamped to `256..=3072` MiB).
-fn most_pages_for(vram_budget: Option<u64>, override_mb: Option<u64>) -> usize {
+/// Maximum resident address-indexed RT/BVH pages for `vram_budget`, optional
+/// `VICTORY_RT_MEMORY_MB` override (clamped to `256..=3072` MiB), and optional
+/// `VICTORY_MEMORY_CARD_MB` cap (when `>= 64` MiB, prevents arenas from
+/// spilling into shared system memory past the card cap).
+fn most_pages_for(vram_budget: Option<u64>, override_mb: Option<u64>, card_cap_mb: Option<u64>) -> usize {
     const GIB: u64 = 1 << 30;
     const PAGES_PER_MIB: u64 = (1 << 20) / PAGE;
-    if let Some(mb) = override_mb {
-        return (mb.clamp(256, 3072) * PAGES_PER_MIB) as usize;
+    let mut pages = if let Some(mb) = override_mb {
+        (mb.clamp(256, 3072) * PAGES_PER_MIB) as usize
+    } else {
+        match vram_budget {
+            Some(budget) if budget <= 6 * GIB => (512 * PAGES_PER_MIB) as usize,
+            Some(budget) if budget <= 9 * GIB => (1024 * PAGES_PER_MIB) as usize,
+            _ => MOST,
+        }
+    };
+    if let Some(cap_mb) = card_cap_mb
+        && cap_mb >= 64
+    {
+        pages = pages.min((cap_mb.clamp(64, 3072) * PAGES_PER_MIB) as usize);
     }
-    match vram_budget {
-        Some(budget) if budget <= 6 * GIB => (512 * PAGES_PER_MIB) as usize,
-        Some(budget) if budget <= 9 * GIB => (1024 * PAGES_PER_MIB) as usize,
-        _ => MOST,
-    }
+    pages
 }
 
 /// Minimum spare address-indexed pages kept ahead when building BVHs.
@@ -139,17 +160,18 @@ fn most_pages() -> usize {
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
     });
+    let card_cap_mb = crate::shadow::memory_card_cap_mb();
     if override_mb.is_some() {
-        return most_pages_for(None, override_mb);
+        return most_pages_for(None, override_mb, card_cap_mb);
     }
     static PAGES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     if let Some(&pages) = PAGES.get() {
         return pages;
     }
     let Some([budget, ..]) = host().and_then(|h| h.video_memory()) else {
-        return MOST;
+        return most_pages_for(None, None, card_cap_mb);
     };
-    *PAGES.get_or_init(|| most_pages_for(Some(budget), None))
+    *PAGES.get_or_init(|| most_pages_for(Some(budget), None, card_cap_mb))
 }
 
 fn spare_pages() -> usize {
@@ -221,10 +243,18 @@ fn fault_pages() -> usize {
 }
 
 /// Whether the card has room for another RT arena without pushing past the
-/// safe VRAM fraction (90% on <= 9 GiB GPUs, 97% on > 9 GiB GPUs).
+/// safe VRAM fraction (85% on <= 9 GiB GPUs, 90% on <= 12 GiB GPUs, 97%
+/// on > 12 GiB GPUs), matching `shadow::memory_card_budget` so fault paging
+/// recycles arena pages rather than falling back to shared system RAM.
 fn card_room_for(budget: u64, used: u64) -> bool {
     const GIB: u64 = 1 << 30;
-    let pct = if budget <= 9 * GIB { 90 } else { 97 };
+    let pct = if budget <= 9 * GIB {
+        85
+    } else if budget <= 12 * GIB {
+        90
+    } else {
+        97
+    };
     used.saturating_add(ARENA) < budget / 100 * pct
 }
 /// Frames over which every page is looked at once.
@@ -241,9 +271,14 @@ pub(crate) enum Use {
 
 /// A page of title memory in an arena.
 struct Held {
-    /// Where in the arena's memory, and the arena's place in `copies`.
+    /// Where in the arena's CPU memory, its descriptor slot in `views`, its
+    /// byte offset inside `views[slot]`, its index in `arena_chunks` (when
+    /// pooled), and the arena chunk's `Shadow`.
     at: usize,
-    copy: usize,
+    slot: usize,
+    gpu_offset: u64,
+    chunk: Option<usize>,
+    shadow: Arc<Shadow>,
     /// The write-watch asking after which it was last taken (0: never).
     taken: u64,
     /// The frame it was last looked at in, and the one it came in.
@@ -260,6 +295,33 @@ struct Held {
     theirs: bool,
 }
 
+/// A shared 2 GiB reserved raw-UAV buffer whose 64 MiB chunks are backed
+/// incrementally by default heaps, all sharing one descriptor slot (`slot`).
+struct ArenaPool {
+    buffer: ID3D12Resource,
+    slot: usize,
+    next_chunk: usize,
+    _heaps: Vec<ID3D12Heap>,
+}
+
+/// One 64 MiB chunk inside an [`ArenaPool`], with monotonic dirty/refreshed
+/// epochs so [`Memory::bring_up`] refreshes any dirtied chunk regardless of
+/// frame age while skipping `GetWriteWatch` scans on clean static chunks.
+struct ArenaChunk {
+    shadow: Arc<Shadow>,
+    dirty_epoch: u64,
+    refreshed_epoch: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// A free arena page ready to assign in [`Memory::hold`].
+struct FreePage {
+    slot: usize,
+    gpu_offset: u64,
+    chunk: Option<usize>,
+    at: usize,
+    shadow: Arc<Shadow>,
+}
+
 /// A packed structure the builder came to.
 struct Packed {
     /// The frame it last did.
@@ -273,12 +335,27 @@ struct Memory {
     /// The CPU's entries (number, offset), and the copy shaders read.
     directory: (*mut u32, Arc<Shadow>),
     faults: (ID3D12Resource, *mut u32, u64),
-    /// Copy `n` is `copies[n - 1]`.
-    copies: Vec<Arc<Shadow>>,
-    /// Places of title buffers' copies among `copies`.
+    /// Descriptor slot `n` (heap slot `base + 1 + n`): `(resource, byte_len)`.
+    views: Vec<(ID3D12Resource, u64)>,
+    /// Per descriptor slot: `Some(shadow)` for title buffers, windows, and
+    /// standalone arenas; `None` for shared [`ArenaPool`] slots whose chunks
+    /// live in `arena_chunks`.
+    slot_shadows: Vec<Option<Arc<Shadow>>>,
+    /// Shared reserved BVH arena pools (up to 2 GiB each).
+    arena_pools: Vec<ArenaPool>,
+    /// Chunk shadows backed inside `arena_pools` (refreshed in [`bring_up`]).
+    arena_chunks: Vec<ArenaChunk>,
+    /// Monotonic dirty/refreshed epochs for `directory` so clean frames skip
+    /// redundant directory `GetWriteWatch` scans without dropping delayed refreshes.
+    directory_dirty_epoch: u64,
+    directory_refreshed_epoch: Arc<std::sync::atomic::AtomicU64>,
+    /// Monotonic counter bumped whenever `directory` or an `ArenaChunk`
+    /// is dirtied.
+    dirty_epoch: u64,
+    /// Places of title buffers' copies among `views`.
     numbers: HashMap<usize, usize>,
-    /// Arenas: place in `copies`, address.
-    arenas: Vec<(usize, usize)>,
+    /// Arenas: chunk shadow, CPU address.
+    arenas: Vec<(Arc<Shadow>, usize)>,
     /// By title page.
     pages: HashMap<u64, Held>,
     /// Their numbers and serials in the order they came, and where the sweep
@@ -292,8 +369,8 @@ struct Memory {
     /// Their addresses in the order they came, and where the sweep is.
     packed_order: Vec<u64>,
     packed_sweep: usize,
-    /// Places of pages that are free: the copy, the address in the arena.
-    free: Vec<(usize, usize)>,
+    /// Places of pages that are free.
+    free: Vec<FreePage>,
     /// Copies of title buffers the builder may store in.
     open: std::collections::HashSet<usize>,
     /// Pages taken from faults, in all.
@@ -319,12 +396,15 @@ struct Memory {
     full: bool,
     turned: bool,
     /// Per host view heap (by address): the first slot of its run, and how
-    /// many copies have their view there.
+    /// many views have their descriptor there.
     heaps: HashMap<usize, (u32, u32)>,
     /// The frame the faults were last read in.
     frame: u64,
     /// Pages asked for this frame that are not the title's memory.
     refused: std::collections::HashSet<u64>,
+    /// Reusable 64 KiB scratch buffer for [`bring`] so each dirty page takes
+    /// one `copy_mapped` call instead of 16 separate 4 KiB calls.
+    bring_buf: Box<[u8; PAGE as usize]>,
     stats: Stats,
     #[cfg(feature = "diagnostics")]
     dump: dump::Dump,
@@ -396,10 +476,41 @@ impl Memory {
         // SAFETY: a live buffer.
         let gpu = unsafe { faults.GetGPUVirtualAddress() };
         tracing::info!("title memory by address: a shader reads or writes through raw addresses");
+        let mut views = Vec::new();
+        let mut slot_shadows = Vec::new();
+        let mut arena_pools = Vec::new();
+        // Reserve descriptor slot 0 (`copy == 1`, heap slot `base + 1`) up front
+        // for `ArenaPool 0` so shaders' wave-uniform `copy == 1` fast path always
+        // hits the 2 GiB BVH arena pool (0 bytes of VRAM until chunks are mapped).
+        if one_arena()
+            && let Some(buffer) = host.reserved_uav_buffer(ARENA_POOL_BYTES)
+        {
+            crate::host::name(&buffer, || "title memory by address: arena pool 0".into());
+            views.push((buffer.clone(), ARENA_POOL_BYTES));
+            slot_shadows.push(None);
+            arena_pools.push(ArenaPool {
+                buffer,
+                slot: 0,
+                next_chunk: 0,
+                _heaps: Vec::new(),
+            });
+            tracing::info!(
+                pool = 0,
+                slot = 0,
+                size_mb = ARENA_POOL_BYTES >> 20,
+                "title memory by address: unified reserved arena pool ready (VICTORY_BVH_ONE_ARENA)"
+            );
+        }
         Some(Memory {
             directory: (entries as *mut u32, directory),
             faults: (faults, data.cast::<u32>(), gpu),
-            copies: Vec::new(),
+            views,
+            slot_shadows,
+            arena_pools,
+            arena_chunks: Vec::new(),
+            directory_dirty_epoch: 1,
+            directory_refreshed_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            dirty_epoch: 1,
             numbers: HashMap::new(),
             arenas: Vec::new(),
             pages: HashMap::new(),
@@ -424,6 +535,7 @@ impl Memory {
             heaps: HashMap::new(),
             frame: u64::MAX,
             refused: Default::default(),
+            bring_buf: Box::new([0u8; PAGE as usize]),
             stats: Stats::default(),
             #[cfg(feature = "diagnostics")]
             dump: Default::default(),
@@ -465,13 +577,13 @@ impl Memory {
         ours
     }
 
-    /// Gives a copy a number, if one is left.
+    /// Gives a copy a descriptor slot number, if one is left.
     fn number(&mut self, shadow: Arc<Shadow>) -> Option<usize> {
         let key = Arc::as_ptr(&shadow) as usize;
         if let Some(&n) = self.numbers.get(&key) {
             return Some(n);
         }
-        if self.copies.len() >= COPIES as usize {
+        if self.views.len() >= COPIES as usize {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(COPIES, "title memory by address: no number left for another copy; its pages read zeros"));
             return None;
@@ -481,8 +593,10 @@ impl Memory {
         if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
             return None;
         }
-        self.copies.push(shadow);
-        let n = self.copies.len() - 1;
+        let len = shadow.span().1;
+        self.views.push((shadow.buffer.clone(), len));
+        self.slot_shadows.push(Some(shadow));
+        let n = self.views.len() - 1;
         self.numbers.insert(key, n);
         Some(n)
     }
@@ -521,18 +635,24 @@ impl Memory {
             if fresh {
                 let (first, len) = shadow.span();
                 let mut at = first.next_multiple_of(PAGE);
+                let mut wrote = false;
                 while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
                     let entry = self.entry(at / PAGE);
                     // SAFETY: an entry of the directory.
                     if unsafe { entry.read() } == 0 {
                         close(entry, n, at - first);
+                        wrote = true;
                     }
                     at += PAGE;
+                }
+                if wrote {
+                    self.mark_directory_dirty();
                 }
             }
             // SAFETY: as above.
             if unsafe { self.entry(page).read() } == 0 {
                 close(self.entry(page), n, start - shadow.span().0);
+                self.mark_directory_dirty();
             }
             return true;
         }
@@ -544,6 +664,7 @@ impl Memory {
             {
                 self.windows += 1;
                 fill(self.entry(page), n, 0);
+                self.mark_directory_dirty();
                 return true;
             }
             return false;
@@ -561,10 +682,10 @@ impl Memory {
         if self.free.is_empty() && !self.another() {
             return false;
         }
-        let Some((copy, at)) = self.free.pop() else {
+        let Some(fp) = self.pop_free() else {
             return false;
         };
-        self.hold(page, at, copy);
+        self.hold(page, fp);
         if let Some(builds) = fault
             && let Some(held) = self.pages.get_mut(&page)
         {
@@ -647,9 +768,90 @@ impl Memory {
         if held.fault != 0 {
             self.fault_held[usize::from(held.fault) - 1] -= 1;
         }
-        self.free.push((held.copy, held.at));
+        self.free.push(FreePage {
+            slot: held.slot,
+            gpu_offset: held.gpu_offset,
+            chunk: held.chunk,
+            at: held.at,
+            shadow: held.shadow,
+        });
         // SAFETY: an entry of the directory, under the mutex.
         unsafe { self.entry(page).write_volatile(0) };
+        self.mark_directory_dirty();
+    }
+
+    /// Marks the directory as modified so [`bring_up`] schedules a refresh
+    /// until an actual submission runs and advances `directory_refreshed_epoch`.
+    fn mark_directory_dirty(&mut self) {
+        self.directory_dirty_epoch = self.directory_dirty_epoch.wrapping_add(1);
+        self.dirty_epoch = self.dirty_epoch.wrapping_add(1);
+    }
+
+    /// Marks an [`ArenaChunk`] as modified so [`bring_up`] schedules a refresh
+    /// until an actual submission runs and advances `refreshed_epoch`.
+    fn mark_chunk_dirty(&mut self, chunk: Option<usize>) {
+        if let Some(ci) = chunk
+            && let Some(c) = self.arena_chunks.get_mut(ci)
+        {
+            c.dirty_epoch = c.dirty_epoch.wrapping_add(1);
+            self.dirty_epoch = self.dirty_epoch.wrapping_add(1);
+        }
+    }
+
+    /// Pops one free arena page.
+    fn pop_free(&mut self) -> Option<FreePage> {
+        self.free.pop()
+    }
+
+    /// Allocates a new 64 MiB arena chunk into a shared 2 GiB reserved buffer
+    /// pool when available (`VICTORY_BVH_ONE_ARENA=1`), returning `None` if
+    /// VRAM budget or tiled resources refuse.
+    fn another_pooled(&mut self, at: usize) -> Option<(usize, u64, Option<usize>, Arc<Shadow>)> {
+        if !one_arena() {
+            return None;
+        }
+        let pool_idx = match self.arena_pools.iter().position(|p| p.next_chunk < ARENA_POOL_CHUNKS) {
+            Some(i) => i,
+            None => {
+                if self.views.len() >= COPIES as usize {
+                    return None;
+                }
+                let buffer = host()?.reserved_uav_buffer(ARENA_POOL_BYTES)?;
+                crate::host::name(&buffer, || format!("title memory by address: arena pool {}", self.arena_pools.len()));
+                let slot = self.views.len();
+                self.views.push((buffer.clone(), ARENA_POOL_BYTES));
+                self.slot_shadows.push(None);
+                self.arena_pools.push(ArenaPool {
+                    buffer,
+                    slot,
+                    next_chunk: 0,
+                    _heaps: Vec::new(),
+                });
+                tracing::info!(
+                    pool = self.arena_pools.len() - 1,
+                    slot,
+                    size_mb = ARENA_POOL_BYTES >> 20,
+                    "title memory by address: unified reserved arena pool ready (VICTORY_BVH_ONE_ARENA)"
+                );
+                self.arena_pools.len() - 1
+            }
+        };
+        let (reserved, slot, chunk_offset) = {
+            let p = &self.arena_pools[pool_idx];
+            (p.buffer.clone(), p.slot, p.next_chunk as u64 * ARENA)
+        };
+        let (shadow, heap) = crate::shadow::by_address_in(at as u64, ARENA, reserved, chunk_offset)?;
+        let pool = &mut self.arena_pools[pool_idx];
+        pool.next_chunk += 1;
+        pool._heaps.push(heap);
+        let chunk_idx = self.arena_chunks.len();
+        self.arena_chunks.push(ArenaChunk {
+            shadow: shadow.clone(),
+            dirty_epoch: 1,
+            refreshed_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        });
+        self.dirty_epoch = self.dirty_epoch.wrapping_add(1);
+        Some((slot, chunk_offset, Some(chunk_idx), shadow))
     }
 
     /// The age in frames of the oldest page held from a fault.
@@ -706,30 +908,63 @@ impl Memory {
             failed(0);
             return false;
         };
-        let Some(n) = crate::shadow::by_address(at as u64, ARENA).and_then(|s| self.number(s)) else {
-            failed(1);
-            // SAFETY: the reservation just made, which nothing else knows of.
-            unsafe {
-                windows_sys::Win32::System::Memory::VirtualFree(at as *mut _, 0, windows_sys::Win32::System::Memory::MEM_RELEASE)
-            };
-            return false;
+        let (slot, chunk_offset, chunk, shadow) = match self.another_pooled(at) {
+            Some(pooled) => pooled,
+            None => {
+                let Some((slot, shadow)) =
+                    crate::shadow::by_address(at as u64, ARENA).and_then(|s| self.number(s.clone()).map(|n| (n, s)))
+                else {
+                    failed(1);
+                    // SAFETY: the reservation just made, which nothing else knows of.
+                    unsafe {
+                        windows_sys::Win32::System::Memory::VirtualFree(
+                            at as *mut _,
+                            0,
+                            windows_sys::Win32::System::Memory::MEM_RELEASE,
+                        )
+                    };
+                    return false;
+                };
+                (slot, 0, None, shadow)
+            }
         };
-        self.arenas.push((n, at));
+        self.arenas.push((shadow.clone(), at));
         // The lowest first.
-        self.free.extend((0..(ARENA / PAGE) as usize).rev().map(|i| (n, at + i * PAGE as usize)));
+        self.free.extend((0..(ARENA / PAGE) as usize).rev().map(|i| FreePage {
+            slot,
+            gpu_offset: chunk_offset + i as u64 * PAGE,
+            chunk,
+            at: at + i * PAGE as usize,
+            shadow: shadow.clone(),
+        }));
         true
     }
 
-    /// `page` is held at `at` in the arena that is `copy`.
-    fn hold(&mut self, page: u64, at: usize, copy: usize) {
+    /// `page` is held at `fp` in an arena.
+    fn hold(&mut self, page: u64, fp: FreePage) {
         self.holdings += 1;
         let serial = self.holdings;
+        let (slot, gpu_offset) = (fp.slot, fp.gpu_offset);
         self.pages.insert(
             page,
-            Held { at, copy, taken: 0, looked: u64::MAX, born: self.frame, serial, fault: 0, owners: 0, theirs: false },
+            Held {
+                at: fp.at,
+                slot,
+                gpu_offset,
+                chunk: fp.chunk,
+                shadow: fp.shadow,
+                taken: 0,
+                looked: u64::MAX,
+                born: self.frame,
+                serial,
+                fault: 0,
+                owners: 0,
+                theirs: false,
+            },
         );
         self.order.push((page, serial));
-        fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
+        fill(self.entry(page), slot, gpu_offset);
+        self.mark_directory_dirty();
     }
 
     /// The packed structure at `address` is gone: the pages it alone had are
@@ -759,17 +994,23 @@ impl Memory {
 
     fn remove_packed(&mut self, address: u64, keep_through: Option<u64>) {
         let dir = self.directory.0;
-        if release_packed_pages(
+        let mut cleared = false;
+        let removed = release_packed_pages(
             &mut self.packed,
             &mut self.pages,
             &mut self.free,
             address,
             keep_through,
             |page| {
+                cleared = true;
                 // SAFETY: an entry of the directory, under the mutex.
                 unsafe { directory_entry(dir, page).write_volatile(0) };
             },
-        ) {
+        );
+        if cleared {
+            self.mark_directory_dirty();
+        }
+        if removed {
             self.stats.gone += 1;
         }
     }
@@ -831,18 +1072,26 @@ impl Memory {
         if self.pages.contains_key(&(address / PAGE)) || !self.open.insert(n) {
             return;
         }
+        let Some(shadow) = self.slot_shadows.get(n).and_then(Option::as_ref) else {
+            return;
+        };
         // (Its pages hold what the CPU writes beside the builder's scratch.)
-        self.copies[n].keep_stores();
-        let (first, len) = self.copies[n].span();
+        shadow.keep_stores();
+        let (first, len) = shadow.span();
         tracing::info!(
             start = format_args!("{first:#x}"),
             len,
             "title memory by address: the structure builder may store in a title buffer"
         );
+        let mut wrote = false;
         for page in first.div_ceil(PAGE)..(first + len) / PAGE {
             if self.copy_of(page) == Some(n) {
                 fill(self.entry(page), n, page * PAGE - first);
+                wrote = true;
             }
+        }
+        if wrote {
+            self.mark_directory_dirty();
         }
     }
 
@@ -886,19 +1135,26 @@ impl Memory {
                 continue;
             }
             let never = std::mem::replace(&mut held.taken, now.max(1)) == 0;
-            let shadow = &self.copies[held.copy];
-            let base = held.at - shadow.span().0 as usize;
-            let mut title = [0u8; PIECE];
+            let held_at = held.at;
+            let chunk = held.chunk;
+            let shadow = held.shadow.clone();
+            let base = held_at - shadow.span().0 as usize;
+            // Read the whole 64 KiB page in one `copy_mapped` call instead of
+            // 16 separate 4 KiB calls (16x fewer soft-page / SEH lookups).
+            crate::host::copy_mapped(self.bring_buf.as_mut_ptr(), (page * PAGE) as *const u8, PAGE as usize, false);
+            let mut page_changed = 0u64;
             for piece in (0..PAGE as usize).step_by(PIECE) {
-                let from = (page * PAGE) as usize + piece;
-                // (Pages that are not there read as zeros.)
-                crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, PIECE, false);
+                let title: &[u8; PIECE] = self.bring_buf[piece..piece + PIECE].try_into().unwrap();
                 // SAFETY: a page of an arena of ours, under the mutex.
-                let ours = unsafe { std::slice::from_raw_parts_mut((held.at + piece) as *mut u8, PIECE) };
-                self.stats.changed += merge(&title, ours, never) as u64 * 4;
+                let ours = unsafe { std::slice::from_raw_parts_mut((held_at + piece) as *mut u8, PIECE) };
+                page_changed += merge(title, ours, never) as u64;
             }
+            self.stats.changed += page_changed * 4;
             if never {
                 shadow.resend(base, base + PAGE as usize);
+            }
+            if never || page_changed > 0 {
+                self.mark_chunk_dirty(chunk);
             }
         }
         self.stats.micros += started.elapsed().as_micros() as u64;
@@ -914,6 +1170,37 @@ impl Memory {
         crate::host::copy_mapped(header.as_mut_ptr(), address as *const u8, 8, false);
         let header = u64::from_le_bytes(header);
         Some((packed_len(header)?, header))
+    }
+
+    /// Runs [`Self::land`] at submission time and triggers `shadow.refresh` on
+    /// `directory` and every BVH arena chunk touched or allocated during landing.
+    fn land_and_refresh(&mut self, address: u64) {
+        let dir_before = self.directory_dirty_epoch;
+        let chunk_epochs_before: Vec<u64> = self.arena_chunks.iter().map(|c| c.dirty_epoch).collect();
+        self.land(address);
+        if self.directory_dirty_epoch != dir_before
+            || self
+                .directory_refreshed_epoch
+                .load(std::sync::atomic::Ordering::Acquire)
+                != self.directory_dirty_epoch
+        {
+            submit_refresh_epoch(
+                &self.directory.1,
+                self.directory_dirty_epoch,
+                &self.directory_refreshed_epoch,
+            );
+        }
+        for (i, chunk) in self.arena_chunks.iter().enumerate() {
+            let changed = chunk_epochs_before.get(i).is_none_or(|&prev| prev != chunk.dirty_epoch);
+            if changed
+                || chunk
+                    .refreshed_epoch
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    != chunk.dirty_epoch
+            {
+                submit_refresh_epoch(&chunk.shadow, chunk.dirty_epoch, &chunk.refreshed_epoch);
+            }
+        }
     }
 
     /// At the submission of a list whose builder dispatch was given `address`
@@ -982,10 +1269,10 @@ impl Memory {
         {
             return false;
         }
-        let Some((copy, at)) = self.free.pop() else {
+        let Some(fp) = self.pop_free() else {
             return false;
         };
-        self.hold(page, at, copy);
+        self.hold(page, fp);
         crate::watch::wrote(self.entry(page) as usize, 8);
         self.take(page, 0, PAGE as usize, true);
         true
@@ -996,23 +1283,30 @@ impl Memory {
     /// or not.
     fn take(&mut self, page: u64, from: usize, to: usize, whole: bool) {
         let Some(held) = self.pages.get(&page) else { return };
-        let shadow = &self.copies[held.copy];
-        let base = held.at - shadow.span().0 as usize;
+        let shadow = held.shadow.clone();
+        let held_at = held.at;
+        let chunk = held.chunk;
+        let base = held_at - shadow.span().0 as usize;
         let mut title = [0u8; PIECE];
         let mut at = from;
+        let mut wrote = whole;
         while at < to {
             let n = (PIECE - at % PIECE).min(to - at);
             crate::host::copy_mapped(title.as_mut_ptr(), (page as usize * PAGE as usize + at) as *const u8, n, false);
             // SAFETY: a page of an arena of ours, under the mutex.
-            let ours = unsafe { std::slice::from_raw_parts_mut((held.at + at) as *mut u8, n) };
+            let ours = unsafe { std::slice::from_raw_parts_mut((held_at + at) as *mut u8, n) };
             if *ours != title[..n] {
                 ours.copy_from_slice(&title[..n]);
-                crate::watch::wrote(held.at + at, n);
+                crate::watch::wrote(held_at + at, n);
+                wrote = true;
             }
             at += n;
         }
         if whole {
             shadow.resend(base + from, base + to);
+        }
+        if wrote {
+            self.mark_chunk_dirty(chunk);
         }
     }
 
@@ -1142,10 +1436,24 @@ impl Memory {
         // SAFETY: the block is handed out and stays mapped; the title wrote
         // it before it recorded the dispatch.
         let words = unsafe { std::slice::from_raw_parts(from as *const u64, len / 8) };
-        let mut seen = std::collections::HashSet::new();
+        let frame = self.frame;
+        let mut to_check: Vec<u64> = Vec::new();
         for &word in words {
-            if word & 0xFF == 0 && (1 << 32..1 << 37).contains(&word) && seen.insert(word / PAGE) && self.map(word / PAGE) {
+            if word & 0xFF == 0 && (1 << 32..1 << 37).contains(&word) {
                 let page = word / PAGE;
+                // Skip already-mapped pages already looked at this frame without allocating a HashSet.
+                if self.copy_of(page).is_none() || self.pages.get(&page).is_some_and(|h| h.looked != frame) {
+                    to_check.push(page);
+                }
+            }
+        }
+        if to_check.is_empty() {
+            return;
+        }
+        to_check.sort_unstable();
+        to_check.dedup();
+        for page in to_check {
+            if self.map(page) {
                 self.bring(page, page + 1);
             }
         }
@@ -1161,9 +1469,10 @@ impl Memory {
             self.map(page);
             if let Some(k) = self.copy_of(page)
                 && !self.pages.contains_key(&page)
+                && let Some(shadow) = self.slot_shadows.get(k).and_then(Option::as_ref)
             {
-                self.copies[k].refresh(list, at, n);
-                self.copies[k].gpu_writes(list, at, n);
+                shadow.refresh(list, at, n);
+                shadow.gpu_writes(list, at, n);
                 self.stats.back += 1;
             }
             at += n;
@@ -1172,12 +1481,23 @@ impl Memory {
 
     /// Every copy is brought up to date when `list` is submitted, after what
     /// it deferred so far (once until a copy of the title's intervenes).
+    ///
+    /// Clean static BVH arena chunks (and clean `directory`, where
+    /// `dirty_epoch == refreshed_epoch`) skip `shadow.refresh()` so command
+    /// submissions avoid redundant `GetWriteWatch` scans without frame-age cutoffs.
     fn bring_up(&self, list: &HostList) {
-        let (start, len) = self.directory.1.span();
-        self.directory.1.refresh(list, start, len);
-        for shadow in &self.copies {
+        refresh_if_dirty(
+            list,
+            &self.directory.1,
+            self.directory_dirty_epoch,
+            &self.directory_refreshed_epoch,
+        );
+        for shadow in self.slot_shadows.iter().flatten() {
             let (start, len) = shadow.span();
             shadow.refresh(list, start, len);
+        }
+        for chunk in &self.arena_chunks {
+            refresh_if_dirty(list, &chunk.shadow, chunk.dirty_epoch, &chunk.refreshed_epoch);
         }
     }
 
@@ -1204,7 +1524,7 @@ impl Memory {
         }
         let s = std::mem::take(&mut self.stats);
         tracing::info!(
-            "title memory by address: {} pages ({} MB) in {} arenas, {} copies in all; per frame {:.0} dispatches that read, {:.0} that build, \
+            "title memory by address: {} pages ({} MB) in {} arenas ({} pools), {} view slots in all; per frame {:.0} dispatches that read, {:.0} that build, \
              {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
              {:.1} packed structures ({} there), {:.2} ms; {} windows; since the last line {} KB of packed structures came and {} of them went, \
              and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}; \
@@ -1216,7 +1536,8 @@ impl Memory {
             self.pages.len(),
             (self.pages.len() as u64 * PAGE) >> 20,
             self.arenas.len(),
-            self.copies.len(),
+            self.arena_pools.len(),
+            self.views.len(),
             s.uses[0] as f64 / frames,
             s.uses[1] as f64 / frames,
             s.faults as f64 / frames,
@@ -1262,43 +1583,76 @@ impl Memory {
 /// A list with this key ([`HostList::used`]) asks the builder for sizes.
 const SIZES: usize = usize::MAX - (9 << 33);
 
-/// Whether a submission that asks for the sizes of structures is waited for,
-/// and landed, before the title goes on (`VICTORY_BVH_SIZES_WAIT=1`; off).
-///
-/// Off: it does not help. In run light-15, with it, 33 of 154 copies had the
-/// slot's old size still (all of them recorded one frame after the size was
-/// asked for) against 53 of 230 in light-11, 48 of 275 dynamic structures
-/// were good, and the title asks in every frame, so every frame waits (109 ms
-/// against 90). The title reads the slot before our submission of the asking
-/// list is through, or reads it for another purpose; not known.
-///
-/// The title asks for a new structure's compacted size (a program of one
-/// thread stores it into a small buffer), reads it a frame or two later
-/// without looking whether it is there, takes memory of that size and copies
-/// the structure into it. With submissions that land up to two frames late it
-/// read what the slot held before, some other structure's size, and the copy
-/// wrote over its neighbours: of 230 such copies of run light-11, 99 were
-/// asked for two frames earlier and landed in that frame, none of those with
-/// the right size.
-fn sizes_wait() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_SIZES_WAIT").is_some_and(|v| v == "1"))
+/// How dynamic BVH compacted-size queries (`asks_size`) synchronize with the CPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SizesSync {
+    /// No size-query synchronization (`VICTORY_BVH_SIZES_SYNC=0` without `WAIT=1`).
+    Off,
+    /// Non-stalling frame-boundary sync (`VICTORY_BVH_SIZES_SYNC=1`, default):
+    /// records the query's flight number and settles up to that flight at
+    /// `Present` without mid-frame pipeline drains.
+    Deferred,
+    /// Legacy opt-in eager wait (`VICTORY_BVH_SIZES_WAIT=1`), upgraded to wait
+    /// only for the query flight rather than draining later flights.
+    Eager,
+}
+
+fn sizes_sync_mode(wait_env: Option<&str>, sync_env: Option<&str>) -> SizesSync {
+    if wait_env == Some("1") {
+        SizesSync::Eager
+    } else if sync_env == Some("0") {
+        SizesSync::Off
+    } else {
+        SizesSync::Deferred
+    }
+}
+
+fn sizes_sync() -> SizesSync {
+    static MODE: std::sync::OnceLock<SizesSync> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let wait_env = std::env::var("VICTORY_BVH_SIZES_WAIT").ok();
+        let sync_env = std::env::var("VICTORY_BVH_SIZES_SYNC").ok();
+        sizes_sync_mode(wait_env.as_deref(), sync_env.as_deref())
+    })
+}
+
+/// Whether dynamic BVH compacted-size sync is active (only triggers on
+/// `Use::Builds` dispatches matching `asks_size`; zero cost when off).
+pub(crate) fn sizes_sync_on() -> bool {
+    sizes_sync() != SizesSync::Off
+}
+
+/// Whether legacy eager submission-site wait (`VICTORY_BVH_SIZES_WAIT=1`) is requested.
+pub(crate) fn sizes_wait_eager() -> bool {
+    sizes_sync() == SizesSync::Eager
+}
+
+/// Whether `list` recorded an `asks_size` query under active sync.
+pub(crate) fn list_has_sizes(list: &HostList) -> bool {
+    sizes_sync_on() && list.used(SIZES)
+}
+
+/// Matches the BVH builder size-query dispatch signature (`threads == [1, 1, 1]`
+/// and `[lo, hi in 1..0x20, mode in 1..=3, ...]`).
+fn asks_size_shape(constants: &[u32], threads: Option<[u32; 3]>) -> bool {
+    threads == Some([1, 1, 1]) && matches!(*constants, [_, hi, 1..=3, ..] if (1..0x20).contains(&hi))
 }
 
 /// Whether a dispatch of the builder is its program of a structure's size:
 /// one thread, the structure's address and what to store (1: the compacted
-/// size) as constants, a small title buffer to store into.
+/// size) as constants, and a small title buffer to store into.
 fn asks_size(written: &[u64], constants: &[u32], threads: Option<[u32; 3]>) -> bool {
-    threads == Some([1, 1, 1])
-        && matches!(*constants, [_, hi, 1..=3, ..] if (1..0x20).contains(&hi))
-        && written.first().is_some_and(|&at| crate::shadow::in_buffer(at, 1).is_some_and(|b| b.1 <= BACK))
+    asks_size_shape(constants, threads)
+        && written
+            .iter()
+            .any(|&at| crate::shadow::in_buffer(at, 1).is_some_and(|b| b.1 <= BACK))
 }
 
 /// Whether one of `lists` asks for sizes.
 pub(crate) fn asked_sizes<'a>(lists: impl Iterator<Item = &'a HostList>) -> bool {
     let mut lists = lists;
-    let asked = sizes_wait() && lists.any(|l| l.used(SIZES));
-    if asked {
+    let asked = sizes_sync_on() && lists.any(|l| l.used(SIZES));
+    if asked && sizes_wait_eager() {
         static TIMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = TIMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if n.is_power_of_two() || n.is_multiple_of(100) {
@@ -1422,8 +1776,13 @@ pub(crate) fn ready(
         m.trace.dispatch(frame, list, addresses, written, constants, threads);
     }
     let builds = use_ != Use::Reads;
-    if builds && sizes_wait() && asks_size(written, constants, threads) {
+    if builds && sizes_sync_on() && asks_size(written, constants, threads) {
         list.first_use(SIZES);
+        for &at in written {
+            if crate::shadow::in_buffer(at, 1).is_some_and(|b| b.1 <= BACK) {
+                crate::shadow::wake_quiet(at);
+            }
+        }
     }
     while builds && m.free.len() < spare_pages() && m.pages.len() + m.free.len() < most_pages() && m.another() {}
     m.stats.uses[usize::from(builds)] += 1;
@@ -1456,11 +1815,13 @@ pub(crate) fn ready(
     }
     let mut came = [held(m) - before, 0, 0, 0];
     for &at in addresses.iter().filter(|&&a| a >= 1 << 32) {
+        let mut in_buf: Option<Option<(u64, u64)>> = None;
+        let mut lookup_buf = || *in_buf.get_or_insert_with(|| crate::shadow::in_buffer(at, 1));
         // (Several structures to a page.)
         let mut packed = false;
         if builds
             && list.first_use(usize::MAX - (3 << 33) - (at >> 8) as usize)
-            && crate::shadow::in_buffer(at, 1).is_none()
+            && lookup_buf().is_none()
             && m.possible(at / PAGE)
         {
             // What it needs, as far as it is known now; the rest when the
@@ -1480,13 +1841,13 @@ pub(crate) fn ready(
             }
             list.defer_host(move || {
                 if let Some(m) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                    m.land(at);
+                    m.land_and_refresh(at);
                 }
             });
             m.bring_up(list);
         }
         if builds && written.contains(&at) && list.first_use(usize::MAX - (4 << 33) - (at >> 2 & 0x7FFF_FFFF) as usize) {
-            if let Some((start, len)) = crate::shadow::in_buffer(at, 1)
+            if let Some((start, len)) = lookup_buf()
                 && len <= BACK
                 && use_ == (Use::Builds { back: true })
                 && list.first_use(usize::MAX - (5 << 33) - (start >> 2 & 0x7FFF_FFFF) as usize)
@@ -1494,7 +1855,7 @@ pub(crate) fn ready(
                 m.small(list, start, len);
             }
             m.opens(at);
-            if !packed && crate::shadow::in_buffer(at, 1).is_none() {
+            if !packed && lookup_buf().is_none() {
                 #[cfg(feature = "diagnostics")]
                 {
                     let built = m.dump.built.entry(at).or_insert((frame, frame, 0));
@@ -1509,7 +1870,7 @@ pub(crate) fn ready(
             continue;
         }
         let before = held(m);
-        match crate::shadow::in_buffer(at, 1) {
+        match lookup_buf() {
             Some(_) => {
                 m.ready(at, 1);
                 m.named_in_upload(at);
@@ -1525,8 +1886,8 @@ pub(crate) fn ready(
         *sum += n;
     }
     let key = std::ptr::from_ref(heap) as usize;
-    let (base, made) = match m.heaps.get(&key) {
-        Some(&run) => run,
+    let (base, made, had) = match m.heaps.get(&key) {
+        Some(&(base, made)) => (base, made, true),
         None => {
             // Held for the heap's life: not given back with a list's slots.
             let base = heap.dynamic(COPIES + 1)?;
@@ -1534,14 +1895,18 @@ pub(crate) fn ready(
             for n in 0..=COPIES {
                 heap.null_raw_uav_at(base + n);
             }
-            (base, 0)
+            (base, 0, false)
         }
     };
-    for (n, shadow) in m.copies.iter().enumerate().skip(made as usize) {
-        let (_, len) = shadow.span();
-        heap.raw_uav_at(base + 1 + n as u32, &shadow.buffer, 0, len);
+    let view_count = m.views.len() as u32;
+    if made < view_count {
+        for (n, (buffer, len)) in m.views.iter().enumerate().skip(made as usize) {
+            heap.raw_uav_at(base + 1 + n as u32, buffer, 0, *len);
+        }
     }
-    m.heaps.insert(key, (base, m.copies.len() as u32));
+    if !had || made < view_count {
+        m.heaps.insert(key, (base, view_count));
+    }
     // Every copy by every list that has come to by-address memory, whoever
     // numbered it: an arena another list made while this one was being
     // recorded was brought up to date by that list's submission alone, which
@@ -1549,7 +1914,11 @@ pub(crate) fn ready(
     // written over by the arena's first upload: in frames that stream much in
     // half of them, run light-8).
     let first_read = list.first_use(READ);
-    if list.first_use(usize::MAX - (6 << 33) - m.copies.len()) {
+    let bring_key = (m.views.len() + m.arena_chunks.len())
+        .wrapping_mul(1_000_003)
+        .wrapping_add(m.dirty_epoch as usize)
+        & 0x7FFF_FFFF;
+    if list.first_use(usize::MAX - (6 << 33) - bring_key) {
         m.bring_up(list);
     }
     if first_read {
@@ -1735,7 +2104,11 @@ mod dump {
                 }
                 text += &format!("frame {}\n", self.frame);
                 for (page, held) in &self.pages {
-                    let arena = self.arenas.iter().position(|a| a.0 == held.copy).unwrap_or(usize::MAX);
+                    let arena = self
+                        .arenas
+                        .iter()
+                        .position(|a| a.1 <= held.at && held.at < a.1 + ARENA as usize)
+                        .unwrap_or(usize::MAX);
                     let at = held.at - self.arenas[arena].1;
                     text += &format!("{:#x} {arena} {at:#x}\n", page * PAGE);
                 }
@@ -1755,14 +2128,15 @@ mod dump {
             self.dump.done = true;
             let Some(host) = host() else { return };
             let mut copies = Vec::new();
-            for &(n, _) in &self.arenas {
-                let buffer = &self.copies[n].buffer;
+            for (shadow, _) in &self.arenas {
+                let buffer = &shadow.buffer;
+                let offset = shadow.card_offset();
                 let Some((to, data)) = host.shared_buffer(ARENA) else { break };
                 // SAFETY: an open list; live buffers of those sizes. The list
                 // has not used the arena yet.
                 unsafe {
                     list.list.ResourceBarrier(&[turn(buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                    list.list.CopyBufferRegion(&to, 0, buffer, 0, ARENA);
+                    list.list.CopyBufferRegion(&to, 0, buffer, offset, ARENA);
                     list.list.ResourceBarrier(&[turn(buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
                 }
                 list.keep(&to);
@@ -1779,10 +2153,37 @@ fn directory_entry(directory: *mut u32, page: u64) -> *mut u32 {
     unsafe { directory.add(page as usize * 2) }
 }
 
+fn refresh_if_dirty(
+    list: &HostList,
+    shadow: &Arc<Shadow>,
+    dirty: u64,
+    refreshed: &Arc<std::sync::atomic::AtomicU64>,
+) {
+    if refreshed.load(std::sync::atomic::Ordering::Acquire) != dirty {
+        let (start, len) = shadow.span();
+        shadow.refresh(list, start, len);
+        let refreshed = refreshed.clone();
+        list.defer_host(move || {
+            refreshed.fetch_max(dirty, std::sync::atomic::Ordering::AcqRel);
+        });
+    }
+}
+
+fn submit_refresh_epoch(
+    shadow: &Arc<Shadow>,
+    dirty: u64,
+    refreshed: &Arc<std::sync::atomic::AtomicU64>,
+) {
+    let (start, len) = shadow.span();
+    if crate::host::submit_refresh(shadow, start as usize, len as usize) {
+        refreshed.fetch_max(dirty, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 fn release_packed_pages(
     packed: &mut HashMap<u64, Packed>,
     pages: &mut HashMap<u64, Held>,
-    free: &mut Vec<(usize, usize)>,
+    free: &mut Vec<FreePage>,
     address: u64,
     keep_through: Option<u64>,
     mut clear_entry: impl FnMut(u64),
@@ -1797,8 +2198,16 @@ fn release_packed_pages(
         held.owners = held.owners.saturating_sub(1);
         let keep = keep_through.is_some_and(|last| page <= last);
         if !keep && held.owners == 0 && held.theirs {
-            free.push((held.copy, held.at));
-            pages.remove(&page);
+            let Some(held) = pages.remove(&page) else {
+                continue;
+            };
+            free.push(FreePage {
+                slot: held.slot,
+                gpu_offset: held.gpu_offset,
+                chunk: held.chunk,
+                at: held.at,
+                shadow: held.shadow,
+            });
             clear_entry(page);
         }
     }
@@ -1838,13 +2247,17 @@ mod tests {
     fn rt_memory_caps_scale_with_vram_and_override() {
         const GIB: u64 = 1 << 30;
         const PAGES_PER_MIB: usize = ((1 << 20) / PAGE) as usize;
-        assert_eq!(most_pages_for(Some(6 * GIB), None), 512 * PAGES_PER_MIB);
-        assert_eq!(most_pages_for(Some(8 * GIB), None), 1024 * PAGES_PER_MIB);
-        assert_eq!(most_pages_for(Some(16 * GIB), None), MOST);
-        assert_eq!(most_pages_for(None, None), MOST);
-        assert_eq!(most_pages_for(Some(8 * GIB), Some(1536)), 1536 * PAGES_PER_MIB);
-        assert_eq!(most_pages_for(Some(8 * GIB), Some(64)), 256 * PAGES_PER_MIB);
-        assert_eq!(most_pages_for(Some(16 * GIB), Some(8192)), 3072 * PAGES_PER_MIB);
+        assert_eq!(most_pages_for(Some(6 * GIB), None, None), 512 * PAGES_PER_MIB);
+        assert_eq!(most_pages_for(Some(8 * GIB), None, None), 1024 * PAGES_PER_MIB);
+        assert_eq!(most_pages_for(Some(16 * GIB), None, None), MOST);
+        assert_eq!(most_pages_for(None, None, None), MOST);
+        assert_eq!(most_pages_for(Some(8 * GIB), Some(1536), None), 1536 * PAGES_PER_MIB);
+        assert_eq!(most_pages_for(Some(8 * GIB), Some(64), None), 256 * PAGES_PER_MIB);
+        assert_eq!(most_pages_for(Some(16 * GIB), Some(8192), None), 3072 * PAGES_PER_MIB);
+        // VICTORY_MEMORY_CARD_MB coordinates the RT arena cap so arenas do not spill to shared RAM.
+        assert_eq!(most_pages_for(Some(8 * GIB), None, Some(512)), 512 * PAGES_PER_MIB);
+        assert_eq!(most_pages_for(Some(16 * GIB), Some(2048), Some(1024)), 1024 * PAGES_PER_MIB);
+        assert_eq!(most_pages_for(Some(8 * GIB), None, Some(0)), 1024 * PAGES_PER_MIB);
         assert_eq!(spare_pages_for(Some(8 * GIB)), 256);
         assert_eq!(spare_pages_for(Some(16 * GIB)), SPARE);
         assert_eq!(spare_pages_for(None), SPARE);
@@ -1889,8 +2302,11 @@ mod tests {
         assert_eq!(fault_pages_for(None, None), FAULT_PAGES);
         assert_eq!(fault_pages_for(Some(8 * GIB), Some(4096)), 4096);
         assert_eq!(fault_pages_for(Some(8 * GIB), Some(MOST + 100)), MOST);
-        assert!(card_room_for(8 * GIB, 7 * GIB));
-        assert!(!card_room_for(8 * GIB, 7 * GIB + 300 * (1 << 20)));
+        // 85% on <= 9 GiB, 90% on <= 12 GiB, 97% on > 12 GiB (matches shadow::memory_card_budget).
+        assert!(card_room_for(8 * GIB, 6 * GIB + 512 * (1 << 20)));
+        assert!(!card_room_for(8 * GIB, 6 * GIB + 800 * (1 << 20)));
+        assert!(card_room_for(12 * GIB, 10 * GIB));
+        assert!(!card_room_for(12 * GIB, 11 * GIB));
         assert!(card_room_for(16 * GIB, 15 * GIB));
         assert!(!card_room_for(16 * GIB, 16 * GIB - ARENA));
     }
@@ -1899,9 +2315,14 @@ mod tests {
     fn replacing_packed_structure_keeps_overlapping_pages_and_frees_solo_tail() {
         let addr = 0x10_0000_u64 * PAGE;
         let base_page = addr / PAGE;
+        let mut backing = vec![0u8; 64];
+        let dummy = Shadow::unbacked(addr, backing.as_mut_ptr(), PAGE, false);
         let make_held = |slot: usize, owners: u32, theirs: bool| Held {
             at: slot * PAGE as usize,
-            copy: 1,
+            slot: 1,
+            gpu_offset: slot as u64 * PAGE,
+            chunk: None,
+            shadow: dummy.clone(),
             taken: 1,
             looked: 1,
             born: 1,
@@ -1935,14 +2356,15 @@ mod tests {
             |p| cleared.push(p),
         ));
         assert!(!packed.contains_key(&addr));
-        // Overlapping pages keep their original (copy, at) slots and are not freed.
+        // Overlapping pages keep their original (slot, at) and are not freed.
         assert_eq!(pages[&base_page].at, 10 * PAGE as usize);
         assert_eq!(pages[&base_page].owners, 0);
         assert_eq!(pages[&(base_page + 1)].at, 11 * PAGE as usize);
         assert_eq!(pages[&(base_page + 1)].owners, 0);
         // Solo-owned tail page past keep_through is freed and cleared.
         assert!(!pages.contains_key(&(base_page + 2)));
-        assert_eq!(free, vec![(1, 12 * PAGE as usize)]);
+        assert_eq!(free.len(), 1);
+        assert_eq!((free[0].slot, free[0].at), (1, 12 * PAGE as usize));
         assert_eq!(cleared, vec![base_page + 2]);
         // Shared tail page stays in place with decremented owner count.
         assert_eq!(pages[&(base_page + 3)].owners, 1);
@@ -1976,5 +2398,163 @@ mod tests {
         assert!(!pages.contains_key(&(base_page + 1)));
         assert_eq!(free.len(), 3);
         assert_eq!(cleared.len(), 3);
+    }
+
+    #[test]
+    fn reserved_arena_pool_maps_chunks_and_copies_roundtrip() {
+        use windows::core::Interface;
+        let Some(host) = host() else { return };
+        let Some(reserved) = host.reserved_uav_buffer(ARENA_POOL_BYTES) else { return };
+        let chunk = 64u64 << 10;
+        let off0 = 0u64;
+        let off1 = ARENA;
+        let off20 = 20 * ARENA;
+        let heap0 = host.map_buffer_tiles(&reserved, off0, chunk).expect("chunk 0 tiles");
+        let heap1 = host.map_buffer_tiles(&reserved, off1, chunk).expect("chunk 1 tiles");
+        let heap20 = host.map_buffer_tiles(&reserved, off20, chunk).expect("chunk 20 tiles");
+        let (src, src_ptr) = host.shared_buffer(256).expect("upload");
+        let (dst, dst_ptr) = host.shared_buffer(256).expect("readback");
+        const WRITE_SHADER: &str = r#"
+#define RS "UAV(u0)"
+RWByteAddressBuffer card : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() {
+    card.Store(0u, 0xCAFEBABEu);
+    card.Store(4u, 0x12345678u);
+}
+"#;
+        let code = crate::host::compile(WRITE_SHADER, windows::core::s!("main"), windows::core::s!("cs_5_1")).expect("compile");
+        // SAFETY: fresh 256-byte mappings.
+        unsafe {
+            std::ptr::write_bytes(src_ptr, 0xA5, 64);
+            std::ptr::write_bytes(src_ptr.add(64), 0x5A, 64);
+            std::ptr::write_bytes(dst_ptr, 0, 256);
+        }
+        // SAFETY: live device, queue, and mapped reserved buffer tiles.
+        unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).unwrap();
+            let pso: ID3D12PipelineState = host
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                })
+                .unwrap();
+            let alloc: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList =
+                host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+            list.CopyBufferRegion(&reserved, off0, &src, 0, 64);
+            list.CopyBufferRegion(&reserved, off1, &src, 64, 64);
+            let make_barrier = |before, after| D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(Some(reserved.clone())),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: before,
+                        StateAfter: after,
+                    }),
+                },
+            };
+            let mut b1 = make_barrier(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            list.ResourceBarrier(&[b1.clone()]);
+            std::mem::ManuallyDrop::drop(&mut (*b1.Anonymous.Transition).pResource);
+            std::mem::ManuallyDrop::drop(&mut b1.Anonymous.Transition);
+
+            list.SetComputeRootSignature(&root);
+            list.SetPipelineState(&pso);
+            list.SetComputeRootUnorderedAccessView(0, reserved.GetGPUVirtualAddress() + off1);
+            list.Dispatch(1, 1, 1);
+            list.SetComputeRootUnorderedAccessView(0, reserved.GetGPUVirtualAddress() + off20);
+            list.Dispatch(1, 1, 1);
+
+            let mut b2 = make_barrier(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            list.ResourceBarrier(&[b2.clone()]);
+            std::mem::ManuallyDrop::drop(&mut (*b2.Anonymous.Transition).pResource);
+            std::mem::ManuallyDrop::drop(&mut b2.Anonymous.Transition);
+
+            list.CopyBufferRegion(&dst, 0, &reserved, off0, 64);
+            list.CopyBufferRegion(&dst, 64, &reserved, off1, 64);
+            list.CopyBufferRegion(&dst, 128, &reserved, off20, 64);
+            list.Close().unwrap();
+            let cmd: ID3D12CommandList = list.cast().unwrap();
+            host.queue().ExecuteCommandLists(&[Some(cmd)]);
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            host.queue().Signal(&fence, 1).unwrap();
+            if fence.GetCompletedValue() < 1 {
+                fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).unwrap();
+            }
+            let out = std::slice::from_raw_parts(dst_ptr, 192);
+            assert!(out[..64].iter().all(|&b| b == 0xA5), "chunk 0 copy mismatch");
+            assert_eq!(u32::from_le_bytes(out[64..68].try_into().unwrap()), 0xCAFEBABE, "chunk 1 root UAV scatter word 0");
+            assert_eq!(u32::from_le_bytes(out[68..72].try_into().unwrap()), 0x12345678, "chunk 1 root UAV scatter word 1");
+            assert!(out[72..128].iter().all(|&b| b == 0x5A), "chunk 1 copy tail mismatch");
+            assert_eq!(u32::from_le_bytes(out[128..132].try_into().unwrap()), 0xCAFEBABE, "chunk 20 root UAV scatter word 0");
+            assert_eq!(u32::from_le_bytes(out[132..136].try_into().unwrap()), 0x12345678, "chunk 20 root UAV scatter word 1");
+        }
+        drop((heap0, heap1, heap20, reserved));
+    }
+
+    #[test]
+    fn chunk_refresh_epochs_remain_dirty_until_submitted_and_ignore_frame_age() {
+        let mut backing = vec![0u8; 64];
+        let dummy = Shadow::unbacked(0x10_0000 * PAGE, backing.as_mut_ptr(), PAGE, false);
+        let refreshed = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut chunk = ArenaChunk {
+            shadow: dummy.clone(),
+            dirty_epoch: 1,
+            refreshed_epoch: refreshed.clone(),
+        };
+        assert_ne!(
+            chunk.refreshed_epoch.load(std::sync::atomic::Ordering::Acquire),
+            chunk.dirty_epoch,
+            "fresh chunk starts dirty regardless of elapsed frame count"
+        );
+        // Outside an active Batch submission, `submit_refresh_epoch` does not advance `refreshed_epoch`.
+        submit_refresh_epoch(&chunk.shadow, chunk.dirty_epoch, &chunk.refreshed_epoch);
+        assert_eq!(
+            chunk.refreshed_epoch.load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "unsubmitted call must not advance refreshed_epoch"
+        );
+        // Advancing `refreshed_epoch` on submission marks it clean, even after a monotonic bump.
+        refreshed.fetch_max(chunk.dirty_epoch, std::sync::atomic::Ordering::AcqRel);
+        assert_eq!(refreshed.load(std::sync::atomic::Ordering::Acquire), chunk.dirty_epoch);
+        chunk.dirty_epoch = chunk.dirty_epoch.wrapping_add(1);
+        assert_ne!(
+            refreshed.load(std::sync::atomic::Ordering::Acquire),
+            chunk.dirty_epoch
+        );
+        // Out-of-order stale epoch completion cannot regress a newer refreshed epoch.
+        refreshed.fetch_max(chunk.dirty_epoch, std::sync::atomic::Ordering::AcqRel);
+        refreshed.fetch_max(1, std::sync::atomic::Ordering::AcqRel);
+        assert_eq!(refreshed.load(std::sync::atomic::Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn sizes_sync_mode_defaults_to_deferred_and_respects_overrides() {
+        assert_eq!(sizes_sync_mode(None, None), SizesSync::Deferred);
+        assert_eq!(sizes_sync_mode(Some("0"), Some("1")), SizesSync::Deferred);
+        assert_eq!(sizes_sync_mode(None, Some("0")), SizesSync::Off);
+        assert_eq!(sizes_sync_mode(Some("1"), Some("0")), SizesSync::Eager);
+        assert_eq!(sizes_sync_mode(Some("1"), None), SizesSync::Eager);
+    }
+
+    #[test]
+    fn asks_size_shape_matches_compacted_size_dispatch_constants() {
+        assert!(asks_size_shape(&[0x1234_0000, 0x5, 1, 0], Some([1, 1, 1])));
+        assert!(asks_size_shape(&[0x1234_0000, 0x1F, 3], Some([1, 1, 1])));
+        // Wrong thread group size, hi == 0 or >= 0x20, or mode outside 1..=3.
+        assert!(!asks_size_shape(&[0x1234_0000, 0x5, 1], Some([32, 1, 1])));
+        assert!(!asks_size_shape(&[0x1234_0000, 0, 1], Some([1, 1, 1])));
+        assert!(!asks_size_shape(&[0x1234_0000, 0x20, 1], Some([1, 1, 1])));
+        assert!(!asks_size_shape(&[0x1234_0000, 0x5, 0], Some([1, 1, 1])));
+        assert!(!asks_size_shape(&[0x1234_0000, 0x5, 4], Some([1, 1, 1])));
     }
 }

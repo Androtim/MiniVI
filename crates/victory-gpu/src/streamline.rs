@@ -94,7 +94,10 @@ pub struct Asked {
 impl Asked {
     /// The switches; an unknown mode or preset name is an error.
     pub fn from_env() -> Result<Self, String> {
-        let var = |name: &str| std::env::var(name).ok();
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    fn from_lookup(var: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let on = |name: &str| var(name).is_some_and(|v| v.trim() == "1");
         let framegen = on("VICTORY_FRAMEGEN");
         let fsr_framegen = fsr::asked_from_env();
@@ -107,8 +110,13 @@ impl Asked {
             None => Mode::Quality,
         };
         let preset = match var("VICTORY_DLSS_PRESET") {
-            Some(name) => plan::preset(&name)
-                .ok_or_else(|| format!("VICTORY_DLSS_PRESET={name}: not one of default, e, f, j, k, l, m"))?,
+            Some(name) => {
+                if name.trim().eq_ignore_ascii_case("auto") {
+                    tracing::warn!("VICTORY_DLSS_PRESET=auto: treating as default");
+                }
+                plan::preset(&name)
+                    .ok_or_else(|| format!("VICTORY_DLSS_PRESET={name}: not one of default, auto, e, f, j, k, l, m"))?
+            }
             None => 0,
         };
         Ok(Asked {
@@ -1913,10 +1921,31 @@ static FG_WANTED: AtomicU32 = AtomicU32::new(u32::MAX);
 static FG_PER: AtomicU32 = AtomicU32::new(1);
 
 fn framegen_wanted() -> u32 {
+    if framegen_off_by_phase() {
+        return 0;
+    }
     match FG_WANTED.load(Relaxed) {
         u32::MAX => framegen_times(),
         n => n,
     }
+}
+
+/// `VICTORY_FRAMEGEN_OFF` named in `VICTORY_AB`: frame generation (DLSS's or
+/// FSR 3's) off while that switch's phases are on, and as asked in the
+/// others, so that one run measures what it costs the frames rendered, place
+/// for place. Nothing outside `VICTORY_AB` (diagnostics builds). Measured
+/// with it: DLSS frame generation 4x cost the rendered frame 1.35 +-
+/// 0.58 ms of 58 at the median (46 phases of 10 s, RTX 5090).
+#[cfg(feature = "diagnostics")]
+fn framegen_off_by_phase() -> bool {
+    static BIT: OnceLock<Option<u32>> = OnceLock::new();
+    BIT.get_or_init(|| crate::ab::bit("VICTORY_FRAMEGEN_OFF")).is_some_and(crate::ab::on)
+}
+
+/// Without diagnostics there are no phases: as asked.
+#[cfg(not(feature = "diagnostics"))]
+fn framegen_off_by_phase() -> bool {
+    false
 }
 
 /// Whether frame generation can be switched and changed while the title runs: it was planned
@@ -2322,5 +2351,29 @@ mod tests {
         assert!(dlssg_inputs_ready(ok, ok));
         assert!(!dlssg_inputs_ready(rejected, ok));
         assert!(!dlssg_inputs_ready(ok, rejected));
+    }
+
+    #[test]
+    fn asked_accepts_dlss_preset_auto_as_default() {
+        let default = Asked::from_lookup(|k| match k {
+            "VICTORY_DLSS_PRESET" => Some("default".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        for raw in ["auto", "AUTO", " Auto "] {
+            let asked = Asked::from_lookup(|k| match k {
+                "VICTORY_DLSS_PRESET" => Some(raw.to_owned()),
+                _ => None,
+            })
+            .unwrap();
+            assert_eq!(asked.preset, default.preset);
+            assert_eq!(asked.preset, 0);
+        }
+        let err = Asked::from_lookup(|k| match k {
+            "VICTORY_DLSS_PRESET" => Some("unknown".to_owned()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(err.contains("VICTORY_DLSS_PRESET=unknown"));
     }
 }
