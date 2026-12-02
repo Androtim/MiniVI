@@ -1035,9 +1035,11 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         };
         record_upload(list, resource, texture, &staging, &source, 0);
         let uploaded_flag = staging.clone();
+        let sent_copy = copy.clone();
         list.defer_host(move || {
             uploaded_flag.uploaded.store(true, Relaxed);
             uploaded_flag.dirty.store(false, Relaxed);
+            sent_copy.note_sent();
         });
         return;
     }
@@ -1114,9 +1116,11 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // again if it detiles (the next list then uploads once more).
     {
         let staging = staging.clone();
+        let sent_copy = copy.clone();
         list.defer_host(move || {
             staging.uploaded.store(true, Relaxed);
             staging.dirty.store(false, Relaxed);
+            sent_copy.note_sent();
         });
     }
     // A host copy that took the place of one with fewer levels: the slots
@@ -1217,6 +1221,9 @@ impl PreludeUpload {
             crate::copystat::add(crate::copystat::C::TexSkipped, 1);
             return None;
         };
+        if self.staging.cpu.get().is_some() {
+            self.copy.note_sent();
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexUploads, 1);
         // A host copy that took the place of one with fewer levels: the slots
@@ -2306,7 +2313,7 @@ fn route(
 fn upload_on_card(
     list: &HostList,
     resource: This,
-    copy: &crate::resource::HostTexture,
+    copy: &Arc<crate::resource::HostTexture>,
     staging: Arc<Staging>,
     upload: Arc<crate::detile::Upload>,
 ) {
@@ -2342,9 +2349,11 @@ fn upload_on_card(
     }
     {
         let staging = staging.clone();
+        let sent_copy = copy.clone();
         list.defer_host(move || {
             staging.uploaded.store(true, Relaxed);
             staging.dirty.store(false, Relaxed);
+            sent_copy.note_sent();
         });
     }
     if staging.first == staging.level0 && copy.grown.swap(false, Relaxed) {

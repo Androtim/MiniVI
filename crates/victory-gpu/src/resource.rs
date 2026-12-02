@@ -1270,6 +1270,8 @@ pub(crate) struct HostTexture {
     pub(crate) holds: std::sync::Arc<Holds>,
     /// Who makes its first upload (`crate::texture::ahead`).
     pub(crate) ahead: std::sync::atomic::AtomicU8,
+    /// Host submission number of the first GPU copy into this host copy (`0` until sent).
+    sent: std::sync::atomic::AtomicU64,
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
@@ -3377,10 +3379,43 @@ fn host_bytes(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) ->
     }
 }
 
+#[cfg(any(windows, test))]
+fn note_sent_at(sent: &std::sync::atomic::AtomicU64, submission: u64) {
+    use std::sync::atomic::Ordering::{Relaxed, Release};
+    let _ = sent.compare_exchange(0, submission.max(1), Release, Relaxed);
+}
+
+#[cfg(any(windows, test))]
+fn upload_landed(sent: &std::sync::atomic::AtomicU64, ahead_done: bool, finished: u64) -> bool {
+    ahead_done || {
+        let s = sent.load(std::sync::atomic::Ordering::Acquire);
+        s != 0 && s <= finished
+    }
+}
+
 #[cfg(windows)]
 impl HostTexture {
     pub(crate) fn flags(&self) -> u32 {
         self.flags
+    }
+
+    /// Records the host submission number of the first GPU copy into this host copy.
+    pub(crate) fn note_sent(&self) {
+        note_sent_at(&self.sent, crate::host::submissions().0);
+    }
+
+    /// Host submission number of the first recorded GPU upload, or `0` if none yet.
+    pub(crate) fn sent_submission(&self) -> u64 {
+        self.sent.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether the first GPU upload into this host texture has finished executing.
+    pub(crate) fn landed(&self) -> bool {
+        upload_landed(
+            &self.sent,
+            crate::texture::ahead::is_done(&self.ahead),
+            crate::host::submissions().1,
+        )
     }
 
     /// Card bytes held by this host copy: its own allocation, or the tiles
@@ -3410,6 +3445,7 @@ impl HostTexture {
             grown: Default::default(),
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
+            sent: std::sync::atomic::AtomicU64::new(0),
             flags,
         }
     }
@@ -3435,6 +3471,7 @@ impl HostTexture {
             grown: Default::default(),
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
+            sent: std::sync::atomic::AtomicU64::new(0),
             flags,
         }
     }
@@ -6255,5 +6292,24 @@ float4 lit() : SV_Target { return 1.0; }
         );
         // Above 90%, passing u64::MAX drains the entire excess over `low` in one pass.
         assert_eq!(super::slot_plan(true, 10_000, 9_200, 80, 74, u64::MAX), (true, 1_800));
+    }
+
+    #[test]
+    fn texture_safe_show_tracks_first_sent_submission_and_completion() {
+        use std::sync::atomic::AtomicU64;
+        let sent = AtomicU64::new(0);
+        assert!(!super::upload_landed(&sent, false, 100));
+        assert!(super::upload_landed(&sent, true, 0));
+
+        super::note_sent_at(&sent, 0);
+        assert_eq!(sent.load(std::sync::atomic::Ordering::Acquire), 1);
+
+        let sent2 = AtomicU64::new(0);
+        super::note_sent_at(&sent2, 42);
+        super::note_sent_at(&sent2, 99);
+        assert_eq!(sent2.load(std::sync::atomic::Ordering::Acquire), 42);
+        assert!(!super::upload_landed(&sent2, false, 41));
+        assert!(super::upload_landed(&sent2, false, 42));
+        assert!(super::upload_landed(&sent2, false, 50));
     }
 }
