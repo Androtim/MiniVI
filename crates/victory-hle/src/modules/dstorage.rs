@@ -106,6 +106,42 @@ extern "system" fn release<T>(this: *mut Instance<T>) -> u32 {
     left
 }
 
+extern "system" fn release_file(this: *mut Instance<File>) -> u32 {
+    // SAFETY: an instance we created and the caller/queue still holds.
+    let left = unsafe { &*this }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
+    if left == 0 {
+        if walls_trace() > 0 {
+            let mut files = WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(map) = files.as_mut() {
+                map.remove(&(this as usize));
+            }
+        }
+        // SAFETY: the last reference; created by `Instance::create`.
+        drop(unsafe { Box::from_raw(this) });
+    }
+    left
+}
+
+/// Retains a `File` COM reference for a queued or in-flight read request.
+struct RetainedFile(*mut Instance<File>);
+
+impl RetainedFile {
+    fn retain(request: &Request) -> Option<Self> {
+        if request.options & (MEMORY_SOURCE | PAGE_SOURCE) != 0 || request.source.is_null() {
+            return None;
+        }
+        let file = request.source.cast::<Instance<File>>().cast_mut();
+        add_ref_instance(file);
+        Some(Self(file))
+    }
+}
+
+impl Drop for RetainedFile {
+    fn drop(&mut self) {
+        release_file(self.0);
+    }
+}
+
 fn iid_text(iid: *const Guid) -> String {
     // SAFETY: the title passes a GUID (null tolerated).
     unsafe { iid.as_ref() }.map_or_else(|| "null".into(), Guid::to_string)
@@ -127,6 +163,9 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     const GENERIC_READ: u32 = 0x8000_0000;
     const FILE_SHARE_READ: u32 = 1;
     const OPEN_EXISTING: u32 = 3;
+    if out.is_null() {
+        return E_POINTER;
+    }
     if path.is_null() {
         return E_INVALIDARG;
     }
@@ -160,7 +199,13 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
     }
-    WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner()).push((file as usize, kept));
+    if walls_trace() > 0 {
+        WALLS_FILES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .insert(file as usize, kept);
+    }
     put(out, file)
 }
 
@@ -172,6 +217,9 @@ extern "system" fn create_status_array(
     iid: *const Guid,
     out: Out,
 ) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
     tracing::info!(
         capacity,
         name = text(name),
@@ -204,6 +252,9 @@ extern "system" fn create_queue(
     iid: *const Guid,
     out: Out,
 ) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
     // SAFETY: the title passes its description (null tolerated).
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -506,7 +557,7 @@ extern "system" fn file_get_file_information(
 static FILE_VTABLE: Methods<8> = Methods([
     missing::<0> as *const (),
     add_ref_instance::<File> as *const (),
-    release::<File> as *const (),
+    release_file as *const (),
     file_close as *const (),                  // 0x18
     file_get_file_information as *const (),   // 0x20
     missing::<5> as *const (),
@@ -631,7 +682,7 @@ impl ErrorRecord {
             tag: request.tag,
             ..ErrorRecord::none()
         };
-        if request.options & MEMORY_SOURCE != 0 {
+        if request.options & (MEMORY_SOURCE | PAGE_SOURCE) != 0 {
             record.source = request.source;
         } else if !request.source.is_null() {
             // SAFETY: a file object we created; the title keeps it open.
@@ -732,6 +783,7 @@ struct Job {
     request: Request,
     note: Note,
     staging: u64,
+    _file: Option<RetainedFile>,
 }
 
 // SAFETY: as for `Lane`.
@@ -844,7 +896,7 @@ fn walls_trace() -> u8 {
 
 /// The files opened, by the address of our file object, with their paths
 /// (for the walls trace: a request names its file by that address).
-static WALLS_FILES: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
+static WALLS_FILES: Mutex<Option<HashMap<usize, String>>> = Mutex::new(None);
 
 /// The walls trace's line for a request that is done.
 fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::time::Instant) {
@@ -854,10 +906,16 @@ fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::
     }
     let file = if request.options & MEMORY_SOURCE != 0 {
         "memory".to_string()
+    } else if request.options & PAGE_SOURCE != 0 {
+        "pages".to_string()
     } else {
         let files = WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner());
         let source = request.source as usize;
-        files.iter().find(|f| f.0 == source).map_or_else(|| "?".to_string(), |f| f.1.clone())
+        files
+            .as_ref()
+            .and_then(|map| map.get(&source))
+            .cloned()
+            .unwrap_or_else(|| "?".to_string())
     };
     let hr = match result {
         Ok(()) => 0,
@@ -1024,13 +1082,13 @@ impl Lanes {
     fn start(&mut self) -> Option<Job> {
         let bcpack_full = self.bcpack_in_flight >= self.bcpack_limit;
         let can_run = |l: &Lane| -> bool {
-            let Some(&(_, Read { request, .. })) = l.reads.front() else {
+            let Some((_, Read { request, .. })) = l.reads.front() else {
                 return false;
             };
             if bcpack_full && request.options & BCPACK != 0 {
                 return false;
             }
-            let staging = staging_bytes(&request);
+            let staging = staging_bytes(request);
             self.staged == 0 || self.staged + staging <= self.staging
         };
         let (_, class) = self
@@ -1055,9 +1113,8 @@ impl Lanes {
             .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
-        let &(seq, Read { request, note }) = lane.reads.front()?;
+        let (seq, Read { request, note, _file }) = lane.reads.pop_front()?;
         let staging = staging_bytes(&request);
-        lane.reads.pop_front();
         lane.running.insert(seq);
         self.staged += staging;
         if request.options & BCPACK != 0 {
@@ -1074,6 +1131,7 @@ impl Lanes {
             request,
             note,
             staging,
+            _file,
         })
     }
 
@@ -1259,8 +1317,9 @@ const ZLIB: u64 = 1;
 const BCPACK: u64 = 0xf << 1;
 const PAGE_DESTINATION: u64 = 1 << 21;
 const MEMORY_SOURCE: u64 = 1 << 22;
-// Bits 5-20 select a further transform, bit 23 a source in physical pages;
-// The title's packages need neither, so requests with them fail.
+const PAGE_SOURCE: u64 = 1 << 23;
+// Bits 5-20 select a further transform, bit 23 (`PAGE_SOURCE`) a source in
+// physical pages; the title's packages need neither, so requests with them fail.
 
 const PAGE: usize = 64 * 1024;
 
@@ -1270,10 +1329,10 @@ enum Command {
 }
 
 /// An enqueued request, and what the trace knows of it.
-#[derive(Clone, Copy)]
 struct Read {
     request: Request,
     note: Note,
+    _file: Option<RetainedFile>,
 }
 
 /// The streaming trace (`VICTORY_DSTORAGE_TRACE`): 0 or unset: off; 1: a
@@ -1499,8 +1558,9 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     let Some(&request) = (unsafe { request.as_ref() }) else {
         return;
     };
+    let _file = RetainedFile::retain(&request);
     let note = Note::enqueued(&request);
-    queue(this, Command::Read(Read { request, note }));
+    queue(this, Command::Read(Read { request, note, _file }));
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -2934,7 +2994,11 @@ mod tests {
         (r.destination_size, r.source_size) = (size, size);
         let lane = lanes.lanes.get_mut(&id).unwrap();
         let note = Note::default();
-        lane.unsubmitted.push(Command::Read(Read { request: r, note }));
+        lane.unsubmitted.push(Command::Read(Read {
+            request: r,
+            note,
+            _file: None,
+        }));
     }
 
     #[test]
@@ -3474,5 +3538,100 @@ mod tests {
         let j2 = l.start().unwrap();
         assert_eq!((j2.lane, j2.staging), (0, 50));
         l.finish(&j2, Ok(()));
+    }
+
+    #[test]
+    fn factory_rejects_null_out_with_e_pointer() {
+        let path: Vec<u16> = "nonexistent\0".encode_utf16().collect();
+        assert_eq!(
+            open_file(std::ptr::null(), path.as_ptr(), std::ptr::null(), std::ptr::null_mut()),
+            E_POINTER
+        );
+        assert_eq!(
+            create_status_array(
+                std::ptr::null(),
+                4,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            ),
+            E_POINTER
+        );
+        let desc = QueueDesc {
+            source_type: 0,
+            capacity: 4,
+            priority: 0,
+            name: std::ptr::null(),
+            unknown: 0,
+        };
+        assert_eq!(
+            create_queue(std::ptr::null(), &desc, std::ptr::null(), std::ptr::null_mut()),
+            E_POINTER
+        );
+    }
+
+    #[test]
+    fn queued_read_retains_file_refcount_until_dropped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("sample.bin");
+        std::fs::write(&path, b"hello").expect("write temp file");
+        let wide: Vec<u16> = path
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut raw_file: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            open_file(std::ptr::null(), wide.as_ptr(), std::ptr::null(), &mut raw_file),
+            S_OK
+        );
+        assert!(!raw_file.is_null());
+        let file = raw_file.cast::<Instance<File>>();
+        // SAFETY: `file` was just created with refcount 1.
+        assert_eq!(unsafe { &*file }.refs.load(Ordering::Acquire), 1);
+
+        let mut req = request(0, std::ptr::null_mut(), 5, raw_file, 0, 5);
+        req.destination_size = 5;
+        let retained = RetainedFile::retain(&req);
+        assert!(retained.is_some());
+        // SAFETY: `RetainedFile::retain` incremented refcount to 2.
+        assert_eq!(unsafe { &*file }.refs.load(Ordering::Acquire), 2);
+
+        // Caller releases its reference while the read is still queued.
+        assert_eq!(release_file(file), 1);
+        // SAFETY: `retained` still keeps the Instance<File> alive.
+        assert_eq!(unsafe { &*file }.refs.load(Ordering::Acquire), 1);
+
+        // Move Read into Job via Lanes::submit + Lanes::start, then drop Job.
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 16));
+        l.lanes
+            .get_mut(&0)
+            .unwrap()
+            .unsubmitted
+            .push(Command::Read(Read {
+                request: req,
+                note: Note::default(),
+                _file: retained,
+            }));
+        l.submit(0, false);
+        let job = l.start().expect("job started");
+        // SAFETY: Job still owns the RetainedFile, keeping refcount at 1.
+        assert_eq!(unsafe { &*file }.refs.load(Ordering::Acquire), 1);
+        l.finish(&job, Ok(()));
+        drop(job);
+    }
+
+    #[test]
+    fn retain_ignores_memory_page_and_null_sources() {
+        let sentinel = std::ptr::dangling::<c_void>();
+        let null_source = request(0, std::ptr::null_mut(), 4, std::ptr::null(), 0, 4);
+        assert!(RetainedFile::retain(&null_source).is_none());
+
+        let memory_source = request(MEMORY_SOURCE, std::ptr::null_mut(), 4, sentinel, 0, 4);
+        assert!(RetainedFile::retain(&memory_source).is_none());
+
+        let page_source = request(PAGE_SOURCE, std::ptr::null_mut(), 4, sentinel, 0, 4);
+        assert!(RetainedFile::retain(&page_source).is_none());
     }
 }
