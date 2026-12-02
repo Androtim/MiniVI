@@ -212,9 +212,13 @@ static TLAS_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// Monotonic generation bumped whenever a host TLAS becomes visible or is hidden
 /// so descriptor mirrors can refresh stale TLAS SRVs.
-#[allow(dead_code)]
 pub(crate) fn tlas_generation() -> u64 {
     TLAS_GENERATION.load(Ordering::Acquire)
+}
+
+#[cfg(test)]
+pub(crate) fn bump_tlas_generation_for_test() -> u64 {
+    TLAS_GENERATION.fetch_add(1, Ordering::AcqRel) + 1
 }
 
 #[derive(Clone)]
@@ -3184,7 +3188,8 @@ pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64) -> u64 {
 }
 
 /// Returns `(host_tlas_gpu_va, kept_resource)` for a host descriptor heap SRV.
-/// Reads only submitted (`shown`) TLASes so unsubmitted builds never leak to descriptors.
+/// Reads only submitted (`shown`) TLASes so unsubmitted, unbound, or evicted builds
+/// fall back cleanly to a null RTAS descriptor instead of pinning stale/empty ASes.
 pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Resource)> {
     let mgr = manager()?;
     if console_tlas_va != 0 {
@@ -3197,7 +3202,7 @@ pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Re
         }
         STATS[7].fetch_add(1, Ordering::Relaxed);
     }
-    Some((mgr.empty_tlas.gpu_va, mgr.empty_tlas.buffer.clone()))
+    None
 }
 
 /// Evicts any host acceleration structures keyed inside `[at, at + len)` when
@@ -3289,6 +3294,9 @@ pub(crate) fn note_program(container: &[u8], q: &victory_shader::emit::RayQuerie
 
 /// Records a dispatch of a compute shader that contains BVH traversal loops.
 pub(crate) fn note_dispatch(q: &victory_shader::emit::RayQueries) {
+    if !requested() {
+        return;
+    }
     if let Some(class) = lift_class(q) {
         DISPATCHES[class].fetch_add(1, Ordering::Relaxed);
     }
@@ -3472,6 +3480,22 @@ mod tests {
         assert_eq!(lift_class(&q([2, 1], [2, 1])), Some(0));
         assert_eq!(lift_class(&q([2, 1], [2, 0])), Some(1));
         assert_eq!(lift_class(&q([1, 1], [0, 0])), Some(2));
+    }
+
+    #[test]
+    fn note_dispatch_and_tlas_descriptor_respect_requested_flag() {
+        use victory_shader::emit::RayQueries;
+        if !requested() {
+            let before = DISPATCHES[0].load(Ordering::Relaxed);
+            note_dispatch(&RayQueries {
+                found: [1, 0],
+                lifted: [1, 0],
+                ..Default::default()
+            });
+            assert_eq!(DISPATCHES[0].load(Ordering::Relaxed), before);
+            assert!(tlas_for_descriptor(0).is_none());
+            assert!(tlas_for_descriptor(0x1000).is_none());
+        }
     }
 
     #[test]

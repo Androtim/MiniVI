@@ -287,6 +287,9 @@ pub(crate) struct HostHeap {
     /// The same for a slot whose descriptor is made and stays (else 0): what
     /// [`HostHeap::mirror`] asks first, without the lock. Changed under it.
     quick: Vec<std::sync::atomic::AtomicU64>,
+    /// Per-slot `crate::hwrt::tlas_generation()` when the slot holds a TLAS
+    /// SRV (`0` otherwise; empty when sampler or `!hwrt::requested()`).
+    tlas_gen: Vec<std::sync::atomic::AtomicU64>,
     /// The records of the title's heap as the pass over records copied in
     /// as bytes last saw them ([`Copied::changes`]). Made on first
     /// use.
@@ -1917,12 +1920,23 @@ impl TextureQueue {
 /// write (in all, and the most). ([`TextureQueue::note_served`].)
 pub(crate) static SERVED: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
+fn is_rtas_desc(desc: Option<[u32; 10]>) -> bool {
+    desc.is_some_and(|d| d[1] == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32)
+}
+
+fn is_rtas_srv(view: &View) -> bool {
+    matches!(view, View::Shader(_, desc) if is_rtas_desc(*desc))
+}
+
 /// Whether `view` is of a texture the title may fill itself: a texture it
 /// placed in memory, or a texture object.
 pub(crate) fn is_texture_view(view: &View) -> bool {
     match view {
         View::Placed(false, resource, _) => resource[0] != 1,
-        View::Shader(r, _) => crate::resource::buffer_bytes(*r as crate::object::This).is_none(),
+        View::Shader(r, desc) => {
+            !is_rtas_desc(*desc)
+                && crate::resource::buffer_bytes(*r as crate::object::This).is_none()
+        }
         _ => false,
     }
 }
@@ -2539,6 +2553,13 @@ impl HostHeap {
                 .collect(),
             made: Made::new(count as usize),
             quick: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            tlas_gen: (0..if sampler || (!cfg!(test) && !crate::hwrt::requested()) {
+                0
+            } else {
+                count
+            })
+            .map(|_| std::sync::atomic::AtomicU64::new(0))
+            .collect(),
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
             away: Mutex::default(),
@@ -3528,6 +3549,7 @@ impl HostHeap {
             if let Some(kept) = make(&view, self.at(index)) {
                 self.put(index);
                 self.quick_is(index, 0);
+                self.tlas_gen_is(index, 0);
                 self.clear_twin(index);
                 self.made.set(index, key);
                 self.keep(index, kept);
@@ -3761,6 +3783,7 @@ impl HostHeap {
     /// made: a null view of the kind it held. Under its lock ([`Made`]).
     fn unmake(&self, index: u32) {
         self.quick_is(index, 0);
+        self.tlas_gen_is(index, 0);
         let Some(key) = self.made.get(index) else {
             return;
         };
@@ -3957,7 +3980,10 @@ impl HostHeap {
                 PLACED_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 true
             }
-            Some(View::Shader(r, _)) if crate::resource::buffer_bytes(*r as crate::object::This).is_none() => {
+            Some(View::Shader(r, desc))
+                if !is_rtas_desc(*desc)
+                    && crate::resource::buffer_bytes(*r as crate::object::This).is_none() =>
+            {
                 OBJECT_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 // A texture the host renders to or writes: nothing for the
                 // pass to bring up to date ([`queue_host_textures`]).
@@ -4190,9 +4216,7 @@ impl HostHeap {
                 let view = super::view_at(words[1], words[2])?;
                 let at = 2 * views.made.len() as u32;
                 // (Constant buffers copy bytes per draw; TLAS views can rebuild across frames.)
-                let structure = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
-                let is_tlas = crate::hwrt::requested()
-                    && matches!(view, View::Shader(_, Some(d)) if d[1] == structure);
+                let is_tlas = crate::hwrt::requested() && is_rtas_srv(&view);
                 if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) || is_tlas {
                     return None;
                 }
@@ -4705,6 +4729,7 @@ impl HostHeap {
         if tag == VIEW_TAG
             && quick_mirror()
             && self.quick.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
+            && !self.tlas_gen_stale(index)
             && let Some(view) = view_at(i, generation)
         {
             return Some(view);
@@ -4717,6 +4742,7 @@ impl HostHeap {
             // title released): nothing to read.
             if shown != 0 {
                 self.quick_is(index, 0);
+                self.tlas_gen_is(index, 0);
                 self.made.set(index, 0);
                 self.make_null(index);
                 let _ = self.note_buffer(index, None, false);
@@ -4726,12 +4752,18 @@ impl HostHeap {
             }
             return None;
         };
-        if shown != key {
+        let is_rtas = is_rtas_srv(&view);
+        let tlas_stale = shown == key && is_rtas && self.tlas_gen_stale(index);
+        if shown != key || tlas_stale {
             // Views of other textures in the memory this one describes
             // are stale: their host slots read nothing from here on, and
             // let go of the host copies they held.
             // (When this slot's lock is let go: a lock at a time.)
-            let stale = self.note_buffer(index, Some(&view), for_draw);
+            let stale = if shown != key {
+                self.note_buffer(index, Some(&view), for_draw)
+            } else {
+                Vec::new()
+            };
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture is first used (`super::make_waiting`), or
@@ -4788,6 +4820,7 @@ impl HostHeap {
                     #[cfg(feature = "diagnostics")]
                     note_before(index, shown, "neutral, unlanded texture");
                     self.quick_is(index, 0);
+                    self.tlas_gen_is(index, 0);
                     self.made.set(index, 0);
                     let kept = neutral_for(&view, self.at(index));
                     self.put(index);
@@ -4834,6 +4867,7 @@ impl HostHeap {
                     #[cfg(feature = "diagnostics")]
                     note_before(index, shown, "neutral, new texture");
                     self.quick_is(index, 0);
+                    self.tlas_gen_is(index, 0);
                     self.made.set(index, 0);
                     let kept = neutral_for(&view, self.at(index));
                     self.put(index);
@@ -4853,7 +4887,10 @@ impl HostHeap {
                 note_before(index, shown, if later { "null, waits" } else { "at once" });
             }
             self.quick_is(index, 0);
-            self.made.set(index, if later { 0 } else { key });
+            self.tlas_gen_is(index, 0);
+            self.made.set(index, 0);
+            let cur_tlas_gen =
+                (!self.tlas_gen.is_empty() && !later && is_rtas).then(crate::hwrt::tlas_generation);
             let kept = if later {
                 None
             } else {
@@ -4865,9 +4902,21 @@ impl HostHeap {
             if kept.is_some() || !self.sampler {
                 self.put(index);
             }
+            let pin = should_pin_descriptor(
+                later,
+                is_rtas,
+                crate::hwrt::requested(),
+                kept.is_some(),
+            );
+            self.made.set(index, if pin { key } else { 0 });
             self.twin_made(index, kept.is_some() && twinned(&view));
             self.keep(index, kept.flatten());
-            self.quick_is(index, if later { 0 } else { key });
+            if pin {
+                if let Some(tlas_gen) = cur_tlas_gen {
+                    self.tlas_gen_is(index, tlas_gen);
+                }
+                self.quick_is(index, key);
+            }
             drop(held);
             self.unmake_stale(index, stale);
         }
@@ -4893,6 +4942,19 @@ impl HostHeap {
         if let Some(quick) = self.quick.get(index as usize) {
             quick.store(key, std::sync::atomic::Ordering::Release);
         }
+    }
+
+    fn tlas_gen_is(&self, index: u32, generation: u64) {
+        if let Some(slot) = self.tlas_gen.get(index as usize) {
+            slot.store(generation, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn tlas_gen_stale(&self, index: u32) -> bool {
+        self.tlas_gen.get(index as usize).is_some_and(|slot| {
+            let recorded = slot.load(std::sync::atomic::Ordering::Acquire);
+            recorded != 0 && recorded != crate::hwrt::tlas_generation()
+        })
     }
 
     /// Whether slot `index` is backed by a made host descriptor (tests).
@@ -6380,6 +6442,9 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         View::Shader(r, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => {
             return null_buffer_view(at);
         }
+        View::Shader(_, desc) if is_rtas_desc(*desc) => {
+            return null_rtas_view(at);
+        }
         View::Placed(false, resource, _) if resource[0] == 1 => return null_buffer_view(at),
         // Textures: a null view of the title's dimension (1D, arrays, 3D,
         // cubes), not always 2D.
@@ -6475,6 +6540,37 @@ fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         host.device
             .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
     };
+}
+
+fn create_null_rtas_view(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_UNKNOWN,
+        ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV {
+                Location: 0,
+            },
+        },
+    };
+    // SAFETY: a slot of our heap; `Location: 0` forms a null RTAS SRV.
+    unsafe {
+        device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at);
+    }
+}
+
+/// Null descriptor for an acceleration-structure SRV: uses a null RTAS view
+/// when HW-RT is active, and falls back to a zeroed raw buffer view when off.
+fn null_rtas_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    if !crate::hwrt::requested() {
+        return null_buffer_view(at);
+    }
+    let Some(host) = host() else { return };
+    create_null_rtas_view(&host.device, at);
+}
+
+fn should_pin_descriptor(later: bool, is_rtas: bool, hw_rt: bool, has_kept: bool) -> bool {
+    !later && !(is_rtas && hw_rt && !has_kept)
 }
 
 /// A texture view that reads zeros with the dimension (and mip and array
@@ -8547,6 +8643,60 @@ mod bake_flip_tests {
         assert_eq!(heap.slots_showing(&raws, 10, 5, false), vec![(2, raw, false, false)]);
         heap.keep_ref(2, None);
         assert!(heap.slots_showing(&raws, 10, 5, false).is_empty());
+    }
+
+    #[test]
+    fn rtas_srv_skips_texture_queue_accepts_null_and_invalidates_on_tlas_generation() {
+        assert!(!should_pin_descriptor(false, true, true, false));
+        assert!(should_pin_descriptor(false, true, true, true));
+        assert!(!should_pin_descriptor(true, true, true, true));
+        assert!(should_pin_descriptor(false, false, true, false));
+
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return;
+        };
+        let mut tlas_desc = [0u32; 10];
+        tlas_desc[1] = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+        tlas_desc[4] = 0x1000_0000;
+        let tlas = View::Shader(0, Some(tlas_desc));
+
+        assert!(!is_texture_view(&tlas));
+        assert!(heap.note_buffer(2, Some(&tlas), false).is_empty());
+        assert!(heap.texture_slots_due(u64::MAX, 8).0.is_empty());
+
+        null_for(&tlas, heap.at(2));
+        create_null_rtas_view(&host.device, heap.at(3));
+        // SAFETY: plain device query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+
+        let mut slot = [0u32; 4];
+        let handle = slot.as_mut_ptr() as u64;
+        crate::descriptor::record(handle, tlas);
+
+        let initial_gen = crate::hwrt::tlas_generation();
+        assert!(heap.mirror(2, handle, true).is_some());
+        assert!(heap.made(2));
+        assert_ne!(heap.quick_key(2), 0);
+        assert!(!heap.tlas_gen_stale(2));
+        assert_eq!(heap.tlas_gen[2].load(Ordering::Acquire), initial_gen);
+
+        let next_gen = crate::hwrt::bump_tlas_generation_for_test();
+        assert!(heap.tlas_gen_stale(2));
+
+        assert!(heap.mirror(2, handle, true).is_some());
+        assert!(!heap.tlas_gen_stale(2));
+        assert_eq!(heap.tlas_gen[2].load(Ordering::Acquire), next_gen);
+
+        let _lock = heap.made.lock(2);
+        heap.unmake(2);
+        drop(_lock);
+        assert!(!heap.made(2));
+        assert_eq!(heap.quick_key(2), 0);
+        assert_eq!(heap.tlas_gen[2].load(Ordering::Acquire), 0);
+        assert!(!heap.tlas_gen_stale(2));
     }
 }
 
