@@ -760,6 +760,7 @@ fn sweep() {
     if crate::residency::pressured() {
         let critical = crate::residency::critical_commit();
         trim_spare_chunks_with(critical);
+        send::trim_under_pressure(critical);
         crate::shadow::trim_snapshot_pool(critical);
         crate::list::trim_on_pressure(critical);
     }
@@ -773,6 +774,7 @@ fn sweep() {
     });
     crate::pool::room(video);
     crate::pipeline::trim_library();
+    crate::pipeline::trim_shader_bytecode(crate::residency::pressured(), crate::residency::critical_commit());
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();

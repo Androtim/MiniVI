@@ -132,6 +132,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 #[cfg(windows)]
 pub(crate) struct Translated {
     pub(crate) host: victory_shader::emit::HostShader,
+    /// Host DXIL bytecode extracted from `host.dxil` so idle shaders can
+    /// drop their heap bytes after pipeline creation (`trim_shader_bytecode`).
+    dxil: Mutex<Option<Arc<[u8]>>>,
+    dxil_used_ms: std::sync::atomic::AtomicU64,
     /// A compute program's threads in a group.
     pub(crate) threads: Option<[u32; 3]>,
     pub(crate) used: Vec<victory_shader::UsedResource>,
@@ -165,13 +169,17 @@ impl Shader {
                     let _ = std::fs::create_dir_all(&dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
                     let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
-                    if let Ok(t) = &done {
-                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                    if let Ok(t) = &done
+                        && let Some(dxil) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_deref()
+                    {
+                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), dxil);
                     }
                 }
                 if let Ok(t) = &done {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    if let Some(dxil) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_deref() {
+                        KEPT[3].fetch_add(dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
                 match &done {
                     Ok(t) => tracing::info!(
@@ -193,6 +201,32 @@ impl Shader {
                 done.ok()
             })
             .as_ref()
+    }
+
+    /// Returns the host DXIL bytecode for pipeline compilation, reloading from
+    /// `shader_cache` transparently if trimmed during an earlier sweep.
+    pub(crate) fn dxil(&self) -> Option<Arc<[u8]>> {
+        let t = self.translated()?;
+        let now = crate::host::now_ms();
+        t.dxil_used_ms.store(now, std::sync::atomic::Ordering::Relaxed);
+        {
+            let guard = t.dxil.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref bytes) = *guard {
+                return Some(Arc::clone(bytes));
+            }
+        }
+        let reloaded: Arc<[u8]> = crate::shader_cache::host_shader(&self.container).ok()?.dxil.into();
+        let mut guard = t.dxil.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes = match guard.as_ref() {
+            Some(existing) => Arc::clone(existing),
+            None => {
+                KEPT[3].fetch_add(reloaded.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                *guard = Some(Arc::clone(&reloaded));
+                reloaded
+            }
+        };
+        t.dxil_used_ms.store(crate::host::now_ms(), std::sync::atomic::Ordering::Relaxed);
+        Some(bytes)
     }
 }
 
@@ -217,7 +251,8 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = crate::shader_cache::host_shader(container)?;
+    let mut host = crate::shader_cache::host_shader(container)?;
+    let dxil: Arc<[u8]> = std::mem::take(&mut host.dxil).into();
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
@@ -237,6 +272,8 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
     Ok(Translated {
         host,
+        dxil: Mutex::new(Some(dxil)),
+        dxil_used_ms: std::sync::atomic::AtomicU64::new(crate::host::now_ms()),
         threads,
         used,
         tables,
@@ -808,6 +845,69 @@ pub(crate) fn trim_library() {
     library::trim();
 }
 
+#[cfg(windows)]
+fn shader_trim_enabled(raw: Option<&str>) -> bool {
+    raw.is_none_or(|v| v.trim() != "0")
+}
+
+#[cfg(windows)]
+fn shader_dxil_idle_ms(pressured: bool, critical: bool) -> u64 {
+    if critical {
+        5_000
+    } else if pressured {
+        10_000
+    } else {
+        30_000
+    }
+}
+
+/// Releases compiled DXIL bytecode from `Translated` entries that have not been
+/// consumed for `shader_dxil_idle_ms(pressured, critical)` (`VICTORY_SHADER_TRIM=0`
+/// disables). Subsequent pipeline compilations reload transparently via [`Shader::dxil`].
+#[cfg(windows)]
+pub(crate) fn trim_shader_bytecode(pressured: bool, critical: bool) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| shader_trim_enabled(std::env::var("VICTORY_SHADER_TRIM").ok().as_deref())) {
+        return;
+    }
+    const SCAN_INTERVAL_MS: u64 = 5_000;
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST.load(Relaxed);
+    if now < last + SCAN_INTERVAL_MS || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let idle_ms = shader_dxil_idle_ms(pressured, critical);
+    let candidates: Vec<Arc<Shader>> = {
+        let shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = shaders.as_ref() else {
+            return;
+        };
+        map.values()
+            .filter(|s| s.translated.get().is_some_and(Option::is_some))
+            .cloned()
+            .collect()
+    };
+    let mut freed = Vec::new();
+    for shader in candidates {
+        let Some(t) = shader.translated.get().and_then(Option::as_ref) else {
+            continue;
+        };
+        if now.saturating_sub(t.dxil_used_ms.load(Relaxed)) < idle_ms {
+            continue;
+        }
+        let mut guard = t.dxil.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(bytes) = guard.take() {
+            KEPT[3].fetch_sub(bytes.len() as u64, Relaxed);
+            freed.push(bytes);
+        }
+    }
+    if !freed.is_empty() {
+        crate::host::drop_aside(freed);
+    }
+}
+
 /// The pipeline library's part of the report when the host device is
 /// removed (`library::removal_note`).
 #[cfg(windows)]
@@ -830,6 +930,23 @@ pub fn save_pipeline_cache() {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn shader_trim_enabled_defaults_on_and_honors_zero_kill_switch() {
+        assert!(super::shader_trim_enabled(None));
+        assert!(super::shader_trim_enabled(Some("1")));
+        assert!(!super::shader_trim_enabled(Some("0")));
+        assert!(!super::shader_trim_enabled(Some(" 0 ")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shader_dxil_idle_ms_tightens_under_pressure() {
+        assert_eq!(super::shader_dxil_idle_ms(false, false), 30_000);
+        assert_eq!(super::shader_dxil_idle_ms(true, false), 10_000);
+        assert_eq!(super::shader_dxil_idle_ms(true, true), 5_000);
+    }
+
     #[cfg(all(windows, feature = "diagnostics"))]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {
