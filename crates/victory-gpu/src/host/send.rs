@@ -130,6 +130,7 @@ pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
+    last_used_ms: u64,
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
@@ -138,9 +139,73 @@ unsafe impl Send for Memory {}
 /// What submissions that have run gave back.
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
-/// At most this much is kept (of the card's memory, with [`on_card`]).
-fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+fn send_spare_trim_enabled(raw: Option<&str>) -> bool {
+    raw.is_none_or(|v| v.trim() != "0")
+}
+
+fn spare_trim_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| send_spare_trim_enabled(std::env::var("VICTORY_SEND_SPARE_TRIM").ok().as_deref()))
+}
+
+fn send_spare_limit(on_card: bool, critical: bool, pressured: bool, limited_ram: bool, trim_on: bool) -> u64 {
+    if !trim_on {
+        return if on_card { 256 << 20 } else { 768 << 20 };
+    }
+    if critical {
+        if on_card { 64 << 20 } else { 96 << 20 }
+    } else if pressured {
+        if on_card { 96 << 20 } else { 128 << 20 }
+    } else if limited_ram {
+        if on_card { 128 << 20 } else { 192 << 20 }
+    } else if on_card {
+        128 << 20
+    } else {
+        256 << 20
+    }
+}
+
+fn send_alloc_size(size: u64) -> u64 {
+    const MIN: u64 = 1 << 20;
+    const POWER_OF_TWO_CAP: u64 = 16 << 20;
+    const STEP: u64 = 8 << 20;
+    if size <= POWER_OF_TWO_CAP {
+        size.max(MIN).next_power_of_two()
+    } else {
+        size.next_multiple_of(STEP)
+    }
+}
+
+/// Removes stale entries first (largest-first down to `stale_floor`), then removes
+/// remaining largest entries until total bytes fit within `limit`, returning removed
+/// items so callers drop D3D12 allocations outside locks.
+fn trim_spare_items<T>(
+    spare: &mut Vec<T>,
+    size_of: impl Fn(&T) -> u64,
+    last_used_of: impl Fn(&T) -> u64,
+    now: u64,
+    idle_ms: Option<u64>,
+    stale_floor: u64,
+    limit: u64,
+) -> Vec<T> {
+    let is_stale = |item: &T| idle_ms.is_some_and(|ms| now.saturating_sub(last_used_of(item)) >= ms);
+    spare.sort_by_key(|item| std::cmp::Reverse((is_stale(item), size_of(item))));
+    let mut total: u64 = spare.iter().map(&size_of).sum();
+    let mut freed = Vec::new();
+    if idle_ms.is_some() {
+        while total > stale_floor && spare.first().is_some_and(&is_stale) {
+            let item = spare.remove(0);
+            total = total.saturating_sub(size_of(&item));
+            freed.push(item);
+        }
+    }
+    spare.sort_by_key(|item| std::cmp::Reverse(size_of(item)));
+    while total > limit && !spare.is_empty() {
+        let item = spare.remove(0);
+        total = total.saturating_sub(size_of(&item));
+        freed.push(item);
+    }
+    freed
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -156,16 +221,18 @@ fn on_card() -> bool {
 }
 
 fn memory(host: &Host, size: u64) -> Option<Memory> {
+    let now = now_ms();
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
         if let Some(i) = fit {
-            return Some(spare.swap_remove(i));
+            let mut m = spare.swap_remove(i);
+            m.last_used_ms = now;
+            return Some(m);
         }
     }
-    // By doubles, so that the next of about this size finds it: what
-    // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
+    // Powers of two from 1 MiB up to 16 MiB and 8 MiB steps above it avoid overshoot.
+    let size = send_alloc_size(size);
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
     let (buffer, data) = match mapped {
         Some(made) => made,
@@ -176,16 +243,52 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         buffer,
         data: data as usize,
         size,
+        last_used_ms: now,
     })
 }
 
 /// The submission has run.
-pub(super) fn give_back(memory: Memory) {
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    spare.push(memory);
-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
-        spare.remove(0);
+pub(super) fn give_back(mut memory: Memory) {
+    let now = now_ms();
+    memory.last_used_ms = now;
+    let limit = send_spare_limit(
+        on_card(),
+        crate::residency::critical_commit(),
+        crate::residency::pressured(),
+        crate::residency::limited_host_ram(),
+        spare_trim_on(),
+    );
+    let freed = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.push(memory);
+        trim_spare_items(&mut spare, |m| m.size, |m| m.last_used_ms, now, None, limit, limit)
+    };
+    if !freed.is_empty() {
+        drop_aside(freed);
+    }
+}
+
+/// Drops stale or excess idle submission send buffers asynchronously during host memory pressure.
+pub(super) fn trim_under_pressure(critical: bool) {
+    if !spare_trim_on() {
+        return;
+    }
+    let now = now_ms();
+    let idle_ms = if critical { 5_000 } else { 10_000 };
+    let stale_floor = 32 << 20;
+    let limit = send_spare_limit(
+        on_card(),
+        critical,
+        true,
+        crate::residency::limited_host_ram(),
+        true,
+    );
+    let freed = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        trim_spare_items(&mut spare, |m| m.size, |m| m.last_used_ms, now, Some(idle_ms), stale_floor, limit)
+    };
+    if !freed.is_empty() {
+        drop_aside(freed);
     }
 }
 
@@ -471,8 +574,61 @@ impl Own {
 mod tests {
     use super::{
         COPY_TASK_BYTES, PARALLEL_COPY_MIN_BYTES, PARALLEL_COPY_MIN_RUNS, PARALLEL_COPY_SMALL_BYTES,
-        pack_copy_tasks, parallel_copy_work,
+        pack_copy_tasks, parallel_copy_work, send_alloc_size, send_spare_limit, send_spare_trim_enabled,
+        trim_spare_items,
     };
+
+    #[test]
+    fn send_spare_limit_scales_with_pressure_and_honors_kill_switch() {
+        assert!(send_spare_trim_enabled(None));
+        assert!(send_spare_trim_enabled(Some("1")));
+        assert!(!send_spare_trim_enabled(Some("0")));
+        assert!(!send_spare_trim_enabled(Some(" 0 ")));
+
+        assert_eq!(send_spare_limit(false, true, true, true, false), 768 << 20);
+        assert_eq!(send_spare_limit(true, true, true, true, false), 256 << 20);
+        assert_eq!(send_spare_limit(false, true, true, false, true), 96 << 20);
+        assert_eq!(send_spare_limit(true, true, true, false, true), 64 << 20);
+        assert_eq!(send_spare_limit(false, false, true, false, true), 128 << 20);
+        assert_eq!(send_spare_limit(true, false, true, false, true), 96 << 20);
+        assert_eq!(send_spare_limit(false, false, false, true, true), 192 << 20);
+        assert_eq!(send_spare_limit(true, false, false, true, true), 128 << 20);
+        assert_eq!(send_spare_limit(false, false, false, false, true), 256 << 20);
+        assert_eq!(send_spare_limit(true, false, false, false, true), 128 << 20);
+    }
+
+    #[test]
+    fn send_alloc_size_right_sizes_small_and_large_sends() {
+        assert_eq!(send_alloc_size(1), 1 << 20);
+        assert_eq!(send_alloc_size(1 << 20), 1 << 20);
+        assert_eq!(send_alloc_size((1 << 20) + 512), 2 << 20);
+        assert_eq!(send_alloc_size(4 << 20), 4 << 20);
+        assert_eq!(send_alloc_size(8 << 20), 8 << 20);
+        assert_eq!(send_alloc_size(16 << 20), 16 << 20);
+        assert_eq!(send_alloc_size(17 << 20), 24 << 20);
+        assert_eq!(send_alloc_size(33 << 20), 40 << 20);
+    }
+
+    #[test]
+    fn trim_spare_items_evicts_stale_first_then_largest_over_limit() {
+        let now = 20_000;
+        let mut spare = vec![
+            (16u64 << 20, 19_000u64), // hot 16 MiB
+            (64 << 20, 19_500),       // hot 64 MiB
+            (32 << 20, 1_000),        // stale 32 MiB
+            (8 << 20, 2_000),         // stale 8 MiB
+        ];
+        // Stale eviction drops total from 120 MiB down toward stale_floor (32 MiB):
+        // removes stale 32 MiB (total=88) and stale 8 MiB (total=80), while hot items remain <= 96 MiB limit.
+        let freed = trim_spare_items(&mut spare, |s| s.0, |s| s.1, now, Some(5_000), 32 << 20, 96 << 20);
+        assert_eq!(freed, vec![(32 << 20, 1_000), (8 << 20, 2_000)]);
+        assert_eq!(spare, vec![(64 << 20, 19_500), (16 << 20, 19_000)]);
+
+        // Over hard limit without idle check evicts largest first.
+        let freed2 = trim_spare_items(&mut spare, |s| s.0, |s| s.1, now, None, 32 << 20, 32 << 20);
+        assert_eq!(freed2, vec![(64 << 20, 19_500)]);
+        assert_eq!(spare, vec![(16 << 20, 19_000)]);
+    }
 
     #[test]
     fn parallel_copy_threshold_requires_multiple_tasks() {
