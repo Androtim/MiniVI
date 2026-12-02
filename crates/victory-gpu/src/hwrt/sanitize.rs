@@ -121,47 +121,96 @@ pub(crate) struct OwnedBuild {
     pub postbuild: Vec<(u64, u32)>,
 }
 
-/// Captures `XboxGeometryDesc` array or array-of-pointers into owned data.
-/// Null entries keep their `GeometryIndex` slot as inactive geometry.
-///
-/// # Safety
-/// Caller must ensure `inputs.descs` is valid for `inputs.num_descs` elements
-/// when `inputs.kind == 1`.
-pub(super) unsafe fn read_geometries(inputs: &XboxBuildInputs) -> Vec<OwnedGeometry> {
+/// Copies one `Copy` value from title/host memory via [`crate::host::read_into`]
+/// so raw pointers are never dereferenced in-place or exposed to TOCTOU aliasing.
+pub(super) fn read_value<T: Copy>(src: *const T) -> Option<T> {
+    if src.is_null() {
+        return None;
+    }
+    let len = size_of::<T>();
+    let mut buf = [0u8; 128];
+    if let Some(slot) = buf.get_mut(..len) {
+        if !crate::host::read_into(src.cast::<u8>(), slot) {
+            return None;
+        }
+        // SAFETY: `slot` has `size_of::<T>()` initialized bytes copied by `read_into`.
+        return Some(unsafe { slot.as_ptr().cast::<T>().read_unaligned() });
+    }
+    let mut heap = vec![0u8; len];
+    if !crate::host::read_into(src.cast::<u8>(), &mut heap) {
+        return None;
+    }
+    // SAFETY: `heap` has `size_of::<T>()` initialized bytes.
+    Some(unsafe { heap.as_ptr().cast::<T>().read_unaligned() })
+}
+
+/// Copies `count` `Copy` elements from `src` into an owned `Vec<T>`.
+pub(super) fn read_values<T: Copy>(src: *const T, count: usize) -> Option<Vec<T>> {
+    if count == 0 {
+        return Some(Vec::new());
+    }
+    if src.is_null() {
+        return None;
+    }
+    let elem = size_of::<T>();
+    let bytes = count.checked_mul(elem)?;
+    let mut buf = vec![0u8; bytes];
+    if !crate::host::read_into(src.cast::<u8>(), &mut buf) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
+    for chunk in buf.chunks_exact(elem) {
+        // SAFETY: `chunk` has `size_of::<T>()` initialized bytes.
+        out.push(unsafe { chunk.as_ptr().cast::<T>().read_unaligned() });
+    }
+    Some(out)
+}
+
+/// Captures `XboxGeometryDesc` array or array-of-pointers into owned data via
+/// [`crate::host::read_into`]. Null or unreadable entries keep their
+/// `GeometryIndex` slot as inactive geometry.
+pub(super) fn read_geometries(inputs: &XboxBuildInputs) -> Vec<OwnedGeometry> {
     if inputs.kind != 1 || inputs.num_descs == 0 || inputs.descs == 0 {
         return Vec::new();
     }
     let n = inputs.num_descs as usize;
+    let empty_tri = OwnedGeometry::Triangles {
+        flags: 0,
+        transform3x4: 0,
+        index_format: 0,
+        vertex_format: 0,
+        index_count: 0,
+        vertex_count: 0,
+        index_buffer: 0,
+        vertex_buffer: 0,
+        vertex_stride: 0,
+    };
     let mut out = Vec::with_capacity(n);
     let mut nulls = Vec::new();
-    for i in 0..n {
-        let g = if inputs.descs_layout == 1 {
-            // SAFETY: caller guarantees `inputs.descs` is an array of pointers of length `n`.
-            let ptr = unsafe { *(inputs.descs as *const *const XboxGeometryDesc).add(i) };
-            if ptr.is_null() {
-                nulls.push(out.len());
-                out.push(OwnedGeometry::Triangles {
-                    flags: 0,
-                    transform3x4: 0,
-                    index_format: 0,
-                    vertex_format: 0,
-                    index_count: 0,
-                    vertex_count: 0,
-                    index_buffer: 0,
-                    vertex_buffer: 0,
-                    vertex_stride: 0,
-                });
-                continue;
-            }
-            // SAFETY: non-null geometry descriptor pointer guaranteed by caller.
-            unsafe { ptr.read_unaligned() }
-        } else {
-            // SAFETY: caller guarantees contiguous array of `n` descriptors.
-            unsafe {
-                (inputs.descs as *const XboxGeometryDesc)
-                    .add(i)
-                    .read_unaligned()
-            }
+    let descs: Vec<Option<XboxGeometryDesc>> = if inputs.descs_layout == 1 {
+        let Some(ptrs) = read_values(inputs.descs as *const u64, n) else {
+            return Vec::new();
+        };
+        ptrs.into_iter()
+            .map(|p| {
+                if p == 0 {
+                    None
+                } else {
+                    read_value(p as *const XboxGeometryDesc)
+                }
+            })
+            .collect()
+    } else {
+        let Some(arr) = read_values(inputs.descs as *const XboxGeometryDesc, n) else {
+            return Vec::new();
+        };
+        arr.into_iter().map(Some).collect()
+    };
+    for maybe_g in descs {
+        let Some(g) = maybe_g else {
+            nulls.push(out.len());
+            out.push(empty_tri.clone());
+            continue;
         };
         if g.kind == 0 {
             out.push(OwnedGeometry::Triangles {
@@ -409,6 +458,30 @@ void copy_vb(uint3 tid : SV_DispatchThreadID) {
 /// Maximum elements sanitized in a single 1D dispatch (65535 groups * 64 threads).
 pub(super) const SANITIZE_MOST: u32 = 65_535 * 64;
 
+/// Splits `total` sanitized elements into `(done, count)` batches obeying the
+/// 1D dispatch limit, `u32` shader byte-offset bounds, and 16-byte UAV alignment
+/// on `g_dst` (`done * 12` is always a multiple of 48 -> 16 bytes).
+pub(super) fn sanitize_chunks(total: u32, elem_src_bytes: u64) -> Vec<(u32, u32)> {
+    if total == 0 {
+        return Vec::new();
+    }
+    let raw_cap = (u64::from(u32::MAX) - 32) / elem_src_bytes.max(1);
+    let u32_cap = u32::try_from(raw_cap).unwrap_or(SANITIZE_MOST).min(SANITIZE_MOST);
+    let step = if u32_cap >= 64 {
+        u32_cap & !63
+    } else {
+        u32_cap.max(4) & !3
+    };
+    let mut out = Vec::with_capacity((total.div_ceil(step)) as usize);
+    let mut done = 0u32;
+    while done < total {
+        let count = (total - done).min(step);
+        out.push((done, count));
+        done += count;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -498,5 +571,54 @@ mod tests {
             let code = crate::host::compile(SANITIZE_HLSL, entry, windows::core::s!("cs_5_1"));
             assert!(code.is_ok_and(|c| !c.is_empty()), "SANITIZE_HLSL compiles");
         }
+    }
+
+    #[test]
+    fn sanitize_chunks_split_large_inputs_with_aligned_offsets() {
+        assert!(sanitize_chunks(0, 12).is_empty());
+        assert_eq!(sanitize_chunks(100, 12), vec![(0, 100)]);
+        let chunks = sanitize_chunks(SANITIZE_MOST + 17, 12);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0], (0, SANITIZE_MOST));
+        assert_eq!(chunks[1], (SANITIZE_MOST, 17));
+        for &(done, _) in &chunks {
+            assert_eq!((u64::from(done) * 12) % 16, 0);
+        }
+    }
+
+    #[test]
+    fn read_geometries_copies_array_and_handles_null_pointers() {
+        let g0 = XboxGeometryDesc {
+            kind: 0,
+            flags: 1,
+            data: [0, 0x0001_0000_0002, 0x0004_0000_0003, 0x1000, 0x2000, 12],
+        };
+        let ptrs: [*const XboxGeometryDesc; 2] = [&raw const g0, std::ptr::null()];
+        let inputs = XboxBuildInputs {
+            kind: 1,
+            flags: 0,
+            num_descs: 2,
+            descs_layout: 1,
+            descs: ptrs.as_ptr() as u64,
+        };
+        let out = read_geometries(&inputs);
+        assert_eq!(out.len(), 2);
+        assert!(matches!(
+            out[0],
+            OwnedGeometry::Triangles {
+                index_count: 3,
+                vertex_count: 4,
+                vertex_stride: 12,
+                ..
+            }
+        ));
+        assert!(matches!(
+            out[1],
+            OwnedGeometry::Triangles {
+                vertex_count: 0,
+                vertex_buffer: 0,
+                ..
+            }
+        ));
     }
 }
