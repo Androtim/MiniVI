@@ -2128,6 +2128,7 @@ impl State {
                 continue;
             };
             shadow.refresh(list, v.address, u64::from(v.size));
+            list.shadow_to(&shadow.buffer, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_GENERIC_READ);
             *view = D3D12_VERTEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
                 SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
@@ -2146,6 +2147,7 @@ impl State {
                 return false;
             };
             shadow.refresh(list, v.address, u64::from(v.size));
+            list.shadow_to(&shadow.buffer, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_GENERIC_READ);
             let view = D3D12_INDEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
                 SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
@@ -2591,6 +2593,10 @@ impl State {
         let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
             let len = s.left(a).min(limit);
             s.refresh(list, a, len);
+            list.shadow_to(
+                &s.buffer,
+                windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
             if writes {
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(a, len, pipeline);
@@ -5984,6 +5990,12 @@ impl State {
             } else {
                 if kind == MESH {
                     self.mesh_scissor(list, true);
+                }
+                if let Some((s, _)) = &counter {
+                    list.shadow_to(
+                        &s.buffer,
+                        windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_GENERIC_READ,
+                    );
                 }
                 // SAFETY: an open list with everything set; the scratch buffer and
                 // host copies are kept alive by the list, and the signature is cached.

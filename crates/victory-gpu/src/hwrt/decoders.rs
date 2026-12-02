@@ -143,13 +143,36 @@ fn le_u32(bytes: &[u8], byte_off: usize) -> Option<u32> {
     Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
+pub(super) const MAX_DECODE_READ_BYTES: usize = 64 << 20;
+
+/// Allocates `bytes` zero-initialized bytes when bounded and memory is available,
+/// returning `None` on oversized/untrusted counts instead of aborting on OOM.
+pub(super) fn alloc_zeroed(bytes: usize) -> Option<Vec<u8>> {
+    if bytes > MAX_DECODE_READ_BYTES {
+        return None;
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(bytes).ok()?;
+    out.resize(bytes, 0);
+    Some(out)
+}
+
+fn try_reserve_stage(stage: &mut Vec<u8>, extra: usize) -> Option<()> {
+    if extra > MAX_DECODE_READ_BYTES {
+        return None;
+    }
+    stage.try_reserve(extra).ok()
+}
+
 /// Copies the longest readable contiguous prefix up to `max_bytes` from `addr`
 /// via [`crate::host::read_into`] so later parsing runs on an owned buffer.
 fn read_prefix_into(addr: u64, max_bytes: usize) -> Vec<u8> {
     if addr == 0 || max_bytes == 0 {
         return Vec::new();
     }
-    let mut out = vec![0u8; max_bytes];
+    let Some(mut out) = alloc_zeroed(max_bytes) else {
+        return Vec::new();
+    };
     if crate::host::read_into(addr as *const u8, &mut out) {
         return out;
     }
@@ -205,7 +228,7 @@ pub(super) fn decode_title_meshlet_ib(
     let packed_tris_off = 12usize.checked_add((num_meshlets as usize).checked_mul(16)?)?;
     let vertex_indices_off =
         packed_tris_off.checked_add((num_packed_tris as usize).checked_mul(4)?)?;
-    let mut header_and_tris = vec![0u8; vertex_indices_off];
+    let mut header_and_tris = alloc_zeroed(vertex_indices_off)?;
     if !crate::host::read_into(ib as *const u8, &mut header_and_tris) {
         return None;
     }
@@ -229,14 +252,15 @@ pub(super) fn decode_title_meshlet_ib(
         needed_u16s = needed_u16s.max(end);
     }
     let vi_addr = ib.checked_add(vertex_indices_off as u64)?;
-    let vi_bytes = read_prefix_into(vi_addr, (needed_u16s as usize) * 2);
+    let vi_bytes = read_prefix_into(vi_addr, (needed_u16s as usize).checked_mul(2)?);
     let max_vi_u16s = (vi_bytes.len() / 2) as u32;
     if max_vi_u16s == 0 {
         return None;
     }
 
+    let stage_bytes = (tris as usize).checked_mul(6)?;
+    try_reserve_stage(stage, stage_bytes)?;
     let stage_off = align_stage(stage);
-    stage.reserve((tris as usize) * 6);
     let mut bad_tris = 0u32;
 
     for t in 0..tris as usize {
@@ -319,7 +343,7 @@ pub(super) fn decode_title_quant24_vb(
     if !crate::host::read_into((vb_va - 0x20) as *const u8, &mut hdr) {
         return None;
     }
-    let mut vb_bytes = vec![0u8; vbytes];
+    let mut vb_bytes = alloc_zeroed(vbytes)?;
     if !crate::host::read_into(vb_va as *const u8, &mut vb_bytes) {
         return None;
     }
@@ -338,8 +362,9 @@ pub(super) fn decode_title_quant24_vb(
         return None;
     }
 
+    let stage_bytes = (vcount as usize).checked_mul(12)?;
+    try_reserve_stage(stage, stage_bytes)?;
     let stage_off = align_stage(stage);
-    stage.reserve((vcount as usize) * 12);
     let mut first_pos = [0.0f32; 3];
     let stride_usize = actual_stride as usize;
     for i in 0..vcount as usize {
@@ -512,5 +537,18 @@ mod tests {
         );
         assert!(cache.get(&key, 2).is_none());
         assert_eq!(cache.bytes, 0);
+    }
+
+    #[test]
+    fn decode_allocations_are_bounded_against_oom_aborts() {
+        assert!(alloc_zeroed(0).is_some());
+        assert!(alloc_zeroed(MAX_DECODE_READ_BYTES + 1).is_none());
+        assert!(alloc_zeroed(usize::MAX).is_none());
+        let mut stage = Vec::new();
+        assert!(try_reserve_stage(&mut stage, MAX_DECODE_READ_BYTES + 1).is_none());
+        assert!(try_reserve_stage(&mut stage, usize::MAX).is_none());
+        // Extreme vertex count must cleanly return None before allocating staging.
+        assert!(decode_title_quant24_vb(0x1000, u32::MAX, 8, &mut stage).is_none());
+        assert!(read_prefix_into(0x1000, usize::MAX).is_empty());
     }
 }

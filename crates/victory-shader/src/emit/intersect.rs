@@ -90,7 +90,21 @@ const OCCLUDER: u32 = 8;
 /// Hit distance fraction along the ray returned for synthetic shadow occlusion.
 const OCCLUDER_AT: f32 = 0.996;
 
-/// `VICTORY_BVH_NO_HIT=1` (disabled when `VICTORY_BVH_BUILDER=1`): node tests
+fn bvh_override_enabled(requested: bool, builder: bool, hw_rt: bool) -> bool {
+    let builder_active = !hw_rt && builder;
+    requested && !builder_active
+}
+
+fn bvh_override_active(override_var: &str) -> bool {
+    let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
+    bvh_override_enabled(
+        std::env::var_os(override_var).is_some_and(|v| v == "1"),
+        builder,
+        crate::emit::hw_rt(),
+    )
+}
+
+/// `VICTORY_BVH_NO_HIT=1` (disabled when `VICTORY_BVH_BUILDER=1` without `VICTORY_HW_RT=1`): node tests
 /// short-circuit without reading `SLOT_MEMORY` or touching `SLOT_FAULTS`
 /// (returning miss, or synthetic occlusion for `CS_RaytraceShadows*` unless
 /// `VICTORY_SHADOW_RAYS_LIT=1`).
@@ -100,14 +114,10 @@ fn no_hit() -> bool {
         return true;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_BVH_NO_HIT").is_some_and(|v| v == "1")
-            && (crate::emit::hw_rt()
-                || !std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
-    })
+    *ON.get_or_init(|| bvh_override_active("VICTORY_BVH_NO_HIT"))
 }
 
-/// `VICTORY_BVH_MISS=1` (disabled when `VICTORY_BVH_BUILDER=1`): node tests
+/// `VICTORY_BVH_MISS=1` (disabled when `VICTORY_BVH_BUILDER=1` without `VICTORY_HW_RT=1`): node tests
 /// miss (or return synthetic occlusion for `CS_RaytraceShadows*`) with no
 /// title-memory reads (keyed in the shader cache).
 pub(in crate::emit) fn bvh_miss() -> bool {
@@ -122,10 +132,7 @@ pub(in crate::emit) fn bvh_miss() -> bool {
         return true;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_BVH_MISS").is_some_and(|v| v == "1")
-            && !std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")
-    })
+    *ON.get_or_init(|| bvh_override_active("VICTORY_BVH_MISS"))
 }
 
 /// Where the instruction's node is.
@@ -782,5 +789,19 @@ impl<'a> Lower<'a> {
             let f = self.s.m.select(c, hit, out[n], miss[n]);
             self.as_int(f)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bvh_override_enabled;
+
+    #[test]
+    fn hw_rt_normalizes_bvh_builder_override_in_lockstep_with_shader_cache() {
+        assert!(!bvh_override_enabled(false, false, true));
+        assert!(!bvh_override_enabled(true, true, false));
+        assert!(bvh_override_enabled(true, false, false));
+        assert!(bvh_override_enabled(true, false, true));
+        assert!(bvh_override_enabled(true, true, true));
     }
 }
