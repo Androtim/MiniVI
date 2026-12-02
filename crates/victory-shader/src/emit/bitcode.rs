@@ -357,6 +357,44 @@ impl Module {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn is_select_lane_clamp(&self, v: V) -> bool {
+        let V::Inst(i) = v else { return false };
+        let Op::Select(_, _, fallback) = self.insts[i as usize].op else {
+            return false;
+        };
+        let V::Inst(fb) = fallback else { return false };
+        matches!(
+            &self.insts[fb as usize].op,
+            Op::Call(f, _) if self.funcs[*f as usize].name == "dx.op.waveGetLaneIndex"
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn tgsm_array_len(&self) -> Option<u32> {
+        self.globals.iter().find_map(|g| {
+            (g.space == 3)
+                .then(|| match self.types[g.ty.0 as usize] {
+                    TypeDef::Array(n, _) => Some(n),
+                    _ => None,
+                })
+                .flatten()
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_float_add_of_call(&self, call_name: &str) -> bool {
+        self.insts.iter().any(|inst| {
+            self.types[inst.ty.0 as usize] == TypeDef::Float
+                && matches!(inst.op, Op::Bin(Bin::Add, a, b) if [a, b].into_iter().any(|x| {
+                    matches!(x, V::Inst(ci) if matches!(
+                        &self.insts[ci as usize].op,
+                        Op::Call(f, _) if self.funcs[*f as usize].name == call_name
+                    ))
+                }))
+        })
+    }
+
     /// Evaluate the integer address arithmetic of a synthetic test shader with known user data.
     #[cfg(test)]
     pub(super) fn address_value(&self, v: V, user: &[u32]) -> Option<u32> {
