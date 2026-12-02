@@ -733,54 +733,6 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
-/// Once a second, before a submission starts: lets go of what nothing
-/// names any more (copies of windows of title memory, staging buffers,
-/// host copies of textures the title fills).
-/// `VICTORY_SWEEP=0` keeps everything, as before.
-fn sweep() {
-    // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
-    crate::inplace::tick();
-    static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0")) {
-        return;
-    }
-    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let now = now_ms();
-    let last = LAST.load(Ordering::Relaxed);
-    if now < last + 1000
-        || LAST
-            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
-    {
-        return;
-    }
-    #[cfg(feature = "diagnostics")]
-    crate::book::check();
-    crate::residency::refresh();
-    if crate::residency::pressured() {
-        let critical = crate::residency::critical_commit();
-        trim_spare_chunks_with(critical);
-        send::trim_under_pressure(critical);
-        crate::shadow::trim_snapshot_pool(critical);
-        crate::list::trim_on_pressure(critical);
-    }
-    crate::list::trim_stale_idle();
-    uav_pool::sweep_uav_spare();
-    let video = host().and_then(|h| {
-        if let Some(adapter) = h.adapter.as_ref() {
-            crate::residency::reserve_vram(adapter);
-        }
-        h.video_memory()
-    });
-    crate::pool::room(video);
-    crate::pipeline::trim_library();
-    crate::drivercache::trim();
-    crate::pipeline::trim_shader_bytecode(crate::residency::pressured(), crate::residency::critical_commit());
-    crate::shadow::let_go_idle();
-    crate::texture::let_go_idle();
-    crate::resource::let_go_idle();
-}
-
 /// The number of the newest submission begun, and of the newest of which all
 /// before it have finished too.
 pub(crate) fn submissions() -> (u64, u64) {
@@ -839,20 +791,6 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
     push_retired(started, Retired::Resource(object));
-}
-
-/// How many submissions later than it could (the last one that may use it
-/// has finished) an object let go is dropped, and a host list that has run
-/// is reset, about two frames: the device losses of the night of 2026-11-25
-/// were page faults in memory nothing of ours named any more, at no command
-/// in particular. Objects let go while nothing runs wait as well: lists
-/// recorded and not yet sent may name them. `VICTORY_BURY_LAG=0`: not.
-pub(crate) fn bury_lag() -> u64 {
-    static LAG: OnceLock<u64> = OnceLock::new();
-    *LAG.get_or_init(|| {
-        let default = if crate::residency::limited_host_ram() { 16 } else { 64 };
-        std::env::var("VICTORY_BURY_LAG").ok().and_then(|v| v.parse().ok()).unwrap_or(default)
-    })
 }
 
 /// Parses `VICTORY_BURY_BESIDE` (default enabled; `"0"` disables offloading).
@@ -5314,7 +5252,7 @@ pub(crate) fn settle_for_fence() {
 fn land() {
     let landed: Vec<_> = {
         let mut line = line();
-        let n = line.landed.len().saturating_sub(bury_lag() as usize);
+        let n = line.landed.len().saturating_sub(landed_lag());
         line.landed.drain(..n).collect()
     };
     for (lists, order) in landed {
@@ -5856,6 +5794,9 @@ mod prelude;
 mod reserved;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
+mod sweep;
+pub(crate) use sweep::bury_lag;
+use sweep::{landed_lag, sweep_async_on, trigger_sweep};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
 mod torn;
@@ -8357,27 +8298,30 @@ impl Host {
         let probe = two_queues::on().then(|| two_queues::probe(runs));
         stage.next("submit: the sweep");
         let behind = late && flying();
-        // Before this submission counts as started: what the sweep lets go
-        // of is named by no list, and nothing runs now (behind flights the
-        // sweep waits for a submission that finds none in the air: there is
-        // one at every present).
-        static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if !behind {
-            if upcheck::on() {
-                upcheck::at_rest(self);
+        if !behind && upcheck::on() {
+            upcheck::at_rest(self);
+        }
+        if sweep_async_on() {
+            // Every object evicted by `sweep_once` retires through `host::retire`
+            // (waiting for in-flight submissions + `bury_lag`) or is already unused,
+            // so `victory-submit` does not need to block or `settle()` for sweeps.
+            trigger_sweep();
+        } else {
+            static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if !behind {
+                trigger_sweep();
+                SWEPT.store(now_ms(), Ordering::Relaxed);
+            } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
+                // With the present sent ahead nothing else brings a moment
+                // with nothing in the air: one is made for the sweep.
+                settled_before_prep = true;
+                self.settle(&mut submitted, WHY_SYNC);
+                if upcheck::on() {
+                    upcheck::at_rest(self);
+                }
+                trigger_sweep();
+                SWEPT.store(now_ms(), Ordering::Relaxed);
             }
-            sweep();
-            SWEPT.store(now_ms(), Ordering::Relaxed);
-        } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
-            // With the present sent ahead nothing else brings a moment
-            // with nothing in the air: one is made for the sweep.
-            settled_before_prep = true;
-            self.settle(&mut submitted, WHY_SYNC);
-            if upcheck::on() {
-                upcheck::at_rest(self);
-            }
-            sweep();
-            SWEPT.store(now_ms(), Ordering::Relaxed);
         }
         let behind = late && flying();
         stage.next("submit: gathering what to ask about");
