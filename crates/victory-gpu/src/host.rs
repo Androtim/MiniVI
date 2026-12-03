@@ -11786,6 +11786,52 @@ impl Batch {
         self.textures.clear();
     }
 
+    /// Filters provably unchanged spans out of `spans` using a lock-free
+    /// `ahead` snapshot and returns how many spans were skipped.
+    fn filter_unchanged(
+        ahead_snap: &mut Vec<(usize, usize)>,
+        spans: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    ) -> usize {
+        if spans.is_empty() {
+            return 0;
+        }
+        crate::watch::ahead_snapshot_into(ahead_snap);
+        let before = spans.len();
+        let snap = ahead_snap.as_slice();
+        spans.retain(|(shadow, from, to)| !shadow.nothing_new_with(snap, *from, *to - *from));
+        before - spans.len()
+    }
+
+    /// Queries write-watches ahead for surviving `spans` when `ask_once` does
+    /// not hold (`!kept`) and re-filters any spans now proven unchanged.
+    /// Returns whether [`crate::watch::ask_ahead`] was invoked so the caller
+    /// pairs [`crate::watch::ask_ahead_done`].
+    fn ask_ahead_and_filter(
+        ahead_snap: &mut Vec<(usize, usize)>,
+        spans: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+        kept: bool,
+        light: bool,
+    ) -> bool {
+        if kept || spans.len() <= 1 {
+            return false;
+        }
+        let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
+        if ranges.len() < 2 {
+            return false;
+        }
+        crate::watch::ask_ahead(&ranges);
+        if light {
+            crate::watch::ahead_snapshot_into(ahead_snap);
+            if !ahead_snap.is_empty() {
+                let before = spans.len();
+                let snap = ahead_snap.as_slice();
+                spans.retain(|(shadow, from, to)| !shadow.nothing_new_with(snap, *from, *to - *from));
+                FLUSHES[2].fetch_add((before - spans.len()) as u64, Ordering::Relaxed);
+            }
+        }
+        true
+    }
+
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
     /// submission beginning at each of `parts`.
     fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize]) {
@@ -11816,7 +11862,7 @@ impl Batch {
             }
         }
         let found = front_spans(self.touches.drain(..));
-        let spans: Vec<_> = found
+        let mut spans: Vec<_> = found
             .into_iter()
             .filter_map(|(key, from, to)| Some((self.spans.get(*self.spans_at.get(&key)?)?.0.clone(), from, to)))
             .collect();
@@ -11839,57 +11885,40 @@ impl Batch {
         let _flush = crate::timeline::span("refreshes of copies");
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
-        // Those known to copy nothing are said so here, unless they are very
-        // many: then beside the others.
-        const FEW: usize = 32;
-        const MANY_CHUNK: usize = 8;
-        let mut spans = spans;
-        let many = spans.len() > FEW;
+        // Always pre-filter provably unchanged spans lock-free on the
+        // submitting thread before querying write-watches or waking workers,
+        // keeping only genuinely dirty or uncertain spans for dispatch.
+        let light = crate::watch::light();
+        if light {
+            let skipped = Self::filter_unchanged(&mut self.ahead_snap, &mut spans);
+            if skipped > 0 {
+                FLUSHES[2].fetch_add(skipped as u64, Ordering::Relaxed);
+            }
+        }
         let kept = crate::watch::is_kept();
-        if !many {
-            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
-            let all = spans.len();
-            let ahead_snap = &self.ahead_snap;
-            spans.retain(|(shadow, from, to)| !shadow.nothing_new_with(ahead_snap, *from, *to - *from));
-            FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
-        }
-        let ahead = !kept && spans.len() > 1;
-        if ahead {
-            let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
-            crate::watch::ask_ahead(&ranges);
-        }
-        if many || ahead {
-            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
-        }
-        let ahead_snap = &self.ahead_snap;
-        FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        // When `!many`, no-ops were already filtered out so every remaining span
-        // is real copy work: schedule 1 per task (or `VICTORY_WIDE_CHUNK`) for
-        // maximum parallelism.
-        let chunk = if many { MANY_CHUNK } else { crate::shadow::wide_chunk() };
+        let ahead = Self::ask_ahead_and_filter(&mut self.ahead_snap, &mut spans, kept, light);
+        let chunk = crate::shadow::wide_chunk();
         let span_chunks = spans.len().div_ceil(chunk);
-        crate::shadow::wide_each_scoped(due.len() + span_chunks, 1, &|lo, hi| {
-            let mut noops = 0u64;
-            for job in lo..hi {
-                // The textures first: they are the longer pieces.
-                let Some(ci) = job.checked_sub(due.len()) else {
-                    due[job].refresh();
-                    continue;
-                };
-                let start = ci * chunk;
-                let end = (start + chunk).min(spans.len());
-                for (shadow, from, to) in &spans[start..end] {
-                    if many && shadow.nothing_new_with(ahead_snap, *from, *to - *from) {
-                        noops += 1;
+        let jobs = due.len() + span_chunks;
+        if jobs > 0 {
+            if jobs >= 2 && wide_refresh() {
+                FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
+            }
+            crate::shadow::wide_each_scoped(jobs, 1, &|lo, hi| {
+                for job in lo..hi {
+                    // The textures first: they are the longer pieces.
+                    let Some(ci) = job.checked_sub(due.len()) else {
+                        due[job].refresh();
                         continue;
+                    };
+                    let start = ci * chunk;
+                    let end = (start + chunk).min(spans.len());
+                    for (shadow, from, to) in &spans[start..end] {
+                        Self::update(shadow, *from, *to);
                     }
-                    Self::update(shadow, *from, *to);
                 }
-            }
-            if noops > 0 {
-                FLUSHES[2].fetch_add(noops, Ordering::Relaxed);
-            }
-        });
+            });
+        }
         if ahead {
             crate::watch::ask_ahead_done();
         }
@@ -11922,7 +11951,7 @@ impl Batch {
                 });
             }
         }
-        let due: Vec<_> = written_spans(touches.into_iter())
+        let mut due: Vec<_> = written_spans(touches.into_iter())
             .into_iter()
             .filter_map(|(key, from, to)| Some((copies.get(&key)?.clone(), from, to)))
             .collect();
@@ -11941,15 +11970,16 @@ impl Batch {
         }
         let started = std::time::Instant::now();
         let before = PREPARING[0].load(Ordering::Relaxed);
-        crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
-        let ahead_snap = &self.ahead_snap;
-        crate::shadow::wide_each_scoped(due.len(), if due.len() > 256 { 8 } else { 1 }, &|lo, hi| {
-            for (shadow, from, to) in &due[lo..hi] {
-                if !shadow.nothing_new_with(ahead_snap, *from, *to - *from) {
+        if crate::watch::light() {
+            Self::filter_unchanged(&mut self.ahead_snap, &mut due);
+        }
+        if !due.is_empty() {
+            crate::shadow::wide_each_scoped(due.len(), crate::shadow::wide_chunk(), &|lo, hi| {
+                for (shadow, from, to) in &due[lo..hi] {
                     Self::update(shadow, *from, *to);
                 }
-            }
-        });
+            });
+        }
         // The time counted is the time it took, not the threads' sum.
         let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
         PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
@@ -12038,37 +12068,31 @@ impl Batch {
     }
 
     fn flush_all(&mut self) {
-        // Most of a flush's copies are as they were: they are told so here,
-        // from what the submission's asking found, before anything is asked
-        // and any thread woken. (Thousands of them, the heap's buffer views
-        // once a frame: on the threads, below.)
-        const FEW: usize = 32;
-        const MANY_CHUNK: usize = 8;
+        // Most of a flush's copies are as they were: pre-filter all provably
+        // unchanged spans lock-free on the submitting thread before querying
+        // write-watches or waking worker chunks.
         let light = crate::watch::light();
         let kept = crate::watch::is_kept();
-        if light && self.refreshes.len() <= FEW {
+        if light {
             let started = std::time::Instant::now();
-            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
-            let all = self.refreshes.len();
-            let ahead_snap = &self.ahead_snap;
-            self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new_with(ahead_snap, *from, *to - *from));
+            let skipped = Self::filter_unchanged(&mut self.ahead_snap, &mut self.refreshes);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-            FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
+            if skipped > 0 {
+                FLUSHES[2].fetch_add(skipped as u64, Ordering::Relaxed);
+            }
         }
         // One write-watch asking for the copies that lie close together,
         // not one per copy.
-        let ahead = !kept && self.refreshes.len() > 1;
-        if ahead {
+        let ahead = if !kept && self.refreshes.len() > 1 {
             let started = std::time::Instant::now();
-            let ranges: Vec<(usize, usize)> = self
-                .refreshes
-                .iter()
-                .filter(|r| r.0.asked_ahead())
-                .map(|r| (r.1, r.2))
-                .collect();
-            crate::watch::ask_ahead(&ranges);
-            PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-        }
+            let ran = Self::ask_ahead_and_filter(&mut self.ahead_snap, &mut self.refreshes, kept, light);
+            if ran {
+                PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
+            ran
+        } else {
+            false
+        };
         if wide_refresh() && self.refreshes.len() >= 2 {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
@@ -12077,25 +12101,11 @@ impl Batch {
             let before = PREPARING[0].load(Ordering::Relaxed);
             FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
             if light {
-                // Zero-alloc scoped pass: grain 1 when no-ops were already filtered out,
-                // grain 8 when checking thousands of no-ops in parallel.
-                let check_noop = self.refreshes.len() > FEW;
-                if check_noop || ahead {
-                    crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
-                }
-                let ahead_snap = &self.ahead_snap;
-                let grain = if check_noop { MANY_CHUNK } else { 1 };
-                crate::shadow::wide_each_scoped(self.refreshes.len(), grain, &|lo, hi| {
-                    let mut noops = 0u64;
+                // Zero-alloc scoped pass: no-ops were already filtered out above,
+                // so every remaining entry is work scheduled at `wide_chunk()` grain.
+                crate::shadow::wide_each_scoped(self.refreshes.len(), crate::shadow::wide_chunk(), &|lo, hi| {
                     for (shadow, from, to) in &self.refreshes[lo..hi] {
-                        if check_noop && shadow.nothing_new_with(ahead_snap, *from, *to - *from) {
-                            noops += 1;
-                            continue;
-                        }
                         Self::update(shadow, *from, *to);
-                    }
-                    if noops > 0 {
-                        FLUSHES[2].fetch_add(noops, Ordering::Relaxed);
                     }
                 });
                 self.refreshes.clear();
