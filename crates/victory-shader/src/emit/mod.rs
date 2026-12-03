@@ -373,8 +373,8 @@ pub fn builder_bounds() -> bool {
 ///   which half has a lane (where every lane has one),
 ///   64 the dwords of one console load read by one call for every four
 ///   (on by default; `VICTORY_SHADER_OPT=63` leaves out both 64 and 128),
-///   128 global-buffer-aware cross-block/cross-loop CSE for `RawBuffer` SRVs
-///   (on by default; `VICTORY_SHADER_OPT=127` leaves it out).
+///   128 global-buffer-aware cross-block CSE for `RawBuffer` SRVs (with loop
+///   headers pinned; on by default, `VICTORY_SHADER_OPT=127` leaves it out).
 ///
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).

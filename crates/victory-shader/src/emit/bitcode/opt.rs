@@ -27,11 +27,13 @@
 //!   store may fall between any two reads or before both: the title's code
 //!   cannot tell which).
 //! - [`DOM_LOADS`]: extends CSE to `RawBuffer` SRV loads across dominated
-//!   blocks and loops when every path from the dominating load is free of
-//!   global buffer writes, atomics, and global/group UAV barriers (proving
+//!   blocks when every path from the dominating load is free of global buffer
+//!   writes, atomics, global/group UAV barriers, and loop headers (proving
 //!   non-aliasing against LDS/private/output/texture writes and
-//!   thread-group-only barriers). Adapted from GPL-3.0 `lobomfz/VIctory-xmem`
-//!   (`fd19a20`) and `ReTerryDavis/ReVIctory` (`40b5f9c`).
+//!   thread-group-only barriers while never hoisting across polling loops).
+//!   Adapted from GPL-3.0 `lobomfz/VIctory-xmem` (`fd19a20`),
+//!   `ReTerryDavis/ReVIctory` (`40b5f9c`), and `washingtonrbo/ochin-nvidia`
+//!   (`d0fe794`).
 //!
 //! Which passes run is `emit::shader_opt()` (`VICTORY_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -67,9 +69,10 @@ pub const FIRST: u32 = 32;
 /// ms (12 loops) and 18.23 -> 18.16 (5 loops): the driver joins the loads.
 pub const WIDE: u32 = 64;
 /// Global-buffer-aware CSE for `RawBuffer` SRV loads across dominated blocks
-/// and loops, while every path preserves global buffer memory.
-/// Adapted from GPL-3.0 `lobomfz/VIctory-xmem` (`fd19a20`) and
-/// `ReTerryDavis/ReVIctory` (`40b5f9c`).
+/// while every path preserves global buffer memory and does not cross a loop
+/// header. Adapted from GPL-3.0 `lobomfz/VIctory-xmem` (`fd19a20`),
+/// `ReTerryDavis/ReVIctory` (`40b5f9c`), and `washingtonrbo/ochin-nvidia`
+/// (`d0fe794`).
 pub const DOM_LOADS: u32 = 128;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | DOM_LOADS;
@@ -121,6 +124,27 @@ struct Tree {
     children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
     preds: Vec<Vec<usize>>,
+    /// Immediate dominator per block (`usize::MAX` if unreachable; `0` for entry).
+    idom: Vec<usize>,
+    /// RPO position per block (`usize::MAX` if unreachable).
+    number: Vec<usize>,
+}
+
+/// Whether block `a` dominates block `b` in the dominator tree `idom`.
+fn dominates(idom: &[usize], a: usize, b: usize) -> bool {
+    if a >= idom.len() || b >= idom.len() || idom[a] == usize::MAX || idom[b] == usize::MAX {
+        return false;
+    }
+    let mut cur = b;
+    loop {
+        if cur == a {
+            return true;
+        }
+        if cur == 0 {
+            return false;
+        }
+        cur = idom[cur];
+    }
 }
 
 /// The comparison that holds exactly when `p` does not (floats 0-15,
@@ -364,6 +388,8 @@ impl Module {
             order,
             children,
             preds,
+            idom,
+            number,
         }
     }
 
@@ -1013,17 +1039,17 @@ impl Module {
     }
 
     /// Global-buffer-only memory regions for read-only `RawBuffer` SRVs (`kind 11`).
-    /// If no reachable block performs a global buffer write or UAV barrier,
-    /// returns all zeros (enabling full cross-block and cross-loop CSE).
-    /// Otherwise, computes a dataflow fixpoint over reachable blocks in RPO: a
-    /// block inherits its predecessors' last global-buffer region when all known
-    /// predecessors agree, or pins a fresh region (`b`) whenever predecessors
-    /// (including loop back-edges carrying writes) disagree. Loops that contain
-    /// no global writes on their back-edges therefore still allow CSE across
-    /// the loop even when global stores exist after the loop.
+    /// If no reachable block performs a global buffer write or UAV barrier and
+    /// no loop back-edge exists, returns all zeros (enabling full cross-block
+    /// CSE). Otherwise, pins every loop header (and irreducible back-edge
+    /// target) to a fresh region and computes a dataflow fixpoint over
+    /// reachable blocks in RPO: a non-pinned block inherits its predecessors'
+    /// last global-buffer region when all known predecessors agree, or pins a
+    /// fresh region (`b`) whenever predecessors disagree.
     ///
-    /// Adapted from GPL-3.0 `lobomfz/VIctory-xmem` (`fd19a20`) and
-    /// `ReTerryDavis/ReVIctory` (`40b5f9c`).
+    /// Adapted from GPL-3.0 `lobomfz/VIctory-xmem` (`fd19a20`),
+    /// `ReTerryDavis/ReVIctory` (`40b5f9c`), and `washingtonrbo/ochin-nvidia`
+    /// (`d0fe794`).
     fn srv_memory_regions(&self, tree: &Tree, effects: &[Effect]) -> Vec<usize> {
         let n = self.blocks.len();
         let block_write: Vec<Option<usize>> = (0..n)
@@ -1036,12 +1062,32 @@ impl Module {
                     .map(|&i| n + i as usize)
             })
             .collect();
-        if !tree.order.iter().any(|&b| block_write[b].is_some()) {
-            return vec![0; n];
-        }
+        let has_writes = tree.order.iter().any(|&b| block_write[b].is_some());
         let mut entry = vec![0usize; n];
         let mut exit = vec![None; n];
         let mut pinned = vec![false; n];
+        let mut has_loops = false;
+        // Every loop header starts a region of its own: a load inside a loop
+        // never takes the value of one before it, nor of an earlier iteration.
+        // Without this a loop with no store in it (a wait on memory other
+        // waves write: `v = load(); while (v == 0) v = load();`) kept the
+        // region from before the loop, its load was merged with the first and
+        // the wave never left it (GPU hang, DXGI_ERROR_DEVICE_HUNG).
+        // Also pin targets of irreducible RPO back-edges (`number[b] <= number[p]`).
+        for &b in &tree.order {
+            if b != 0
+                && tree.preds[b]
+                    .iter()
+                    .any(|&p| dominates(&tree.idom, b, p) || tree.number[b] <= tree.number[p])
+            {
+                pinned[b] = true;
+                entry[b] = b;
+                has_loops = true;
+            }
+        }
+        if !has_writes && !has_loops {
+            return entry;
+        }
         let mut changed = true;
         while changed {
             changed = false;
@@ -2203,7 +2249,9 @@ mod tests {
 
             // Build a loop preceded by a diamond branch; place the non-aliasing
             // write inside both the diamond arm and the loop body so cross-block
-            // and cross-loop SRV CSE are both exercised.
+            // SRV CSE across non-aliasing writes is exercised both before the
+            // loop and inside one loop iteration, while the pinned loop header
+            // blocks hoisting pre-loop loads across the loop boundary.
             let (arm_t, arm_f, pre_loop, lp_hdr, lp_body, exit) = (
                 k.m.new_block(),
                 k.m.new_block(),
@@ -2275,17 +2323,145 @@ mod tests {
 
             emit_write(&mut k.m, arm_t);
             let same_in_pre = k.m.call(pre_loop, load, vec![load_op, h, x]);
+            let in_hdr = k.m.call(lp_hdr, load, vec![load_op, h, x]);
             emit_write(&mut k.m, lp_body);
             let in_loop = k.m.call(lp_body, load, vec![load_op, h, x]);
             let after_loop = k.m.call(exit, load, vec![load_op, h, x]);
             k.m.call(exit, k.writes, vec![first, same_in_pre]);
-            k.m.call(exit, k.writes, vec![in_loop, after_loop]);
+            k.m.call(exit, k.writes, vec![in_hdr, in_loop]);
+            k.m.call(exit, k.writes, vec![in_hdr, after_loop]);
+
+            k.m.optimise(REUSE | LOADS | DOM_LOADS);
+            assert_ne!(in_hdr, first);
+            assert_eq!(
+                stores(&k.m, exit),
+                [vec![first, first], vec![in_hdr, in_hdr], vec![in_hdr, in_hdr]],
+                "non-aliasing write should preserve cross-block SRV CSE while pinning loop headers"
+            );
+            k.m.write();
+        }
+    }
+
+    #[test]
+    fn polling_loop_backedge_never_merges_srv_load_with_pre_loop_or_across_iterations() {
+        // 1. Tight spin-wait polling loop (`v = load(); while (v == 0) v = load();`)
+        //    with NO global buffer write anywhere in the shader (only textureStore
+        //    on exit): pinning the loop header prevents hoisting `in_loop` to `pre_load`.
+        {
+            let mut k = kit();
+            let b0 = k.b;
+            let i32t = k.m.int(32);
+            let void = k.m.void();
+            let (zero, one) = (k.m.i32(0), k.m.i32(1));
+            let x = k.m.call(b0, k.reads, vec![one, one]);
+            let (h, load) = raw_srv_setup(&mut k.m, b0, x);
+            let load_op = k.m.i32(139);
+            let pre_load = k.m.call(b0, load, vec![load_op, h, x]);
+            let pre_zero = k.m.cmp(b0, pred::EQ, pre_load, zero);
+            let hdr = k.m.new_block();
+            let exit = k.m.new_block();
+            k.m.terminate(b0, Term::CondBr(pre_zero, hdr, exit));
+
+            let poll_load = k.m.call(hdr, load, vec![load_op, h, x]);
+            let still_zero = k.m.cmp(hdr, pred::EQ, poll_load, zero);
+            k.m.terminate(hdr, Term::CondBr(still_zero, hdr, exit));
+
+            let phi = k.m.phi(exit, i32t);
+            k.m.set_phi(phi, vec![(pre_load, b0), (poll_load, hdr)]);
+            let void_i32_2 = k.m.func_ty(void, vec![i32t, i32t]);
+            let tex_store = k.m.function("dx.op.textureStore.f32", void_i32_2, Some(Attr::NoUnwind), false);
+            let op_tex = k.m.i32(67);
+            k.m.call(exit, tex_store, vec![op_tex, phi]);
+            k.m.terminate(exit, Term::Ret);
+
+            k.m.optimise(REUSE | LOADS | DOM_LOADS);
+            // `hdr` must keep its own load rather than merging with `pre_load` (which
+            // would turn `still_zero` into `true` and hang the wave forever).
+            assert!(
+                k.m.blocks[hdr].body.contains(&match poll_load {
+                    V::Inst(id) => id,
+                    _ => unreachable!(),
+                }),
+                "polling loop header must retain its SRV load across backedge"
+            );
+            let Op::Phi(incoming) = &k.m.insts[match phi {
+                V::Inst(id) => id as usize,
+                _ => unreachable!(),
+            }]
+            .op
+            else {
+                panic!("expected exit phi");
+            };
+            assert_eq!(incoming, &[(pre_load, b0), (poll_load, hdr)]);
+            k.m.write();
+        }
+
+        // 2. Two-block polling loop (`hdr -> latch -> hdr`) followed by a global
+        //    buffer store in `exit`: `latch` load stays distinct from `pre_load`.
+        {
+            let mut k = kit();
+            let b0 = k.b;
+            let (zero, one) = (k.m.i32(0), k.m.i32(1));
+            let x = k.m.call(b0, k.reads, vec![one, one]);
+            let c = k.m.cmp(b0, pred::NE, x, zero);
+            let (h, load) = raw_srv_setup(&mut k.m, b0, x);
+            let load_op = k.m.i32(139);
+            let pre_load = k.m.call(b0, load, vec![load_op, h, x]);
+            let hdr = k.m.new_block();
+            let latch = k.m.new_block();
+            let exit = k.m.new_block();
+            k.m.terminate(b0, Term::Br(hdr));
+            k.m.terminate(hdr, Term::CondBr(c, latch, exit));
+            let latch_load = k.m.call(latch, load, vec![load_op, h, x]);
+            let still_zero = k.m.cmp(latch, pred::EQ, latch_load, zero);
+            k.m.terminate(latch, Term::CondBr(still_zero, hdr, exit));
+            let after_loop = k.m.call(exit, load, vec![load_op, h, x]);
+            k.m.call(exit, k.writes, vec![pre_load, after_loop]);
+            k.m.terminate(exit, Term::Ret);
+
+            k.m.optimise(REUSE | LOADS | DOM_LOADS);
+            assert!(
+                k.m.blocks[latch].body.contains(&match latch_load {
+                    V::Inst(id) => id,
+                    _ => unreachable!(),
+                }),
+                "latch load inside polling loop must not merge with pre-loop load"
+            );
+            assert_eq!(
+                stores(&k.m, exit),
+                [vec![pre_load, after_loop]],
+                "post-loop load must not reuse pre-loop load past polling loop"
+            );
+            k.m.write();
+        }
+
+        // 3. Irreducible two-entry loop (`b0 -> a | b`, `a <-> b`): back-edge
+        //    target must still isolate its SRV load from `pre_load` in `b0`.
+        {
+            let mut k = kit();
+            let b0 = k.b;
+            let (zero, one) = (k.m.i32(0), k.m.i32(1));
+            let x = k.m.call(b0, k.reads, vec![one, one]);
+            let c = k.m.cmp(b0, pred::NE, x, zero);
+            let (h, load) = raw_srv_setup(&mut k.m, b0, x);
+            let load_op = k.m.i32(139);
+            let pre_load = k.m.call(b0, load, vec![load_op, h, x]);
+            let a = k.m.new_block();
+            let b_blk = k.m.new_block();
+            let exit = k.m.new_block();
+            k.m.terminate(b0, Term::CondBr(c, a, b_blk));
+            k.m.terminate(a, Term::Br(b_blk));
+            let irr_load = k.m.call(b_blk, load, vec![load_op, h, x]);
+            let keep_going = k.m.cmp(b_blk, pred::EQ, irr_load, zero);
+            k.m.terminate(b_blk, Term::CondBr(keep_going, a, exit));
+            k.m.call(exit, k.writes, vec![pre_load, irr_load]);
+            k.m.terminate(exit, Term::Ret);
 
             k.m.optimise(REUSE | LOADS | DOM_LOADS);
             assert_eq!(
                 stores(&k.m, exit),
-                [vec![first, first], vec![first, first]],
-                "non-aliasing write should preserve cross-block and cross-loop SRV CSE"
+                [vec![pre_load, irr_load]],
+                "irreducible polling loop must not reuse pre-loop load"
             );
             k.m.write();
         }

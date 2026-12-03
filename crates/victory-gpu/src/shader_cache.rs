@@ -204,10 +204,10 @@ struct Translate<F> {
 /// Disk cache format version passed into [`Converter::version`].
 ///
 /// Bump whenever translator codegen or cache-key semantics change so older
-/// cached DXIL blobs (for example from pre-`#370` / `#356` / `#358` or
-/// pre-image-store-`VICTORY_NAN_SCRUB` builds) are never reused even if env
-/// defaults match.
-pub(crate) const SHADER_CACHE_VERSION: u32 = 3;
+/// cached DXIL blobs (for example from pre-`#370` / `#356` / `#358`,
+/// pre-image-store-`VICTORY_NAN_SCRUB`, or pre-`#401` loop-header-pinning builds)
+/// are never reused even if env defaults match.
+pub(crate) const SHADER_CACHE_VERSION: u32 = 4;
 
 impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
     fn id(&self) -> &'static str {

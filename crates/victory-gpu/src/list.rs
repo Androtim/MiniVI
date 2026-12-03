@@ -3014,6 +3014,7 @@ mod tests {
 
     #[test]
     fn every_inline_command_falls_back_to_the_table() {
+        let _turn = crate::window::test_turn();
         let null = std::ptr::null();
         let mut allocator = null;
         assert_eq!(
