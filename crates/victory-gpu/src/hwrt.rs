@@ -2751,7 +2751,7 @@ impl HwRtManager {
                 continue;
             }
             sh.refresh(list, dest_va, bytes);
-            sh.gpu_writes(list, dest_va, bytes);
+            sh.gpu_writes_always(list, dest_va, bytes);
             list.keep(&sh.buffer);
             params[2] = (dst_gpu & 15) as u32;
             let dst_aligned = dst_gpu & !15;

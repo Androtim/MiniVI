@@ -4896,6 +4896,17 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        self.gpu_writes_with_quiet(list, address, len, true);
+    }
+
+    /// [`Shadow::gpu_writes`] for deterministic GPU writes (RTAS postbuild
+    /// queries, in-place GPU buffer copies, and card-step copies) that must
+    /// never be skipped by [`Quiet`].
+    pub(crate) fn gpu_writes_always(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        self.gpu_writes_with_quiet(list, address, len, false);
+    }
+
+    fn gpu_writes_with_quiet(self: &Arc<Self>, list: &HostList, address: u64, len: u64, allow_quiet: bool) {
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
         // shortcut: another host copy of the same bytes (a title buffer
@@ -4917,9 +4928,16 @@ impl Shadow {
             return;
         }
         let len = len.min(self.left(address));
-        let (from, to) = self.inside(address as usize, len as usize);
-        if self.quiet.should_skip(from, to) {
-            return;
+        // Only carded copies maintain persistent `card.before` hashes against an
+        // untouched CPU mirror (`self.data`), so `Quiet` periodic audits
+        // (`AUDIT_EVERY`) detect late GPU writes without losing pre-skip state.
+        // Non-carded (`card.is_none()`) buffers overwrite `self.data` in place, so
+        // skipping `defer_gpu_write` blinds audits and omits `line.written` / `pending`.
+        if allow_quiet && self.card.is_some() {
+            let (from, to) = self.inside(address as usize, len as usize);
+            if self.quiet.should_skip(from, to) {
+                return;
+            }
         }
         self.written.store(true, Ordering::Release);
         self.unfiltered();
@@ -4928,11 +4946,17 @@ impl Shadow {
 
     /// Notes the result of comparing copy-local `[from, to)` after GPU execution.
     pub(crate) fn note_quiet_compared(&self, from: usize, to: usize, changed_bytes: usize) {
+        if self.card.is_none() {
+            return;
+        }
         self.quiet.note_compared(from, to, changed_bytes);
     }
 
     /// Notes the result of comparing title-address `[from, to)` after GPU execution.
     pub(crate) fn note_quiet_compared_address(&self, from: usize, to: usize, changed_bytes: usize) {
+        if self.card.is_none() {
+            return;
+        }
         let (local_from, local_to) = self.inside(from, to.saturating_sub(from));
         self.quiet.note_compared(local_from, local_to, changed_bytes);
     }
@@ -5112,6 +5136,7 @@ impl Shadow {
                 Some(found) => found,
                 None => self.differing(from, to, before),
             };
+            let gpu_changed = !differing.is_empty();
             #[cfg(feature = "diagnostics")]
             let syncing = {
                 use crate::copystat::{C, add};
@@ -5151,8 +5176,8 @@ impl Shadow {
             // view memory, each a walk of its guards.
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::BackSyncUs, syncing.elapsed().as_micros() as u64);
+            self.note_quiet_compared(from, to, usize::from(gpu_changed));
         }
-        self.quiet.note_compared(from, to, written);
         written
     }
 
@@ -9503,10 +9528,138 @@ mod card_staging_tests {
     }
 
     #[test]
-    fn non_carded_shadow_suppresses_quiet_gpu_writes_after_zero_change_compares_and_wakes() {
+    fn non_carded_shadow_never_quiets_and_recovers_gpu_writes_after_long_idle_streak() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        // SAFETY: dedicated write-watched test allocation freed before return.
+        let title_addr = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                2 * PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            ) as usize
+        };
+        assert_ne!(title_addr, 0);
+        // SAFETY: committed 2 * PAGE bytes above.
+        let title = unsafe { std::slice::from_raw_parts_mut(title_addr as *mut u8, 2 * PAGE) };
         let mut host = vec![0u8; 2 * PAGE];
+        let shadow = Shadow::unbacked(title_addr as u64, host.as_mut_ptr(), (2 * PAGE) as u64, false);
+        let addr = title_addr + 64;
+        let len = 4096usize;
+        let (from, to) = shadow.inside(addr, len);
+
+        for _ in 0..crate::quiet::QUIET_AFTER + crate::quiet::AUDIT_EVERY + 5 {
+            shadow.writing(addr, len);
+            assert_eq!(shadow.copy_back_with(addr, len, None), 0);
+            shadow.copy_back_done(&[(addr, addr + len)]);
+            shadow.note_quiet_compared(from, to, 0);
+            shadow.note_quiet_compared_address(addr, addr + len, 0);
+            assert!(
+                !shadow.quiet.should_skip(from, to),
+                "non-carded shadow must never activate Quiet"
+            );
+        }
+
+        if let Some(gpu_host) = crate::host::host()
+            && let Ok(list) = gpu_host.new_list()
+        {
+            shadow.gpu_writes(&list, addr as u64, len as u64);
+            assert!(
+                list.has_recorded_work(),
+                "non-carded gpu_writes must still record Step::GpuWrite after QUIET_AFTER rounds"
+            );
+        }
+
+        // `[P0]` 1 regression: a GPU write into `self.data` after an idle streak
+        // must be snapshotted before execution and copied back immediately, even off AUDIT_EVERY.
+        shadow.writing(addr, len);
+        host[64..68].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        let written = shadow.copy_back_with(addr, len, None);
+        assert!(written > 0);
+        assert_eq!(&title[64..68], &[0xDE, 0xAD, 0xBE, 0xEF]);
+        shadow.copy_back_done(&[(addr, addr + len)]);
+
+        // `[P1]` 3 regression: concurrent CPU equality (written == 0 despite non-empty differing)
+        // must never arm Quiet on non-carded buffers.
+        shadow.writing(addr, len);
+        host[128..132].fill(0xAA);
+        title[128..132].fill(0xAA);
+        assert_eq!(shadow.copy_back_with(addr, len, None), 0);
+        shadow.copy_back_done(&[(addr, addr + len)]);
+        assert!(!shadow.quiet.should_skip(from, to));
+
+        // SAFETY: dedicated allocation; no further Shadow accesses occur below.
+        unsafe { VirtualFree(title_addr as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn non_carded_shadow_retains_pending_protection_against_cpu_refresh_after_quiet_threshold() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        // SAFETY: dedicated write-watched test allocation freed before return.
+        let title_addr = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                2 * PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            ) as usize
+        };
+        assert_ne!(title_addr, 0);
+        // SAFETY: committed 2 * PAGE bytes above.
+        let title = unsafe { std::slice::from_raw_parts_mut(title_addr as *mut u8, 2 * PAGE) };
+        let mut host = vec![0u8; 2 * PAGE];
+        let shadow = Shadow::unbacked(title_addr as u64, host.as_mut_ptr(), (2 * PAGE) as u64, false);
+
+        assert_eq!(shadow.update(title_addr, 2 * PAGE), 2 * PAGE);
+        for _ in 0..crate::quiet::QUIET_AFTER + 10 {
+            shadow.writing(title_addr, PAGE);
+            assert_eq!(shadow.copy_back_with(title_addr, PAGE, None), 0);
+            shadow.copy_back_done(&[(title_addr, title_addr + PAGE)]);
+            shadow.note_quiet_compared_address(title_addr, title_addr + PAGE, 0);
+        }
+
+        // Start a GPU flight writing page 0 while CPU writes both pages.
+        shadow.writing(title_addr, PAGE);
+        assert!(shadow.writes_pending());
+        assert!(shadow.writes_pending_in(title_addr, title_addr + PAGE));
+
+        host[64..68].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+        title[256..260].fill(0x99);
+        title[PAGE + 256..PAGE + 260].fill(0x88);
+
+        assert!(
+            shadow.stale_under_writes(title_addr, PAGE),
+            "pending non-carded write must trigger stale_under_writes after QUIET_AFTER rounds"
+        );
+        // `Shadow::update` must refresh the non-pending page 1 while leaving pending page 0 untouched.
+        let refreshed = shadow.update(title_addr, 2 * PAGE);
+        assert_eq!(refreshed, PAGE);
+        assert_eq!(&host[PAGE + 256..PAGE + 260], &[0x88; 4]);
+        assert_eq!(
+            &host[64..68],
+            &[0x11, 0x22, 0x33, 0x44],
+            "CPU refresh must not clobber pending GPU write in non-carded self.data"
+        );
+
+        assert!(shadow.copy_back_with(title_addr, PAGE, None) > 0);
+        assert_eq!(&title[64..68], &[0x11, 0x22, 0x33, 0x44]);
+        shadow.copy_back_done(&[(title_addr, title_addr + PAGE)]);
+
+        // SAFETY: dedicated allocation; no further Shadow accesses occur below.
+        unsafe { VirtualFree(title_addr as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn carded_shadow_quiets_speculative_gpu_writes_and_never_skips_gpu_writes_always() {
+        let mut side = vec![0u8; 2 * PAGE];
         let start = 0x1_0000_0000u64;
-        let shadow = Shadow::unbacked(start, host.as_mut_ptr(), (2 * PAGE) as u64, false);
+        let shadow = Shadow::unbacked(start, side.as_mut_ptr(), (2 * PAGE) as u64, true);
         let addr = start as usize + 64;
         let len = 4096usize;
         let (from, to) = shadow.inside(addr, len);
@@ -9515,32 +9668,33 @@ mod card_staging_tests {
         for _ in 0..crate::quiet::QUIET_AFTER {
             shadow.note_quiet_compared_address(addr, addr + len, 0);
         }
-        // Concurrently checking skip status, feeding zero-change compares, and waking must stay consistent.
-        std::thread::scope(|s| {
-            for _ in 0..4 {
-                s.spawn(|| {
-                    for _ in 0..64 {
-                        let _ = shadow.quiet.should_skip(from, to);
+        if crate::quiet::on() {
+            assert!(shadow.quiet.should_skip(from, to));
+            if let Some(gpu_host) = crate::host::host() {
+                // Consume declarations until quiet skips a speculative draw write (avoiding AUDIT_EVERY landing on call 1).
+                let mut skipped = false;
+                for _ in 0..2 {
+                    if let Ok(draw_list) = gpu_host.new_list() {
+                        shadow.gpu_writes(&draw_list, addr as u64, len as u64);
+                        if !draw_list.has_recorded_work() {
+                            skipped = true;
+                            break;
+                        }
                     }
-                });
+                }
+                assert!(skipped, "carded speculative gpu_writes should skip when quiet");
+                if let Ok(explicit_list) = gpu_host.new_list() {
+                    shadow.gpu_writes_always(&explicit_list, addr as u64, len as u64);
+                    assert!(
+                        explicit_list.has_recorded_work(),
+                        "gpu_writes_always (hwrt/place_copy/card_steps) must never skip even when quiet"
+                    );
+                }
             }
-        });
-        assert!(
-            shadow.quiet.should_skip(from, to),
-            "non-carded fallback shadow must quiet zero-change GPU write ranges"
-        );
-
-        // Non-zero write wakes quiet immediately; periodic audit does not suppress all compares.
-        shadow.note_quiet_compared_address(addr, addr + len, 4);
-        assert!(!shadow.quiet.should_skip(from, to));
-
-        // Explicit CPU wake also clears quiet state.
-        for _ in 0..crate::quiet::QUIET_AFTER {
-            shadow.note_quiet_compared(from, to, 0);
+            // Non-zero GPU-changed notification wakes Quiet immediately.
+            shadow.note_quiet_compared(from, to, 1);
+            assert!(!shadow.quiet.should_skip(from, to));
         }
-        assert!(shadow.quiet.should_skip(from, to));
-        shadow.quiet.wake();
-        assert!(!shadow.quiet.should_skip(from, to));
     }
 }
 
