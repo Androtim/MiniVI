@@ -480,6 +480,12 @@ fn held_at(given: i32, max: Option<i32>) -> i32 {
     }
 }
 
+/// Priority restored when the `VICTORY_STARTUP_PRIORITIES` window ends:
+/// applies the post-window `cap = true` rule and `VICTORY_TITLE_PRIORITY_MAX`.
+fn startup_restore_priority(asked: i32, max: Option<i32>) -> i32 {
+    held_at(title_priority(asked, false, true), max)
+}
+
 /// Parses a positive finite seconds value from `VICTORY_STARTUP_PRIORITIES`.
 fn parse_startup_window(raw: &str) -> Option<std::time::Duration> {
     raw.trim()
@@ -607,10 +613,12 @@ fn give_back_startup_raises() {
         return;
     };
     let threads = raised.len();
+    let p_max = priority_max();
     for (_tid, thread, asked) in raised {
+        let restore = startup_restore_priority(asked, p_max);
         // SAFETY: our own duplicate of the thread's handle, closed once.
         unsafe {
-            windows_sys::Win32::System::Threading::SetThreadPriority(thread as _, asked);
+            windows_sys::Win32::System::Threading::SetThreadPriority(thread as _, restore);
             CloseHandle(thread as _);
         }
     }
@@ -1018,6 +1026,22 @@ mod tests {
         assert_eq!(held(Some(0)), [-1, -1, -1, 0, 0, 0, 15]);
         assert_eq!(held(Some(1)), [-1, -1, -1, 0, 1, 1, 15]);
         assert_eq!(held(Some(-1)), [-1, -1, -1, -1, -1, -1, 15]);
+    }
+
+    #[test]
+    fn startup_restore_priority_respects_cap_and_priority_max() {
+        let asks = [-15, -2, -1, 0, 1, 2, 15];
+        for max in [None, Some(0), Some(-1)] {
+            let restored: Vec<i32> = asks
+                .iter()
+                .map(|&asked| startup_restore_priority(asked, max))
+                .collect();
+            let expected: Vec<i32> = asks
+                .iter()
+                .map(|&asked| held_at(title_priority(asked, false, true), max))
+                .collect();
+            assert_eq!(restored, expected, "max={max:?}");
+        }
     }
 
     #[test]
