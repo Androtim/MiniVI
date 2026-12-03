@@ -23,7 +23,7 @@ use super::lower::rayquery::{
 use super::rayquery::rq_op;
 use super::shader::{SLOT_TLAS_BASE, Shader};
 use super::{HostShader, TEST_HW_RT, lower, validator};
-use crate::native::{HwStage, NativeProgram, RootParam, RootType};
+use crate::native::{HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource};
 use crate::{io, ir, resource, structure};
 
 /// Sets [`TEST_HW_RT`] and 32-lane host wave size for the current scope.
@@ -575,6 +575,13 @@ enum BvhVariant {
     NonCallbackOpacityCullExecGuard,
     BlocksInconsistentMergePhi,
     InlineUnbracketedInnerExec,
+    MultiHopLiveOutDiamond {
+        overwrite_fallthrough: bool,
+    },
+    BlocksInnerWaterfall {
+        restore_cb_exec: bool,
+        restore_wrong_outer_exec: bool,
+    },
 }
 
 fn emit_branch_rel(w: &mut Vec<u32>, op: u32, target_word: usize) {
@@ -619,6 +626,18 @@ fn bvh64_variant_program(variant: BvhVariant) -> Vec<u32> {
     w.extend([s_mov_b32(27, 255), 0x8900_03FF]);
     w.push(s_mov_b32(20, 128)); // inner loop counter s20 = 0
     w.push(s_mov_b32(21, 128)); // outer loop counter s21 = 0
+    if matches!(variant, BvhVariant::BlocksInnerWaterfall { .. }) {
+        // Load two SRV descriptors (`0x30`, `0x40`) and pick per-lane into `v[40:43]` for inner waterfall.
+        w.extend(s_load_dwordx4(28, 4, 0x30));
+        w.extend(s_load_dwordx4(32, 4, 0x40));
+        w.push(0xBF8C_C07F); // s_waitcnt lgkmcnt(0)
+        w.push(vopc(0xC4, c_int(16), 0)); // v_cmp_gt_u32 vcc_lo, 16, v0
+        for k in 0..4u8 {
+            w.push(vop1(0x01, 40 + k, (32 + k) as u16));
+            w.push(vop2(0x01, 40 + k, (28 + k) as u16, 40 + k));
+        }
+        w.push(vop1(0x01, 44, c_int(0))); // pre-loop init for internal guarded v_mov_b32
+    }
     if matches!(variant, BvhVariant::BlocksPhiToPhiParamChain) {
         // Two entry predecessors into B1 so `H0(s0)` remains lazy in `data_phis`
         // until `P1 -> P2 -> H0` propagation marks it read.
@@ -1249,6 +1268,51 @@ fn bvh64_variant_program(variant: BvhVariant) -> Vec<u32> {
             w.push(vop1(0x01, 3, vgpr(28)));
             w.push(sop1(0x03, 126, 18));
         }
+        BvhVariant::BlocksInnerWaterfall {
+            restore_cb_exec,
+            restore_wrong_outer_exec,
+        } => {
+            let br_skip_hit = w.len();
+            w.push(0); // s_cbranch_vccz -> B_latch
+            br_to_latch = Some(br_skip_hit);
+            w.extend(vop3(0x371, 34, vgpr(24), c_int(1), c_int(0)));
+            w.push(sop1(0x03, 18, 126)); // s_mov_b32 s18, exec_lo (outer save)
+            w.push(vopc(0xD5, c_int(1), 34)); // v_cmpx_ne_u32 exec_lo, 1, v34
+            let br_merge = w.len();
+            w.push(0); // s_cbranch_execz -> B_merge
+            // B_cb_entry (cb_head): save callback entry EXEC in s40
+            w.push(sop1(0x03, 40, 126)); // s_mov_b32 s40, exec_lo
+            w.push(vop1(0x01, 44, c_int(0))); // internal scratch move in cb_head
+            // B_wf: inner Wave32 descriptor waterfall loop inside CallbackKind::Blocks
+            let wf_word = w.len();
+            for k in 0..4u8 {
+                w.push(0x7E00_0000 | ((36 + k as u32) << 17) | (0x02 << 9) | vgpr(40 + k) as u32);
+            }
+            w.extend(vop3(0x0E2, 22, 36, vgpr(40), 0)); // v_cmp_eq_u64_e64 s22, s[36:37], v[40:41]
+            w.extend(vop3(0x0E2, 23, 38, vgpr(42), 0)); // v_cmp_eq_u64_e64 s23, s[38:39], v[42:43]
+            w.push(sop2(0x0E, 22, 22, 23)); // s_and_b32 s22, s22, s23
+            w.push(sop1(0x3C, 22, 22)); // s_and_saveexec_b32 s22, s22
+            w.extend([0xE030_1000, 0x8000_0000 | ((36 >> 2) << 16) | (45 << 8)]); // buffer_load_dword v45, v0, s[36:39], 0 offen
+            w.push(0xBF8C_3F70); // s_waitcnt vmcnt(0)
+            w.push(sop2(0x12, 126, 126, 22)); // s_xor_b32 exec_lo, exec_lo, s22
+            emit_branch_rel(&mut w, 0x09, wf_word); // s_cbranch_execnz -> B_wf
+            // B_after_wf: restore callback EXEC (when `restore_cb_exec`), run internal guarded move, commit!
+            if restore_cb_exec {
+                w.push(sop1(0x03, 126, 40)); // s_mov_b32 exec_lo, s40 (cb_head entry EXEC!)
+            } else if restore_wrong_outer_exec {
+                w.push(sop1(0x03, 126, 18)); // wrong: restores outer search_blk EXEC (unguarded, fails Invariant 4!)
+            }
+            w.push(vopc(0xC5, c_int(0), 45)); // v_cmp_ne_u32 vcc_lo, 0, v45
+            w.push(sop1(0x3C, 41, 106)); // s_and_saveexec_b32 s41, vcc_lo
+            w.push(vop1(0x01, 44, c_int(0))); // internal guarded v_mov_b32 (must skip cleanly!)
+            w.push(sop1(0x03, 126, 41)); // s_mov_b32 exec_lo, s41
+            w.push(vop1(0x01, 3, vgpr(28))); // Pattern C commit move after waterfall!
+            // B_merge:
+            let merge_word = w.len();
+            patch_branch_rel(&mut w, br_merge, 0x08, merge_word);
+            w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+            w.push(vop1(0x01, 3, vgpr(3)));
+        }
         _ => {
             // Normal cndmask commits (skipped for Shadow/InvariantTMax on v3!)
             if !matches!(variant, BvhVariant::InvariantTMax { .. }) {
@@ -1327,6 +1391,49 @@ fn bvh64_variant_program(variant: BvhVariant) -> Vec<u32> {
             w.push(vop1(0x01, 41, 9)); // v41 = s9 (tlas_hi)
             w.extend(global_load_dword(42, 40, 48));
             w.extend(buffer_store_dword(42, 12));
+        }
+        BvhVariant::MultiHopLiveOutDiamond { overwrite_fallthrough } => {
+            w.extend(buffer_store_dword(3, 12));
+            // Top kill diamond on `c_kill = (v0 == 1)`: fallthrough overwrites `v35` when
+            // `overwrite_fallthrough` is true; skip arm keeps loop `v35` (`inv_d` in tri_block).
+            w.push(vopc(0xC2, c_int(1), 0)); // v_cmp_eq_u32 vcc_lo, 1, v0
+            w.push(s_mov_b32(25, 106)); // s25 = c_kill
+            let br_top_skip = w.len();
+            w.push(0); // s_cbranch_vccz -> B_top_skip
+            if overwrite_fallthrough {
+                w.push(vop1(0x01, 35, c_int(7))); // overwrite v35 on fallthrough (c_kill == true)
+            } else {
+                w.push(vop1(0x01, 40, c_int(7))); // omit fallthrough overwrite -> v35 remains live!
+            }
+            let br_top_join = w.len();
+            w.push(0); // s_branch -> B_top_join
+            let top_skip_word = w.len();
+            patch_branch_rel(&mut w, br_top_skip, 0x06, top_skip_word);
+            w.push(vop1(0x01, 40, c_int(8))); // skip block keeps loop v35
+            let top_join_word = w.len();
+            patch_branch_rel(&mut w, br_top_join, 0x02, top_join_word);
+            // Branch on saved `c_kill` (`s25`) so only `c_kill == true` forwards `v35` into hop chain.
+            w.push(s_mov_b32(106, 25)); // s_mov_b32 vcc_lo, s25
+            let br_j1_alt = w.len();
+            w.push(0); // s_cbranch_vccz -> B_j1_alt
+            w.push(vop1(0x01, 40, c_int(9))); // B_j1_pass (`st.reach == c_kill`)
+            let br_j1 = w.len();
+            w.push(0); // s_branch -> B_j1
+            let j1_alt_word = w.len();
+            patch_branch_rel(&mut w, br_j1_alt, 0x06, j1_alt_word);
+            w.push(vop1(0x01, 35, c_int(10))); // constant on !c_kill
+            let j1_word = w.len();
+            patch_branch_rel(&mut w, br_j1, 0x02, j1_word);
+            // 14 forward PHI skip-diamond hops (>6 hops and >12 literals so old cap=12 would drop `c_kill`).
+            for h in 0..14u32 {
+                w.push(vopc(0xC2, c_int(20 + h), 0)); // v_cmp_eq_u32 vcc_lo, 20 + h, v0
+                let br_h_skip = w.len();
+                w.push(0); // s_cbranch_vccz -> B_h_join (carries v35 with `edge_extra = [!(v0 == 20+h)]`)
+                w.push(vop1(0x01, 35, c_int(30 + h))); // constant overwrite on (v0 == 20+h)
+                let h_join_word = w.len();
+                patch_branch_rel(&mut w, br_h_skip, 0x06, h_join_word);
+            }
+            w.extend(buffer_store_dword(35, 12));
         }
         _ => {
             w.extend(buffer_store_dword(3, 12));
@@ -2666,4 +2773,100 @@ fn nested_bvh32_staged_cndmask_callback_does_not_pollute_inner_header_phis() {
         "expected clean lowering refusal for unbound inner_header committed PHI, got {:?}",
         rq_bad.why
     );
+}
+
+#[test]
+fn multi_hop_forward_phi_skip_diamond_prunes_dead_loop_out_and_keeps_unoverwritten() {
+    let _g = HwRt::on(true);
+
+    // Positive: >12 forward PHI skip-diamond hops carry `c_kill` back across 14+ literals
+    // to prune the unoverwritten `!c_kill` arm so loop `v35` (`inv_d`) is not live outside.
+    let w_ok = bvh64_variant_program(BvhVariant::MultiHopLiveOutDiamond {
+        overwrite_fallthrough: true,
+    });
+    let n_ok = NativeProgram { vgprs: 48, ..native(&w_ok) };
+    let plan_ok = analyze_native(&n_ok);
+    assert_eq!(plan_ok.lifted, [1, 0], "MultiHopLiveOutDiamond(true): {:?}", plan_ok.counts().why);
+    let (dxil_ok, rq_ok) = lowered_native(&n_ok);
+    assert_eq!(rq_ok.lifted, [1, 0]);
+    assert_dxil_valid(&dxil_ok);
+
+    // Negative: omitting the fallthrough overwrite leaves `v35` genuinely live on `c_kill == true`
+    // and must bail cleanly to the software path.
+    let w_bad = bvh64_variant_program(BvhVariant::MultiHopLiveOutDiamond {
+        overwrite_fallthrough: false,
+    });
+    let n_bad = NativeProgram { vgprs: 48, ..native(&w_bad) };
+    let plan_bad = analyze_native(&n_bad);
+    assert_eq!(plan_bad.lifted, [0, 0], "unoverwritten fallthrough must not lift");
+    let (dxil_bad, rq_bad) = lowered_native(&n_bad);
+    assert_eq!(rq_bad.lifted, [0, 0]);
+    assert!(rq_bad.why.is_some());
+    assert!(!dxil_bad.is_empty());
+}
+
+#[test]
+fn callback_blocks_inner_wave32_waterfall_and_guarded_scratch_mov_validate_with_restore() {
+    let _g = HwRt::on(true);
+    let make_prog = |restore_cb_exec: bool, restore_wrong_outer_exec: bool| {
+        let words = bvh64_variant_program(BvhVariant::BlocksInnerWaterfall {
+            restore_cb_exec,
+            restore_wrong_outer_exec,
+        });
+        let mut n = native(&words);
+        n.vgprs = 52;
+        for at in [12u32, 16] {
+            n.used.push(UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::Table,
+                table_offset_dwords: at,
+                lower_bound: 0,
+                stride: 4,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            });
+        }
+        n
+    };
+
+    // Positive: `restore_cb_exec = true` restores `cb_head` entry EXEC after the waterfall loop,
+    // skips the internal guarded `v_mov_b32`, lifts `CommitDecision::Always`, and validates DXIL.
+    let n_ok = make_prog(true, false);
+    let plan_ok = analyze_native(&n_ok);
+    assert_eq!(plan_ok.lifted, [1, 0], "BlocksInnerWaterfall(true): {:?}", plan_ok.counts().why);
+    let cb_ok = plan_ok.query_list[0].callback.as_ref().unwrap();
+    assert!(matches!(cb_ok.kind, rayquery::CallbackKind::Blocks { .. }));
+    assert!(matches!(cb_ok.commit_decision, CommitDecision::Always));
+    let (dxil_ok, rq_ok) = lowered_native(&n_ok);
+    assert_eq!(rq_ok.lifted, [1, 0]);
+    assert_dxil_valid(&dxil_ok);
+
+    // Negative 1: `restore_cb_exec = false` leaves the waterfall's narrowed EXEC -> must bail.
+    let n_no_restore = make_prog(false, false);
+    let (dxil_bad1, rq_bad1) = lowered_native(&n_no_restore);
+    assert_eq!(rq_bad1.lifted, [0, 0], "missing cb EXEC restore after waterfall must bail");
+    assert!(
+        rq_bad1
+            .why
+            .as_deref()
+            .is_some_and(|w| w.contains("CallbackKind::Blocks move reach differs from entry")),
+        "unexpected bail reason: {:?}",
+        rq_bad1.why
+    );
+    assert!(!dxil_bad1.is_empty());
+
+    // Negative 2: restoring outer `search_blk` EXEC instead of `cb_head` entry EXEC -> Invariant 4 bails.
+    let n_wrong_exec = make_prog(false, true);
+    let (dxil_bad2, rq_bad2) = lowered_native(&n_wrong_exec);
+    assert_eq!(rq_bad2.lifted, [0, 0], "restoring outer search_blk EXEC instead of cb_head EXEC must bail");
+    assert!(
+        rq_bad2
+            .why
+            .as_deref()
+            .is_some_and(|w| w.contains("CallbackKind::Blocks move reach differs from entry")),
+        "unexpected bail reason: {:?}",
+        rq_bad2.why
+    );
+    assert!(!dxil_bad2.is_empty());
 }

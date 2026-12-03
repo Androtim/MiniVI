@@ -4380,6 +4380,16 @@ fn find_triangle_hit_info(
         OpaqueOnly,
         NonDominating,
     }
+    let exec_mask_of = |lo: Option<Value>, hi: Option<Value>| -> Option<Bool> {
+        let lo = lo?;
+        let hi = if p.wave64 { Some(hi?) } else { None };
+        st.mask_bits(lo, hi)
+    };
+    let ni_inst = &p.blocks[search_blk].insts[ni];
+    let ni_exec_bool = exec_mask_of(
+        ni_inst.write(Reg::S(crate::ir::EXEC)),
+        ni_inst.write(Reg::S(crate::ir::EXEC + 1)),
+    );
     let blocks_site_decision = |site: Site| -> Result<SiteDecision, String> {
         let CallbackKind::Blocks { blocks, .. } = &cb_kind else {
             unreachable!();
@@ -4391,6 +4401,27 @@ fn find_triangle_hit_info(
             return Ok(SiteDecision::NonDominating);
         }
         if st.reach[site.0] != st.reach[cb_head] {
+            let mut reach_meets = crate::structure::Meets::default();
+            let implies_cb_head = !st.bools.meet_seen(
+                &[(st.reach[site.0], true), (st.reach[cb_head], false)],
+                &mut reach_meets,
+            );
+            let non_vacuous = st.bools.meet_seen(
+                &[(st.reach[cb_head], true), (st.reach[site.0], true)],
+                &mut reach_meets,
+            );
+            let unguarded = st.guards[site.0][site.1].is_none();
+            let site_inst = ir.inst(site);
+            let site_exec = exec_mask_of(
+                site_inst.read(Reg::S(crate::ir::EXEC)),
+                site_inst.read(Reg::S(crate::ir::EXEC + 1)),
+            );
+            let exec_matches_entry = site_exec.is_some_and(|se| {
+                se == st.reach[cb_head] || ni_exec_bool.is_some_and(|ce| se == ce)
+            });
+            if implies_cb_head && non_vacuous && unguarded && exec_matches_entry {
+                return Ok(SiteDecision::Commit(CommitDecision::Always));
+            }
             return Err("CallbackKind::Blocks move reach differs from entry".to_owned());
         }
         match st.guards[site.0][site.1] {
@@ -4404,8 +4435,6 @@ fn find_triangle_hit_info(
             ),
         }
     };
-    let ni_exec_val = p.blocks[search_blk].insts[ni].write(Reg::S(crate::ir::EXEC));
-    let ni_exec_bool = ni_exec_val.and_then(|v| st.masks.get(&v).copied());
     let cb_active_bool = match &cb_kind {
         CallbackKind::Blocks { blocks, .. } => blocks.first().map(|&b| st.reach[b]),
         CallbackKind::Inline { .. } => inline_entry_guard.or(ni_exec_bool),
@@ -4568,132 +4597,129 @@ fn find_triangle_hit_info(
             continue;
         }
 
-        // Record guard when direct `v_mov_b32` originates inside inline callback (not merge tail),
-        // or inside inline callback before `end`.
-        let site_decision = if cb_site_set.contains(&site) {
-            match &cb_kind {
-                CallbackKind::Inline { .. } => {
-                    let g = st.guards[site.0][site.1];
-                    if g == inline_entry_guard {
-                        SiteDecision::Commit(CommitDecision::Always)
-                    } else if let Some(gb) = g {
-                        if !bool_dominates_cb_commit(gb) {
-                            return Err("inline EXEC-masked commit does not dominate callback commit".to_owned());
-                        }
-                        SiteDecision::Commit(CommitDecision::GuardBool(gb))
-                    } else {
-                        SiteDecision::Commit(CommitDecision::Always)
+        // Defer reach/guard validation until after target filtering so internal
+        // scratch/flag moves (e.g. `v_mov_b32 v_flag, 0`) skip cleanly.
+        let inline_site_decision = |s: Site, err_msg: &str| -> Result<SiteDecision, String> {
+            let g = st.guards[s.0][s.1];
+            if g == inline_entry_guard {
+                Ok(SiteDecision::Commit(CommitDecision::Always))
+            } else if let Some(gb) = g {
+                if !bool_dominates_cb_commit(gb) {
+                    return Err(err_msg.to_owned());
+                }
+                Ok(SiteDecision::Commit(CommitDecision::GuardBool(gb)))
+            } else {
+                Ok(SiteDecision::Commit(CommitDecision::Always))
+            }
+        };
+        let compute_site_decision = || -> Result<SiteDecision, String> {
+            if cb_site_set.contains(&site) {
+                match &cb_kind {
+                    CallbackKind::Inline { .. } => inline_site_decision(
+                        site,
+                        "inline EXEC-masked commit does not dominate callback commit",
+                    ),
+                    CallbackKind::Blocks { .. } => blocks_site_decision(site),
+                }
+            } else {
+                // `tri_merge_block[merge_start..]`: ensure uniform reach and resolve guard polarity
+                // against non-opaque callback entry so opaque-only / ambiguous conditions never miscompile!
+                // When the callback contains an inner Wave32 descriptor waterfall loop, `st.reach[tri_merge_block]`
+                // can carry the waterfall's `!when` exit atom even though `EXEC` was restored to `search_blk`'s
+                // exact mask. Allow that strictly when all four soundness invariants hold.
+                if st.reach[site.0] != st.reach[search_blk] {
+                    let search_exec = p.blocks[search_blk].insts[ni]
+                        .read(Reg::S(EXEC))
+                        .and_then(|lo| {
+                            st.mask_bits(lo, p.blocks[search_blk].insts[ni].read(Reg::S(EXEC + 1)))
+                        });
+                    let site_exec = inst
+                        .read(Reg::S(EXEC))
+                        .and_then(|lo| st.mask_bits(lo, inst.read(Reg::S(EXEC + 1))));
+                    let exec_restored = site_exec.is_some()
+                        && (site_exec == Some(st.reach[search_blk]) || site_exec == search_exec);
+                    let mut reach_meets = crate::structure::Meets::default();
+                    let reach_subset = !st.bools.meet_seen(
+                        &[(st.reach[site.0], true), (st.reach[search_blk], false)],
+                        &mut reach_meets,
+                    );
+                    let both_paths_reach = cb_active_bool.is_some_and(|cb_g| {
+                        st.bools.meet_seen(
+                            &[(st.reach[search_blk], true), (cb_g, false), (st.reach[site.0], true)],
+                            &mut reach_meets,
+                        ) && st.bools.meet_seen(
+                            &[(st.reach[search_blk], true), (cb_g, true), (st.reach[site.0], true)],
+                            &mut reach_meets,
+                        )
+                    });
+                    if !(reach_subset
+                        && st.guards[site.0][site.1].is_none()
+                        && exec_restored
+                        && both_paths_reach)
+                    {
+                        return Err("tri_merge_block move reach differs from search_blk".to_owned());
                     }
                 }
-                CallbackKind::Blocks { .. } => blocks_site_decision(site)?,
-            }
-        } else {
-            // `tri_merge_block[merge_start..]`: ensure uniform reach and resolve guard polarity
-            // against non-opaque callback entry so opaque-only / ambiguous conditions never miscompile!
-            // When the callback contains an inner Wave32 descriptor waterfall loop, `st.reach[tri_merge_block]`
-            // can carry the waterfall's `!when` exit atom even though `EXEC` was restored to `search_blk`'s
-            // exact mask. Allow that strictly when all four soundness invariants hold.
-            if st.reach[site.0] != st.reach[search_blk] {
-                let search_exec = p.blocks[search_blk].insts[ni]
-                    .read(Reg::S(EXEC))
-                    .and_then(|lo| {
-                        st.mask_bits(lo, p.blocks[search_blk].insts[ni].read(Reg::S(EXEC + 1)))
-                    });
-                let site_exec = inst
-                    .read(Reg::S(EXEC))
-                    .and_then(|lo| st.mask_bits(lo, inst.read(Reg::S(EXEC + 1))));
-                let exec_restored = site_exec.is_some()
-                    && (site_exec == Some(st.reach[search_blk]) || site_exec == search_exec);
-                let mut reach_meets = crate::structure::Meets::default();
-                let reach_subset = !st.bools.meet_seen(
-                    &[(st.reach[site.0], true), (st.reach[search_blk], false)],
-                    &mut reach_meets,
-                );
-                let both_paths_reach = cb_active_bool.is_some_and(|cb_g| {
-                    st.bools.meet_seen(
-                        &[(st.reach[search_blk], true), (cb_g, false), (st.reach[site.0], true)],
-                        &mut reach_meets,
-                    ) && st.bools.meet_seen(
-                        &[(st.reach[search_blk], true), (cb_g, true), (st.reach[site.0], true)],
-                        &mut reach_meets,
-                    )
-                });
-                if !(reach_subset
-                    && st.guards[site.0][site.1].is_none()
-                    && exec_restored
-                    && both_paths_reach)
-                {
-                    return Err("tri_merge_block move reach differs from search_blk".to_owned());
-                }
-            }
-            let merge_g = st.guards[site.0][site.1];
-            let src_guard = read_op(inst, &v.src[0])
-                .map(|sv| strip_plain_mov(ir, st, sv))
-                .and_then(|sv| ir.def_inst.get(&sv).copied())
-                .filter(|s| cb_site_set.contains(s));
+                let merge_g = st.guards[site.0][site.1];
+                let src_guard = read_op(inst, &v.src[0])
+                    .map(|sv| strip_plain_mov(ir, st, sv))
+                    .and_then(|sv| ir.def_inst.get(&sv).copied())
+                    .filter(|s| cb_site_set.contains(s));
 
-            let resolve_src_guard = |ds: Site| -> Result<SiteDecision, String> {
-                match &cb_kind {
-                    CallbackKind::Inline { .. } => {
-                        let g = st.guards[ds.0][ds.1];
-                        if g == inline_entry_guard {
-                            Ok(SiteDecision::Commit(CommitDecision::Always))
-                        } else if let Some(gb) = g {
-                            if !bool_dominates_cb_commit(gb) {
-                                return Err("inline source guard does not dominate callback commit".to_owned());
-                            }
-                            Ok(SiteDecision::Commit(CommitDecision::GuardBool(gb)))
+                let resolve_src_guard = |ds: Site| -> Result<SiteDecision, String> {
+                    match &cb_kind {
+                        CallbackKind::Inline { .. } => inline_site_decision(
+                            ds,
+                            "inline source guard does not dominate callback commit",
+                        ),
+                        CallbackKind::Blocks { .. } => blocks_site_decision(ds),
+                    }
+                };
+
+                if let Some(mg) = merge_g {
+                    let Some(cb_g) = cb_active_bool else {
+                        return Err("ambiguous guarded move in tri_merge_block".to_owned());
+                    };
+                    let mut tri_merge_meets = crate::structure::Meets::default();
+                    let can_nonop_bdd = st.bools.meet_seen(
+                        &[(st.reach[search_blk], true), (cb_g, true), (mg, true)],
+                        &mut tri_merge_meets,
+                    );
+                    let complementary_ni = ni_exec_bool.and_then(|nb| {
+                        let (n_eq, na, nb_arg) = simple_eq_cmp(nb)?;
+                        let (m_eq, ma, mb_arg) = simple_eq_cmp(mg)?;
+                        Some(n_eq != m_eq && ((na == ma && nb_arg == mb_arg) || (na == mb_arg && nb_arg == ma)))
+                    }) == Some(true);
+                    let can_nonop = can_nonop_bdd && !complementary_ni;
+                    let can_nonop_skip = st.bools.meet_seen(
+                        &[(st.reach[search_blk], true), (cb_g, true), (mg, false)],
+                        &mut tri_merge_meets,
+                    );
+                    let can_op = st.bools.meet_seen(
+                        &[(st.reach[search_blk], true), (cb_g, false), (mg, true)],
+                        &mut tri_merge_meets,
+                    );
+                    if !can_nonop {
+                        if src_guard.is_some() {
+                            return Err("opaque-only tri_merge_block move reads callback value".to_owned());
+                        }
+                        Ok(SiteDecision::OpaqueOnly)
+                    } else if !can_nonop_skip {
+                        if let Some(ds) = src_guard {
+                            resolve_src_guard(ds)
                         } else {
                             Ok(SiteDecision::Commit(CommitDecision::Always))
                         }
-                    }
-                    CallbackKind::Blocks { .. } => blocks_site_decision(ds),
-                }
-            };
-
-            if let Some(mg) = merge_g {
-                let Some(cb_g) = cb_active_bool else {
-                    return Err("ambiguous guarded move in tri_merge_block".to_owned());
-                };
-                let mut tri_merge_meets = crate::structure::Meets::default();
-                let can_nonop_bdd = st.bools.meet_seen(
-                    &[(st.reach[search_blk], true), (cb_g, true), (mg, true)],
-                    &mut tri_merge_meets,
-                );
-                let complementary_ni = ni_exec_bool.and_then(|nb| {
-                    let (n_eq, na, nb_arg) = simple_eq_cmp(nb)?;
-                    let (m_eq, ma, mb_arg) = simple_eq_cmp(mg)?;
-                    Some(n_eq != m_eq && ((na == ma && nb_arg == mb_arg) || (na == mb_arg && nb_arg == ma)))
-                }) == Some(true);
-                let can_nonop = can_nonop_bdd && !complementary_ni;
-                let can_nonop_skip = st.bools.meet_seen(
-                    &[(st.reach[search_blk], true), (cb_g, true), (mg, false)],
-                    &mut tri_merge_meets,
-                );
-                let can_op = st.bools.meet_seen(
-                    &[(st.reach[search_blk], true), (cb_g, false), (mg, true)],
-                    &mut tri_merge_meets,
-                );
-                if !can_nonop {
-                    if src_guard.is_some() {
-                        return Err("opaque-only tri_merge_block move reads callback value".to_owned());
-                    }
-                    SiteDecision::OpaqueOnly
-                } else if !can_nonop_skip {
-                    if let Some(ds) = src_guard {
-                        resolve_src_guard(ds)?
+                    } else if src_guard.is_none() && !can_op && bool_dominates_cb_commit(mg) {
+                        Ok(SiteDecision::Commit(CommitDecision::GuardBool(mg)))
                     } else {
-                        SiteDecision::Commit(CommitDecision::Always)
+                        Err("ambiguous guarded move in tri_merge_block".to_owned())
                     }
-                } else if src_guard.is_none() && !can_op && bool_dominates_cb_commit(mg) {
-                    SiteDecision::Commit(CommitDecision::GuardBool(mg))
+                } else if let Some(ds) = src_guard {
+                    resolve_src_guard(ds)
                 } else {
-                    return Err("ambiguous guarded move in tri_merge_block".to_owned());
+                    Ok(SiteDecision::Commit(CommitDecision::Always))
                 }
-            } else if let Some(ds) = src_guard {
-                resolve_src_guard(ds)?
-            } else {
-                SiteDecision::Commit(CommitDecision::Always)
             }
         };
 
@@ -4701,7 +4727,7 @@ fn find_triangle_hit_info(
             && feeds_latch_state_direct(ir, w, loop_blocks)
         {
             if cb_site_set.contains(&site) {
-                let dec = match site_decision {
+                let dec = match compute_site_decision()? {
                     SiteDecision::Commit(dec) => dec,
                     SiteDecision::OpaqueOnly => continue,
                     SiteDecision::NonDominating => {
@@ -4766,27 +4792,30 @@ fn find_triangle_hit_info(
             }
             _ => {}
         }
-        if !from_merge_phi {
-            match site_decision {
-                SiteDecision::Commit(dec) => {
-                    // Do not override `Mask` or `MergeEdges` if this just forwards a `cndmask`/`phi` output!
-                    let src_is_cndmask = ir
-                        .def_inst
-                        .get(&strip_plain_mov(ir, st, src_v))
-                        .is_some_and(|s| ir.inst(*s).name() == "v_cndmask_b32" && cb_site_set.contains(s));
-                    if !src_is_cndmask {
-                        match &guard_commit_decision {
-                            None => guard_commit_decision = Some(dec),
-                            Some(prev) if *prev == dec => {}
-                            Some(_) => {
-                                return Err("conflicting commit guards across direct callback moves".to_owned());
+        if !from_merge_phi || st.guards[site.0][site.1].is_some() {
+            let site_decision = compute_site_decision()?;
+            if !from_merge_phi {
+                match site_decision {
+                    SiteDecision::Commit(dec) => {
+                        // Do not override `Mask` or `MergeEdges` if this just forwards a `cndmask`/`phi` output!
+                        let src_is_cndmask = ir
+                            .def_inst
+                            .get(&strip_plain_mov(ir, st, src_v))
+                            .is_some_and(|s| ir.inst(*s).name() == "v_cndmask_b32" && cb_site_set.contains(s));
+                        if !src_is_cndmask {
+                            match &guard_commit_decision {
+                                None => guard_commit_decision = Some(dec),
+                                Some(prev) if *prev == dec => {}
+                                Some(_) => {
+                                    return Err("conflicting commit guards across direct callback moves".to_owned());
+                                }
                             }
                         }
                     }
-                }
-                SiteDecision::OpaqueOnly => {}
-                SiteDecision::NonDominating => {
-                    return Err("callback write originates in non-dominating block".to_owned());
+                    SiteDecision::OpaqueOnly => {}
+                    SiteDecision::NonDominating => {
+                        return Err("callback write originates in non-dominating block".to_owned());
+                    }
                 }
             }
         }
@@ -5829,7 +5858,7 @@ fn is_lane_mask_only_read(
 }
 
 /// A conjunction of `(Bool, polarity)` clauses holding at an observation site
-/// (capped at 6 literals; fewer literals = strictly weaker = 100% sound).
+/// (capped at 24 literals; fewer literals = strictly weaker = 100% sound).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ClauseSet(Vec<(Bool, bool)>);
 
@@ -5849,7 +5878,7 @@ impl ClauseSet {
         if b == Bool::TRUE && pol {
             return self.clone();
         }
-        if self.0.contains(&(b, pol)) || self.0.len() >= 12 {
+        if self.0.contains(&(b, pol)) || self.0.len() >= 24 {
             return self.clone();
         }
         let mut v = self.0.clone();
@@ -6040,7 +6069,11 @@ fn compute_live_outside(
                                 continue;
                             }
                             let prop = if forward {
-                                cs.clone()
+                                let mut next = cs.clone();
+                                for &(b, pol) in &edge_extra {
+                                    next = next.with_lit(b, pol);
+                                }
+                                next
                             } else {
                                 ClauseSet(edge_extra.clone())
                             };
