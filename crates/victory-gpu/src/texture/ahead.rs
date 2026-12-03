@@ -63,6 +63,7 @@ enum Then {
 pub(crate) struct Job {
     staging: Arc<Staging>,
     copy: Arc<HostTexture>,
+    upload: super::UploadGuard,
     asked: std::time::Instant,
     /// What to do when it has run.
     then: Mutex<Then>,
@@ -201,6 +202,13 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         drop(reservation);
         return turned_down();
     };
+    let Some((upload, newly_made)) = staging.acquire_upload_for_texture(&copy.texture) else {
+        drop(reservation);
+        return turned_down();
+    };
+    if newly_made {
+        staging.forget();
+    }
     if super::no_wait() && super::fill_unlocked() {
         staging.expected.store(
             if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there },
@@ -210,6 +218,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     let job = Arc::new(Job {
         staging,
         copy,
+        upload,
         asked: std::time::Instant::now(),
         then: Mutex::new(Then::Pending(Vec::new())),
     });
@@ -407,9 +416,7 @@ impl Job {
     /// `list` is an open copy list, and the job lives until it has run.
     unsafe fn record(&self, list: &ID3D12GraphicsCommandList) {
         let (s, texture) = (&self.staging, &self.copy.texture);
-        let Some(cpu) = s.cpu.get() else {
-            return;
-        };
+        let cpu = self.upload.cpu();
         for (i, footprint) in s.footprints.iter().enumerate() {
             let to = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: a borrowed pointer the location never releases.

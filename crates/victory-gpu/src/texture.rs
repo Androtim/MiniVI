@@ -33,9 +33,10 @@ macro_rules! once {
     }};
 }
 
-/// A texture's CPU-side staging buffer and mapping (`OnceLock` in [`Staging`]:
-/// allocated eagerly when detiling on the CPU, or lazily if GPU detiling falls back).
-struct CpuStaging {
+/// A texture's CPU-side staging buffer and mapping (`Mutex<Option<Arc<CpuStaging>>>`
+/// in [`Staging`]: allocated on demand and released back to [`crate::pool`] once
+/// pending GPU uploads finish).
+pub(crate) struct CpuStaging {
     /// A buffer of its own, or the block [`StagingPiece`] is part of.
     buffer: ID3D12Resource,
     /// Where in `buffer` it begins (the footprints count from there).
@@ -43,19 +44,108 @@ struct CpuStaging {
     /// Back in the pool with the last list that names it.
     _piece: Option<crate::pool::StagingPiece>,
     data: *mut u8,
+    /// Non-zero when counted against `STAGED` (always dropped via `Drop`).
+    counted_bytes: u64,
+}
+
+impl CpuStaging {
+    fn new(
+        buffer: ID3D12Resource,
+        base: u64,
+        piece: Option<crate::pool::StagingPiece>,
+        data: *mut u8,
+        counted_bytes: u64,
+    ) -> Self {
+        if counted_bytes != 0 {
+            use std::sync::atomic::Ordering::Relaxed;
+            STAGED[0].fetch_add(1, Relaxed);
+            STAGED[1].fetch_add(counted_bytes, Relaxed);
+        }
+        Self {
+            buffer,
+            base,
+            _piece: piece,
+            data,
+            counted_bytes,
+        }
+    }
+}
+
+impl Drop for CpuStaging {
+    fn drop(&mut self) {
+        if self.counted_bytes != 0 {
+            use std::sync::atomic::Ordering::Relaxed;
+            STAGED[0].fetch_sub(1, Relaxed);
+            STAGED[1].fetch_sub(self.counted_bytes, Relaxed);
+        }
+    }
 }
 
 // SAFETY: the upload buffer and its persistent mapping live while `CpuStaging` does.
 unsafe impl Send for CpuStaging {}
 unsafe impl Sync for CpuStaging {}
 
+/// Cloned handle to an acquired [`CpuStaging`] passed from planning to prelude recording.
+#[derive(Clone)]
+pub(crate) struct StagedCpu(Arc<CpuStaging>);
+
+/// Fence-safety guard holding a [`CpuStaging`] alive while GPU work is pending
+/// and releasing `Staging::cpu` once the last in-flight upload finishes.
+pub(crate) struct UploadGuard {
+    staging: Arc<Staging>,
+    cpu: Arc<CpuStaging>,
+}
+
+impl UploadGuard {
+    fn staged(&self) -> StagedCpu {
+        StagedCpu(self.cpu.clone())
+    }
+
+    fn cpu(&self) -> &CpuStaging {
+        &self.cpu
+    }
+}
+
+impl Drop for UploadGuard {
+    fn drop(&mut self) {
+        let prev = self
+            .staging
+            .pending_uploads
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        debug_assert!(prev > 0, "Staging::pending_uploads underflow");
+        if prev == 1 {
+            self.staging.release_cpu_if_idle();
+        }
+    }
+}
+
+fn is_movie_plane_layout(
+    on_demand: bool,
+    desc: &victory_formats::texture::Desc,
+    footprints: &[D3D12_PLACED_SUBRESOURCE_FOOTPRINT],
+) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8_UNORM;
+    !on_demand
+        && desc.dimension == victory_formats::texture::Dimension::Tex2d
+        && desc.swizzle.0 == 0
+        && desc.depth == 1
+        && desc.mips == 1
+        && desc.samples == 1
+        && footprints.len() == 1
+        && footprints[0].Offset == 0
+        && footprints[0].Footprint.Format == DXGI_FORMAT_R8_UNORM
+}
+
 /// A texture's upload state: the staging buffer laid out as the host
 /// texture's subresources, and what was last detiled.
 pub(crate) struct Staging {
-    /// The staging buffer and its mapping: made with the staging state, unless the
-    /// texture is detiled on the card (`crate::detile`), in which case it is made only
-    /// if an upload falls back to the CPU.
-    cpu: std::sync::OnceLock<CpuStaging>,
+    /// The staging buffer and its mapping: released post-upload once idle and
+    /// re-acquired lazily if the texture is modified and uploaded again.
+    cpu: Mutex<Option<Arc<CpuStaging>>>,
+    /// Number of recorded/in-flight uploads whose fence has not completed yet.
+    pending_uploads: std::sync::atomic::AtomicU32,
+    /// Title resource handle stored as `usize` for diagnostic buffer naming.
+    resource: usize,
     /// Its bytes.
     #[cfg(feature = "diagnostics")]
     size: u64,
@@ -639,13 +729,7 @@ pub(crate) fn live_staging_bytes() -> u64 {
 
 impl Drop for Staging {
     fn drop(&mut self) {
-        use std::sync::atomic::Ordering::Relaxed;
-        // Detiled on the card and never sent the CPU's way: no buffer to count.
-        if self.cpu.take().is_none() {
-            return;
-        }
-        STAGED[0].fetch_sub(1, Relaxed);
-        STAGED[1].fetch_sub(self.bytes, Relaxed);
+        // `CpuStaging::drop` handles `STAGED` decrementing automatically.
     }
 }
 
@@ -698,7 +782,7 @@ pub(crate) fn let_go_idle() {
         let keep = Arc::strong_count(s) > 1
             || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES);
         if !keep {
-            let held = if s.cpu.get().is_some() { s.bytes } else { 0 };
+            let held = if s.has_cpu() { s.bytes } else { 0 };
             LET_GO[0].fetch_add(1, Relaxed);
             LET_GO[1].fetch_add(held, Relaxed);
             went += 1;
@@ -1060,7 +1144,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
                 let host = host()?;
                 // SAFETY: live host texture.
                 let d = unsafe { texture.GetDesc() };
-                allocate_cpu_staging(host, staging.bytes, resource, &d)
+                allocate_cpu_staging(host, staging.bytes, staging.resource, &d)
             },
         );
         match routed {
@@ -1104,12 +1188,17 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     if !baking && staging.uploaded.load(Relaxed) && !staging.dirty.load(Relaxed) {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexSkipped, 1);
+        staging.release_cpu_if_idle();
         list.defer_texture(staging);
         return;
     }
-    let Some(cpu) = staging.cpu.get() else {
+    let Some((guard, newly_made)) = staging.acquire_upload_for_texture(texture) else {
         return;
     };
+    if newly_made {
+        staging.forget();
+    }
+    let cpu = guard.cpu();
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::TexUploads, 1);
     if no_wait() && fill_unlocked() {
@@ -1120,6 +1209,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         staging.expected.store(there, Relaxed);
     }
     record_upload(list, resource, texture, &staging, &cpu.buffer, cpu.base);
+    list.hold(Box::new(guard));
     // When the list is submitted, its copy takes what the staging buffer
     // holds by then: noted before the check below, which sets `dirty`
     // again if it detiles (the next list then uploads once more).
@@ -1233,20 +1323,34 @@ impl PreludeUpload {
     }
 
     /// On the submitting thread, once the check that refreshes the staging
-    /// buffer has run for this submission: `Some(first upload)` if the
-    /// list's prelude records the copy into the host texture, with what the
-    /// list's own upload noted when it was recorded (a host copy grown, the
-    /// levels on demand given memory, what the host copy holds).
-    pub(crate) fn finish_refresh(&self) -> Option<bool> {
+    /// buffer has run for this submission: `Some((cpu, first_upload))` if the
+    /// list's prelude records the copy into the host texture, holding an
+    /// [`UploadGuard`] on `list` until its GPU fence completes.
+    pub(crate) fn finish_refresh(&self, list: &HostList) -> Option<(StagedCpu, bool)> {
         use std::sync::atomic::Ordering::Relaxed;
-        let Some(first_upload) = claim_upload(&self.staging.uploaded, &self.staging.dirty) else {
+        if self.staging.uploaded.load(Relaxed) && !self.staging.dirty.load(Relaxed) {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::TexSkipped, 1);
+            self.staging.release_cpu_if_idle();
+            return None;
+        }
+        let Some((guard, newly_made)) = self.staging.acquire_upload_for_texture(&self.copy.texture) else {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexSkipped, 1);
             return None;
         };
-        if self.staging.cpu.get().is_some() {
-            self.copy.note_sent();
+        if newly_made {
+            self.staging.forget();
+            self.staging.refresh();
         }
+        let Some(first_upload) = claim_upload(&self.staging.uploaded, &self.staging.dirty) else {
+            drop(guard);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::TexSkipped, 1);
+            return None;
+        };
+        let cpu = guard.staged();
+        self.copy.note_sent();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexUploads, 1);
         // A host copy that took the place of one with fewer levels: the slots
@@ -1270,23 +1374,21 @@ impl PreludeUpload {
             }
             None => self.staging.note_held(),
         }
-        Some(first_upload)
+        list.hold(Box::new(guard));
+        Some((cpu, first_upload))
     }
 
-    /// Records the copy of the staging buffer into the host texture on
-    /// `list` (the prelude), the host texture in the copy destination state.
-    pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList) {
+    /// Records the copy of `cpu` into the host texture on
+    /// `list` (the prelude), with the host texture in copy destination state.
+    pub(crate) fn record_with(&self, list: &ID3D12GraphicsCommandList, cpu: &StagedCpu) {
         let texture = &self.copy.texture;
-        let Some(cpu) = self.staging.cpu.get() else {
-            return;
-        };
+        let cpu = &cpu.0;
         let held = self
             .staging
             .on_demand
             .then(|| self.staging.detiled.load(std::sync::atomic::Ordering::Relaxed));
         let backed = self.on_demand.as_ref().and_then(|od| od.tiled()).map(crate::tiles::Tiled::backed_mask);
-        // The staging buffer lives as long as `self.staging`, which the
-        // list's steps hold until it is reset.
+        // `UploadGuard` attached in `finish_refresh` keeps `cpu` alive until `list` resets.
         for (i, footprint) in self.staging.footprints.iter().enumerate() {
             let mip = self.staging.part(i).0;
             if !should_copy_subresource(held, backed, mip) {
@@ -1785,17 +1887,7 @@ impl Staging {
     }
 
     fn movie_plane(&self) -> bool {
-        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8_UNORM;
-        let desc = &self.layout.desc;
-        !self.on_demand
-            && desc.dimension == victory_formats::texture::Dimension::Tex2d
-            && desc.swizzle.0 == 0
-            && desc.depth == 1
-            && desc.mips == 1
-            && desc.samples == 1
-            && self.footprints.len() == 1
-            && self.footprints[0].Offset == 0
-            && self.footprints[0].Footprint.Format == DXGI_FORMAT_R8_UNORM
+        is_movie_plane_layout(self.on_demand, &self.layout.desc, &self.footprints)
     }
 
     /// Whether a linear plane's memory ([`Staging::movie_plane`]) matches the
@@ -2105,11 +2197,11 @@ impl Staging {
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
-        self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.dirty.store(true, std::sync::atomic::Ordering::Release);
         let held = self.judge_levels();
         // Detiled on the card and no staging buffer: what changed is noted
         // (dirty, the levels judged), and the next list that samples it uploads.
-        let Some(cpu) = self.cpu.get() else {
+        let Some(cpu) = self.current_cpu() else {
             return;
         };
         #[cfg(feature = "diagnostics")]
@@ -2186,21 +2278,113 @@ impl Staging {
         held
     }
 
+    pub(crate) fn has_cpu(&self) -> bool {
+        self.cpu.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
+    pub(crate) fn current_cpu(&self) -> Option<Arc<CpuStaging>> {
+        self.cpu.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub(crate) fn acquire_upload(
+        self: &Arc<Self>,
+        make: impl FnOnce() -> Option<CpuStaging>,
+    ) -> Option<(UploadGuard, bool)> {
+        {
+            let guard = self.cpu.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = guard.as_ref() {
+                self.pending_uploads
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                return Some((
+                    UploadGuard {
+                        staging: self.clone(),
+                        cpu: existing.clone(),
+                    },
+                    false,
+                ));
+            }
+        }
+        let made = make()?;
+        let mut duplicate = None;
+        let (cpu, newly_made) = {
+            let mut guard = self.cpu.lock().unwrap_or_else(|e| e.into_inner());
+            self.pending_uploads
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            if let Some(existing) = guard.as_ref() {
+                duplicate = Some(made);
+                (existing.clone(), false)
+            } else {
+                let cpu = Arc::new(made);
+                *guard = Some(cpu.clone());
+                self.written_mips
+                    .store(0, std::sync::atomic::Ordering::Relaxed);
+                (cpu, true)
+            }
+        };
+        drop(duplicate);
+        Some((UploadGuard { staging: self.clone(), cpu }, newly_made))
+    }
+
+    pub(crate) fn acquire_upload_for_texture(
+        self: &Arc<Self>,
+        texture: &ID3D12Resource,
+    ) -> Option<(UploadGuard, bool)> {
+        self.acquire_upload(|| {
+            let host = host()?;
+            // SAFETY: live host texture.
+            let d = unsafe { texture.GetDesc() };
+            allocate_cpu_staging(host, self.bytes, self.resource, &d)
+        })
+    }
+
+    pub(crate) fn release_cpu_if_idle(&self) {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        if self.pending_uploads.load(Acquire) != 0
+            || !self.uploaded.load(Relaxed)
+            || self.dirty.load(Relaxed)
+        {
+            return;
+        }
+        let taken = {
+            let mut guard = self.cpu.lock().unwrap_or_else(|e| e.into_inner());
+            if self.pending_uploads.load(Acquire) != 0
+                || !self.uploaded.load(Relaxed)
+                || self.dirty.load(Relaxed)
+            {
+                None
+            } else {
+                guard.take()
+            }
+        };
+        drop(taken);
+    }
+
     /// The staging buffer of a texture detiled on the card, made now for an
     /// upload that goes the CPU's way (`crate::detile` had no room or no table).
     fn ensure_cpu(&self, make: impl FnOnce() -> Option<CpuStaging>) -> bool {
-        if self.cpu.get().is_some() {
+        if self.has_cpu() {
             return true;
         }
         let Some(made) = make() else {
             return false;
         };
-        if self.cpu.set(made).is_ok() {
-            use std::sync::atomic::Ordering::Relaxed;
-            STAGED[0].fetch_add(1, Relaxed);
-            STAGED[1].fetch_add(self.bytes, Relaxed);
+        let mut duplicate = None;
+        let installed = {
+            let mut guard = self.cpu.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_some() {
+                duplicate = Some(made);
+                false
+            } else {
+                *guard = Some(Arc::new(made));
+                self.written_mips
+                    .store(0, std::sync::atomic::Ordering::Relaxed);
+                true
+            }
+        };
+        drop(duplicate);
+        if installed {
             self.forget();
-            self.dirty.store(true, Relaxed);
+            self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         true
     }
@@ -2323,7 +2507,7 @@ fn route(
     reserve: impl FnOnce() -> Result<Arc<crate::detile::Upload>, crate::detile::Why>,
     make: impl FnOnce() -> Option<CpuStaging>,
 ) -> Route {
-    if staging.cpu.get().is_some() {
+    if staging.has_cpu() {
         return Route::Cpu;
     }
     match reserve() {
@@ -2413,16 +2597,11 @@ fn upload_on_card(
 fn allocate_cpu_staging(
     host: &crate::host::Host,
     total: u64,
-    resource: This,
+    resource: usize,
     d: &D3D12_RESOURCE_DESC,
 ) -> Option<CpuStaging> {
     match crate::pool::staging(host, total) {
-        Some((piece, buffer, base, data)) => Some(CpuStaging {
-            buffer,
-            base,
-            _piece: Some(piece),
-            data,
-        }),
+        Some((piece, buffer, base, data)) => Some(CpuStaging::new(buffer, base, Some(piece), data, total)),
         None => {
             let speculative = PICKING.get().is_some() && !BAKING.get();
             if crate::residency::upload_refused()
@@ -2434,16 +2613,11 @@ fn allocate_cpu_staging(
             let (buffer, data) = host.upload_buffer(total)?;
             crate::host::name(&buffer, || {
                 format!(
-                    "staging of {resource:?} {}x{}x{} f{}",
+                    "staging of {resource:#x} {}x{}x{} f{}",
                     d.Width, d.Height, d.DepthOrArraySize, d.Format.0
                 )
             });
-            Some(CpuStaging {
-                buffer,
-                base: 0,
-                _piece: None,
-                data,
-            })
+            Some(CpuStaging::new(buffer, 0, None, data, total))
         }
     }
 }
@@ -2877,16 +3051,18 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
             Some(&mut total),
         );
     }
-    let cpu = std::sync::OnceLock::new();
-    if !(crate::detile::on() && crate::detile::ready()) {
-        let made = allocate_cpu_staging(host, total, resource, &d)?;
-        STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        STAGED[1].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
-        let _ = cpu.set(made);
-    }
+    let skip_cpu = is_movie_plane_layout(on_demand, &layout.desc, &footprints)
+        || (crate::detile::on() && crate::detile::ready());
+    let made = if !skip_cpu {
+        Some(allocate_cpu_staging(host, total, resource as usize, &d)?)
+    } else {
+        None
+    };
     tracing::debug!(?desc, total, "texture contents uploaded from title memory");
     let s = Arc::new(Staging {
-        cpu,
+        cpu: Mutex::new(made.map(Arc::new)),
+        pending_uploads: std::sync::atomic::AtomicU32::new(0),
+        resource: resource as usize,
         #[cfg(feature = "diagnostics")]
         size: total,
         footprints,

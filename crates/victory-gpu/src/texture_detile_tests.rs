@@ -52,12 +52,7 @@ fn upload(device: &ID3D12Device, bytes: u64) -> Option<CpuStaging> {
             .ok()?;
         buffer.as_ref()?.Map(0, None, Some(&mut data)).ok()?;
     }
-    Some(CpuStaging {
-        buffer: buffer?,
-        base: 0,
-        _piece: None,
-        data: data.cast(),
-    })
+    Some(CpuStaging::new(buffer?, 0, None, data.cast(), 0))
 }
 
 /// A 2D layout of `w` x `h` texels, `mips` levels and `slices` array slices:
@@ -113,13 +108,15 @@ fn staging(device: &ID3D12Device, title: &[u8], layout: &Layout, cpu: bool) -> S
             Some(&mut total),
         )
     };
-    let side = std::sync::OnceLock::new();
-    if cpu {
-        let made = upload(device, total).expect("an upload buffer");
-        let _ = side.set(made);
-    }
+    let side = if cpu {
+        Some(Arc::new(upload(device, total).expect("an upload buffer")))
+    } else {
+        None
+    };
     Staging {
-        cpu: side,
+        cpu: Mutex::new(side),
+        pending_uploads: std::sync::atomic::AtomicU32::new(0),
+        resource: 0,
         #[cfg(feature = "diagnostics")]
         size: total,
         footprints,
@@ -164,7 +161,7 @@ fn expected(s: &Staging, title: &[u8]) -> Vec<u8> {
 }
 
 fn held(s: &Staging) -> Vec<u8> {
-    let cpu = s.cpu.get().expect("a staging buffer");
+    let cpu = s.current_cpu().expect("a staging buffer");
     // SAFETY: the mapping holds `bytes` bytes, written by the refresh on this thread.
     unsafe { std::slice::from_raw_parts(cpu.data as *const u8, s.bytes as usize).to_vec() }
 }
@@ -196,7 +193,7 @@ fn warp_a_full_ring_after_the_staging_buffer_went_detiles_on_the_cpu() {
 
     // 2. The same texture, staged anew with the card's detile on: no staging buffer.
     let again = Arc::new(staging(&device, &title, &layout, false));
-    assert!(again.cpu.get().is_none());
+    assert!(!again.has_cpu());
     again.refresh();
     assert!(
         again.last.lock().unwrap().hash.is_some(),
@@ -218,7 +215,7 @@ fn warp_a_full_ring_after_the_staging_buffer_went_detiles_on_the_cpu() {
     );
     assert!(matches!(routed, Route::Cpu), "the CPU's way");
     assert_eq!((raw.used(), out.used()), (raw_used, out_used), "no slice half taken");
-    assert!(again.cpu.get().is_some(), "a staging buffer made for it");
+    assert!(again.has_cpu(), "a staging buffer made for it");
     assert!(again.dirty.load(Relaxed), "to be uploaded");
     assert!(
         again.last.lock().unwrap().hash.is_none(),
@@ -237,7 +234,7 @@ fn warp_a_full_ring_after_the_staging_buffer_went_detiles_on_the_cpu() {
     let bare = staging(&device, &title, &layout, false);
     let routed = route(&bare, || Err(Why::OutFull), || None);
     assert!(matches!(routed, Route::Nothing));
-    assert!(bare.cpu.get().is_none());
+    assert!(!bare.has_cpu());
 
     // 7. The card's ring full with the raw one free: refused the same way, the raw slice
     // given back.
@@ -293,4 +290,41 @@ fn warp_every_part_of_a_staging_layout_fits_its_slices() {
             assert_eq!(own.tiled_end, packed.tiled_end + shift);
         }
     }
+}
+
+#[test]
+fn cpu_staging_is_held_until_last_upload_guard_drops_and_reacquired_lazily() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(device) = warp() else {
+        eprintln!("no software adapter: skipped");
+        return;
+    };
+    let l = layout(256, 256, 4, 1, false, Swizzle::SW_64KB_S);
+    let title = vec![0x3Cu8; l.size as usize];
+    let staging = Arc::new(staging(&device, &title, &l, true));
+    let bytes = staging.bytes;
+
+    let (g1, m1) = staging.acquire_upload(|| upload(&device, bytes)).expect("guard 1");
+    let (g2, m2) = staging.acquire_upload(|| upload(&device, bytes)).expect("guard 2");
+    assert!(!m1 && !m2);
+    assert!(staging.has_cpu());
+
+    // Dropping the first guard while another upload is still in flight keeps CpuStaging alive.
+    staging.uploaded.store(true, Relaxed);
+    staging.dirty.store(false, Relaxed);
+    drop(g1);
+    assert!(staging.has_cpu());
+
+    // Dropping the last guard once uploaded && !dirty releases CpuStaging immediately.
+    drop(g2);
+    assert!(!staging.has_cpu());
+
+    // If title bytes become dirty again, CpuStaging is re-acquired lazily and released once done.
+    staging.dirty.store(true, Relaxed);
+    let (g3, m3) = staging.acquire_upload(|| upload(&device, bytes)).expect("guard 3");
+    assert!(m3);
+    assert!(staging.has_cpu());
+    staging.dirty.store(false, Relaxed);
+    drop(g3);
+    assert!(!staging.has_cpu());
 }
