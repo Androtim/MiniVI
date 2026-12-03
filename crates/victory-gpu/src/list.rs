@@ -1093,9 +1093,12 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             } else {
                 // A depth texture's unordered access is its colour twin's
                 // (the host gives the depth texture none): the barrier is
-                // on the texture shaders write.
-                match crate::resource::twin_resource(b.first) {
+                // on the texture shaders write, if a UAV view ever created one.
+                // If no twin exists yet for a depth+UAV texture, skip emitting
+                // a UAV barrier on the non-UAV host depth texture.
+                match crate::resource::existing_twin_resource(b.first) {
                     Some(twin) => twin.as_raw().cast_const().cast(),
+                    None if crate::resource::depth_and_unordered(b.first) => return None,
                     None => host(b.first)?,
                 }
             },
@@ -3401,5 +3404,41 @@ mod bc_copy_tests {
         assert_eq!(super::age_trim_for(true, false, Some(30)), None);
         assert_eq!(super::age_trim_for(true, true, Some(30)), Some(30));
         assert_eq!(super::age_trim_for(true, true, None), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn host_barrier_skips_uav_barrier_for_depth_twin_until_materialized() {
+        use crate::object::slot;
+        let Some(host) = crate::host::host() else { return };
+        let list = host.new_list().expect("host list");
+        let depth = crate::resource::test_committed_texture(16, 16, 55, 6, 0x10);
+        let uav = crate::resource::test_committed_texture(16, 16, 28, 4, 0x8);
+        assert!(crate::resource::host_resource(depth).is_some());
+        assert!(crate::resource::host_resource(uav).is_some());
+        assert!(crate::resource::existing_twin_resource(depth).is_none());
+
+        let depth_uav = Barrier { kind: 2, flags: 0, first: depth, second: 0, last: 0 };
+        assert!(
+            host_barrier(&list, &depth_uav).is_none(),
+            "UAV barrier on depth+UAV texture without twin must be skipped"
+        );
+
+        let plain_uav = Barrier { kind: 2, flags: 0, first: uav, second: 0, last: 0 };
+        let plain_barrier = host_barrier(&list, &plain_uav).expect("normal UAV barrier must emit");
+        assert_eq!(
+            plain_barrier.first,
+            crate::resource::host_resource(uav).unwrap().as_raw().cast_const().cast()
+        );
+
+        if let Some(twin) = crate::resource::twin_resource(depth) {
+            let depth_barrier = host_barrier(&list, &depth_uav).expect("materialized twin must emit UAV barrier");
+            assert_eq!(depth_barrier.first, twin.as_raw().cast_const().cast());
+        }
+
+        list.close();
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        assert_eq!(release(depth), 0);
+        assert_eq!(release(uav), 0);
     }
 }

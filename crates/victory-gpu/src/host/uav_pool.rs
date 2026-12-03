@@ -64,12 +64,20 @@ pub(super) fn uav_pool() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_UAV_POOL").is_none_or(|v| v != "0"))
 }
 
-pub(super) fn uav_spare_limit() -> u64 {
-    if crate::residency::limited_host_ram() {
+/// Pure UAV spare ceiling in bytes for a card budget (`<= 8 GiB` cards cap at 64 MiB).
+pub(super) fn uav_spare_limit_for(budget: Option<u64>, limited_ram: bool) -> u64 {
+    if budget.is_some_and(|b| b > 0 && (b >> 20) <= 7_500) {
+        64 << 20
+    } else if limited_ram {
         UAV_SPARE_LIMITED
     } else {
         UAV_SPARE_MOST
     }
+}
+
+pub(super) fn uav_spare_limit() -> u64 {
+    let budget = host().and_then(|h| h.video_memory()).map(|[b, ..]| b);
+    uav_spare_limit_for(budget, crate::residency::limited_host_ram())
 }
 
 /// Rounds a scratch UAV request to a power-of-two multiple of 64 KiB up to
@@ -182,15 +190,36 @@ pub(super) fn drain_retired_uavs(finished: u64) {
     }
 }
 
-fn high_vram_usage() -> (bool, bool) {
-    let Some([budget, used, ..]) = host().and_then(|h| h.video_memory()) else {
-        return (false, false);
-    };
+/// Pure VRAM pressure classification (`(high, critical)`) for [`UAV_SPARE`] trimming;
+/// `<= 8 GiB` GPUs trigger earlier (`82%` / `88%`) to preserve local headroom.
+pub(super) fn uav_usage_state(budget: u64, used: u64) -> (bool, bool) {
     if budget == 0 {
         return (false, false);
     }
     let pct = u128::from(used) * 100 / u128::from(budget);
-    (pct >= 88, pct >= 95)
+    if (budget >> 20) <= 7_500 {
+        (pct >= 82, pct >= 88)
+    } else {
+        (pct >= 88, pct >= 95)
+    }
+}
+
+pub(super) fn uav_warm_floor_for(budget: Option<u64>) -> u64 {
+    if budget.is_some_and(|b| b > 0 && (b >> 20) <= 7_500) {
+        8 << 20
+    } else {
+        UAV_SPARE_WARM_FLOOR
+    }
+}
+
+fn video_budget_and_usage() -> (Option<u64>, bool, bool) {
+    match host().and_then(|h| h.video_memory()) {
+        Some([budget, used, ..]) => {
+            let (high, critical) = uav_usage_state(budget, used);
+            (Some(budget), high, critical)
+        }
+        None => (None, false, false),
+    }
 }
 
 fn maybe_window_trim() {
@@ -205,8 +234,8 @@ fn maybe_window_trim() {
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
     {
-        let (vram_high, _) = high_vram_usage();
-        let floor = if vram_high { 0 } else { UAV_SPARE_WARM_FLOOR };
+        let (budget, vram_high, _) = video_budget_and_usage();
+        let floor = if vram_high { 0 } else { uav_warm_floor_for(budget) };
         window_trim_uav_spare(floor);
     }
 }
@@ -245,14 +274,14 @@ pub(super) fn trim_uav_spare_pressure() {
 /// Once-per-second sweep hook (`Host::sweep`): trims on VRAM or host pressure
 /// and advances the 10-second idle-watermark window when `allocator_trim` is on.
 pub(super) fn sweep_uav_spare() {
-    let (vram_high, vram_critical) = high_vram_usage();
+    let (budget, vram_high, vram_critical) = video_budget_and_usage();
     if crate::residency::critical_commit()
         || vram_critical
         || (crate::residency::pressured() && !keeps_under_pressure())
     {
         trim_uav_spare_to(0);
     } else if crate::residency::pressured() || vram_high {
-        trim_uav_spare_to(UAV_SPARE_WARM_FLOOR);
+        trim_uav_spare_to(uav_warm_floor_for(budget));
     } else {
         maybe_window_trim();
     }
@@ -687,5 +716,24 @@ mod tests {
             "UAV_POOL=1 (64 HostLists reset + 4x between): median {ron:.2} ms (samples {reset_on:.2?})"
         );
         println!("Reset+between speedup: {:.2}x ({:.2} ms saved per 256 between copies)", roff / ron.max(1e-6), roff - ron);
+    }
+
+    #[test]
+    fn uav_spare_limits_and_thresholds_scale_tighter_on_small_vram() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        assert_eq!(uav_spare_limit_for(Some(6073 * MIB), false), 64 << 20);
+        assert_eq!(uav_spare_limit_for(Some(16 * GIB), true), UAV_SPARE_LIMITED);
+        assert_eq!(uav_spare_limit_for(Some(16 * GIB), false), UAV_SPARE_MOST);
+
+        assert_eq!(uav_warm_floor_for(Some(6073 * MIB)), 8 << 20);
+        assert_eq!(uav_warm_floor_for(Some(16 * GIB)), UAV_SPARE_WARM_FLOOR);
+
+        assert_eq!(uav_usage_state(6000 * MIB, 4900 * MIB), (false, false));
+        assert_eq!(uav_usage_state(6000 * MIB, 4920 * MIB), (true, false));
+        assert_eq!(uav_usage_state(6000 * MIB, 5280 * MIB), (true, true));
+        assert_eq!(uav_usage_state(16 * GIB, (16 * GIB * 82) / 100), (false, false));
+        assert_eq!(uav_usage_state(16 * GIB, (16 * GIB * 88).div_ceil(100)), (true, false));
+        assert_eq!(uav_usage_state(16 * GIB, (16 * GIB * 95).div_ceil(100)), (true, true));
     }
 }

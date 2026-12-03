@@ -503,20 +503,29 @@ impl CardPool {
         }
     }
 
+    fn ordered_indices(&self) -> Vec<usize> {
+        let mut order: Vec<(bool, u32, usize)> = self
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (!b.is_empty(), b.taken.count_ones(), i))
+            .collect();
+        // Non-empty blocks first, sorted by occupancy descending (fullest first) so
+        // sparser blocks drain to empty cleanly.
+        order.sort_unstable_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)).then_with(|| a.2.cmp(&b.2)));
+        order.into_iter().map(|(_, _, i)| i).collect()
+    }
+
     fn take(&mut self, slots: u16, finished_sub: u64, now_ms: u64) -> Option<(u64, u16, ID3D12Heap)> {
-        // Retire rested/fenced slots first and prefer non-empty blocks so empty heaps drain cleanly.
+        // Retire rested/fenced slots first and pack into fullest non-empty blocks so sparser heaps drain cleanly.
         for block in &mut self.blocks {
             block.retire_rested(finished_sub, now_ms);
         }
-        for empty_pass in [false, true] {
-            for block in &mut self.blocks {
-                if block.is_empty() != empty_pass {
-                    continue;
-                }
-                if let Some(first) = block.alloc_slots(slots) {
-                    let heap = block.heap.clone()?;
-                    return Some((block.id, first, heap));
-                }
+        for i in self.ordered_indices() {
+            let block = &mut self.blocks[i];
+            if let Some(first) = block.alloc_slots(slots) {
+                let heap = block.heap.clone()?;
+                return Some((block.id, first, heap));
             }
         }
         None
@@ -724,7 +733,7 @@ pub(crate) fn alloc_pooled_card(host: &crate::host::Host, size: u64) -> Option<I
     None
 }
 
-fn trim_buffer_pools(pressured: bool, critical: bool) {
+pub(crate) fn trim_buffer_pools(pressured: bool, critical: bool) {
     let max_spares = if pressured || critical { 0 } else { SHARED_SPARES_NORMAL };
     let (_, finished_sub) = crate::host::submissions();
     let now_ms = crate::host::now_ms();
@@ -1230,5 +1239,20 @@ mod tests {
         assert_eq!(dropped[0].id, 2);
         assert_eq!(pool.blocks.len(), 1);
         assert_eq!(pool.blocks[0].id, 1);
+    }
+
+    #[test]
+    fn card_pool_packs_fullest_non_empty_block_before_empties() {
+        let mut pool = CardPool::new();
+        let b_empty = CardBlock::new(10, None);
+        let mut b_light = CardBlock::new(11, None);
+        let _ = b_light.alloc_slots(2);
+        let mut b_heavy = CardBlock::new(12, None);
+        let _ = b_heavy.alloc_slots(10);
+        pool.blocks.push(b_empty);
+        pool.blocks.push(b_light);
+        pool.blocks.push(b_heavy);
+        // Fullest non-empty block (idx 2, id 12) comes first, then lighter (idx 1), then empty (idx 0).
+        assert_eq!(pool.ordered_indices(), vec![2, 1, 0]);
     }
 }

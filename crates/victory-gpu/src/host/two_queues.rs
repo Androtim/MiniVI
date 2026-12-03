@@ -362,7 +362,7 @@ pub(crate) fn probe(runs: &[&super::HostList]) -> Probe {
             }
         }
         drop(states);
-        if !list.twins.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        if list.has_twins_work() {
             holds |= TWINS;
         }
     }
