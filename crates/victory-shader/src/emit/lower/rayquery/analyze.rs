@@ -722,7 +722,7 @@ fn analyze_bvh32_structure(
         }
     }
     let inner_bvh = inner_bvh_opt.ok_or("cannot find inner image_bvh_intersect_ray")?;
-    let (_inner_header, inner_blocks) = ir
+    let (inner_header, inner_blocks) = ir
         .innermost_loop_containing(inner_bvh.0)
         .ok_or("inner image_bvh_intersect_ray not inside a natural loop")?;
     if !inner_blocks.is_subset(&outer_blocks) || inner_blocks.len() >= outer_blocks.len() {
@@ -937,6 +937,7 @@ fn analyze_bvh32_structure(
         s_node_phi,
         outer_header,
         &outer_blocks,
+        inner_header,
         &inner_blocks,
     )?;
 
@@ -2277,6 +2278,7 @@ fn find_leaf_fetch_info_bvh32(
     s_node_phi: Value,
     outer_header: usize,
     outer_blocks: &HashSet<usize>,
+    inner_header: usize,
     inner_blocks: &HashSet<usize>,
 ) -> Result<LeafFetchInfo, String> {
     // 1. Collect outer instance `s_load_dwordx4` dword 0 values in `outer_blocks \ inner_blocks`
@@ -2299,7 +2301,7 @@ fn find_leaf_fetch_info_bvh32(
                     d0,
                     outer_header,
                     outer_blocks,
-                    inner_bvh.0,
+                    inner_header,
                     inner_blocks,
                 ));
             }
@@ -2309,14 +2311,14 @@ fn find_leaf_fetch_info_bvh32(
         return Err("no outer s_load_dwordx4 instance fetch in bvh32 loop".to_owned());
     }
 
-    // 2. Collect `cur_inst_vals` from scalar `s_node_phi` (never wrapping back across `inner_bvh.0`'s backedge)!
+    // 2. Collect `cur_inst_vals` from scalar `s_node_phi` (never wrapping back across `inner_header`'s backedge)!
     let cur_inst_vals = expand_plain_forward_in_nested_loop(
         ir,
         st,
         s_node_phi,
         outer_header,
         outer_blocks,
-        inner_bvh.0,
+        inner_header,
         inner_blocks,
     );
 
@@ -2359,9 +2361,9 @@ fn find_leaf_fetch_info_bvh32(
         }
     }
     let cur_tri_val = cur_tri_val.ok_or("cannot find inner bvh32 cur_tri copy beside [tri+48] load")?;
-    let cur_tri_vals = expand_plain_forward_in_loop(ir, st, cur_tri_val, inner_bvh.0, inner_blocks);
+    let cur_tri_vals = expand_plain_forward_in_loop(ir, st, cur_tri_val, inner_header, inner_blocks);
     let tri_dw12_vals = tri_dw12_val
-        .map(|v| expand_plain_forward_in_loop(ir, st, v, inner_bvh.0, inner_blocks))
+        .map(|v| expand_plain_forward_in_loop(ir, st, v, inner_header, inner_blocks))
         .unwrap_or_default();
 
     Ok(LeafFetchInfo {
