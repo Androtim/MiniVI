@@ -81,6 +81,7 @@ fn allocate_in_window(len: usize, kind: u32) -> Result<usize, u32> {
     use windows_sys::Win32::System::Memory::{
         MEM_ADDRESS_REQUIREMENTS, MEM_EXTENDED_PARAMETER, MemExtendedParameterAddressRequirements, PAGE_READWRITE, VirtualAlloc2,
     };
+    let _guard = crate::window::allocating();
     // The directory of memory by address (`MEMORY_PAGES`, 64 KiB a page below
     // 2^37) never fills its last entry: addresses past it read that one, so
     // it stays empty (`crate::memory`, the shaders' clamp). Memory there is

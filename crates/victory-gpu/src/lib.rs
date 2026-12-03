@@ -131,6 +131,8 @@ mod upload;
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]
+pub mod window;
+#[cfg(windows)]
 mod texback;
 
 pub use ds_hold::{PendingWrite as PendingTitleWrite, enabled as ds_hold_enabled, register as title_memory_write_pending};
