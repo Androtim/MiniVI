@@ -53,12 +53,13 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         pool.reclaim(tick, limit, true);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
+        let staging_room = (crate::residency::staging_headroom(memory) / BLOCK) as usize;
         let staging_limit = if crate::residency::critical_commit() {
             0
         } else if pressure {
-            1
+            1.min(staging_room)
         } else {
-            limit
+            limit.min(staging_room)
         };
         pool.reclaim(tick, staging_limit, true);
     }
@@ -871,6 +872,18 @@ pub(crate) fn block_used_bytes(raws: &[usize]) -> std::collections::HashMap<usiz
             Some((raw, BLOCK.saturating_sub(block.room)))
         })
         .collect()
+}
+
+/// Returns `(held_bytes, free_bytes)` across all live card texture pool blocks.
+pub(crate) fn block_waste() -> (u64, u64) {
+    let pool = lock(&TEXTURES);
+    let mut held = 0u64;
+    let mut free = 0u64;
+    for block in pool.blocks.iter().flatten() {
+        held = held.saturating_add(BLOCK);
+        free = free.saturating_add(block.room);
+    }
+    (held, free)
 }
 
 struct Methods([*const (); 3]);

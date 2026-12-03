@@ -54,6 +54,22 @@ pub use sanitize::{
 /// `VICTORY_HW_RT=1` (off by default): enables hardware DXR 1.1 ray tracing.
 /// When set alongside `VICTORY_BVH_BUILDER=1`, HW-RT stays enabled and title BVH
 /// builder helpers are suppressed via `requested()` without mutating env vars.
+/// `VICTORY_HW_RT_TX_COPY` (on unless `0`): deferred BLAS builds use the
+/// `Transform3x4` snapshotted when the build was recorded (`fa84f7e`, GPL-3.0).
+fn tx_copy_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_HW_RT_TX_COPY").is_some_and(|v| v == "0"))
+}
+
+fn deferred_tx_words(
+    enabled: bool,
+    asked: u64,
+    now_frame: u64,
+    tx_copy: Option<[u32; 12]>,
+) -> Option<[u32; 12]> {
+    (enabled && now_frame != asked).then_some(tx_copy).flatten()
+}
+
 pub fn requested() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -2010,6 +2026,8 @@ impl HwRtManager {
             index_buffer,
             vertex_buffer,
             vertex_stride,
+            tx_copy,
+            asked,
         } = *g
         else {
             return None;
@@ -2286,7 +2304,16 @@ impl HwRtManager {
             (vfmt, host_vb, vstride) = (DXGI_FORMAT_R32G32B32_FLOAT, dst, 12);
         }
 
-        let host_tx = if transform3x4 != 0 {
+        let host_tx = if let Some(words) =
+            deferred_tx_words(tx_copy_on(), asked, crate::frame::current(), tx_copy)
+        {
+            let tx_off = align_stage(stage);
+            for w in words {
+                stage.extend_from_slice(&w.to_le_bytes());
+            }
+            staged |= 4;
+            tx_off
+        } else if transform3x4 != 0 {
             if let Some(sh_tx) = crate::shadow::find(transform3x4, 48) {
                 sh_tx.refresh(list, transform3x4, 48);
                 list.keep(&sh_tx.buffer);
@@ -3506,6 +3533,8 @@ mod tests {
                 index_buffer: 0x2000,
                 vertex_buffer: 0x3000,
                 vertex_stride: 12,
+                tx_copy: None,
+                asked: 0,
             },
         ];
         let out = prebuild_geometry_descs(&geoms);
@@ -3810,5 +3839,18 @@ mod tests {
         };
         assert_eq!((w2, w3), (0xDEAD_BEEF, 0xCAFE_BABE));
         assert_eq!((s7, s8, s9, s10), (0x1111_0000, 0x1111_0001, 0x1111_0002, 0x1111_0003));
+    }
+
+    #[test]
+    fn deferred_tx_snapshot_applies_only_on_later_frames_when_enabled() {
+        let tx = Some([1u32; 12]);
+        // Same frame: read live title memory instead of snapshot.
+        assert_eq!(super::deferred_tx_words(true, 42, 42, tx), None);
+        // Deferred to a later frame: use snapshotted transform words.
+        assert_eq!(super::deferred_tx_words(true, 42, 43, tx), tx);
+        // Disabled (`VICTORY_HW_RT_TX_COPY=0`): falls back to live memory.
+        assert_eq!(super::deferred_tx_words(false, 42, 43, tx), None);
+        // Missing snapshot: falls back to live memory.
+        assert_eq!(super::deferred_tx_words(true, 42, 43, None), None);
     }
 }

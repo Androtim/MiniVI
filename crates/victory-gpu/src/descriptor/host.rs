@@ -573,6 +573,140 @@ fn view_unlanded(view: &View, make: bool) -> Option<u64> {
     texture_unlanded(resource as crate::object::This, make)
 }
 
+/// Holds a texture descriptor slot back on its previous view (or the neutral
+/// stand-in) until the submission carrying its first upload has run
+/// (`VICTORY_SHOW_UPLOADED=1`, ported from `linkoovosh/LinkoArts-build`
+/// `e1ccf31`, GPL-3.0).
+pub(crate) fn show_uploaded() -> bool {
+    crate::switch::on("VICTORY_SHOW_UPLOADED")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum UploadWait {
+    Keep,
+    Known(u64),
+    GiveUp,
+}
+
+fn upload_wait(at: u64, waited: &mut u32) -> UploadWait {
+    if at != u64::MAX {
+        return UploadWait::Known(at);
+    }
+    *waited += 1;
+    if *waited < UPLOAD_GIVE_UP { UploadWait::Keep } else { UploadWait::GiveUp }
+}
+
+fn not_uploaded(view: &View) -> Option<std::sync::Arc<crate::resource::HostTexture>> {
+    let resource = match view {
+        View::Shader(r, _) => *r as crate::object::This,
+        View::Placed(false, r, d) if r[0] != 1 => {
+            let at = u64::from(d[10]) | u64::from(d[11]) << 32;
+            crate::resource::placed_known(at, r)?
+        }
+        _ => return None,
+    };
+    if crate::resource::is_aliased(resource) {
+        return None;
+    }
+    let copy = crate::resource::made_copy(resource)?;
+    if !copy.filled() || copy.upload_ran() || crate::texture::host_wrote(resource as usize) {
+        return None;
+    }
+    Some(copy)
+}
+
+type UploadWaits = std::collections::HashMap<
+    usize,
+    (
+        std::sync::Arc<crate::resource::HostTexture>,
+        Vec<(usize, u32, u64, u64)>,
+        u32,
+    ),
+>;
+
+static UPLOAD_WAITS: Mutex<Option<UploadWaits>> = Mutex::new(None);
+static UPLOAD_HELD: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+const UPLOAD_GIVE_UP: u32 = 600;
+const UPLOAD_WAITS_MOST: usize = 20_000;
+
+/// Promotes held `VICTORY_SHOW_UPLOADED` slots to `FLIPS` once their first upload
+/// submission is stamped or the wait budget expires.
+pub(crate) fn check_shown_early(submission: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut flips = Vec::new();
+    let (mut known, mut given_up) = (0u64, 0u64);
+    {
+        let mut waiting = UPLOAD_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(waiting) = waiting.as_mut().filter(|w| !w.is_empty()) else {
+            return;
+        };
+        let late = Some(crate::frame::current());
+        waiting.retain(|_, (copy, slots, waited)| {
+            let after = match upload_wait(copy.uploaded_in.load(std::sync::atomic::Ordering::Acquire), waited) {
+                UploadWait::Keep => return true,
+                UploadWait::Known(at) => {
+                    known += slots.len() as u64;
+                    at
+                }
+                UploadWait::GiveUp => {
+                    given_up += slots.len() as u64;
+                    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let n = SAID.fetch_add(1, Relaxed) + 1;
+                    if n <= 24 || n.is_multiple_of(512) {
+                        // SAFETY: live D3D12 texture held by `Arc<HostTexture>`.
+                        let d = unsafe { copy.texture.GetDesc() };
+                        tracing::info!(
+                            n,
+                            width = d.Width,
+                            height = d.Height,
+                            layers = d.DepthOrArraySize,
+                            mips = d.MipLevels,
+                            format = d.Format.0,
+                            ahead = copy.ahead.load(Relaxed),
+                            slots = slots.len(),
+                            "texture slot held for first upload was shown anyway (VICTORY_SHOW_UPLOADED)"
+                        );
+                    }
+                    submission
+                }
+            };
+            flips.extend(
+                slots
+                    .drain(..)
+                    .map(|(heap, index, handle, key)| Flip { after, heap, index, handle, key, late }),
+            );
+            false
+        });
+    }
+    if !flips.is_empty() {
+        FLIPS.lock().unwrap_or_else(|e| e.into_inner()).extend(flips);
+    }
+    UPLOAD_HELD[1].fetch_add(known, Relaxed);
+    UPLOAD_HELD[2].fetch_add(given_up, Relaxed);
+}
+
+pub(crate) fn log_shown_early() {
+    use std::sync::atomic::Ordering::Relaxed;
+    static TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let [held, known, given_up] = [0, 1, 2].map(|i| UPLOAD_HELD[i].swap(0, Relaxed));
+    let since = TOTAL.fetch_add(held, Relaxed) + held;
+    if held > 0 || known > 0 || given_up > 0 {
+        let waiting = UPLOAD_WAITS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(0, |w| w.len());
+        tracing::info!(
+            held,
+            shown_after_upload = known,
+            shown_anyway = given_up,
+            textures_waiting = waiting,
+            since_the_start = since,
+            "slots held until texture first upload had run (VICTORY_SHOW_UPLOADED)"
+        );
+    }
+}
+
 /// Whether a title slot that would show a texture made while submissions
 /// begun before it may still run shows it only once those have finished
 /// (`VICTORY_SHOW_NEW_LATER=1`; off: at once, as before). Also an A/B switch
@@ -3628,7 +3762,8 @@ impl HostHeap {
             }
             // Wait until the first GPU upload into this pooled texture has finished executing
             // before exposing its chunk (requeue once if in flight, or leave for texture pass).
-            if safe_show()
+            if !show_uploaded()
+                && safe_show()
                 && let Some(since) = f.late
                 && let Some(sent_sub) = view_unlanded(&view, false)
             {
@@ -5235,6 +5370,55 @@ impl HostHeap {
                         return Some(view);
                     }
                 }
+            }
+            if !later
+                && !self.sampler
+                && !crate::texture::BAKING.get()
+                && show_uploaded()
+                && let Some(copy) = not_uploaded(&view)
+                && UPLOAD_WAITS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_none_or(|w| {
+                        w.len() < UPLOAD_WAITS_MOST || w.contains_key(&(std::sync::Arc::as_ptr(&copy) as usize))
+                    })
+            {
+                let own = (std::ptr::from_ref(self) as usize, index, key);
+                if !NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner()).insert(own) {
+                    drop(held);
+                    self.unmake_stale(index, stale);
+                    return Some(view);
+                }
+                let old = view_at(shown as u32, (shown >> 32) as u32);
+                let kept = old.is_some_and(|old| match kin(&old, &view) {
+                    Kin::Same => true,
+                    kin => kin.kept(keep_shown()),
+                });
+                if shown == 0 || !kept {
+                    #[cfg(feature = "diagnostics")]
+                    note_before(index, shown, "neutral, not uploaded yet");
+                    self.quick_is(index, 0);
+                    self.tlas_gen_is(index, 0);
+                    self.made.set(index, 0);
+                    let kept = neutral_for(&view, self.at(index));
+                    self.put(index);
+                    self.clear_twin(index);
+                    self.keep(index, kept);
+                }
+                let slot = (std::ptr::from_ref(self) as usize, index, handle, key);
+                UPLOAD_WAITS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_or_insert_with(Default::default)
+                    .entry(std::sync::Arc::as_ptr(&copy) as usize)
+                    .or_insert_with(|| (copy, Vec::new(), 0))
+                    .1
+                    .push(slot);
+                UPLOAD_HELD[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                drop(held);
+                self.unmake_stale(index, stale);
+                return Some(view);
             }
             if !later
                 && !self.sampler
@@ -9483,7 +9667,10 @@ mod bake_flip_tests {
 
 #[cfg(test)]
 mod texture_safe_show_policy_tests {
-    use super::{SAFE_SHOW_MAX_WAIT_FRAMES, parse_safe_show, parse_show_after, requeue_flip_after};
+    use super::{
+        SAFE_SHOW_MAX_WAIT_FRAMES, UPLOAD_GIVE_UP, UploadWait, parse_safe_show, parse_show_after,
+        requeue_flip_after, show_uploaded, upload_wait,
+    };
     use std::ffi::OsStr;
 
     #[test]
@@ -9504,6 +9691,36 @@ mod texture_safe_show_policy_tests {
         assert_eq!(requeue_flip_after(50, 40, SAFE_SHOW_MAX_WAIT_FRAMES), None);
         assert_eq!(requeue_flip_after(0, 40, 0), None);
         assert_eq!(requeue_flip_after(40, 40, 0), None);
+    }
+
+    #[test]
+    fn a_held_slot_waits_for_its_upload_and_gives_up_after_a_while() {
+        let mut waited = 0;
+        for _ in 1..UPLOAD_GIVE_UP {
+            assert_eq!(upload_wait(u64::MAX, &mut waited), UploadWait::Keep);
+        }
+        assert_eq!(upload_wait(u64::MAX, &mut waited), UploadWait::GiveUp);
+        let mut waited = 5;
+        assert_eq!(upload_wait(41, &mut waited), UploadWait::Known(41));
+        assert_eq!(upload_wait(0, &mut waited), UploadWait::Known(0));
+        assert_eq!(waited, 5, "a known upload is not counted as a wait");
+    }
+
+    #[test]
+    fn an_upload_has_run_when_its_submission_has_finished() {
+        use crate::resource::upload_stamp_ran as ran;
+        assert!(!ran(u64::MAX, u64::MAX - 1), "none yet");
+        assert!(!ran(12, 11), "carried by a submission still running");
+        assert!(ran(12, 12));
+        assert!(ran(12, 99));
+        assert!(ran(0, 0), "done at once");
+    }
+
+    #[test]
+    fn slots_are_made_at_once_unless_asked() {
+        if std::env::var_os("VICTORY_SHOW_UPLOADED").is_none() {
+            assert!(!show_uploaded());
+        }
     }
 }
 

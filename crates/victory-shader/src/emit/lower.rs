@@ -31,6 +31,8 @@ mod hdr;
 pub(super) use hdr::code_table_start;
 
 mod minmax;
+mod post_dom;
+use post_dom::{PostDom, RegionWalker, exit_successors};
 #[cfg(not(test))]
 mod rayquery;
 #[cfg(test)]
@@ -423,6 +425,8 @@ struct Lower<'a> {
     /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
+    /// A folded program ([`with_folded`]): per IR block whether every lane runs it.
+    every_lane: Option<Vec<bool>>,
     /// A program with console lanes in a group of several host waves (not `halves`): the LDS
     /// dword of `wave_base`'s counter. A host need not give a host wave a wave-aligned run of
     /// flat thread ids (NVIDIA fills 2-D groups from 16 x 2 tiles), so the waves take their
@@ -590,190 +594,6 @@ fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
 /// run it again. (Not yet for the other programs: their translations stay as they were.)
 fn lane_regions_of(st: &Structured, group: bool) -> Option<Vec<(usize, Vec<bool>)>> {
     lane_regions_for(st, group, PAIR_MEETINGS.get())
-}
-
-fn exit_successors(st: &Structured) -> Option<Vec<Vec<usize>>> {
-    let mut succ: Vec<Vec<usize>> = vec![Vec::new(); st.exits.len()];
-    for (b, e) in st.exits.iter().enumerate() {
-        match *e {
-            LaneExit::Jump(t) => succ[b].push(t),
-            LaneExit::Branch { taken, not_taken, .. } => {
-                succ[b].push(taken);
-                succ[b].push(not_taken);
-            }
-            LaneExit::End => {}
-            LaneExit::Indirect => return None,
-        }
-    }
-    Some(succ)
-}
-
-/// Post-dominator tree over [`exit_successors`] built via the iterative
-/// Cooper-Harvey-Kennedy immediate post-dominator algorithm and Euler intervals
-/// for `O(1)` post-dominance queries (`post_dominates(cand, node)`).
-struct PostDom {
-    n: usize,
-    tin: Vec<u32>,
-    tout: Vec<u32>,
-}
-
-impl PostDom {
-    fn new(succ: &[Vec<usize>]) -> Self {
-        let n = succ.len();
-        let root = n;
-        let mut rev: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
-        for (b, edges) in succ.iter().enumerate() {
-            if edges.is_empty() {
-                rev[root].push(b);
-            } else {
-                for &t in edges {
-                    rev[t].push(b);
-                }
-            }
-        }
-
-        // Iterative postorder DFS on the reverse CFG starting from virtual `root`.
-        let mut seen = vec![false; n + 1];
-        let mut postorder = Vec::with_capacity(n + 1);
-        let mut stack: Vec<(usize, usize)> = vec![(root, 0)];
-        seen[root] = true;
-        while let Some((v, next_edge)) = stack.last_mut() {
-            let v = *v;
-            if *next_edge < rev[v].len() {
-                let c = rev[v][*next_edge];
-                *next_edge += 1;
-                if !seen[c] {
-                    seen[c] = true;
-                    stack.push((c, 0));
-                }
-            } else {
-                postorder.push(v);
-                stack.pop();
-            }
-        }
-
-        // Reverse-CFG RPO (virtual `root` is at index 0 with highest `post_num`).
-        let mut post_num = vec![usize::MAX; n + 1];
-        for (idx, &v) in postorder.iter().enumerate() {
-            post_num[v] = idx;
-        }
-        let mut ipdom = vec![usize::MAX; n + 1];
-        ipdom[root] = root;
-
-        let intersect = |ipdom: &[usize], post_num: &[usize], mut a: usize, mut b: usize| -> usize {
-            while a != b {
-                while post_num[a] < post_num[b] {
-                    a = ipdom[a];
-                }
-                while post_num[b] < post_num[a] {
-                    b = ipdom[b];
-                }
-            }
-            a
-        };
-
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for &b in postorder[..postorder.len().saturating_sub(1)].iter().rev() {
-                let new_ipdom = if succ[b].is_empty() {
-                    root
-                } else {
-                    let mut chosen = usize::MAX;
-                    for &s in &succ[b] {
-                        if ipdom[s] != usize::MAX {
-                            chosen = if chosen == usize::MAX {
-                                s
-                            } else {
-                                intersect(&ipdom, &post_num, s, chosen)
-                            };
-                        }
-                    }
-                    chosen
-                };
-                if new_ipdom != usize::MAX && ipdom[b] != new_ipdom {
-                    ipdom[b] = new_ipdom;
-                    changed = true;
-                }
-            }
-        }
-
-        // Build post-dominator tree children and assign Euler entry/exit times.
-        let mut children: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
-        for (b, &p) in ipdom.iter().enumerate().take(n) {
-            if p != usize::MAX {
-                children[p].push(b);
-            }
-        }
-        let mut tin = vec![u32::MAX; n + 1];
-        let mut tout = vec![0u32; n + 1];
-        let mut timer = 0u32;
-        let mut tree_stack: Vec<(usize, usize)> = vec![(root, 0)];
-        tin[root] = 0;
-        while let Some((v, next_child)) = tree_stack.last_mut() {
-            let v = *v;
-            if *next_child < children[v].len() {
-                let c = children[v][*next_child];
-                *next_child += 1;
-                timer += 1;
-                tin[c] = timer;
-                tree_stack.push((c, 0));
-            } else {
-                tout[v] = timer;
-                tree_stack.pop();
-            }
-        }
-
-        Self { n, tin, tout }
-    }
-
-    /// True when `cand` post-dominates `node` (matching the bitset behavior where
-    /// blocks with no path to any exit treat all blocks as post-dominators).
-    fn post_dominates(&self, cand: usize, node: usize) -> bool {
-        debug_assert!(cand < self.n && node < self.n);
-        if self.tin[node] == u32::MAX {
-            return true;
-        }
-        if self.tin[cand] == u32::MAX {
-            return false;
-        }
-        self.tin[cand] <= self.tin[node] && self.tout[node] <= self.tout[cand]
-    }
-}
-
-struct RegionWalker<'a> {
-    succ: &'a [Vec<usize>],
-    pdom: &'a PostDom,
-    seen: Vec<u32>,
-    stamp: u32,
-    stack: Vec<usize>,
-}
-
-impl<'a> RegionWalker<'a> {
-    fn new(succ: &'a [Vec<usize>], pdom: &'a PostDom) -> Self {
-        Self {
-            seen: vec![0; succ.len()],
-            succ,
-            pdom,
-            stamp: 0,
-            stack: Vec::new(),
-        }
-    }
-
-    fn visit(&mut self, d: usize, loops: bool, mut f: impl FnMut(usize)) {
-        self.stamp += 1;
-        let stamp = self.stamp;
-        self.stack.clear();
-        self.stack.extend(self.succ[d].iter().copied());
-        while let Some(b) = self.stack.pop() {
-            if self.seen[b] == stamp || (self.pdom.post_dominates(b, d) && !(loops && b == d)) {
-                continue;
-            }
-            self.seen[b] = stamp;
-            f(b);
-            self.stack.extend(self.succ[b].iter().copied());
-        }
-    }
 }
 
 fn lane_regions_for(st: &Structured, group: bool, loops: bool) -> Option<Vec<(usize, Vec<bool>)>> {
@@ -1654,10 +1474,32 @@ thread_local! {
     static NEEDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
     /// See [`with_local_waves`].
     static LOCAL_WAVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_folded`].
+    static FOLDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_exact_lds`].
+    static EXACT_LDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_local_waves_any`].
     static LOCAL_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_pair_meetings`].
     static PAIR_MEETINGS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Lowers a folded program (`crate::fold`) with join-fed lane masks preserved
+/// and per-block whole-wave knowledge kept across the fold boundary.
+pub(super) fn with_folded<R>(f: impl FnOnce() -> R) -> R {
+    let was = FOLDED.replace(true);
+    let r = f();
+    FOLDED.set(was);
+    r
+}
+
+/// Lowers a folded program ([`with_folded`]) with its LDS accesses ordered
+/// across the host wave's lanes.
+pub(super) fn with_exact_lds<R>(f: impl FnOnce() -> R) -> R {
+    let was = EXACT_LDS.replace(true);
+    let r = f();
+    EXACT_LDS.set(was);
+    r
 }
 
 /// LDS dwords a host thread group has (D3D12: 32 KiB).
@@ -2355,6 +2197,17 @@ impl<'a> Lower<'a> {
                 s.wave_size = Some(wave);
             }
         }
+        // `with_exact_lds`: a folded program's LDS accesses in order across its lanes.
+        if FOLDED.get()
+            && EXACT_LDS.get()
+            && s.lds_dwords > 0
+            && !split_lds
+            && let Some(all) = all_lane_blocks(x.st)
+        {
+            split_lds = true;
+            let n = all.len();
+            lds_meet = Some((all, vec![(false, false); n]));
+        }
         // The title's barriers a thread of the group may never reach, which
         // leaves the others waiting on the host: those in blocks some lanes
         // do not run, and all of them in a program with a loop closed by a
@@ -2543,6 +2396,7 @@ impl<'a> Lower<'a> {
             },
             exchange,
             clane: None,
+            every_lane: if FOLDED.get() { all_lane_blocks(x.st) } else { None },
             pair: None,
             halves,
             ticket,
@@ -2692,7 +2546,7 @@ impl<'a> Lower<'a> {
                         .bin(c, if signed { Bin::AShr } else { Bin::LShr }, x, left)
                 }
             };
-            self.write(inst, Reg::V(reg + k as u8), x, guard);
+            self.write(inst, Reg::V(reg + k as u16), x, guard);
         }
         Ok(())
     }
@@ -4436,7 +4290,7 @@ impl<'a> Lower<'a> {
     /// If instruction `(b, j)` is a `global_load_dword{,x2,x3,x4}` reading title
     /// memory by VGPR pair address (not inside an ordered section), returns
     /// `(base_lo_val, base_hi_val, dst_reg, byte_offset, dword_count)`.
-    fn global_load_info(&self, b: usize, j: usize) -> Option<(Value, Value, u8, i32, u8)> {
+    fn global_load_info(&self, b: usize, j: usize) -> Option<(Value, Value, u16, i32, u8)> {
         if self.sections.get(&b).is_some_and(|s| s.contains_key(&j)) {
             return None;
         }
@@ -4487,7 +4341,7 @@ impl<'a> Lower<'a> {
             return Ok(None);
         };
         let guard_key = self.x.st.guards[b][i];
-        let mut items: Vec<(usize, u8, i32, u8)> = vec![(i, dreg0, off0, n0)];
+        let mut items: Vec<(usize, u16, i32, u8)> = vec![(i, dreg0, off0, n0)];
         let mut min_off = off0;
         let mut max_end = off0 + 4 * i32::from(n0);
         for j in i + 1..self.x.p.blocks[b].insts.len() {
@@ -4608,7 +4462,7 @@ impl<'a> Lower<'a> {
         for &(j, dreg_j, _, n_j) in &items {
             let inst_j = &self.x.p.blocks[b].insts[j];
             for k in 0..n_j {
-                self.write(inst_j, Reg::V(dreg_j + k), final_vals[cursor], guard);
+                self.write(inst_j, Reg::V(dreg_j + u16::from(k)), final_vals[cursor], guard);
                 cursor += 1;
             }
         }
@@ -4638,7 +4492,7 @@ impl<'a> Lower<'a> {
             return Err("a global address not in VGPRs");
         };
         let word = |l: &mut Self, k: u8| -> Result<V, Why> {
-            let v = inst.read(Reg::V(areg + k)).ok_or("a global address")?;
+            let v = inst.read(Reg::V(areg + u16::from(k))).ok_or("a global address")?;
             l.i32_of(v)
         };
         let base = (word(self, 0)?, word(self, 1)?);
@@ -4663,7 +4517,7 @@ impl<'a> Lower<'a> {
             if self.memory_shares() {
                 let words = self.memory_near_words(lo, hi, base, guard, n);
                 for (k, x) in words.into_iter().enumerate() {
-                    self.write(inst, Reg::V(reg + k as u8), x, guard);
+                    self.write(inst, Reg::V(reg + k as u16), x, guard);
                 }
                 return Ok(());
             }
@@ -4674,7 +4528,7 @@ impl<'a> Lower<'a> {
             let pairs: Vec<(V, V)> = words.into_iter().map(|w| (w, zero)).collect();
             let words = self.end_guarded(gate, &pairs);
             for (k, x) in words.into_iter().enumerate() {
-                self.write(inst, Reg::V(reg + k as u8), x, guard);
+                self.write(inst, Reg::V(reg + k as u16), x, guard);
             }
             return Ok(());
         }
@@ -4888,7 +4742,9 @@ impl<'a> Lower<'a> {
                     .is_some_and(|all| all.get(b).copied().unwrap_or(false))
             })
         } else {
-            false
+            self.every_lane
+                .as_ref()
+                .is_some_and(|all| made.is_none_or(|b| all.get(b).copied().unwrap_or(false)))
         };
         if !self.x.st.active.contains(&lo) && !whole {
             if (self.exchange.is_some() && !self.local) || native_console {
@@ -5032,15 +4888,18 @@ impl<'a> Lower<'a> {
                 let x = self.src0.expect("checked");
                 self.as_float(x)
             }
-            Operand::Vector { reg, .. } | Operand::Scalar { code: reg, .. }
-                if !matches!(op, Operand::Scalar { code: NULL, .. }) =>
-            {
-                let r = if matches!(op, Operand::Vector { .. }) {
-                    Reg::V(reg)
-                } else {
-                    Reg::S(reg)
-                };
-                let val = inst.read(r).ok_or("an unread operand")?;
+            Operand::Vector { reg, .. } => {
+                let val = inst.read(Reg::V(reg)).ok_or("an unread operand")?;
+                match self.floats.get(&val) {
+                    Some(&f) => f,
+                    None => {
+                        let x = self.i32_of(val)?;
+                        self.as_float(x)
+                    }
+                }
+            }
+            Operand::Scalar { code, .. } if code != NULL => {
+                let val = inst.read(Reg::S(code)).ok_or("an unread operand")?;
                 match self.floats.get(&val) {
                     Some(&f) => f,
                     None => {
@@ -6504,7 +6363,7 @@ impl<'a> Lower<'a> {
     /// The value an image store at `inst` writes to all four channels from
     /// VGPRs `reg..reg + 4`, when all channels copy one word assembled from
     /// bit-field instructions.
-    fn packed_word(&self, inst: &Inst, reg: u8) -> Option<Value> {
+    fn packed_word(&self, inst: &Inst, reg: u16) -> Option<Value> {
         let writer = |v: Value| {
             self.x
                 .p
@@ -6530,7 +6389,7 @@ impl<'a> Lower<'a> {
             v
         };
         let first = source(inst.read(Reg::V(reg))?);
-        for k in 1..4u8 {
+        for k in 1..4u16 {
             if source(inst.read(Reg::V(reg + k))?) != first {
                 return None;
             }
@@ -6563,7 +6422,7 @@ impl<'a> Lower<'a> {
         };
         (0..n)
             .map(|k| {
-                let v = inst.read(Reg::V(reg + k)).ok_or("an unread operand")?;
+                let v = inst.read(Reg::V(reg + u16::from(k))).ok_or("an unread operand")?;
                 self.i32_of(v)
             })
             .collect()
@@ -6612,7 +6471,7 @@ impl<'a> Lower<'a> {
         };
         // ... of the thread's place: its x, or x | y (| z), as the program entered with them
         let input = |v: Value| p.inputs.iter().find(|i| i.1 == v).and_then(|i| match i.0 {
-            Reg::V(c @ 0..=2) => Some(c),
+            Reg::V(c @ 0..=2) => Some(c as u8),
             _ => None,
         });
         let mut parts: Vec<u8> = Vec::new();
@@ -7205,6 +7064,10 @@ impl<'a> Lower<'a> {
         {
             if self.lds_looped.contains(&(b, i)) {
                 // (in a loop the host waves take each on its own: a fence, no wait)
+                let (fence, void) = (self.s.m.i32(8), self.s.t.void);
+                self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
+            } else if FOLDED.get() && EXACT_LDS.get() && self.lds_meet.as_ref().is_some_and(|(all, _)| !all[b]) {
+                // (`with_exact_lds`: where not every lane runs, a fence; no wait)
                 let (fence, void) = (self.s.m.i32(8), self.s.t.void);
                 self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
             } else if self.lds_meet.as_ref().is_none_or(|(all, _)| all[b]) {
@@ -9969,7 +9832,7 @@ impl<'a> Lower<'a> {
                 let indexed_src = name != "v_movreld_b32";
                 let value = if indexed_src {
                     let mut r = self.s.m.i32(0);
-                    for k in 0..=255u8.saturating_sub(sreg) {
+                    for k in 0..=(crate::ir::MAX_VGPRS - 1).saturating_sub(sreg) {
                         let Some(x) = inst.read(Reg::V(sreg + k)) else {
                             break;
                         };
@@ -9985,7 +9848,7 @@ impl<'a> Lower<'a> {
                 if name == "v_movrels_b32" {
                     return int(self, value);
                 }
-                for k in 0..=255u8.saturating_sub(dreg) {
+                for k in 0..=(crate::ir::MAX_VGPRS - 1).saturating_sub(dreg) {
                     let Some(_) = inst.write(Reg::V(dreg + k)) else {
                         break;
                     };
@@ -12639,7 +12502,7 @@ impl<'a> Lower<'a> {
 
     /// `x` (an f16 in the low bits) as the low half of VGPR `reg`: 16-bit
     /// results keep the register's high half (GFX10).
-    fn low_half(&mut self, inst: &Inst, reg: u8, x: V) -> V {
+    fn low_half(&mut self, inst: &Inst, reg: u16, x: V) -> V {
         let c = self.cur;
         let old = match inst.read(Reg::V(reg)).map(|o| self.i32_of(o)) {
             Some(Ok(o)) => o,
@@ -12696,7 +12559,7 @@ impl<'a> Lower<'a> {
         let mut regs = Vec::new();
         for a in addr {
             if let Operand::Vector { reg, dwords } = *a {
-                regs.extend((0..dwords).map(|k| reg + k));
+                regs.extend((0..dwords).map(|k| reg + u16::from(k)));
             }
         }
         // Full 32-bit address VGPR at `reg_idx` (offset, bias, z-compare).
@@ -12901,7 +12764,7 @@ impl<'a> Lower<'a> {
             for k in 0..4u8 {
                 // d16: two f16 channels per VGPR, low half first.
                 let r = if *d16 { k / 2 } else { k };
-                let v = inst.read(Reg::V(reg + r)).ok_or("image store data")?;
+                let v = inst.read(Reg::V(reg + u16::from(r))).ok_or("image store data")?;
                 vals.push(if *d16 {
                     let mut x = self.i32_of(v)?;
                     if k % 2 == 1 {
@@ -12979,7 +12842,7 @@ impl<'a> Lower<'a> {
                 } else {
                     self.s.m.extract(c, d, ch)
                 };
-                self.write(inst, Reg::V(reg + k as u8), x, guard);
+                self.write(inst, Reg::V(reg + k as u16), x, guard);
             }
             return Ok(());
         }
@@ -13097,7 +12960,7 @@ impl<'a> Lower<'a> {
                         &[h, sh, cs[0], c1, c2, clamped],
                     );
                     let x = self.as_int(lod);
-                    self.write(inst, Reg::V(reg + k as u8), x, guard);
+                    self.write(inst, Reg::V(reg + k as u16), x, guard);
                 }
                 return Ok(());
             }
@@ -13544,7 +13407,7 @@ impl<'a> Lower<'a> {
                 .collect();
         }
         for (k, x) in xs.into_iter().enumerate() {
-            self.write(inst, Reg::V(reg + k as u8), x, guard);
+            self.write(inst, Reg::V(reg + k as u16), x, guard);
         }
         Ok(())
     }
@@ -13667,7 +13530,7 @@ impl<'a> Lower<'a> {
             return Err("a buffer address");
         };
         let vaddr = |l: &mut Self, k: u8| -> Result<V, Why> {
-            let v = inst.read(Reg::V(areg + k)).ok_or("a buffer address")?;
+            let v = inst.read(Reg::V(areg + u16::from(k))).ok_or("a buffer address")?;
             l.i32_of(v)
         };
         let index = if *idxen { Some(vaddr(self, 0)?) } else { None };
@@ -13747,7 +13610,7 @@ impl<'a> Lower<'a> {
                 let four = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, byte, four);
                 let x = self.cbuffer_dword(h, a);
-                self.write(inst, Reg::V(reg + k as u8), x, guard);
+                self.write(inst, Reg::V(reg + k as u16), x, guard);
             }
             return Ok(());
         }
@@ -14015,7 +13878,7 @@ impl<'a> Lower<'a> {
                 xs = self.d16_channels(f, xs)?;
             }
             for (k, x) in xs.into_iter().enumerate() {
-                self.write(inst, Reg::V(reg + k as u8), x, guard);
+                self.write(inst, Reg::V(reg + k as u16), x, guard);
             }
             return Ok(());
         }
@@ -14111,14 +13974,14 @@ impl<'a> Lower<'a> {
                         None => h,
                     });
                 }
-                self.write(inst, Reg::V(reg + k as u8), x.expect("a channel"), guard);
+                self.write(inst, Reg::V(reg + k as u16), x.expect("a channel"), guard);
             }
             return Ok(());
         }
         for k in 0..count {
             let x = self.s.m.extract(c, r, k);
             let x = self.as_int(x);
-            self.write(inst, Reg::V(reg + k as u8), x, guard);
+            self.write(inst, Reg::V(reg + k as u16), x, guard);
         }
         Ok(())
     }
@@ -14664,7 +14527,8 @@ impl<'a> Lower<'a> {
         // lowered they keep drawing with that zero.
         static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let strict = *STRICT.get_or_init(|| std::env::var_os("VICTORY_STRICT_JOINS").is_some());
-        let mut work: Vec<Value> = if strict {
+        let folded = FOLDED.get();
+        let mut work: Vec<Value> = if strict || folded {
             self.read_phis.iter().copied().collect()
         } else {
             Vec::new()
@@ -14674,7 +14538,8 @@ impl<'a> Lower<'a> {
                 continue;
             };
             for &a in &p.blocks[b].phis[i].args {
-                if self.phi_at.contains_key(&a) && self.read_phis.insert(a) {
+                let taken = strict || st.masks.contains_key(&a) || st.highs.contains_key(&a);
+                if taken && self.phi_at.contains_key(&a) && self.read_phis.insert(a) {
                     work.push(a);
                 }
             }

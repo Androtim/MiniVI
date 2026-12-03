@@ -2785,6 +2785,7 @@ impl State {
         // shortcut: what the title writes into such buffers between lists
         // of one frame is seen a frame late.
         let frame = crate::frame::current();
+        let ordered = crate::host::heap_order::on().then(crate::host::heap_order::open);
         if host.buffer_frame.swap(frame, Ordering::Relaxed) == frame {
             return Some(gpu);
         }
@@ -2793,16 +2794,24 @@ impl State {
         if crate::host::aside::on() {
             let at = std::ptr::from_ref(heap) as usize;
             list.refreshes_coming(move || {
-                crate::descriptor::with_heap(at, |heap| {
+                let found = crate::descriptor::with_heap(at, |heap| {
                     // The list retains the original stride buffer. A newly
                     // allocated heap at the same CPU address has another one.
                     heap.host().filter(|h| h.strides_gpu() == Some(gpu)).map(|h| heap_buffer_pass(heap, h, frame))
                 })
                     .flatten()
-                    .unwrap_or_default()
+                    .unwrap_or_default();
+                if let Some(open) = ordered {
+                    crate::host::heap_order::push(open, &found);
+                }
+                found
             });
         } else {
-            for (shadow, from, to) in heap_buffer_pass(heap, host, frame) {
+            let found = heap_buffer_pass(heap, host, frame);
+            if let Some(open) = ordered {
+                crate::host::heap_order::push(open, &found);
+            }
+            for (shadow, from, to) in found {
                 shadow.refresh(list, from, to - from);
             }
         }
@@ -3551,9 +3560,16 @@ impl State {
             before(0, || host.texture_slots_waiting(frame));
         }
         let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
+        // With thin lists and `VICTORY_THIN_UPLOAD_ORDER`: open before slots are taken out
+        // of the due queue so the next submission claims these uploads ahead of lists that
+        // read those slots (`crate::texture::hoist`).
+        let mut hoisting = (!baking && crate::texture::hoist::on()).then(crate::texture::hoist::open);
         // (And what the queue knew of each, `known`: see `Tells`.)
         let (mut due, mut known, census) =
             before(2, || host.texture_slots_due_known(frame, if baking { 1 << 16 } else { 4096 }));
+        if due.is_empty() {
+            drop(hoisting.take());
+        }
         // (Those that are due later after all that are due.)
         let on_time = due.len();
         if baking {

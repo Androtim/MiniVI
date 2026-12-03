@@ -571,6 +571,68 @@ pub struct UserData {
     pub dword: u32,
 }
 
+thread_local! {
+    /// First 16 lowercase hex digits of the container's BLAKE3 being translated on this thread.
+    static PROGRAM: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Runs `f` with `hash` (first 16 hex digits of the container's BLAKE3) as the current program,
+/// restoring the outer value on drop (including unwinding).
+///
+/// Ported from `TrustNo1/Darner` (GPL-3.0).
+pub fn with_program<T>(hash: &str, f: impl FnOnce() -> T) -> T {
+    struct Restore(String);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PROGRAM.with_borrow_mut(|p| p.clone_from(&self.0));
+        }
+    }
+    let _restore = Restore(PROGRAM.with_borrow_mut(|p| {
+        let outer = p.clone();
+        hash.clone_into(p);
+        outer
+    }));
+    f()
+}
+
+/// Parses `VICTORY_EXACT64`: `None` off, `Some(empty)` all programs, else hash prefixes.
+fn exact64_list(v: Option<&str>) -> Option<Vec<String>> {
+    let v = v?.trim();
+    match v {
+        "" | "0" => None,
+        "1" => Some(Vec::new()),
+        _ => Some(
+            v.split([',', '+'])
+                .map(|h| h.trim().to_ascii_lowercase())
+                .filter(|h| !h.is_empty())
+                .collect(),
+        ),
+    }
+}
+
+fn exact64_matches(program: &str, list: Option<&[String]>) -> bool {
+    let Some(list) = list else { return false };
+    !program.is_empty() && (list.is_empty() || list.iter().any(|h| program.starts_with(h.as_str())))
+}
+
+/// Whether the current container is configured (`VICTORY_EXACT64`) for exact 64-lane folding
+/// instead of approximate local-wave fallback.
+fn exact64() -> bool {
+    #[cfg(test)]
+    if let Some(override_v) = TEST_EXACT64.with(|c| c.borrow().clone()) {
+        let list = exact64_list(Some(override_v.as_str()));
+        return PROGRAM.with_borrow(|p| exact64_matches(p, list.as_deref()));
+    }
+    static LIST: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| exact64_list(std::env::var("VICTORY_EXACT64").ok().as_deref()));
+    PROGRAM.with_borrow(|p| exact64_matches(p, list.as_deref()))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_EXACT64: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
 ///
@@ -581,11 +643,14 @@ pub struct UserData {
 /// already translated came out changed (an extra evaluation in each), for
 /// the sake of 9 that did not translate.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
-    lower::intersect::with_program(container, || match translate_plain(container) {
-        Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
-            lower::with_first_half_pairs(|| translate_plain(container))
-        }
-        other => other,
+    let hash = blake3::hash(container).to_hex();
+    with_program(&hash.as_str()[..16], || {
+        lower::intersect::with_program(container, || match translate_plain(container) {
+            Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
+                lower::with_first_half_pairs(|| translate_plain(container))
+            }
+            other => other,
+        })
     })
 }
 
@@ -802,6 +867,20 @@ fn emit_once(
                 }
             }
         }
+        // `VICTORY_EXACT64=<hash prefix>,...`: fold selected console wave64 compute shaders
+        // (such as the two temporal-resolve reflection shaders) with cross-half LDS ordering so
+        // they keep exact 64-lane wave semantics instead of falling back to local half-waves.
+        // Ported from `TrustNo1/Darner` (GPL-3.0).
+        if exact64() {
+            let again = lower::with_exact_lds(|| folded(c, native, why));
+            if why {
+                match &again {
+                    Ok(_) => eprintln!("WAVE64-RETRY folded exactly: Ok"),
+                    Err(e) => eprintln!("WAVE64-RETRY folded exactly: {e}"),
+                }
+            }
+            return again;
+        }
         // Off unless asked for (`VICTORY_WAVE_WIDE=1`), for a console wave run as two host
         // waves: this form puts group barriers inside branches and loops, and runs 121-124
         // lost the card in a submission of two programs that had just moved to it
@@ -961,6 +1040,118 @@ fn emit_once(
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
     emit_program(c, native, &p, &st, &io, &res).and_then(supported)
+}
+
+/// Whether `i` exchanges values across lanes or meets at a group barrier (wave-wide under folding).
+fn shares_lanes(i: &ir::Inst) -> bool {
+    let n = i.name();
+    n == "s_barrier"
+        || matches!(i.fields, crate::gfx10::Fields::Ds { .. }) && !(n.starts_with("ds_swizzle") || n.contains("permute"))
+}
+
+/// Branches a folded program takes wave-wide: every branch on a lane mask when the program uses
+/// LDS or group barriers, else none.
+///
+/// Ported from `TrustNo1/Darner` (GPL-3.0).
+pub(crate) fn wave_wide_branches(p: &ir::Program, st: &structure::Structured) -> std::collections::HashSet<usize> {
+    if !p.blocks.iter().flat_map(|b| &b.insts).any(shares_lanes) {
+        return std::collections::HashSet::new();
+    }
+    (0..p.blocks.len()).filter(|&b| st.wave_any.get(b).copied().flatten().is_some()).collect()
+}
+
+/// Whether the console code sets EXEC to every lane (`s_or_saveexec_b64 s[0:1], -1`,
+/// `s_mov_b64 exec, -1`): lanes that left come back.
+fn widens_exec(native: &NativeProgram) -> bool {
+    use crate::gfx10::{Fields, Operand};
+    let code = native.patched_code();
+    let Ok(list) = crate::gfx10::decode(&code) else { return false };
+    list.iter().any(|i| {
+        let Some(name) = i.name() else { return false };
+        let Fields::Sop { dst, src, .. } = i.fields(true) else { return false };
+        // (-1 is the inline constant 193)
+        src.iter().any(|s| matches!(s, Operand::Const(193)))
+            && (name.contains("saveexec") || matches!(dst, Some(Operand::Scalar { code: 126, .. })))
+    })
+}
+
+/// `native` folded so two consecutive console lanes share each lane of a 32-lane host wave
+/// (`crate::fold`), keeping exact 64-lane semantics.
+///
+/// Ported from `TrustNo1/Darner` (GPL-3.0).
+fn folded(c: &Container, native: &NativeProgram, why: bool) -> Result<HostShader, ShaderError> {
+    let (f, info) = crate::fold::fold(native).map_err(|(offset, what)| ShaderError::Unsupported { offset, what })?;
+    if why {
+        eprintln!(
+            "WAVE64-FOLD {} console VGPRs, {} host threads per group, {} bytes of code",
+            info.console_vgprs,
+            info.host_threads,
+            f.code.len()
+        );
+    }
+    if why && let Some(dir) = std::env::var_os("VICTORY_FOLD_DUMP") {
+        let mut text = String::new();
+        for i in crate::gfx10::decode(&f.code).unwrap_or_default() {
+            let words: Vec<String> = i.words.iter().map(|w| format!("{w:08X}")).collect();
+            text.push_str(&format!("{:06x}: {:<28} {}\n", i.offset, words.join(" "), i.text(false)));
+        }
+        let name = c.digest.iter().take(8).map(|b| format!("{b:02x}")).collect::<String>();
+        let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{name}.fold.txt")), text);
+    }
+    let p = crate::spill::build(&f)?;
+    let exec_branches: std::collections::HashSet<usize> = p
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| {
+            matches!(b.exit, ir::Exit::Branch { .. })
+                && b.insts.last().is_some_and(|i| matches!(i.name(), "s_cbranch_execz" | "s_cbranch_execnz"))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let wide_exec = |what: &str| {
+        if why {
+            eprintln!("WAVE64-FOLD {what}: {} EXEC branches taken wave-wide", exec_branches.len());
+        }
+        match structure::structure_wide(&p, &exec_branches) {
+            Ok(st) => {
+                let more = wave_wide_branches(&p, &st);
+                if more.is_subset(&exec_branches) {
+                    Ok(st)
+                } else {
+                    let all: std::collections::HashSet<usize> = exec_branches.union(&more).copied().collect();
+                    if why {
+                        eprintln!("WAVE64-FOLD LDS or barriers: {} lane-mask branches taken wave-wide", all.len());
+                    }
+                    structure::structure_wide(&p, &all)
+                }
+            }
+            e => e,
+        }
+    };
+    let st = if widens_exec(native) {
+        wide_exec("EXEC set to every lane again")
+    } else {
+        match structure::structure(&p) {
+            Err(ShaderError::Isa { reason: "lane conditions too large", .. }) => wide_exec("lane conditions too large"),
+            Ok(st) => {
+                let wide = wave_wide_branches(&p, &st);
+                if wide.is_empty() {
+                    Ok(st)
+                } else {
+                    if why {
+                        eprintln!("WAVE64-FOLD LDS or barriers: {} lane-mask branches taken wave-wide", wide.len());
+                    }
+                    structure::structure_wide(&p, &wide)
+                }
+            }
+            Err(e) => Err(e),
+        }
+    };
+    let res = resource::track(&p, &f.layout, f.stage, st.as_ref().ok())?;
+    let io = io::raise(&p, &f)?;
+    let st = st?;
+    lower::with_folded(|| emit(c, &f, &p, &st, &io, &res))
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
@@ -3908,5 +4099,64 @@ mod barycentric_tests {
             assert!(super::is_widened_64_thread_shader(&digest));
         }
         assert!(!super::is_widened_64_thread_shader(&[0u8; 16]));
+    }
+
+    #[test]
+    fn exact64_list_and_with_program_restore() {
+        assert_eq!(super::exact64_list(None), None);
+        assert_eq!(super::exact64_list(Some("")), None);
+        assert_eq!(super::exact64_list(Some("0")), None);
+        assert_eq!(super::exact64_list(Some("1")), Some(Vec::new()));
+        let list = super::exact64_list(Some("71883e40620a567a+7168dd781ca7efb9"));
+        assert_eq!(
+            list.as_deref(),
+            Some(&["71883e40620a567a".to_owned(), "7168dd781ca7efb9".to_owned()][..])
+        );
+        assert!(super::exact64_matches("71883e40620a567a", list.as_deref()));
+        assert!(super::exact64_matches("7168dd781ca7efb9", list.as_deref()));
+        assert!(!super::exact64_matches("34992f2b65a789a5", list.as_deref()));
+        assert!(!super::exact64_matches("", Some(&[])));
+        assert!(super::exact64_matches("34992f2b65a789a5", Some(&[])));
+
+        super::with_program("71883e40620a567a", || {
+            let _ = std::panic::catch_unwind(|| super::with_program("bad0000000000000", || panic!("boom")));
+            super::PROGRAM.with_borrow(|p| assert_eq!(p, "71883e40620a567a"));
+        });
+        super::PROGRAM.with_borrow(|p| assert!(p.is_empty()));
+    }
+
+    #[test]
+    fn exact64_fold_translates_wave64_compute_with_exact_lds() {
+        let was_exact = super::TEST_EXACT64.with(|c| c.borrow_mut().replace("1".to_owned()));
+        let was_wave = super::lower::TEST_HOST_WAVE.replace(Some(32));
+        // Minimal wave64 CS (64x1x1 threads, 4 VGPRs): computes a 64-lane ballot + v_readlane
+        // across halves, then exits cleanly.
+        let words: &[u32] = &[
+            0xD765_0000, 0x0001_00C1, // v_mbcnt_lo_u32_b32 v0, -1, 0
+            0x7E02_0281,              // v_mov_b32 v1, 1
+            0xD56A_0002, 0x0002_0001, // v_readlane_b32 s2, v1, 0
+            0x7E04_0202,              // v_mov_b32 v2, s2
+            0xBF81_0000,              // s_endpgm
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 4,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: crate::native::StageIo::Cs(crate::native::ComputeIo {
+                rsrc2: (1 << 15),
+                threads: [64, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let container_bytes = crate::dxbc::build(&[]);
+        let c = Container::parse(&container_bytes).unwrap();
+        let res = super::lower::with_exact_lds(|| super::folded(&c, &native, false));
+        super::lower::TEST_HOST_WAVE.set(was_wave);
+        super::TEST_EXACT64.with(|cell| *cell.borrow_mut() = was_exact);
+        let shader = res.expect("folded CS must emit");
+        assert_eq!(shader.stage, HwStage::Cs);
+        assert!(!shader.dxil.is_empty());
     }
 }

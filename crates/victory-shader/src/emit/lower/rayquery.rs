@@ -685,7 +685,7 @@ fn read_op_word(inst: &Inst, op: &Operand, word: u8) -> Option<Value> {
         Operand::Scalar { code, .. } if code != crate::gfx10::NULL => {
             inst.read(Reg::S(code + word))
         }
-        Operand::Vector { reg, .. } => inst.read(Reg::V(reg + word)),
+        Operand::Vector { reg, .. } => inst.read(Reg::V(reg + u16::from(word))),
         _ => None,
     }
 }
