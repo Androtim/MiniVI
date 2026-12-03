@@ -3,6 +3,7 @@
 //! only until the next build of anything.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 fn files(dir: &Path, out: &mut Vec<PathBuf>, dirs: &mut Vec<PathBuf>) {
     dirs.push(dir.to_path_buf());
@@ -14,6 +15,103 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>, dirs: &mut Vec<PathBuf>) {
             out.push(path);
         }
     }
+}
+
+fn resolve_git_dir(root: &Path) -> Option<PathBuf> {
+    let dot_git = root.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    let text = std::fs::read_to_string(&dot_git).ok()?;
+    let rest = text.trim().strip_prefix("gitdir:")?.trim();
+    let path = PathBuf::from(rest);
+    Some(if path.is_absolute() { path } else { root.join(path) })
+}
+
+fn watch_git_head(root: &Path) {
+    let Some(git_dir) = resolve_git_dir(root) else { return };
+    let head = git_dir.join("HEAD");
+    if head.is_file() {
+        println!("cargo:rerun-if-changed={}", head.display());
+        if let Ok(contents) = std::fs::read_to_string(&head)
+            && let Some(ref_name) = contents.trim().strip_prefix("ref:")
+        {
+            let ref_path = git_dir.join(ref_name.trim());
+            if ref_path.is_file() {
+                println!("cargo:rerun-if-changed={}", ref_path.display());
+            }
+        }
+    }
+    let packed = git_dir.join("packed-refs");
+    if packed.is_file() {
+        println!("cargo:rerun-if-changed={}", packed.display());
+    }
+    let tags = git_dir.join("refs").join("tags");
+    if tags.is_dir() {
+        println!("cargo:rerun-if-changed={}", tags.display());
+    }
+    let common = git_dir.join("commondir");
+    if let Ok(rel) = std::fs::read_to_string(&common) {
+        let common_dir = git_dir.join(rel.trim());
+        let common_packed = common_dir.join("packed-refs");
+        if common_packed.is_file() {
+            println!("cargo:rerun-if-changed={}", common_packed.display());
+        }
+        let common_tags = common_dir.join("refs").join("tags");
+        if common_tags.is_dir() {
+            println!("cargo:rerun-if-changed={}", common_tags.display());
+        }
+    }
+}
+
+fn git_output(root: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("git").arg("-C").arg(root).args(args).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8(out.stdout).ok()?;
+    let trimmed = s.trim();
+    if trimmed.is_empty() { None } else { Some(trimmed.to_owned()) }
+}
+
+fn sanitize_version(raw: &str) -> Option<String> {
+    let clean: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_graphic())
+        .take(32)
+        .collect();
+    if clean.is_empty() { None } else { Some(clean) }
+}
+
+fn build_version(root: &Path) -> String {
+    println!("cargo:rerun-if-env-changed=MINIVI_BUILD_VERSION");
+    println!("cargo:rerun-if-env-changed=GITHUB_REF");
+    println!("cargo:rerun-if-env-changed=GITHUB_REF_NAME");
+    watch_git_head(root);
+
+    if let Ok(v) = std::env::var("MINIVI_BUILD_VERSION")
+        && let Some(clean) = sanitize_version(&v)
+    {
+        return clean;
+    }
+    if std::env::var("GITHUB_REF").is_ok_and(|r| r.starts_with("refs/tags/"))
+        && let Ok(v) = std::env::var("GITHUB_REF_NAME")
+        && let Some(clean) = sanitize_version(&v)
+    {
+        return clean;
+    }
+    if let Some(tag) = git_output(root, &["describe", "--tags", "--exact-match"])
+        && let Some(clean) = sanitize_version(&tag)
+    {
+        return clean;
+    }
+    if let Some(sha) = git_output(root, &["rev-parse", "--short=7", "HEAD"])
+        && let Some(clean) = sanitize_version(&sha)
+    {
+        return clean;
+    }
+    std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "unknown".to_owned())
 }
 
 fn main() {
@@ -47,4 +145,5 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rustc-env=VICTORY_TRANSLATOR={}", hash.finalize().to_hex());
+    println!("cargo:rustc-env=VICTORY_BUILD_VERSION={}", build_version(&root));
 }

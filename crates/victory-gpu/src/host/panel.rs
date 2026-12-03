@@ -270,17 +270,48 @@ fn pc_lines(pc: Pc) -> [String; 2] {
     ]
 }
 
-/// The panel's title line.
-const HEADER: &str = "MINIVI STATS (F3)               F1: MENU";
+/// The panel's title line, embedding the compile-time build version so screenshots
+/// identify the exact build without needing a log file.
+fn header(version: &str) -> String {
+    const RIGHT: &str = "F1: MENU";
+    // "MINIVI " (7) + up to 19 version chars + " (F3)" (5) + 1 space + "F1: MENU" (8) = 40.
+    let clean: String = version
+        .trim()
+        .bytes()
+        .map(|b| {
+            let up = b.to_ascii_uppercase();
+            if up != b' ' && glyph(up) != glyph(b'#') { up as char } else { '-' }
+        })
+        .take(19)
+        .collect();
+    let left = if clean.is_empty() {
+        "MINIVI STATS (F3)".to_owned()
+    } else {
+        format!("MINIVI {clean} (F3)")
+    };
+    let gap = (COLUMNS as usize).saturating_sub(left.len() + RIGHT.len()).max(1);
+    format!("{left}{}{RIGHT}", " ".repeat(gap))
+}
 
 /// The line that names the graphs, top to bottom.
 const LEGEND: &str = "GRAPHS 2 MIN: FPS/60 CPU RAM/PC VRAM";
 
-/// The frame generation line: `per` frames shown for each one rendered.
-fn generated(fps: f64, per: u32) -> String {
+/// Short ray-tracing mode tag for the stats overlay.
+fn rt_label(hw_rt: bool, sw_rt: bool) -> &'static str {
+    if hw_rt {
+        "RT HW"
+    } else if sw_rt {
+        "RT SW"
+    } else {
+        "RT OFF"
+    }
+}
+
+/// The frame generation + ray-tracing mode line: `per` frames shown for each one rendered.
+fn generated(fps: f64, per: u32, rt: &str) -> String {
     match per {
-        0 | 1 => "FRAME GEN OFF".to_owned(),
-        per => format!("FRAME GEN {per}X  SHOWN {:.1} FPS", fps * f64::from(per)),
+        0 | 1 => format!("FRAME GEN OFF  {rt}"),
+        per => format!("FRAME GEN {per}X  SHOWN {:.1} FPS  {rt}", fps * f64::from(per)),
     }
 }
 
@@ -293,10 +324,11 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, host: &Host
     let idle = (c[1] / 1e3).min(ms);
     let fps = 1e3 / ms.max(0.001);
     let [cpu, free] = pc_lines(pc);
+    let rt = rt_label(crate::hwrt::active(), crate::switch::on("VICTORY_BVH_BUILDER"));
     vec![
-        HEADER.to_owned(),
+        header(crate::BUILD_VERSION),
         format!("FPS {fps:.1}  FRAME {ms:.1} MS  LONGEST {worst:.0}"),
-        generated(fps, crate::streamline::shown_per_frame()),
+        generated(fps, crate::streamline::shown_per_frame(), rt),
         format!("DRAWS {:.0}  DROPPED {:.0}", c[10], c[8]),
         format!("SUBMIT BUSY {:.1}  WAITS FOR GPU {:.1}", c[0] / 1e3, c[3] / 1e3),
         format!("GPU BUSY {:.1}  IDLE BEHIND US {:.1}", ms - idle, c[2] / 1e3),
@@ -623,12 +655,14 @@ mod tests {
         }
     }
 
-    /// The frame generation line fits the box and says what is shown.
+    /// The frame generation + RT line fits the box and says what is shown.
     #[test]
     fn generated_frames_are_told() {
-        assert_eq!(generated(27.5, 1), "FRAME GEN OFF");
-        assert_eq!(generated(27.5, 6), "FRAME GEN 6X  SHOWN 165.0 FPS");
-        assert!(generated(999.9, 6).len() <= COLUMNS as usize);
+        assert_eq!(generated(27.5, 1, rt_label(false, false)), "FRAME GEN OFF  RT OFF");
+        assert_eq!(generated(27.5, 1, rt_label(true, false)), "FRAME GEN OFF  RT HW");
+        assert_eq!(generated(27.5, 1, rt_label(false, true)), "FRAME GEN OFF  RT SW");
+        assert_eq!(generated(27.5, 6, rt_label(true, false)), "FRAME GEN 6X  SHOWN 165.0 FPS  RT HW");
+        assert!(generated(999.9, 6, rt_label(false, false)).len() <= COLUMNS as usize);
     }
 
     #[test]
@@ -699,8 +733,24 @@ mod tests {
     #[test]
     fn the_pc_lines_fit() {
         let pc = Pc { cpu_game: 100.0, cpu_pc: 100.0, free: 127 << 30, total: 128 << 30, commit_left: 199 << 30 };
-        for line in pc_lines(pc).iter().map(String::as_str).chain([HEADER, LEGEND]) {
+        let hdr = header(crate::BUILD_VERSION);
+        for line in pc_lines(pc).iter().map(String::as_str).chain([hdr.as_str(), LEGEND]) {
             assert!(line.len() <= COLUMNS as usize, "{line}");
+            assert!(line.bytes().all(|c| glyph(c) != glyph(b'#')), "{line}");
+        }
+    }
+
+    /// The header embeds the build version cleanly across release tags, short SHAs,
+    /// empty strings, and overlong/non-font strings.
+    #[test]
+    fn header_shows_version_and_fits_box() {
+        assert_eq!(header("v2026.12.03.04"), "MINIVI V2026.12.03.04 (F3)      F1: MENU");
+        assert_eq!(header("50e503c"), "MINIVI 50E503C (F3)             F1: MENU");
+        assert_eq!(header(""), "MINIVI STATS (F3)               F1: MENU");
+        for sample in [crate::BUILD_VERSION, "v2026.12.03.04", "50e503c", "", "v2026.12.03.04-beta~1234567890"] {
+            let line = header(sample);
+            assert_eq!(line.len(), COLUMNS as usize, "{sample} -> {line}");
+            assert!(line.ends_with("F1: MENU"), "{line}");
             assert!(line.bytes().all(|c| glyph(c) != glyph(b'#')), "{line}");
         }
     }
