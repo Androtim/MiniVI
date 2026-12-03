@@ -403,3 +403,84 @@ fn a_tables_raw_buffer_is_read_at_its_raw_twin() {
         assert_eq!(got[..2], [0, 6], "{label}");
     }
 }
+
+/// `VICTORY_NAN_SCRUB` on `image_store`: scrubs float NaNs and canonical NaN
+/// bit patterns to `0.0` while preserving `0xFFFFFFFF` integer masks in mode `1`
+/// and keeping infinities intact unless `VICTORY_NAN_SCRUB_STORE_INF=0`.
+#[test]
+fn image_store_nan_scrub_modes_work_on_gpu() {
+    struct ScrubGuard;
+    impl Drop for ScrubGuard {
+        fn drop(&mut self) {
+            super::lower::hdr::TEST_NAN_SCRUB.set(None);
+            super::lower::hdr::TEST_NAN_SCRUB_INF.set(None);
+            super::lower::hdr::TEST_NAN_SCRUB_STORE_INF.set(None);
+            super::lower::hdr::TEST_NAN_EXACT.set(None);
+        }
+    }
+    let _guard = ScrubGuard;
+
+    // Writes v[3:6] to texture slot 0 (`View::TextureUav` as dwords):
+    //   v3 = (+inf) - (+inf) -> float arithmetic NaN (tracked in `Lower::floats`)
+    //   v4 = (+inf) + (+inf) -> +Inf float (tracked in `Lower::floats`)
+    //   v5 = 0xFFFF_FFFF     -> all-ones integer mask (not in `Lower::floats`)
+    //   v6 = 0x7FC0_0000     -> copied quiet NaN bits (not in `Lower::floats`)
+    let words = [
+        0xF40C_0201u32, // s_load_dwordx8 s[8:15], s[2:3], 0
+        0xFA00_0000,
+        0x7E00_0280, // v_mov_b32 v0, 0
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0x7E06_02FF, // v_mov_b32 v3, 0x7f800000
+        0x7F80_0000,
+        0x0806_0703, // v_sub_f32 v3, v3, v3 (NaN, known float)
+        0x7E08_02FF, // v_mov_b32 v4, 0x7f800000
+        0x7F80_0000,
+        0x0608_0904, // v_add_f32 v4, v4, v4 (+Inf, known float)
+        0x7E0A_02C1, // v_mov_b32 v5, -1 (0xFFFFFFFF)
+        0x7E0C_02FF, // v_mov_b32 v6, 0x7fc00000
+        0x7FC0_0000,
+        0xF020_1F08, // image_store v[3:6], v[0:1], s[8:15] dmask:0xf 2D
+        0x0002_0300,
+        0xBE84_0380, // s_mov_b32 s4, 0
+        0xBE85_0380, // s_mov_b32 s5, 0
+    ];
+    let texel = [[0.0; 4]; 1];
+    let views = [
+        View::TextureUav(1, 1),
+        View::Texture(1, 1, &texel),
+        View::RawUav(2),
+    ];
+
+    // Mode 1, default STORE_INF=1: scrubs float NaN & copied qNaN to 0, keeps +Inf & 0xFFFFFFFF.
+    super::lower::hdr::TEST_NAN_SCRUB.set(Some(1));
+    super::lower::hdr::TEST_NAN_SCRUB_STORE_INF.set(Some(true));
+    super::lower::hdr::TEST_NAN_SCRUB_INF.set(Some(true));
+    let shader = build(&[TABLE, &words, STORE].concat(), (8, 0)).expect("translates");
+    for (label, got) in run(&shader, &views) {
+        assert_eq!(got[0], 0, "{label}: arithmetic NaN must scrub to 0");
+        assert_eq!(got[1], 0x7F80_0000, "{label}: +Inf must stay +Inf with STORE_INF=1");
+        assert_eq!(got[2], 0xFFFF_FFFF, "{label}: 0xFFFFFFFF integer mask must survive mode 1");
+        assert_eq!(got[3], 0, "{label}: 0x7FC00000 qNaN must scrub to 0 in mode 1");
+    }
+
+    // Mode 1, STORE_INF=0, INF=1: +Inf is held at 65504.0 (`0x477FE000`).
+    super::lower::hdr::TEST_NAN_SCRUB_STORE_INF.set(Some(false));
+    let shader = build(&[TABLE, &words, STORE].concat(), (8, 0)).expect("translates");
+    for (label, got) in run(&shader, &views) {
+        assert_eq!(got[0], 0, "{label}: arithmetic NaN must scrub to 0");
+        assert_eq!(got[1], 65504.0f32.to_bits(), "{label}: +Inf clamped to 65504.0");
+        assert_eq!(got[2], 0xFFFF_FFFF, "{label}: 0xFFFFFFFF still survives mode 1");
+        assert_eq!(got[3], 0, "{label}: 0x7FC00000 still scrubbed");
+    }
+
+    // Mode 2 scrubs even non-float-proven NaN patterns (`0xFFFFFFFF` is treated as NaN).
+    super::lower::hdr::TEST_NAN_SCRUB.set(Some(2));
+    super::lower::hdr::TEST_NAN_SCRUB_STORE_INF.set(Some(true));
+    let shader = build(&[TABLE, &words, STORE].concat(), (8, 0)).expect("translates");
+    for (label, got) in run(&shader, &views) {
+        assert_eq!(got[0], 0, "{label}: arithmetic NaN scrubbed in mode 2");
+        assert_eq!(got[1], 0x7F80_0000, "{label}: +Inf kept in mode 2 with STORE_INF=1");
+        assert_eq!(got[2], 0, "{label}: mode 2 treats 0xFFFFFFFF as float NaN");
+        assert_eq!(got[3], 0, "{label}: 0x7FC00000 scrubbed in mode 2");
+    }
+}

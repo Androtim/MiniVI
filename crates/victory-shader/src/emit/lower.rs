@@ -26,7 +26,7 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 #[path = "intersect.rs"]
 pub(super) mod intersect;
 #[path = "hdr.rs"]
-mod hdr;
+pub(super) mod hdr;
 #[cfg(test)]
 pub(super) use hdr::code_table_start;
 
@@ -12778,10 +12778,18 @@ impl<'a> Lower<'a> {
                         x = self.s.m.bin(self.cur, Bin::LShr, x, k16);
                     }
                     let f32t = self.s.t.f32;
-                    self.s
-                        .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
+                    let f = self
+                        .s
+                        .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                    self.scrub_nan_stored(f)
                 } else {
-                    self.float_of(v)?
+                    let known = self.floats.contains_key(&v);
+                    let f = self.float_of(v)?;
+                    if known {
+                        self.scrub_nan_stored(f)
+                    } else {
+                        self.scrub_nan_bits(f)
+                    }
                 });
             }
             let h = self.handle(site, src, false, props)?;
@@ -14199,6 +14207,7 @@ impl<'a> Lower<'a> {
             let (suffix, x) = match el.comp {
                 9 if half.is_some() => {
                     let f = self.as_float(x);
+                    let f = if colour { self.scrub_nan(f) } else { f };
                     (".f32", if colour { self.clamp_hdr(f) } else { f })
                 }
                 9 => {
@@ -14206,6 +14215,7 @@ impl<'a> Lower<'a> {
                         Some(&f) => f,
                         None => self.as_float(x),
                     };
+                    let f = if colour { self.scrub_nan(f) } else { f };
                     (".f32", if colour { self.clamp_hdr(f) } else { f })
                 }
                 _ => (".i32", x),
