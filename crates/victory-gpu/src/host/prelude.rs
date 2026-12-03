@@ -18,10 +18,10 @@ fn parallel_preludes() -> bool {
 
 /// Sequentially planned resource transitions and deferred upload records ready for
 /// [`HostList::record_prelude`].
-pub(super) struct PreludePlan {
+pub(crate) struct PreludePlan {
     aliasing: Vec<D3D12_RESOURCE_BARRIER>,
     to_copy: Vec<D3D12_RESOURCE_BARRIER>,
-    syncs: Vec<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>, bool)>,
+    pub(crate) syncs: Vec<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>, bool)>,
     uploads: Vec<(crate::texture::PreludeUpload, crate::texture::StagedCpu, bool)>,
     barriers: Vec<D3D12_RESOURCE_BARRIER>,
 }
@@ -35,7 +35,7 @@ unsafe impl Sync for PreludePlan {}
 impl HostList {
     /// Plans resource state transitions and depth-twin / upload copies ahead of
     /// [`HostList::record_prelude`], returning `None` when the list needs no prelude.
-    pub(super) fn plan_prelude(&self, uploads: Vec<(crate::texture::PreludeUpload, crate::texture::StagedCpu, bool)>) -> Option<PreludePlan> {
+    pub(crate) fn plan_prelude(&self, uploads: Vec<(crate::texture::PreludeUpload, crate::texture::StagedCpu, bool)>) -> Option<PreludePlan> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -58,6 +58,16 @@ impl HostList {
             u.twin.behind.store(left, Ordering::Relaxed);
         }
         drop(twins);
+        // Any depth+UAV texture written by this list before its twin existed
+        // (and not later consumed in `self.twins`) may have materialized a twin
+        // on another thread or list; mark bit 1 so subsequent lists sync `depth -> twin`.
+        let pending = self.pending_depth_writes.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in pending.values() {
+            if let Some(twin) = slot.existing_twin() {
+                twin.behind.fetch_or(2, Ordering::Relaxed);
+            }
+        }
+        drop(pending);
         // A copy runs with its textures in the copy states: each moves
         // there from its real state, and from there to the state the list
         // starts with (back to its real state if the list does not use it).

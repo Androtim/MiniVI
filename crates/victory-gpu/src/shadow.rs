@@ -913,6 +913,33 @@ fn card_all() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_ALL").is_some_and(|v| v == "1"))
 }
 
+/// Card-copy VRAM threshold percentage for `budget`: `85%` on `<= 8 GiB` cards
+/// (`<= 7500 MiB` DXGI budget), `92%` on `<= 9 GiB`, and `97%` (`80%` without
+/// `card_room_kept_on`) on larger GPUs.
+#[cfg(any(windows, test))]
+fn card_copy_vram_percent(budget: u64, kept_on: bool) -> u64 {
+    const SMALL_8G_CEILING: u64 = 7500 << 20;
+    const SMALL_VRAM_CEILING: u64 = 9 << 30;
+    if budget <= SMALL_8G_CEILING {
+        85
+    } else if budget <= SMALL_VRAM_CEILING {
+        92
+    } else if kept_on {
+        97
+    } else {
+        80
+    }
+}
+
+/// Shared card-copy VRAM headroom gate for [`card_room_for`] and [`wc_mapped_for`].
+#[cfg(any(windows, test))]
+fn card_copy_vram_fits(budget: u64, used: u64, size: u64, targets_kept: u64, kept_on: bool) -> bool {
+    const SMALL_VRAM_CEILING: u64 = 9 << 30;
+    let hundredths = card_copy_vram_percent(budget, kept_on);
+    let reserved = if budget <= SMALL_VRAM_CEILING { targets_kept } else { 0 };
+    used.saturating_add(size).saturating_add(reserved) <= budget / 100 * hundredths
+}
+
 /// [`card_for`] in the card's own memory.
 fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     if !cards() {
@@ -935,24 +962,21 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     // shrinks by the copies' bytes, at most `card_limits`' second number.
     // (With `card_room_kept_on` the texture queue kept this copy's room
     // free, and the copy may go up to the queue's own line.)
-    const SMALL_VRAM_CEILING: u64 = 9 << 30;
-    let hundredths = if card_room_kept_on() { 97 } else { 80 };
+    let kept_on = card_room_kept_on();
     if let Some([budget, used, ..]) = host.video_memory()
-        && used
-            + size
-            + if budget <= SMALL_VRAM_CEILING {
+        && !card_copy_vram_fits(
+            budget,
+            used,
+            size,
+            if budget <= (9 << 30) {
                 crate::resource::targets_room_kept(Some(budget))
             } else {
                 0
-            }
-            > budget
-                / 100
-                * if budget <= SMALL_VRAM_CEILING {
-                    92
-                } else {
-                    hundredths
-                }
+            },
+            kept_on,
+        )
     {
+        let hundredths = card_copy_vram_percent(budget, kept_on);
         // Said, with the numbers it was decided by: run 193 made 31 copies
         // of 95 and no line named the others. The first 64, then every
         // 32nd.
@@ -3635,23 +3659,18 @@ fn wc_mapped_for(size: u64, written: bool) -> Option<(ID3D12Resource, *mut u8)> 
         return None;
     }
     let host = host()?;
-    const SMALL_VRAM_CEILING: u64 = 9 << 30;
-    let hundredths = if card_room_kept_on() { 97 } else { 80 };
     if let Some([budget, used, ..]) = host.video_memory()
-        && used
-            + size
-            + if budget <= SMALL_VRAM_CEILING {
+        && !card_copy_vram_fits(
+            budget,
+            used,
+            size,
+            if budget <= (9 << 30) {
                 crate::resource::targets_room_kept(Some(budget))
             } else {
                 0
-            }
-            > budget
-                / 100
-                * if budget <= SMALL_VRAM_CEILING {
-                    92
-                } else {
-                    hundredths
-                }
+            },
+            card_room_kept_on(),
+        )
     {
         return None;
     }
@@ -9366,6 +9385,21 @@ mod card_staging_tests {
             );
             assert_eq!(wide.ranged[0].2.load(Ordering::Relaxed), 0);
         }
+    }
+
+    #[test]
+    fn card_copy_vram_fits_caps_8gb_at_85_percent() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let b8 = 6591 * MIB;
+        assert!(super::card_copy_vram_fits(b8, 5000 * MIB, 64 * MIB, 0, true));
+        assert!(!super::card_copy_vram_fits(b8, 5600 * MIB, 64 * MIB, 0, true));
+        assert!(!super::card_copy_vram_fits(b8, 5000 * MIB, 64 * MIB, 600 * MIB, true));
+
+        assert!(super::card_copy_vram_fits(8 * GIB, (8 * GIB) * 90 / 100, 64 * MIB, 0, true));
+        assert!(!super::card_copy_vram_fits(8 * GIB, (8 * GIB) * 93 / 100, 64 * MIB, 0, true));
+        assert!(super::card_copy_vram_fits(16 * GIB, (16 * GIB) * 95 / 100, 64 * MIB, 0, true));
+        assert!(!super::card_copy_vram_fits(16 * GIB, (16 * GIB) * 85 / 100, 64 * MIB, 0, false));
     }
 }
 
