@@ -75,6 +75,9 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_PASSES_HOT", "1"),
     // The layer's threads a frame waits for, above normal priority (foxhound: cutscene worst second 74.8 -> 63.8 ms)
     ("VICTORY_HELPER_PRIORITY", "1"),
+    // Hold the title's "highest" job threads at normal for the whole run while keeping
+    // time-critical audio priority untouched (`TrustNo1/Darner` 2a8566e, GPL-3.0).
+    ("VICTORY_TITLE_PRIORITY_MAX", "0"),
     // Shader writes into big write-combined copies stay on the card
     ("VICTORY_WC_NO_BACK", "1"),
     ("VICTORY_WC_NO_BACK_MIN_KB", "1024"),
