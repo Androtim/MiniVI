@@ -227,6 +227,8 @@ struct CardMirror {
     size: u64,
     /// Per `PAGE`: `0` = reserved only, `1` = committing, `2` = committed.
     pages: Box<[AtomicU8]>,
+    #[cfg(test)]
+    fail_commit_from_page: std::sync::atomic::AtomicUsize,
     staging_lock: Mutex<()>,
     staging: std::sync::OnceLock<CardStaging>,
 }
@@ -269,6 +271,8 @@ impl CardMirror {
             base,
             size,
             pages,
+            #[cfg(test)]
+            fail_commit_from_page: std::sync::atomic::AtomicUsize::new(usize::MAX),
             staging_lock: Mutex::new(()),
             staging: std::sync::OnceLock::new(),
         })
@@ -291,10 +295,15 @@ impl CardMirror {
                     Ok(_) => {
                         let off = page * PAGE;
                         let bytes = ((page + 1) * PAGE).min(self.size as usize) - off;
+                        #[cfg(test)]
+                        let inject_oom = page >= self.fail_commit_from_page.load(Ordering::Acquire);
+                        #[cfg(not(test))]
+                        let inject_oom = false;
                         // SAFETY: `[self.base + off .. +bytes)` lies inside our `MEM_RESERVE` allocation.
-                        let ok = unsafe {
-                            !VirtualAlloc(self.base.add(off).cast(), bytes, MEM_COMMIT, PAGE_READWRITE).is_null()
-                        };
+                        let ok = !inject_oom
+                            && unsafe {
+                                !VirtualAlloc(self.base.add(off).cast(), bytes, MEM_COMMIT, PAGE_READWRITE).is_null()
+                            };
                         self.pages[page].store(if ok { 2 } else { 0 }, Ordering::Release);
                         if !ok {
                             tracing::warn!(size = self.size, page, "no commit for card CPU mirror page");
@@ -1265,7 +1274,7 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
             let held = if let Some(card) = &shadow.card
                 && !card.staging.range_committed(lo - start, hi - start)
             {
-                held_buf = shadow.card_held(lo - start, hi - start);
+                held_buf = shadow.card_held(lo - start, hi - lo);
                 held_buf.as_slice()
             } else {
                 unsafe { std::slice::from_raw_parts(shadow.data.add(lo - start).cast_const(), hi - lo) }
@@ -6148,8 +6157,8 @@ impl Shadow {
                 runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
             }
         }
-        let bytes = if runs.is_empty() {
-            0
+        let (bytes, missed) = if runs.is_empty() {
+            (0, Vec::new())
         } else {
             let runs = if again_at.is_empty() {
                 runs
@@ -6160,9 +6169,17 @@ impl Shadow {
             self.take_all(runs)
         };
         for i in stamp {
+            if !missed.is_empty() {
+                let p_lo = ((base + i) * PAGE).max(start);
+                let p_hi = ((base + i + 1) * PAGE).min(end);
+                let idx = missed.partition_point(|&(_, m_hi)| m_hi <= p_lo);
+                if missed.get(idx).is_some_and(|&(m_lo, _)| m_lo < p_hi) {
+                    continue;
+                }
+            }
             self.mark_copied(i, now);
         }
-        if crate::watch::light() {
+        if missed.is_empty() && crate::watch::light() {
             // All of the range is in the copy as of this asking.
             let prev1_len = self.ranged[1].1.load(Ordering::Relaxed).saturating_sub(self.ranged[1].0.load(Ordering::Relaxed));
             let update_longest = to - from >= prev1_len;
@@ -6185,15 +6202,23 @@ impl Shadow {
     /// [`Shadow::take`] of `runs` (from, to, known), on several threads if
     /// they are long: the big heap's copy has some 4 MB of them in each of
     /// 14 refreshes a frame, on one thread while the others had nothing.
-    fn take_all(&self, runs: Vec<(usize, usize, bool)>) -> usize {
+    /// Returns `(copied_bytes, missed_ranges)` where `missed_ranges` records
+    /// `[a, b)` intervals that failed `ensure_committed`.
+    fn take_all(&self, runs: Vec<(usize, usize, bool)>) -> (usize, Vec<(usize, usize)>) {
         const LONG: usize = 256 << 10;
         const PART: usize = 128 << 10;
-        let bytes = runs.iter().map(|r| r.1 - r.0).sum();
+        let bytes: usize = runs.iter().map(|r| r.1 - r.0).sum();
         if bytes < LONG || !crate::watch::light() {
+            let mut copied = 0usize;
+            let mut missed = Vec::new();
             for (from, to, known) in runs {
-                self.take(from, to, known);
+                let got = self.take(from, to, known);
+                copied += got;
+                if got < to - from {
+                    missed.push((from + got, to));
+                }
             }
-            return bytes;
+            return (copied, missed);
         }
         let mut parts = Vec::with_capacity(bytes / PART + runs.len());
         for (from, to, known) in runs {
@@ -6201,15 +6226,24 @@ impl Shadow {
             while at < to {
                 // Whole pages to a part.
                 let next = ((at / PAGE) * PAGE + PART).min(to);
-                parts.push((at, next, known));
+                parts.push((at, next, known, std::sync::atomic::AtomicUsize::new(0)));
                 at = next;
             }
         }
         crate::land::each_wide_sub(parts.len(), &|i| {
-            let (from, to, known) = parts[i];
-            self.take(from, to, known);
+            let (from, to, known, ref got) = parts[i];
+            got.store(self.take(from, to, known), Ordering::Relaxed);
         });
-        bytes
+        let mut copied = 0usize;
+        let mut missed = Vec::new();
+        for (from, to, _, got) in parts {
+            let got = got.into_inner();
+            copied += got;
+            if got < to - from {
+                missed.push((from + got, to));
+            }
+        }
+        (copied, missed)
     }
 
     /// What shaders wrote in `[from, to)` (offsets) was put into title memory.
@@ -6259,10 +6293,15 @@ impl Shadow {
         }
         let mut dirty_runs: Vec<(usize, usize)> = Vec::new();
         let (mut echo_same, mut echo_diff) = (0u64, 0u64);
+        let mut copied_to = from;
         TITLE.with_borrow_mut(|title| {
-            for (from, to, noted) in runs {
+            'runs: for (from, to, noted) in runs {
                 if !noted {
-                    self.copy(from, to);
+                    let got = self.copy(from, to);
+                    copied_to = from + got;
+                    if got < to - from {
+                        break 'runs;
+                    }
                     continue;
                 }
                 title.resize(to - from, 0);
@@ -6274,8 +6313,7 @@ impl Shadow {
                     if let Some(card) = &self.card
                         && !card.staging.ensure_committed(at - start, next - start)
                     {
-                        at = next;
-                        continue;
+                        break 'runs;
                     }
                     let title = &title[at - from..next - from];
                     // SAFETY: inside the mapping of the copy's CPU side, which
@@ -6294,6 +6332,7 @@ impl Shadow {
                         }
                     }
                     at = next;
+                    copied_to = at;
                 }
             }
         });
@@ -6307,7 +6346,7 @@ impl Shadow {
             self.changed_runs(dirty_runs.iter().copied());
             self.card_changed_runs(dirty_runs.into_iter());
         }
-        to - from
+        copied_to - from
     }
 
     /// Copies title memory `[from, to)` (inside the buffer) into the copy;
@@ -6415,7 +6454,7 @@ impl Shadow {
         if send_runs != 0 {
             SEND[3].fetch_add(send_runs, Ordering::Relaxed);
         }
-        to - from
+        copied_to - from
     }
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
@@ -9032,5 +9071,124 @@ mod card_staging_tests {
         assert_eq!(&synced[PAGE - 4..PAGE], &[0u8; 4]);
         assert_eq!(&synced[PAGE..PAGE + 8], &[0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44]);
         assert_eq!(&synced[PAGE + 8..PAGE + 12], &[0u8; 4]);
+    }
+
+    fn unbacked_virtual_shadow(start: u64, len: u64) -> Arc<Shadow> {
+        // SAFETY: dummy handle never called in CPU-only mirror tests.
+        let none = || unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
+        let mirror = CardMirror::reserve(len).expect("virtual reserve");
+        let data = mirror.base;
+        let mut shadow = Shadow::new(none(), data, 0, start, len);
+        shadow.card = Some(Card {
+            staging: CardCpu::Virtual(mirror),
+            before: std::sync::OnceLock::new(),
+            before_lock: Mutex::new(()),
+            dirty: Mutex::default(),
+            sent: Mutex::default(),
+            touched: Default::default(),
+            me: std::sync::OnceLock::new(),
+            size: len.next_multiple_of(PIECE as u64),
+            vram_counted: false,
+            by_address_vram: false,
+            offset: 0,
+        });
+        let shadow = Arc::new(shadow);
+        std::mem::forget(shadow.clone());
+        shadow
+    }
+
+    /// Regression for `[P2]` #1: `card_held(at, len)` takes a length, not an end offset.
+    #[test]
+    fn card_held_returns_exact_len_past_start() {
+        let len = (PAGE * 4) as u64;
+        let shadow = unbacked_virtual_shadow(0x2000_0000, len);
+        let CardCpu::Virtual(mirror) = &shadow.card.as_ref().unwrap().staging else {
+            unreachable!();
+        };
+        assert!(mirror.ensure_committed(PAGE, PAGE * 2));
+        // SAFETY: page 1 is committed above.
+        unsafe { std::ptr::write_bytes(mirror.base.add(PAGE), 0x5Au8, PAGE) };
+
+        let page1 = shadow.card_held(PAGE, PAGE);
+        assert_eq!(page1.len(), PAGE);
+        assert!(page1.iter().all(|&b| b == 0x5A));
+
+        let page2 = shadow.card_held(PAGE * 2, PAGE);
+        assert_eq!(page2.len(), PAGE);
+        assert!(page2.iter().all(|&b| b == 0));
+    }
+
+    /// Regression for `[P2]` #2: `Shadow::copy_stale` must not mark `copied` epochs
+    /// or update `ranged` for pages whose `CardMirror::ensure_committed` failed.
+    #[test]
+    fn copy_stale_skips_mark_copied_and_ranged_when_ensure_committed_fails() {
+        let mut backing_raw = vec![0x3Cu8; 5 * PAGE];
+        let align_off = backing_raw.as_ptr().align_offset(PAGE);
+        let backing = &mut backing_raw[align_off..align_off + 4 * PAGE];
+        let base_addr = backing.as_ptr() as usize;
+
+        // Path A: chunked `Shadow::take` (`changes_only == true`) fails midway at page 2.
+        let shadow = unbacked_virtual_shadow(base_addr as u64, (4 * PAGE) as u64);
+        shadow.changes_only.store(true, Ordering::Relaxed);
+        let CardCpu::Virtual(mirror) = &shadow.card.as_ref().unwrap().staging else {
+            unreachable!();
+        };
+        mirror.fail_commit_from_page.store(2, Ordering::Release);
+
+        let copied = shadow.copy_stale(base_addr, base_addr + 4 * PAGE, 10, &[]);
+        assert_eq!(copied, 2 * PAGE);
+        assert_eq!(shadow.copied[0].load(Ordering::Acquire), 10);
+        assert_eq!(shadow.copied[1].load(Ordering::Acquire), 10);
+        assert_eq!(shadow.copied[2].load(Ordering::Acquire), 0);
+        assert_eq!(shadow.copied[3].load(Ordering::Acquire), 0);
+        assert_eq!(shadow.uncopied_pages.load(Ordering::Acquire), 2);
+        assert_eq!(shadow.ranged[0].2.load(Ordering::Relaxed), 0);
+
+        // Once commit succeeds, the remaining pages are copied and `ranged` advances.
+        mirror.fail_commit_from_page.store(usize::MAX, Ordering::Release);
+        let copied_retry = shadow.copy_stale(base_addr, base_addr + 4 * PAGE, 11, &[]);
+        assert_eq!(copied_retry, 2 * PAGE);
+        assert_eq!(shadow.copied[2].load(Ordering::Acquire), 11);
+        assert_eq!(shadow.copied[3].load(Ordering::Acquire), 11);
+        assert_eq!(shadow.uncopied_pages.load(Ordering::Acquire), 0);
+        if crate::watch::light() {
+            assert_eq!(shadow.ranged[0].2.load(Ordering::Relaxed), 11);
+        }
+
+        // Path B: whole `Shadow::copy` (`changes_only == false`, `!send_changed()`):
+        // B1: `< LONG` (3 pages) fails whole single-run `ensure_committed` -> 0 bytes, 0 marked.
+        // B2: `>= LONG` (4 pages, split into 2 parts) commits part 0 (`2 * PAGE`) and fails part 1.
+        if !send_changed() {
+            let seq = unbacked_virtual_shadow(base_addr as u64, (3 * PAGE) as u64);
+            let CardCpu::Virtual(seq_mirror) = &seq.card.as_ref().unwrap().staging else {
+                unreachable!();
+            };
+            seq_mirror.fail_commit_from_page.store(2, Ordering::Release);
+            let copied_seq = seq.copy_stale(base_addr, base_addr + 3 * PAGE, 15, &[]);
+            assert_eq!(copied_seq, 0);
+            assert!(seq.copied.iter().all(|c| c.load(Ordering::Acquire) == 0));
+            assert_eq!(seq.uncopied_pages.load(Ordering::Acquire), 3);
+            assert_eq!(seq.ranged[0].2.load(Ordering::Relaxed), 0);
+
+            let wide = unbacked_virtual_shadow(base_addr as u64, (4 * PAGE) as u64);
+            let CardCpu::Virtual(wide_mirror) = &wide.card.as_ref().unwrap().staging else {
+                unreachable!();
+            };
+            wide_mirror.fail_commit_from_page.store(2, Ordering::Release);
+            let copied_wide = wide.copy_stale(base_addr, base_addr + 4 * PAGE, 16, &[]);
+            let expected_wide = if crate::watch::light() { 2 * PAGE } else { 0 };
+            assert_eq!(copied_wide, expected_wide);
+            if crate::watch::light() {
+                assert_eq!(wide.copied[0].load(Ordering::Acquire), 16);
+                assert_eq!(wide.copied[1].load(Ordering::Acquire), 16);
+            }
+            assert_eq!(wide.copied[2].load(Ordering::Acquire), 0);
+            assert_eq!(wide.copied[3].load(Ordering::Acquire), 0);
+            assert_eq!(
+                wide.uncopied_pages.load(Ordering::Acquire),
+                if crate::watch::light() { 2 } else { 4 }
+            );
+            assert_eq!(wide.ranged[0].2.load(Ordering::Relaxed), 0);
+        }
     }
 }
