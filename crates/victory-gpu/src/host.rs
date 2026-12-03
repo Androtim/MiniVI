@@ -1456,6 +1456,7 @@ fn create() -> windows::core::Result<Host> {
             .ok();
         if let Some(adapter) = adapter.as_ref() {
             crate::residency::reserve_vram(adapter);
+            segments::log(adapter);
         }
         tracing::info!("host D3D12 device ready");
         crate::upload::reserve_early();
@@ -1897,6 +1898,15 @@ type States = std::collections::HashMap<
 
 mod twins;
 use twins::{TwinUse, record_twin_copy};
+
+/// State held for a landed list (`HostList::take_held`), retired across `bury_lag` (`caiocpl/victory-low-end` `8382649`, GPL-3.0).
+pub(crate) struct Held {
+    _deferred: Deferred,
+    _states: States,
+    _twins: std::collections::HashMap<usize, TwinUse>,
+    _coming: Option<(usize, std::sync::Arc<aside::Coming>)>,
+    _indirect_run: Option<(crate::indirect::merge::Run, Option<crate::indirect::merge::Held>)>,
+}
 
 /// Compiles function `entry` of `source` for `target` with the system's
 /// compiler, as the indirect-argument clamp is (`crate::indirect`).
@@ -4832,8 +4842,7 @@ pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
 }
 
-/// Resets the host lists of settled flights and keeps them for reuse, as
-/// a queue does for the lists it ran (`crate::list::recycle`).
+/// Resets landed lists immediately via `recycle_landed`; held state waits `bury_lag` (`caiocpl/victory-low-end` `8382649`, GPL-3.0).
 fn land() {
     let landed: Vec<_> = {
         let mut line = line();
@@ -4841,7 +4850,7 @@ fn land() {
         line.landed.drain(..n).collect()
     };
     for (lists, order) in landed {
-        crate::list::recycle(lists, &order);
+        crate::list::recycle_landed(lists, &order);
     }
 }
 
@@ -5392,6 +5401,7 @@ pub(crate) use prelude::{PRELUDES_ALIVE, PRELUDES_GONE, trim_preludes_on_pressur
 pub(crate) use prelude::{PRELUDES_TAKEN, preludes_spare};
 use prelude::{PooledPreludes, give_prelude_one, give_preludes, prelude_pool, take_prelude};
 mod reserved;
+mod segments;
 mod send;
 mod sizes;
 pub(crate) use send::{goes_as_words, own as send_own, words_under};
@@ -7430,10 +7440,17 @@ impl Host {
         }
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
+        // Settle flights and trim idle lists past 64 while an aperture segment is tight (`segments`).
+        let tight = self.adapter.as_ref().is_some_and(segments::tight);
+        if tight {
+            crate::list::trim_idle();
+        }
         if told && !late_writes() {
             self.settle(&mut submitted, WHY_WRITES);
         } else if sizes && crate::memory::sizes_wait_eager() {
             sizes::settle_until(self, sizes_flight, &mut submitted, WHY_READ);
+        } else if tight {
+            self.settle(&mut submitted, WHY_MOST);
         } else if most && relay_exact() {
             // Until there are fewer, not until there are none.
             if !relay_wait_most(WHY_MOST, |line| line.lists < late_most(), late_most_wait()) {
@@ -9001,6 +9018,21 @@ impl HostList {
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
+    }
+
+    /// Detaches GPU-referenced state to stay retired via [`retire`] while resetting this list ([`land`]).
+    pub(crate) fn take_held(&self) -> Held {
+        Held {
+            _deferred: std::mem::take(&mut *self.deferred()),
+            _states: std::mem::take(&mut *self.states.lock().unwrap_or_else(|e| e.into_inner())),
+            _twins: std::mem::take(&mut *self.twins.lock().unwrap_or_else(|e| e.into_inner())),
+            _coming: self.coming.lock().unwrap_or_else(|e| e.into_inner()).take(),
+            _indirect_run: self
+                .indirect_run
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take(),
+        }
     }
 
     /// Something changed in this list that bringing a draw's textures and
@@ -14126,4 +14158,7 @@ mod batch_tests;
 
 #[cfg(test)]
 mod list_upload_pool_tests;
+
+#[cfg(test)]
+mod held_tests;
 
