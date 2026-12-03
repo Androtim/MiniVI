@@ -1061,9 +1061,10 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         println!("Beside this program, loaded in its place by Windows: {} (a mod, e.g. MFG Unlocker).", mods.join(", "));
         format!("# beside MiniVI.exe (mods, loaded instead of Windows' own): {}\n", mods.join(" "))
     };
-    std::fs::write(&log, format!("# console={console} build=release switches: {}\n{mods_line}", line.join(" ")))
+    let version = victory_hle::BUILD_VERSION;
+    std::fs::write(&log, format!("# version={version} console={console} build=release switches: {}\n{mods_line}", line.join(" ")))
         .with_context(|| format!("writing {}", log.display()))?;
-    println!("Log: {}", log.display());
+    println!("MiniVI {version} | Log: {}", log.display());
     s.insert("VICTORY_LOG_FILE".to_owned(), log.to_string_lossy().into_owned());
 
     let leftover: Vec<String> = std::env::vars_os()

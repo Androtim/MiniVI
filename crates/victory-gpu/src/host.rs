@@ -13140,9 +13140,10 @@ impl Meter {
         let Some(caption) = &self.caption else { return };
         // With frame generation showing more frames than are rendered, both rates.
         let sep = if caption.is_empty() { "" } else { " | " };
+        let ver = crate::BUILD_VERSION;
         let text = match crate::streamline::shown_per_frame() {
-            1 => format!("{sep}MiniVI {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame"),
-            per => format!("{sep}MiniVI {fps:.0} fps (frame gen {:.0} fps) {ms:.1} ms/frame {draws:.0} draws/frame", fps * f64::from(per)),
+            1 => format!("{sep}MiniVI {ver} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame"),
+            per => format!("{sep}MiniVI {ver} {fps:.0} fps (frame gen {:.0} fps) {ms:.1} ms/frame {draws:.0} draws/frame", fps * f64::from(per)),
         };
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);

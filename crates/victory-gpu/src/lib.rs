@@ -55,6 +55,10 @@ mod heap_marks;
 mod host;
 #[cfg(windows)]
 pub mod hwrt;
+/// Build version embedded at compile time (release tag e.g. `v2026.12.03.04`,
+/// or short git commit SHA on development builds).
+pub const BUILD_VERSION: &str = env!("VICTORY_BUILD_VERSION");
+
 /// The F1 settings menu is shown (`host/menu.rs`): the title gets no keyboard meanwhile
 /// (read by the input module).
 pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
