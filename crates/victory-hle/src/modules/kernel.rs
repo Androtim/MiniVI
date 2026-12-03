@@ -450,6 +450,36 @@ fn priority_rules(
     }
 }
 
+/// `VICTORY_TITLE_PRIORITY_MAX=n` (-1 to 2, off by default when env unset; set
+/// to `0` by `play.rs`): holds every non-time-critical title thread at `n` at
+/// most for the whole run while preserving time-critical audio threads
+/// (adapted from `TrustNo1/Darner` `2a8566e`, GPL-3.0).
+fn priority_max() -> Option<i32> {
+    static MAX: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        let max = std::env::var("VICTORY_TITLE_PRIORITY_MAX")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .map(|n| n.clamp(-1, 2));
+        if let Some(n) = max {
+            tracing::info!(
+                n,
+                "the title's thread priorities are capped (VICTORY_TITLE_PRIORITY_MAX), time critical kept"
+            );
+        }
+        max
+    })
+}
+
+/// `given` held at `max` at most, keeping "time critical" (audio) untouched ([`priority_max`]).
+fn held_at(given: i32, max: Option<i32>) -> i32 {
+    const TIME_CRITICAL: i32 = 15;
+    match max {
+        Some(max) if given != TIME_CRITICAL => given.min(max),
+        _ => given,
+    }
+}
+
 /// Parses a positive finite seconds value from `VICTORY_STARTUP_PRIORITIES`.
 fn parse_startup_window(raw: &str) -> Option<std::time::Duration> {
     raw.trim()
@@ -606,13 +636,16 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
         std::time::Duration::ZERO
     };
     let (mut raise, cap) = priority_rules(as_set, startup, elapsed);
+    let p_max = priority_max();
     let (given, ok) = if startup.is_some() && as_set {
         // SAFETY: `GetThreadId` accepts a handle or pseudo-handle; 0 means unavailable.
         let tid = unsafe { GetThreadId(thread) };
         let mut guard = STARTUP_RAISED.lock().unwrap_or_else(|e| e.into_inner());
         let mut inserted_handle = false;
         let mut prev_asked = None;
-        let should_raise = raise && title_priority(priority, true, cap) != title_priority(priority, false, cap);
+        let should_raise = raise
+            && held_at(title_priority(priority, true, cap), p_max)
+                != held_at(title_priority(priority, false, cap), p_max);
         if should_raise {
             raise = if let Some(entries) = guard.as_mut().filter(|_| tid != 0) {
                 if let Some((_handle, inserted, prev)) = record_startup_entry(entries, tid, priority, || {
@@ -642,7 +675,7 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
                 false
             };
         }
-        let given = title_priority(priority, raise, cap);
+        let given = held_at(title_priority(priority, raise, cap), p_max);
         // Hold `STARTUP_RAISED` across Win32 `SetThreadPriority` so
         // `give_back_startup_raises` cannot restore before `given` is applied.
         // SAFETY: the title passes a thread handle.
@@ -658,7 +691,7 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
         }
         (given, ok)
     } else {
-        let given = title_priority(priority, raise, cap);
+        let given = held_at(title_priority(priority, raise, cap), p_max);
         // SAFETY: the title passes a thread handle.
         let ok = unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, given) };
         (given, ok)
@@ -969,6 +1002,22 @@ mod tests {
         assert_eq!(given(true, window, 300), [-15, -2, 0, 0, 0]);
         assert_eq!(given(false, window, 10), [-1, -1, 0, 0, 0]);
         assert_eq!(given(false, window, 300), [-1, -1, 0, 0, 0]);
+    }
+
+    /// `VICTORY_TITLE_PRIORITY_MAX`: highest and above normal held at the cap,
+    /// time critical (audio) kept, the rest unchanged; unset, nothing changes.
+    #[test]
+    fn priority_max_holds_all_but_time_critical() {
+        let asks = [-15, -2, -1, 0, 1, 2, 15];
+        let held = |max| -> Vec<i32> {
+            asks.iter()
+                .map(|&p| held_at(title_priority(p, true, false), max))
+                .collect()
+        };
+        assert_eq!(held(None), [-1, -1, -1, 0, 1, 2, 15]);
+        assert_eq!(held(Some(0)), [-1, -1, -1, 0, 0, 0, 15]);
+        assert_eq!(held(Some(1)), [-1, -1, -1, 0, 1, 1, 15]);
+        assert_eq!(held(Some(-1)), [-1, -1, -1, -1, -1, -1, 15]);
     }
 
     #[test]
