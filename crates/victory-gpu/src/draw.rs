@@ -5095,15 +5095,15 @@ impl State {
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
             return;
         };
-        if let Some(view) = host.mirror(index, handle, true) {
-            readable(list, u.kind, &view);
+        host.mirror_for_table_with(index, handle, |view| {
+            readable(list, u.kind, view);
             // Up to date by this draw: not the texture pass's to make.
-            if crate::descriptor::host::is_texture_view(&view) {
+            if crate::descriptor::host::is_texture_view(view) {
                 host.texture_slot_tabled(index, true);
             } else {
                 host.slot_tabled(index);
             }
-        }
+        });
     }
 
     /// The descriptors a shader reads through tables. Tables holding a
@@ -5151,6 +5151,8 @@ impl State {
             }
         }
         let mut made = Few::default();
+        let mut settled = false;
+        let mut copies = crate::descriptor::host::PendingCopies::new();
         for group in &plan.groups {
             let slot = group.slot;
             if !selected_slot(&fresh, slot) {
@@ -5252,27 +5254,27 @@ impl State {
                 TESTED_DEPTH.set((depth_before.0, false));
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
-                    if let Some(view) = crate::descriptor::view(handle) {
-                        readable(list, u.kind, &view);
+                    crate::descriptor::host::view_with(handle, |view| {
+                        readable(list, u.kind, view);
                         if let Some(title) = tells
-                            && crate::descriptor::host::is_texture_view(&view)
+                            && crate::descriptor::host::is_texture_view(view)
                         {
                             let k = u.table_offset_dwords / 8;
                             host.texture_slot_tabled(title + k, true);
                             host.mirror_after(list, title + k, table + u64::from(k) * 32);
                         }
-                    }
+                    });
                 }
                 for k in selected {
                     if group.entry(k).is_some() {
                         continue;
                     }
                     let handle = table + u64::from(k) * 32;
-                    if let Some(view) = crate::descriptor::view(handle)
-                        && let Some(kind) = view_kind(&view)
-                    {
-                        readable(list, kind, &view);
-                    }
+                    crate::descriptor::host::view_with(handle, |view| {
+                        if let Some(kind) = view_kind(view) {
+                            readable(list, kind, view);
+                        }
+                    });
                 }
                 let depth = TESTED_DEPTH.get().1;
                 TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
@@ -5318,16 +5320,20 @@ impl State {
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
             }
             let recording = self.recording;
-            crate::host::settle();
-            let mut copies = crate::descriptor::host::ListedCopyBatch::new();
+            if !settled {
+                crate::host::settle();
+                settled = true;
+            }
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
                 let index = first + k;
+                let handle = table + u64::from(k) * 32;
+                let words = crate::descriptor::record_at(handle);
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
                 if list_views
-                    && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
+                    && let Some(words) = words
                     && let Some(mut listed) = host.make_listed_batched(recording, words, index, &mut copies)
                 {
                     let kind = group
@@ -5341,15 +5347,17 @@ impl State {
                             if listed.ready.2 {
                                 TESTED_DEPTH.set((tested.0, true));
                             }
-                        } else if let Some(view) = crate::descriptor::host::listed_view(recording, words) {
-                            let _ = crate::residency::take_staging_deferred();
-                            TESTED_DEPTH.set((tested.0, false));
-                            readable(list, kind, &view);
-                            let depth = TESTED_DEPTH.get().1;
-                            TESTED_DEPTH.set((tested.0, tested.1 || depth));
-                            if kind == ResourceType::Srv && !crate::residency::take_staging_deferred() {
-                                listed.ready = (list.epoch(), tested.0, depth);
-                            }
+                        } else {
+                            crate::descriptor::host::listed_view_with(recording, words, |view| {
+                                let _ = crate::residency::take_staging_deferred();
+                                TESTED_DEPTH.set((tested.0, false));
+                                readable(list, kind, view);
+                                let depth = TESTED_DEPTH.get().1;
+                                TESTED_DEPTH.set((tested.0, tested.1 || depth));
+                                if kind == ResourceType::Srv && !crate::residency::take_staging_deferred() {
+                                    listed.ready = (list.epoch(), tested.0, depth);
+                                }
+                            });
                         }
                     }
                     // (Told once per record and recording; with
@@ -5365,7 +5373,7 @@ impl State {
                         listed.tabled = Some((title + k, kind.is_some()));
                         host.texture_slot_tabled(title + k, kind.is_some());
                         if kind.is_some() {
-                            host.mirror_after(list, title + k, table + u64::from(k) * 32);
+                            host.mirror_after(list, title + k, handle);
                         }
                     }
                     if was != (listed.ready, listed.tabled) {
@@ -5374,49 +5382,63 @@ impl State {
                     continue;
                 }
                 let used = group.entry(k);
-                match crate::descriptor::view(table + u64::from(k) * 32) {
-                    Some(View::Constant(address, size)) => {
-                        let Some((buffer, base_gpu, gpu, to)) = list.scratch_held_with_base(u64::from(size)) else {
-                            host.make_null_settled(index);
-                            continue;
-                        };
+                let Some(words) = words else {
+                    host.make_null_settled(index, &mut copies);
+                    if used.is_some() {
+                        once!(slot, "a table entry without a view");
+                    }
+                    continue;
+                };
+                let write_cbv = |address: u64, size: u32, copies: &mut crate::descriptor::host::PendingCopies| {
+                    if let Some((buffer, base_gpu, gpu, to)) = list.scratch_held_with_base(u64::from(size)) {
                         let slot = (std::ptr::from_ref(heap) as usize, index);
                         list.defer_constants(to, address as *const u8, size as usize, slot);
-                        host.constant_at_settled(index, &buffer, base_gpu, gpu, size);
+                        host.commit_direct_cbv(index, buffer, base_gpu, gpu, size, copies);
+                    } else {
+                        host.make_null_settled(index, copies);
                     }
-                    Some(view) => {
-                        host.make_at_settled(index, &view);
-                        let kind = used.map(|u| u.kind).or_else(|| {
-                            selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
-                        });
-                        if let Some(kind) = kind {
-                            readable(list, kind, &view);
-                        }
-                        // The title's slot is a table's: out of the queue
-                        // of textures picked by index if the draw read it
-                        // (its texture is up to date now), and made in
-                        // place as the texture pass would have made it,
-                        // for a shader that picks it by index all the same.
-                        if let Some(title) = title_first
-                            && crate::descriptor::host::is_texture_view(&view)
-                        {
-                            host.texture_slot_tabled(title + k, kind.is_some());
-                            if kind.is_some() {
-                                host.mirror_after(list, title + k, table + u64::from(k) * 32);
+                };
+                if let Some((address, size)) = crate::descriptor::host::inline_constant(words) {
+                    write_cbv(address, size, &mut copies);
+                    continue;
+                }
+                let handled = crate::descriptor::host::view_with_words(words, |view| {
+                    match *view {
+                        View::Constant(address, size) => write_cbv(address, size, &mut copies),
+                        _ => {
+                            host.make_at_settled(index, view, &mut copies);
+                            let kind = used.map(|u| u.kind).or_else(|| {
+                                selected.binary_search(&k).ok().and_then(|_| view_kind(view))
+                            });
+                            if let Some(kind) = kind {
+                                readable(list, kind, view);
+                            }
+                            // The title's slot is a table's: out of the queue
+                            // of textures picked by index if the draw read it
+                            // (its texture is up to date now), and made in
+                            // place as the texture pass would have made it,
+                            // for a shader that picks it by index all the same.
+                            if let Some(title) = title_first
+                                && crate::descriptor::host::is_texture_view(view)
+                            {
+                                host.texture_slot_tabled(title + k, kind.is_some());
+                                if kind.is_some() {
+                                    host.mirror_after(list, title + k, handle);
+                                }
                             }
                         }
                     }
-                    None => {
-                        host.make_null_settled(index);
-                        if used.is_some() {
-                            once!(slot, "a table entry without a view");
-                        }
+                });
+                if handled.is_none() {
+                    host.make_null_settled(index, &mut copies);
+                    if used.is_some() {
+                        once!(slot, "a table entry without a view");
                     }
                 }
             }
-            copies.flush();
             made.push((slot, first * 32));
         }
+        copies.flush();
         made
     }
 
