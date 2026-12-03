@@ -192,11 +192,9 @@ fn read_by_left(
 /// CPU waits for flights only where it stands behind that copy
 /// (`VICTORY_PLACED_ORDER_AWARE`, on by default; `0` to disable).
 pub(super) fn order_aware() -> bool {
-    ORDER_AWARE.load(Ordering::Relaxed)
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_ORDER_AWARE").is_none_or(|v| v != "0"))
 }
-
-/// What [`order_aware`] says, for a whole submission ([`fill_card_latch`]).
-static ORDER_AWARE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Since the last frame-rate line, with [`order_aware`], of the one counted
 /// look a submission ([`read_by`]): waits not taken, every step that reads a
@@ -235,21 +233,17 @@ fn read_in_order(steps: &[InOrder], written: &[(usize, usize)]) -> (bool, bool) 
 /// copy out of title memory (`VICTORY_PLACED_FILL_CARD`, on by default; `0`
 /// to disable).
 pub(super) fn fill_card() -> bool {
-    FILL_CARD.load(Ordering::Relaxed)
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILL_CARD").is_none_or(|v| v != "0"))
 }
-
-/// What [`fill_card`] says, for a whole submission.
-static FILL_CARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// With [`fill_card`]: whether a fill whose bytes several copies at their
 /// place write between them is left to the card too
 /// (`VICTORY_PLACED_FILL_MULTI`, on by default; `0` to disable).
 pub(super) fn fill_multi() -> bool {
-    FILL_MULTI.load(Ordering::Relaxed)
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| fill_card() && std::env::var_os("VICTORY_PLACED_FILL_MULTI").is_none_or(|v| v != "0"))
 }
-
-/// What [`fill_multi`] says, for a whole submission.
-static FILL_MULTI: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Whether steps are not given to the card in front of a submission
 /// ([`card_steps`]) where that would leave a copy at its place read on the CPU
@@ -292,21 +286,6 @@ pub(super) fn left_stale(runs: &[&HostList], written: &[(usize, usize)], taken: 
         STALE[1].fetch_add(1, Ordering::Relaxed);
     }
     stale
-}
-
-/// At the beginning of a submission, under its lock: latches the placed-fill
-/// settings once so the wait decision ([`read_by`]) and slot repointing
-/// ([`fills_on_card`]) always agree for the entire submission.
-pub(super) fn fill_card_latch() {
-    static ON: OnceLock<bool> = OnceLock::new();
-    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILL_CARD").is_none_or(|v| v != "0"));
-    FILL_CARD.store(on, Ordering::Relaxed);
-    static MULTI: OnceLock<bool> = OnceLock::new();
-    let multi = *MULTI.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILL_MULTI").is_none_or(|v| v != "0"));
-    FILL_MULTI.store(on && multi, Ordering::Relaxed);
-    static ORDERED: OnceLock<bool> = OnceLock::new();
-    let ordered = *ORDERED.get_or_init(|| std::env::var_os("VICTORY_PLACED_ORDER_AWARE").is_none_or(|v| v != "0"));
-    ORDER_AWARE.store(ordered, Ordering::Relaxed);
 }
 
 /// Since the last frame-rate line, with [`fill_card`]: fills left to the

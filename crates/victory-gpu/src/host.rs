@@ -7854,8 +7854,6 @@ impl Host {
         // Else with [`heap_sync_first`]: the heaps' records begun now, beside
         // the planning of steps done on the card and the look at flights.
         let first_heaps = (late && heaps_mark == 0 && heap_sync_first()).then(crate::descriptor::begin_sync_heaps);
-        // One answer for the whole submission (`VICTORY_PLACED_FILL_CARD`).
-        place::fill_card_latch();
         let mut batch = Batch::reused();
         let mut fronts = (front::on() && (refresh_front() || crate::watch::once())).then(|| front::collect(runs));
         let mut settled_before_prep = false;
