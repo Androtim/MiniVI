@@ -433,11 +433,32 @@ pub(crate) fn trim_on_pressure(critical: bool) {
     }
 }
 
+/// Whether idle host lists may be destroyed purely for age (`!keep_host_buffers || constrained`).
+/// Adapted from `lobomfz/VIctory-xmem` PR #332 (`0e8e798`, GPL-3.0).
+#[cfg(windows)]
+fn age_trim_for(keep_host_buffers: bool, constrained: bool, idle_secs: Option<u64>) -> Option<u64> {
+    if keep_host_buffers && !constrained {
+        return None;
+    }
+    idle_secs
+}
+
+#[cfg(windows)]
+fn active_idle_trim_secs() -> Option<u64> {
+    let secs = idle_trim()?;
+    age_trim_for(
+        crate::host::keep_host_buffers(),
+        crate::host::card_over_budget_lately(),
+        Some(secs),
+    )
+}
+
 /// Retires idle host lists older than `idle_trim()` so peak command allocator
-/// commit from load spikes is returned promptly even during quiet frames.
+/// commit from load spikes is returned promptly even during quiet frames,
+/// unless `VICTORY_KEEP_HOST_BUFFERS=1` is keeping warm buffers under budget.
 #[cfg(windows)]
 pub(crate) fn trim_stale_idle() {
-    let Some(secs) = idle_trim() else {
+    let Some(secs) = active_idle_trim_secs() else {
         return;
     };
     let now = crate::host::now_ms();
@@ -581,8 +602,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             // With `VICTORY_ALLOCATOR_TRIM=1` (memory stack by skornuta,
             // skornuta/victory-memory-stack 57fb136, GPL-3.0): lists the
             // frames did not need for that long are destroyed, with their
-            // allocators. Their submissions have run, as every idle list's.
-            if let Some(secs) = idle_trim() {
+            // allocators, unless `VICTORY_KEEP_HOST_BUFFERS=1` keeps them under budget.
+            if let Some(secs) = active_idle_trim_secs() {
                 let n = stale(idle.0.iter().map(|i| i.2), now, secs * 1000);
                 let gone: Vec<Idle> = idle.0.drain(..n).collect();
                 idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
@@ -1072,9 +1093,12 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             } else {
                 // A depth texture's unordered access is its colour twin's
                 // (the host gives the depth texture none): the barrier is
-                // on the texture shaders write.
-                match crate::resource::twin_resource(b.first) {
+                // on the texture shaders write, if a UAV view ever created one.
+                // If no twin exists yet for a depth+UAV texture, skip emitting
+                // a UAV barrier on the non-UAV host depth texture.
+                match crate::resource::existing_twin_resource(b.first) {
                     Some(twin) => twin.as_raw().cast_const().cast(),
+                    None if crate::resource::depth_and_unordered(b.first) => return None,
                     None => host(b.first)?,
                 }
             },
@@ -3372,5 +3396,50 @@ mod bc_copy_tests {
         unsafe { drop(Box::from_raw(raw)) };
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(allocator), 0);
+    }
+
+    #[test]
+    fn keep_host_buffers_suppresses_idle_age_trim_only_when_unconstrained() {
+        assert_eq!(super::age_trim_for(false, false, Some(30)), Some(30));
+        assert_eq!(super::age_trim_for(false, true, Some(30)), Some(30));
+        assert_eq!(super::age_trim_for(true, false, Some(30)), None);
+        assert_eq!(super::age_trim_for(true, true, Some(30)), Some(30));
+        assert_eq!(super::age_trim_for(true, true, None), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn host_barrier_skips_uav_barrier_for_depth_twin_until_materialized() {
+        use crate::object::slot;
+        let Some(host) = crate::host::host() else { return };
+        let list = host.new_list().expect("host list");
+        let depth = crate::resource::test_committed_texture(16, 16, 55, 6, 0x10);
+        let uav = crate::resource::test_committed_texture(16, 16, 28, 4, 0x8);
+        assert!(crate::resource::host_resource(depth).is_some());
+        assert!(crate::resource::host_resource(uav).is_some());
+        assert!(crate::resource::existing_twin_resource(depth).is_none());
+
+        let depth_uav = Barrier { kind: 2, flags: 0, first: depth, second: 0, last: 0 };
+        assert!(
+            host_barrier(&list, &depth_uav).is_none(),
+            "UAV barrier on depth+UAV texture without twin must be skipped"
+        );
+
+        let plain_uav = Barrier { kind: 2, flags: 0, first: uav, second: 0, last: 0 };
+        let plain_barrier = host_barrier(&list, &plain_uav).expect("normal UAV barrier must emit");
+        assert_eq!(
+            plain_barrier.first,
+            crate::resource::host_resource(uav).unwrap().as_raw().cast_const().cast()
+        );
+
+        if let Some(twin) = crate::resource::twin_resource(depth) {
+            let depth_barrier = host_barrier(&list, &depth_uav).expect("materialized twin must emit UAV barrier");
+            assert_eq!(depth_barrier.first, twin.as_raw().cast_const().cast());
+        }
+
+        list.close();
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        assert_eq!(release(depth), 0);
+        assert_eq!(release(uav), 0);
     }
 }

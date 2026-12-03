@@ -170,25 +170,90 @@ fn set() -> Set {
     *SET.get_or_init(|| parse(&std::env::var("VICTORY_AMBIENT").unwrap_or_default()))
 }
 
+/// With software ray tracing (`VICTORY_AMBIENT_RT=<least>[,<most>[,<level>]]`;
+/// unset or `0`: disabled when `builder_runs()` is active so clean SW/HW RT is
+/// untouched): bounds the diffuse light resolved by the title's tracer between
+/// `least` and `most` times the screen-space irradiance estimate. When SW-RT
+/// pages are exhausted or miss indoors, `least` prevents unlit blocks from
+/// collapsing to black stipple (`Aleksesipenko/VIctory-RTX` / `lobomfz/VIctory-xmem`,
+/// GPL-3.0).
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Band {
+    least: f32,
+    most: f32,
+    level: f32,
+}
+
+fn parse_band(set: &str) -> Option<Band> {
+    if set.trim() == "0" {
+        return None;
+    }
+    let mut parts = set
+        .split(',')
+        .map(|p| p.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0));
+    let least = parts.next().flatten()?;
+    let most = parts.next().flatten().unwrap_or(4.0).max(least).max(1e-3);
+    let level = parts.next().flatten().filter(|v| *v > 0.0).unwrap_or(0.8);
+    Some(Band { least, most, level })
+}
+
+fn rt_band_from(asked: Option<&str>) -> Option<Band> {
+    parse_band(asked?)
+}
+
+fn rt_band() -> Option<Band> {
+    static SET: OnceLock<Option<Band>> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let asked = std::env::var("VICTORY_AMBIENT_RT").ok();
+        let band = rt_band_from(asked.as_deref())?;
+        tracing::info!(
+            least = band.least,
+            most = band.most,
+            level = band.level,
+            "the stand-in keeps the traced indirect light in a band (VICTORY_AMBIENT_RT)"
+        );
+        Some(band)
+    })
+}
+
 /// Whether the title's own ray tracing is active (software BVH builder or
 /// DXR 1.1 hardware ray tracing).
 pub(crate) fn title_rt_active() -> bool {
     crate::pipeline::builder_runs() || crate::hwrt::active()
 }
 
-fn standin_enabled(set: Set, specular_on: bool, builder_runs: bool, hwrt_active: bool) -> bool {
-    (set != Set::Off || specular_on) && !builder_runs && !hwrt_active
+fn standin_enabled(
+    set: Set,
+    specular_on: bool,
+    rt_band: Option<Band>,
+    builder_runs: bool,
+    hwrt_active: bool,
+) -> bool {
+    !hwrt_active
+        && if builder_runs {
+            rt_band.is_some()
+        } else {
+            set != Set::Off || specular_on
+        }
 }
 
-/// Whether a stand-in is on (for the diffuse light or for reflections):
-/// set, and the title's rays find nothing.
+/// Whether a stand-in is on (for the diffuse light, for reflections, or
+/// bounded SW-RT resolve via `VICTORY_AMBIENT_RT`).
 pub(crate) fn on() -> bool {
     standin_enabled(
         set(),
         specular().is_some(),
+        rt_band(),
         crate::pipeline::builder_runs(),
         crate::hwrt::active(),
     )
+}
+
+fn bounds_for(rt_band: Option<Band>, builder_runs: bool, most: f32) -> (f32, f32) {
+    match rt_band {
+        Some(b) if builder_runs => (b.least, b.most),
+        _ => (1.0, most),
+    }
 }
 
 /// `VICTORY_AMBIENT_SPECULAR=<share>[,<sky>]`: reflections whose rays found
@@ -463,12 +528,12 @@ fn chroma_scrub() -> bool {
     *ON.get_or_init(|| parse_chroma_scrub(std::env::var("VICTORY_AMBIENT_CHROMA_SCRUB").ok().as_deref()))
 }
 
-const WORDS: usize = 18;
+const WORDS: usize = 19;
 
 const SOURCE: &str = r#"
 // The depth range is volatile: keep and mean do not read depth and pass the
 // image UAV handle in that table slot instead.
-#define RS "RootConstants(num32BitConstants=18, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=19, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -479,7 +544,7 @@ cbuffer Set : register(b0) {
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float once;
     float jump; float fresh; float dt; float fill;
-    float filter; uint chroma_scrub;
+    float filter; uint chroma_scrub; float least;
 };
 #ifndef BOUND
 Texture2D<float> depth : register(t0);
@@ -829,7 +894,7 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
 #endif
 
 #ifdef BOUND
-#define RS_BOUND "RootConstants(num32BitConstants=18, b0), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS_BOUND "RootConstants(num32BitConstants=19, b0), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 RWTexture2D<float3> reflected : register(u0);
 // Fallback when the miss program has no scene depth among its tables:
 // use the gathered screen points around the surface texel regardless of direction,
@@ -991,7 +1056,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     was = lerp(was, min(was, found / capScale), reject);
 #endif
     was *= min(1.0, top / max(has, 1e-6));
-    float3 now = max(was, found);
+    float3 now = max(was, found * least);
     light[p] = pack(now);
     if (once > 0.0) {
         // At the places the next keep reads, the share of the light that is
@@ -1350,6 +1415,7 @@ fn miss_needs_gather(set: Set, gathered: bool) -> bool {
 #[derive(Clone, Copy)]
 struct RolePolicy {
     set: Set,
+    rt_band: Option<Band>,
     specular: Option<Specular>,
     air: f32,
     alpha: f32,
@@ -1369,12 +1435,29 @@ fn role_decision(role: Role, policy: RolePolicy) -> RoleDecision {
     if !standin_enabled(
         policy.set,
         policy.specular.is_some(),
+        policy.rt_band,
         policy.builder_runs,
         policy.hwrt_active,
     ) {
         return RoleDecision::Skip {
             note_miss_not_ready: false,
         };
+    }
+    if policy.builder_runs {
+        // Under software RT (`VICTORY_AMBIENT_RT`), bound diffuse radiance/resolve
+        // only; leave reflections, air, and alpha volumes to the title's tracer.
+        if !matches!(role, Role::Radiance | Role::Resolve) {
+            return RoleDecision::Skip {
+                note_miss_not_ready: false,
+            };
+        }
+        if role == Role::Resolve && !policy.kept {
+            return RoleDecision::Skip {
+                note_miss_not_ready: false,
+            };
+        }
+        let level = policy.rt_band.map_or(0.0, |b| b.level);
+        return RoleDecision::Run { level, constant: 0.0 };
     }
     // The share of the estimate, and the constant (for reflections: the
     // share of the title's sky kept); the keep runs for either stand-in.
@@ -1420,10 +1503,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     use std::sync::atomic::Ordering;
     let builder_runs = crate::pipeline::builder_runs();
     let hwrt_active = crate::hwrt::active();
+    let rt_band = rt_band();
     let (level, constant) = match role_decision(
         role,
         RolePolicy {
             set: set(),
+            rt_band,
             specular: specular(),
             air: air(),
             alpha: alpha(),
@@ -1465,7 +1550,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[6] = views.depth_size[0];
     words[7] = views.depth_size[1];
     words[8] = follow(role).to_bits();
-    words[9] = most().to_bits();
+    let (least, most) = bounds_for(rt_band, builder_runs, most());
+    words[9] = most.to_bits();
     words[10] = if role == Role::Alpha { alpha() } else { air() }.to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     words[12] = settle().map_or(0.0, |s| s.jump).to_bits();
@@ -1476,6 +1562,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     }
     words[16] = filter().to_bits();
     words[17] = u32::from(chroma_scrub());
+    words[18] = least.to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -1631,6 +1718,7 @@ mod tests {
     fn standin_and_alpha_stay_disabled_when_rt_active() {
         let base = RolePolicy {
             set: Set::Estimate(0.8),
+            rt_band: None,
             specular: Some(Specular { share: 0.6, sky: 0.25 }),
             air: 1.0,
             alpha: 1.0,
@@ -1640,10 +1728,32 @@ mod tests {
             hwrt_active: false,
         };
 
-        assert!(standin_enabled(base.set, true, false, false));
-        assert!(!standin_enabled(base.set, true, true, false));
-        assert!(!standin_enabled(base.set, true, false, true));
-        assert!(!standin_enabled(Set::Off, false, false, false));
+        assert!(standin_enabled(base.set, true, None, false, false));
+        assert!(!standin_enabled(base.set, true, None, true, false));
+        assert!(standin_enabled(
+            Set::Off,
+            false,
+            Some(Band {
+                least: 0.5,
+                most: 2.0,
+                level: 0.8
+            }),
+            true,
+            false
+        ));
+        assert!(!standin_enabled(
+            base.set,
+            true,
+            Some(Band {
+                least: 0.5,
+                most: 2.0,
+                level: 0.8
+            }),
+            true,
+            true
+        ));
+        assert!(!standin_enabled(base.set, true, None, false, true));
+        assert!(!standin_enabled(Set::Off, false, None, false, false));
 
         assert!(alpha_enabled(base.set, 1.0, false, false));
         assert!(!alpha_enabled(base.set, 1.0, true, false));
@@ -2417,6 +2527,39 @@ mod tests {
             "compute: {:.1} us before, {:.1} us now",
             time(&|c| role_before(c).is_some()),
             time(&|c| role(c).is_some()),
+        );
+    }
+
+    #[test]
+    fn rt_band_parses_and_bounds_diffuse_resolve_under_sw_rt() {
+        assert_eq!(rt_band_from(None), None);
+        assert_eq!(rt_band_from(Some("0")), None);
+        let band = rt_band_from(Some("0.5, 2.0, 0.8")).expect("parses VICTORY_AMBIENT_RT");
+        assert_eq!(band, Band { least: 0.5, most: 2.0, level: 0.8 });
+        assert_eq!(rt_band_from(Some("0.7,1.5")), Some(Band { least: 0.7, most: 1.5, level: 0.8 }));
+        assert_eq!(bounds_for(Some(band), true, 4.0), (0.5, 2.0));
+        assert_eq!(bounds_for(Some(band), false, 4.0), (1.0, 4.0));
+        assert_eq!(bounds_for(None, true, 4.0), (1.0, 4.0));
+
+        let policy = RolePolicy {
+            set: Set::Off,
+            rt_band: Some(band),
+            specular: Some(Specular { share: 1.0, sky: 0.0 }),
+            air: 1.5,
+            alpha: 1.0,
+            kept: true,
+            gathered: true,
+            builder_runs: true,
+            hwrt_active: false,
+        };
+        assert_eq!(role_decision(Role::Radiance, policy), RoleDecision::Run { level: 0.8, constant: 0.0 });
+        assert_eq!(role_decision(Role::Resolve, policy), RoleDecision::Run { level: 0.8, constant: 0.0 });
+        assert_eq!(role_decision(Role::Miss, policy), RoleDecision::Skip { note_miss_not_ready: false });
+        assert_eq!(role_decision(Role::Air, policy), RoleDecision::Skip { note_miss_not_ready: false });
+        assert_eq!(role_decision(Role::Alpha, policy), RoleDecision::Skip { note_miss_not_ready: false });
+        assert_eq!(
+            role_decision(Role::Resolve, RolePolicy { kept: false, ..policy }),
+            RoleDecision::Skip { note_miss_not_ready: false }
         );
     }
 }
