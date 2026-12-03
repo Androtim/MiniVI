@@ -3235,7 +3235,9 @@ pub fn title_memory_write_combined(at: usize, len: usize) {
         return;
     }
     let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
-    all.push((at as u64, (at + len) as u64));
+    all.push((at as u64, at.saturating_add(len) as u64));
+    drop(all);
+    crate::trim::write_combined_changed();
 }
 
 /// The title let go of `[at, at + len)` (`len` 0: of the allocation at `at`):
@@ -3250,6 +3252,12 @@ pub(crate) fn write_combined_freed(at: usize, len: usize) {
             to <= at || from >= end
         }
     });
+    drop(all);
+    crate::trim::write_combined_changed();
+}
+
+pub(crate) fn write_combined_ranges() -> Vec<(u64, u64)> {
+    WRITE_COMBINED.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// Whether all of `[start, start + len)` lies in write-combined title memory
