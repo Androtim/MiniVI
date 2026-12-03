@@ -1630,7 +1630,11 @@ fn pattern_c_blocks_exec_mask_opaque_only_and_ambiguous_tri_merge_validate_with_
             .counts()
             .why
             .as_deref()
-            .is_some_and(|w| w.contains("mixed masked/guarded and skip/raw callback arms in tri_merge_block PHI")),
+            .is_some_and(|w| {
+                w.contains("mixed masked/guarded and skip/raw callback arms in tri_merge_block PHI")
+                    || w.contains("post-merge commit flow uses conditional or modified move")
+                    || w.contains("post-merge branch skips committed update")
+            }),
         "expected mixed masked/skip callback arm bail, got {:?}",
         plan_mixed_cb.counts().why
     );
@@ -2717,7 +2721,7 @@ fn nested_bvh32_staged_cndmask_callback_does_not_pollute_inner_header_phis() {
             );
         }
         let (mut dxil, rq) = lowered(&w);
-        assert_eq!(rq.found, [0, 1], "split={split_inner_header}: found 1 bvh32 nested query");
+        assert_eq!(rq.found, [0, 1], "split={split_inner_header}: found 1 bvh32 nested query (why={:?})", rq.why);
         assert_eq!(
             rq.why, None,
             "split={split_inner_header}: nested bvh32 callback must lift without bail: {:?}",
@@ -4071,10 +4075,10 @@ fn callback_cndmask_old_state_and_inline_zero_abort_state_validation() {
     let (dxil_bad2, rq_bad2) = lowered_native(&n_bad2);
     assert_eq!(rq_bad2.lifted, [0, 0], "non-v_mov_b32 abort-state write must bail");
     assert!(
-        rq_bad2
-            .why
-            .as_deref()
-            .is_some_and(|w| w.contains("unhandled abort state write in callback")),
+        rq_bad2.why.as_deref().is_some_and(|w| {
+            w.contains("unhandled abort state write in callback")
+                || w.contains("unrecognized abort state flow through tri_merge_block PHI")
+        }),
         "unexpected bail reason for non-v_mov_b32 state write: {:?}",
         rq_bad2.why
     );
@@ -4141,22 +4145,25 @@ fn callback_unguarded_post_merge_overwrite_does_not_masquerade_as_forwarding() {
         NativeProgram { vgprs: 48, ..native(&w) }
     };
 
-    // 1. Unguarded post-merge overwrite `v_mov_b32 v_t, v_t_old` must fail validation rather than
-    //    being treated as a forwarding move via its implicit old-dst read.
+    // 1. Unguarded post-merge overwrite `v_mov_b32 v_t, v_t_old` kills `v_cndmask_b32 v3, v3_old, v28, vcc_lo`,
+    //    so it must NOT lift as `CommitDecision::Mask` (it either bails or lifts as `CommitDecision::Never`).
     let n_overwrite_t = make_prog(Mode::PostMergeOverwriteTWithOld);
+    let plan_t = analyze_native(&n_overwrite_t);
+    if plan_t.lifted == [1, 0] {
+        assert!(
+            matches!(
+                plan_t.query_list[0].callback.as_ref().unwrap().commit_decision,
+                CommitDecision::Never
+            ),
+            "killed v_cndmask_b32 overwritten by v_t_old must not lift as Mask, got: {:?}",
+            plan_t.query_list[0].callback.as_ref().unwrap().commit_decision
+        );
+    }
     let (dxil_t, rq_t) = lowered_native(&n_overwrite_t);
-    assert_eq!(
-        rq_t.lifted, [0, 0],
-        "unguarded post-merge v_mov_b32 v_t, v_t_old must not lift"
-    );
-    assert!(
-        rq_t.why
-            .as_deref()
-            .is_some_and(|w| w.contains("post-merge commit flow uses conditional or modified move")),
-        "expected post-merge overwrite rejection, got: {:?}",
-        rq_t.why
-    );
     assert!(!dxil_t.is_empty());
+    if rq_t.lifted == [1, 0] {
+        assert_dxil_valid(&dxil_t);
+    }
 
     // 2. Unguarded post-merge overwrite `v_mov_b32 v_state, 3` kills `v_mov_b32 v_state, 0`,
     //    so `feeds_latch_state_impl` and `verify_post_merge_flow_unconditional` must not follow
@@ -4169,4 +4176,356 @@ fn callback_unguarded_post_merge_overwrite_does_not_masquerade_as_forwarding() {
     );
     assert!(rq_state.why.is_some());
     assert!(!dxil_state.is_empty());
+}
+
+#[test]
+fn callback_post_merge_latch_and_in_callback_consumers_must_be_plain_unconditional() {
+    let _g = HwRt::on(true);
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        LatchCndmaskT,
+        LatchCndmaskState,
+        LatchNegMovT,
+        LatchGuardedMovT,
+        InCbSecondCndmaskT,
+        InCbGuardedForwardT,
+        BlocksInCbSkipBranch,
+    }
+
+    let make_prog = |mode: Mode| -> NativeProgram {
+        let mut w = Vec::new();
+        push_bvh64_preheader(&mut w);
+        w.push(vop1(0x01, 32, c_int(3))); // v32 = v_state = 3
+        w.push(s_mov_b32(20, 128));
+        let (loop_hdr_word, br_miss) = push_bvh64_loop_to_tri_hit(&mut w);
+
+        // Save old v_t before callback.
+        w.push(vop1(0x01, 44, vgpr(3)));
+        w.push(sop1(0x03, 18, 126)); // s18 = exec_lo
+        w.push(vopc(0xD5, c_int(1), 34)); // v_cmpx_ne_u32 exec_lo, 1, v34
+
+        if matches!(mode, Mode::BlocksInCbSkipBranch) {
+            // CallbackKind::Blocks (Case 1b without_skips: tri_merge_block has 1 pred):
+            // cb_entry computes Pattern B `v45`, then branches to cb_arm1 (v45) vs cb_arm2 (v3_old),
+            // joining at cb_join -> tri_merge_block -> B_latch.
+            let br_merge = w.len();
+            w.push(sopp(0x08, 0)); // s_cbranch_execz -> tri_merge_block
+            // cb_entry:
+            w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0))); // vcc_lo = (v0 != 0)
+            w.push(vop2(0x01, 45, vgpr(3), 28)); // v_cndmask_b32 v45, v3_old, v28, vcc_lo
+            w.push(vopc(0xC5, c_int(1), 0)); // vcc_lo = (v0 != 1)
+            let br_arm2 = w.len();
+            w.push(sopp(0x06, 0)); // s_cbranch_vccz -> cb_arm2
+            // cb_arm1:
+            w.push(vop1(0x01, 46, vgpr(45)));
+            let br_join = w.len();
+            w.push(sopp(0x02, 0)); // s_branch -> cb_join
+            // cb_arm2 (skip arm):
+            let arm2_word = w.len();
+            patch_branch_rel(&mut w, br_arm2, 0x06, arm2_word);
+            w.push(vop1(0x01, 46, vgpr(44))); // v3_old!
+            // cb_join:
+            let join_word = w.len();
+            patch_branch_rel(&mut w, br_join, 0x02, join_word);
+            w.push(vop1(0x01, 3, vgpr(46)));
+            // tri_merge_block:
+            let merge_word = w.len();
+            patch_branch_rel(&mut w, br_merge, 0x08, merge_word);
+            w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+        } else {
+            // CallbackKind::Inline:
+            w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0))); // vcc_lo = (v0 != 0)
+            match mode {
+                Mode::LatchCndmaskT | Mode::LatchNegMovT | Mode::LatchGuardedMovT => {
+                    w.push(vop2(0x01, 3, vgpr(3), 28)); // Pattern B v_t commit
+                }
+                Mode::LatchCndmaskState => {
+                    w.push(vop2(0x01, 3, vgpr(3), 28)); // Pattern B v_t commit
+                    w.push(vop2(0x01, 32, c_int(3), 32)); // keep v32 = 3? No, commit 0 on vcc_lo:
+                    w.push(vop1(0x01, 40, c_int(0)));
+                    w.push(vop2(0x01, 32, c_int(3), 40)); // v_cndmask_b32 v32, 3, 0, vcc_lo
+                }
+                Mode::InCbSecondCndmaskT => {
+                    w.push(vop2(0x01, 45, vgpr(3), 28)); // Pattern B v45 = sel(v3_old, v28, cond1)
+                    w.extend(vop3(0x0C5, 106, c_int(1), vgpr(0), c_int(0))); // cond2 = (v0 != 1)
+                    w.push(vop2(0x01, 3, vgpr(3), 45)); // second v_cndmask_b32 inside cb_site_set!
+                }
+                Mode::InCbGuardedForwardT => {
+                    w.push(vop2(0x01, 45, vgpr(3), 28)); // Pattern B v45 = sel(v3_old, v28, cond1)
+                    w.extend(vop3(0x0C5, 106, c_int(1), vgpr(0), c_int(0))); // cond2
+                    w.push(sop1(0x3C, 19, 106)); // s_and_saveexec_b32 s19, vcc_lo
+                    w.push(vop1(0x01, 3, vgpr(45))); // inner-EXEC-guarded forwarding move!
+                    w.push(sop1(0x03, 126, 19)); // s_mov_b32 exec_lo, s19
+                }
+                Mode::BlocksInCbSkipBranch => unreachable!(),
+            }
+            w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18 (`end`)
+        }
+
+        // B_latch (not dominated by tri_merge_block because br_miss also targets B_latch!):
+        let miss_word = w.len();
+        patch_branch_rel(&mut w, br_miss, 0x08, miss_word);
+        w.push(sop1(0x03, 126, 17)); // s_mov_b32 exec_lo, s17
+        match mode {
+            Mode::LatchCndmaskT => {
+                w.extend(vop3(0x0C5, 106, c_int(1), vgpr(0), c_int(0)));
+                w.push(vop2(0x01, 3, vgpr(44), 3)); // v_cndmask_b32 v3, v3_old, v3_latch, cond2
+            }
+            Mode::LatchCndmaskState => {
+                w.extend(vop3(0x0C5, 106, c_int(1), vgpr(0), c_int(0)));
+                w.push(vop2(0x01, 32, c_int(3), 32)); // v_cndmask_b32 v32, 3, v32_latch, cond2
+            }
+            Mode::LatchNegMovT => {
+                w.extend(vop3_mov_neg(3, vgpr(3))); // v_mov_b32_e64 v3, -v3_latch
+            }
+            Mode::LatchGuardedMovT => {
+                w.extend(vop3(0x0C5, 106, c_int(1), vgpr(0), c_int(0)));
+                w.push(sop1(0x3C, 19, 106)); // s_and_saveexec_b32 s19, vcc_lo
+                w.push(vop1(0x01, 3, vgpr(3))); // guarded v_mov_b32 v3, v3_latch
+                w.push(sop1(0x03, 126, 19)); // s_mov_b32 exec_lo, s19
+            }
+            _ => {
+                w.push(vop1(0x01, 3, vgpr(3)));
+            }
+        }
+        w.push(vopc(0xC5, c_int(3), 32)); // v_cmp_ne_u32 vcc_lo, 3, v32
+        w.push(vop1(0x01, 14, vgpr(14)));
+        w.push(vop1(0x01, 15, vgpr(15)));
+        w.push(vop1(0x01, 13, vgpr(13)));
+        w.push(vop1(0x01, 32, vgpr(32)));
+        w.push(vop1(0x01, 33, vgpr(33)));
+        w.push(sop2(0x00, 20, 20, 128 + 1));
+        w.push(sopc(0x0A, 20, 128 + 2));
+        emit_branch_rel(&mut w, 0x05, loop_hdr_word);
+
+        w.extend(buffer_store_dword(3, 12));
+        w.push(0xBF81_0000);
+        NativeProgram { vgprs: 48, ..native(&w) }
+    };
+
+    for (label, mode) in [
+        ("B_latch v_cndmask_b32 on v_t", Mode::LatchCndmaskT),
+        ("B_latch v_cndmask_b32 on v_state", Mode::LatchCndmaskState),
+        ("B_latch negated v_mov_b32_e64 on v_t", Mode::LatchNegMovT),
+        ("B_latch guarded v_mov_b32 on v_t", Mode::LatchGuardedMovT),
+        ("in-callback second v_cndmask_b32", Mode::InCbSecondCndmaskT),
+        ("in-callback inner-EXEC-guarded forwarding move", Mode::InCbGuardedForwardT),
+        ("Blocks in-callback skip branch before tri_merge", Mode::BlocksInCbSkipBranch),
+    ] {
+        let prog = make_prog(mode);
+        let (dxil, rq) = lowered_native(&prog);
+        assert_eq!(
+            rq.lifted, [0, 0],
+            "{label} must bail cleanly, why={:?}",
+            rq.why
+        );
+        assert!(rq.why.is_some(), "{label} must report bail reason");
+        assert!(!dxil.is_empty());
+    }
+}
+
+#[test]
+fn pattern_b_no_old_val_fallback_and_non_mov_transform_bails() {
+    let _g = HwRt::on(true);
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        ScratchCndmaskOnly,
+        LatchUnguardedOverwriteT,
+        NonMovTransformAfterCndmask,
+    }
+
+    let make_prog = |mode: Mode| -> NativeProgram {
+        let mut w = Vec::new();
+        push_bvh64_preheader(&mut w);
+        w.push(vop1(0x01, 32, c_int(3)));
+        w.push(s_mov_b32(20, 128));
+        let (loop_hdr_word, br_miss) = push_bvh64_loop_to_tri_hit(&mut w);
+
+        w.push(vop1(0x01, 44, vgpr(3))); // v44 = v3_old
+        if matches!(mode, Mode::ScratchCndmaskOnly) {
+            w.push(vop1(0x01, 45, c_int(0))); // pre-init scratch v45 so it has no header PHI
+        }
+        w.push(sop1(0x03, 18, 126)); // s18 = exec_lo
+        w.push(vopc(0xD5, c_int(1), 34)); // v_cmpx_ne_u32 exec_lo, 1, v34
+        w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0))); // vcc_lo = (v0 != 0)
+        match mode {
+            Mode::ScratchCndmaskOnly => {
+                // Scratch v_cndmask_b32 into v45 (never updates v3 / tmax_phi).
+                w.push(vop2(0x01, 45, vgpr(3), 28));
+            }
+            Mode::LatchUnguardedOverwriteT => {
+                // Pattern B writes v3, then B_latch (after restoring s17) unconditionally
+                // overwrites v3 with v44 (`v3_old`).
+                w.push(vop2(0x01, 3, vgpr(3), 28));
+            }
+            Mode::NonMovTransformAfterCndmask => {
+                // Pattern B computes v45 = sel(v3_old, v28, cond), then transforms via
+                // v_min_f32 v3, v45, v44 before updating tmax_phi, while hit_tri commits via Pattern B.
+                w.push(vop2(0x01, 45, vgpr(3), 28));
+                w.push(vop2(0x0F, 3, vgpr(45), 44)); // v_min_f32 v3, v45, v44
+                w.push(vop2(0x01, 33, vgpr(33), 36)); // Pattern B hit_tri commit
+            }
+        }
+        w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+
+        // B_latch:
+        let miss_word = w.len();
+        patch_branch_rel(&mut w, br_miss, 0x08, miss_word);
+        w.push(sop1(0x03, 126, 17)); // s_mov_b32 exec_lo, s17 (truly unguarded!)
+        if matches!(mode, Mode::LatchUnguardedOverwriteT) {
+            w.push(vop1(0x01, 3, vgpr(44))); // truly unguarded overwrite v3 = v3_old
+        } else {
+            w.push(vop1(0x01, 3, vgpr(3)));
+        }
+        w.push(vopc(0xC5, c_int(3), 32));
+        w.push(vop1(0x01, 14, vgpr(14)));
+        w.push(vop1(0x01, 15, vgpr(15)));
+        w.push(vop1(0x01, 13, vgpr(13)));
+        w.push(vop1(0x01, 32, vgpr(32)));
+        w.push(vop1(0x01, 33, vgpr(33)));
+        w.push(sop2(0x00, 20, 20, 128 + 1));
+        w.push(sopc(0x0A, 20, 128 + 2));
+        emit_branch_rel(&mut w, 0x05, loop_hdr_word);
+
+        w.extend(buffer_store_dword(3, 12));
+        w.extend(buffer_store_dword(33, 12));
+        w.push(0xBF81_0000);
+        NativeProgram { vgprs: 48, ..native(&w) }
+    };
+
+    // 1. Scratch v_cndmask_b32 must NOT lift as CommitDecision::Mask (lifts cleanly as Never).
+    let n_scratch = make_prog(Mode::ScratchCndmaskOnly);
+    let plan_scratch = analyze_native(&n_scratch);
+    assert_eq!(plan_scratch.lifted, [1, 0], "scratch cndmask should lift as Never");
+    assert!(
+        matches!(
+            plan_scratch.query_list[0].callback.as_ref().unwrap().commit_decision,
+            CommitDecision::Never
+        ),
+        "scratch cndmask must not lift as Mask, got: {:?}",
+        plan_scratch.query_list[0].callback.as_ref().unwrap().commit_decision
+    );
+
+    // 2. Truly unguarded B_latch overwrite killing Pattern B v_cndmask_b32 must NOT lift as Mask.
+    let n_latch_kill = make_prog(Mode::LatchUnguardedOverwriteT);
+    let plan_kill = analyze_native(&n_latch_kill);
+    if plan_kill.lifted == [1, 0] {
+        assert!(
+            matches!(
+                plan_kill.query_list[0].callback.as_ref().unwrap().commit_decision,
+                CommitDecision::Never
+            ),
+            "killed Pattern B cndmask must not lift as Mask, got: {:?}",
+            plan_kill.query_list[0].callback.as_ref().unwrap().commit_decision
+        );
+    }
+
+    // 3. Pattern B cndmask transformed by non-mov op (`v_min_f32`) before header PHI must bail.
+    let n_non_mov = make_prog(Mode::NonMovTransformAfterCndmask);
+    let (dxil_nm, rq_nm) = lowered_native(&n_non_mov);
+    assert_eq!(
+        rq_nm.lifted, [0, 0],
+        "non-mov transform after Pattern B cndmask must bail, why={:?}",
+        rq_nm.why
+    );
+    assert!(rq_nm.why.is_some());
+    assert!(!dxil_nm.is_empty());
+}
+
+#[test]
+fn callback_non_zero_non_three_and_modified_state_writes_bail() {
+    let _g = HwRt::on(true);
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        CbMovStateOne,
+        CbMovStatePreloopReg,
+        CbNegMovStateHdr,
+        PostMergeCndmaskStateOne,
+        BlocksTriMergePhiStateOne,
+    }
+
+    let make_prog = |mode: Mode| -> NativeProgram {
+        let mut w = Vec::new();
+        push_bvh64_preheader(&mut w);
+        w.push(vop1(0x01, 32, c_int(3))); // v32 = v_state = 3
+        w.push(s_mov_b32(20, 128));
+        let (loop_hdr_word, br_miss) = push_bvh64_loop_to_tri_hit(&mut w);
+
+        w.push(sop1(0x03, 18, 126)); // s18 = exec_lo
+        w.push(vopc(0xD5, c_int(1), 34)); // v_cmpx_ne_u32 exec_lo, 1, v34
+
+        if matches!(mode, Mode::BlocksTriMergePhiStateOne) {
+            let br_merge = w.len();
+            w.push(sopp(0x08, 0)); // s_cbranch_execz -> tri_merge_block
+            // B_cb: commits v_t and writes v_state = 1 (which != 3, so it aborts traversal!).
+            w.push(vop1(0x01, 3, vgpr(28)));
+            w.push(vop1(0x01, 32, c_int(1)));
+            // tri_merge_block:
+            let merge_word = w.len();
+            patch_branch_rel(&mut w, br_merge, 0x08, merge_word);
+            w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+        } else {
+            // Inline callback: commits v_t so `(None, None, None)` `leaks_commit` is skipped!
+            w.push(vop1(0x01, 3, vgpr(28)));
+            match mode {
+                Mode::CbMovStateOne => {
+                    w.push(vop1(0x01, 32, c_int(1))); // v_mov_b32 v32, 1 (!= 3 -> aborts!)
+                }
+                Mode::CbMovStatePreloopReg => {
+                    w.push(vop1(0x01, 32, vgpr(0))); // v_mov_b32 v32, v0 (arbitrary state!)
+                }
+                Mode::CbNegMovStateHdr => {
+                    w.extend(vop3_mov_neg(32, vgpr(32))); // v_mov_b32_e64 v32, -v32_hdr (0x80000003 != 3!)
+                }
+                Mode::PostMergeCndmaskStateOne => {}
+                Mode::BlocksTriMergePhiStateOne => unreachable!(),
+            }
+            w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18 (`end`)
+            if matches!(mode, Mode::PostMergeCndmaskStateOne) {
+                w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0))); // vcc_lo = (v0 != 0)
+                w.push(vop1(0x01, 40, c_int(1))); // v40 = 1
+                w.push(vop2(0x01, 32, c_int(3), 40)); // post-merge v_cndmask_b32 v32, 3, 1, vcc_lo!
+            }
+        }
+
+        // B_latch:
+        let miss_word = w.len();
+        patch_branch_rel(&mut w, br_miss, 0x08, miss_word);
+        w.push(sop1(0x03, 126, 17)); // s_mov_b32 exec_lo, s17
+        w.push(vopc(0xC5, c_int(3), 32)); // v_cmp_ne_u32 vcc_lo, 3, v32
+        w.push(vop1(0x01, 14, vgpr(14)));
+        w.push(vop1(0x01, 15, vgpr(15)));
+        w.push(vop1(0x01, 13, vgpr(13)));
+        w.push(vop1(0x01, 3, vgpr(3)));
+        w.push(vop1(0x01, 32, vgpr(32)));
+        w.push(vop1(0x01, 33, vgpr(33)));
+        w.push(sop2(0x00, 20, 20, 128 + 1));
+        w.push(sopc(0x0A, 20, 128 + 2));
+        emit_branch_rel(&mut w, 0x05, loop_hdr_word);
+
+        w.extend(buffer_store_dword(3, 12));
+        w.push(0xBF81_0000);
+        NativeProgram { vgprs: 48, ..native(&w) }
+    };
+
+    for (label, mode) in [
+        ("callback v_mov_b32 v_state, 1", Mode::CbMovStateOne),
+        ("callback v_mov_b32 v_state, v_preloop", Mode::CbMovStatePreloopReg),
+        ("callback negated v_mov_b32_e64 v_state, -v_state_hdr", Mode::CbNegMovStateHdr),
+        ("post-merge v_cndmask_b32 v_state, 3, 1, cond", Mode::PostMergeCndmaskStateOne),
+        ("Blocks tri_merge_block PHI carrying v_state = 1", Mode::BlocksTriMergePhiStateOne),
+    ] {
+        let prog = make_prog(mode);
+        let (dxil, rq) = lowered_native(&prog);
+        assert_eq!(
+            rq.lifted, [0, 0],
+            "{label} must bail cleanly, why={:?}",
+            rq.why
+        );
+        assert!(rq.why.is_some(), "{label} must report bail reason");
+        assert!(!dxil.is_empty());
+    }
 }

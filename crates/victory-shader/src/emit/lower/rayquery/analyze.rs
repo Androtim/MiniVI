@@ -4271,6 +4271,39 @@ fn find_triangle_hit_info(
             Ok(())
         };
 
+    let mut post_merge_reachable: HashSet<usize> = HashSet::new();
+    {
+        let mut pm_work = vec![tri_merge_block];
+        while let Some(b) = pm_work.pop() {
+            if !loop_blocks.contains(&b) || b == header || !post_merge_reachable.insert(b) {
+                continue;
+            }
+            match p.blocks[b].exit {
+                crate::ir::Exit::Jump(s) => {
+                    if s != header
+                        && !ir.dominates(s, tri_merge_block)
+                        && loop_blocks.contains(&s)
+                        && ir.rpo[s] != usize::MAX
+                    {
+                        pm_work.push(s);
+                    }
+                }
+                crate::ir::Exit::Branch { taken, not_taken } => {
+                    for s in [taken, not_taken] {
+                        if s != header
+                            && !ir.dominates(s, tri_merge_block)
+                            && loop_blocks.contains(&s)
+                            && ir.rpo[s] != usize::MAX
+                        {
+                            pm_work.push(s);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     let verify_post_merge_flow_unconditional =
         |start_val: Value, target_hp: Option<Value>| -> Result<(), String> {
             let feeds_target = |v: Value| -> bool {
@@ -4281,77 +4314,133 @@ fn find_triangle_hit_info(
                     None => feeds_latch_state_check(ir, st, v, loop_blocks),
                 }
             };
-            let post_merge_block = |b: usize| -> bool {
-                !cb_block_set.contains(&b) && b != header && ir.dominates(tri_merge_block, b)
-            };
             let mut chain_vals = HashSet::new();
             let mut phi_nodes = Vec::new();
-            let mut work = vec![start_val];
-            while let Some(v) = work.pop() {
+            let mut reached_target = false;
+            let start_in_cb = ir
+                .def_inst
+                .get(&start_val)
+                .is_some_and(|s| cb_site_set.contains(s))
+                || ir
+                    .def_phi
+                    .get(&start_val)
+                    .is_some_and(|&(b, _)| cb_block_set.contains(&b) && b != tri_merge_block);
+            let mut work = vec![(start_val, start_in_cb)];
+            while let Some((v, in_cb_phase)) = work.pop() {
                 if !chain_vals.insert(v) || chain_vals.len() > 256 {
                     continue;
                 }
                 if target_hp == Some(v) {
+                    reached_target = true;
                     continue;
                 }
                 if let Some(uses) = ir.inst_uses.get(&v) {
                     for &u in uses {
-                        if !loop_blocks.contains(&u.0) || cb_site_set.contains(&u) {
+                        if !loop_blocks.contains(&u.0) {
                             continue;
                         }
-                        if u.0 == tri_merge_block && u.1 < merge_start {
+                        let in_cb = cb_site_set.contains(&u);
+                        if in_cb && !in_cb_phase {
+                            // Already past `tri_merge_block`; an instruction inside `cb_site_set`
+                            // can only be reached via an inner-loop back-edge (next iteration).
+                            continue;
+                        }
+                        if !in_cb && u.0 == tri_merge_block && u.1 < merge_start {
                             continue;
                         }
                         let ui = ir.inst(u);
-                        if !matches!(ui.name(), "v_mov_b32" | "v_cndmask_b32") {
+                        if target_hp.is_none()
+                            && matches!(ui.name(), "v_cmpx_ne_u32" | "v_cmp_ne_u32")
+                            && matches!(&ui.fields, Fields::Valu(uval)
+                                if uval.src.len() >= 2
+                                    && const_u32(&uval.src[0]) == Some(3)
+                                    && read_op(ui, &uval.src[1]) == Some(v))
+                        {
+                            reached_target = true;
                             continue;
                         }
                         let Some(nw) = primary_write(ui) else { continue };
                         if chain_vals.contains(&nw) || !feeds_target(nw) {
                             continue;
                         }
-                        if u.0 == tri_merge_block || post_merge_block(u.0) {
-                            let is_plain = matches!(
-                                &ui.fields,
-                                Fields::Valu(val)
-                                    if ui.name() == "v_mov_b32"
-                                        && val.src.len() == 1
-                                        && is_plain_valu(val)
-                                        && read_op(ui, &val.src[0]) == Some(v)
+                        let is_plain = matches!(
+                            &ui.fields,
+                            Fields::Valu(val)
+                                if ui.name() == "v_mov_b32"
+                                    && val.src.len() == 1
+                                    && is_plain_valu(val)
+                                    && read_op(ui, &val.src[0]) == Some(v)
+                        );
+                        if !is_plain {
+                            return Err(
+                                "post-merge commit flow uses conditional or modified move"
+                                    .to_owned(),
                             );
-                            if !is_plain {
+                        }
+                        if in_cb {
+                            if !is_cb_entry_guard(u, ui, st.guards[u.0][u.1])
+                                || (is_blocks_cb && !cb_dominates_merge(u.0))
+                            {
                                 return Err(
-                                    "post-merge commit flow uses conditional or modified move"
+                                    "in-callback commit forwarding move is guarded or non-dominating"
                                         .to_owned(),
                                 );
                             }
-                            if u.0 == tri_merge_block {
-                                check_tri_merge_exec_reach(u, ui, true)?;
-                            } else {
-                                let mut m = crate::structure::Meets::default();
-                                let reach_ok = !st.bools.meet_seen(
-                                    &[(st.reach[search_blk], true), (st.reach[u.0], false)],
-                                    &mut m,
-                                );
-                                let site_exec = exec_mask_of(
-                                    ui.read(Reg::S(crate::ir::EXEC)),
-                                    ui.read(Reg::S(crate::ir::EXEC + 1)),
-                                );
-                                let exec_ok = site_exec.is_some_and(|se| {
-                                    !st.bools.meet_seen(
-                                        &[(st.reach[search_blk], true), (se, false)],
-                                        &mut m,
-                                    )
-                                });
-                                if st.guards[u.0][u.1].is_some() || !reach_ok || !exec_ok {
-                                    return Err(
-                                        "post-merge commit forwarding move is guarded or narrowed"
-                                            .to_owned(),
-                                    );
+                        } else if u.0 == tri_merge_block {
+                            check_tri_merge_exec_reach(u, ui, true)?;
+                        } else {
+                            let mut m = crate::structure::Meets::default();
+                            let site_exec = exec_mask_of(
+                                ui.read(Reg::S(crate::ir::EXEC)),
+                                ui.read(Reg::S(crate::ir::EXEC + 1)),
+                            );
+                            let exec_ok = match site_exec {
+                                Some(se) => {
+                                    se == st.reach[search_blk]
+                                        || Some(se) == search_exec
+                                        || !st.bools.meet_seen(
+                                            &[(st.reach[search_blk], true), (se, false)],
+                                            &mut m,
+                                        )
                                 }
+                                None => {
+                                    search_exec.is_none()
+                                        && ui.read(Reg::S(crate::ir::EXEC)).is_some_and(|elo| {
+                                            let target_elo = ni_inst
+                                                .read(Reg::S(crate::ir::EXEC))
+                                                .map(|x| strip_plain_mov(ir, st, x));
+                                            let mut seen = HashSet::new();
+                                            let mut ework = vec![elo];
+                                            let mut all_ok = true;
+                                            while let Some(ev) = ework.pop() {
+                                                let ev = strip_plain_mov(ir, st, ev);
+                                                if !seen.insert(ev) {
+                                                    continue;
+                                                }
+                                                if Some(ev) == target_elo {
+                                                    continue;
+                                                }
+                                                if let Some(&(pb, pi)) = ir.def_phi.get(&ev) {
+                                                    for &arg in &p.blocks[pb].phis[pi].args {
+                                                        ework.push(arg);
+                                                    }
+                                                } else {
+                                                    all_ok = false;
+                                                    break;
+                                                }
+                                            }
+                                            all_ok
+                                        })
+                                }
+                            };
+                            if st.guards[u.0][u.1].is_some() || !exec_ok {
+                                return Err(
+                                    "post-merge commit forwarding move is guarded or narrowed"
+                                        .to_owned(),
+                                );
                             }
                         }
-                        work.push(nw);
+                        work.push((nw, in_cb));
                     }
                 }
                 if let Some(puses) = ir.phi_uses.get(&v) {
@@ -4359,32 +4448,50 @@ fn find_triangle_hit_info(
                         if !loop_blocks.contains(&pb) {
                             continue;
                         }
+                        if !in_cb_phase && (cb_block_set.contains(&pb) || pb == tri_merge_block) {
+                            continue;
+                        }
                         let pv = p.blocks[pb].phis[pi].value;
                         if !feeds_target(pv) {
                             continue;
                         }
                         if pb == header {
+                            if target_hp == Some(pv) {
+                                reached_target = true;
+                            }
                             phi_nodes.push((pb, pi));
                             continue;
                         }
-                        if pb != tri_merge_block {
-                            phi_nodes.push((pb, pi));
-                        }
-                        work.push(pv);
+                        let next_in_cb = in_cb_phase
+                            && cb_block_set.contains(&pb)
+                            && pb != tri_merge_block;
+                        phi_nodes.push((pb, pi));
+                        work.push((pv, next_in_cb));
                     }
                 }
             }
             for (pb, pi) in phi_nodes {
                 for (&pred, &arg) in p.blocks[pb].preds.iter().zip(&p.blocks[pb].phis[pi].args) {
-                    if ir.rpo[pred] != usize::MAX
-                        && loop_blocks.contains(&pred)
-                        && (!cb_block_set.contains(&pred) || !is_blocks_cb)
-                        && ir.dominates(tri_merge_block, pred)
-                        && !chain_vals.contains(&arg)
-                    {
+                    if ir.rpo[pred] == usize::MAX || !loop_blocks.contains(&pred) {
+                        continue;
+                    }
+                    let must_carry = if cb_block_set.contains(&pb) {
+                        cb_block_set.contains(&pred)
+                    } else if is_blocks_cb && pb == tri_merge_block {
+                        cb_block_set.contains(&pred) || post_merge_reachable.contains(&pred)
+                    } else {
+                        post_merge_reachable.contains(&pred)
+                    };
+                    if must_carry && !chain_vals.contains(&arg) {
                         return Err("post-merge branch skips committed update".to_owned());
                     }
                 }
+            }
+            if !reached_target {
+                return Err(
+                    "commit update does not reach target header PHI or latch state check"
+                        .to_owned(),
+                );
             }
             Ok(())
         };
@@ -4602,17 +4709,81 @@ fn find_triangle_hit_info(
             (Some(k), None) => (k, s1, true),
             _ => continue,
         };
-        let target_phi = find_updated_header_phi(ir, st, w, header, loop_blocks)
-            .or_else(|| ir.trace_to_header_phi(old_v, header, loop_blocks));
-        let Some(phi_v) = target_phi else { continue };
-        let matches_old = if cand_k == 0 {
-            tmax_phi == Some(phi_v) && is_old_val(old_v, phi_v, cand_k)
-        } else {
-            tmax_phi != Some(phi_v) && is_old_val(old_v, phi_v, cand_k)
-        };
-        if !matches_old {
+        let target_phi = find_updated_header_phi(ir, st, w, header, loop_blocks);
+        let valid_phi = target_phi.filter(|&phi_v| {
+            if cand_k == 0 {
+                tmax_phi == Some(phi_v) && is_old_val(old_v, phi_v, cand_k)
+            } else {
+                tmax_phi != Some(phi_v) && is_old_val(old_v, phi_v, cand_k)
+            }
+        });
+        let Some(phi_v) = valid_phi else {
+            // If `w` does not directly update `old_v`'s header PHI via plain mov/cndmask,
+            // verify it does not still flow into `old_v`'s header PHI through an unsupported op
+            // (e.g. `v_min_f32 v3, w, v_cap`).
+            let old_hdr_phi = ir
+                .trace_to_header_phi(old_v, header, loop_blocks)
+                .or_else(|| (cand_k == 0).then_some(tmax_phi).flatten());
+            if let Some(expected_hp) = old_hdr_phi {
+                let mut seen = HashSet::new();
+                let mut work = vec![w];
+                let mut reaches_expected = false;
+                while let Some(v) = work.pop() {
+                    if !seen.insert(v) || seen.len() > 256 {
+                        continue;
+                    }
+                    if let Some(puses) = ir.phi_uses.get(&v) {
+                        for &(pb, pi) in puses {
+                            let pv = p.blocks[pb].phis[pi].value;
+                            if pb == header {
+                                if pv == expected_hp {
+                                    reaches_expected = true;
+                                    break;
+                                }
+                                continue;
+                            }
+                            if loop_blocks.contains(&pb) {
+                                work.push(pv);
+                            }
+                        }
+                        if reaches_expected {
+                            break;
+                        }
+                    }
+                    if let Some(uses) = ir.inst_uses.get(&v) {
+                        for &u in uses {
+                            if !loop_blocks.contains(&u.0) {
+                                continue;
+                            }
+                            let ui = ir.inst(u);
+                            let Some(nw) = primary_write(ui) else { continue };
+                            if st.masks.contains_key(&nw) {
+                                continue;
+                            }
+                            let explicit = ui.reads.iter().any(|&(r, rv)| {
+                                rv == v
+                                    && is_explicit_read(ui, r)
+                                    && !is_lane_mask_only_read(st, ui, r, rv)
+                            });
+                            let preserved_old_dst = !explicit
+                                && (st.guards[u.0][u.1].is_some()
+                                    || !unconditionally_overwrites_vgpr_32_shape(ui))
+                                && ui.writes.iter().any(|&(r, wv)| wv == nw && ui.read(r) == Some(v));
+                            if explicit || preserved_old_dst {
+                                work.push(nw);
+                            }
+                        }
+                    }
+                }
+                if reaches_expected {
+                    return Err(
+                        "callback commit cndmask flows through unsupported op to header PHI"
+                            .to_owned(),
+                    );
+                }
+            }
             continue;
-        }
+        };
         if !cb_dominates_merge(site.0)
             || !val_dominates_cb_commit(mask_val)
             || !st.masks.get(&mask_val).is_some_and(|&mb| bool_dominates_cb_commit(mb))
@@ -4899,9 +5070,7 @@ fn find_triangle_hit_info(
         let touches_cand = read_op(inst, &v.src[0]).is_some_and(|sv| cb_val_reaches(sv, false))
             && (find_updated_header_phi(ir, st, w, header, loop_blocks).is_some()
                 || feeds_latch_state_check(ir, st, w, loop_blocks));
-        let touches_state = feeds_latch_state_check(ir, st, w, loop_blocks)
-            && (const_u32(&v.src[0]).is_some()
-                || read_op(inst, &v.src[0]).is_some_and(|sv| cb_val_reaches(sv, true)));
+        let touches_state = feeds_latch_state_check(ir, st, w, loop_blocks);
         if touches_cand || touches_state {
             return Err("non-plain v_mov_b32 on candidate attribute in callback".to_owned());
         }
@@ -4961,11 +5130,7 @@ fn find_triangle_hit_info(
                                 || is_cb_or_merge_phi(strip_plain_mov(ir, st, sv))
                         })
                     });
-                let touches_state = feeds_latch_state_check(ir, st, w, loop_blocks)
-                    && v.src[..2].iter().any(|op| {
-                        const_u32(op) == Some(0)
-                            || read_op(inst, op).is_some_and(|sv| cb_val_reaches(sv, true))
-                    });
+                let touches_state = feeds_latch_state_check(ir, st, w, loop_blocks);
                 if touches_cand || touches_state {
                     return Err(
                         "post-merge commit flow uses conditional or modified move".to_owned(),
@@ -5239,11 +5404,15 @@ fn find_triangle_hit_info(
             if is_state {
                 verify_post_merge_flow_unconditional(phi.value, None)?;
                 for (&pred, &arg) in p.blocks[tri_merge_block].preds.iter().zip(&phi.args) {
-                    let s_arg = strip_plain_mov(ir, st, arg);
+                    let s_arg_cand = strip_cand_mov(arg);
+                    let s_arg_plain = strip_plain_mov(ir, st, arg);
                     if cb_block_set.contains(&pred)
-                        && !pattern_b_state_cndmasks.contains(&s_arg)
-                        && !handled_state_writes.contains(&s_arg)
-                        && cb_val_reaches(arg, true)
+                        && !pattern_b_state_cndmasks.contains(&s_arg_cand)
+                        && !pattern_b_state_cndmasks.contains(&s_arg_plain)
+                        && !handled_state_writes.contains(&s_arg_cand)
+                        && !handled_state_writes.contains(&s_arg_plain)
+                        && plain_const_val_with(ir, st, arg, pattern_b_guard_ok) != Some(3)
+                        && !is_old_state_val(arg)
                     {
                         return Err(
                             "unrecognized abort state flow through tri_merge_block PHI".to_owned(),
@@ -5313,9 +5482,31 @@ fn find_triangle_hit_info(
                 check_plain_mov(inst, v, w)?;
                 continue;
             }
-            if is_const_zero_mov_src(inst, v)
-                && feeds_latch_state_check(ir, st, w, loop_blocks)
+            let preserves_state = (const_u32(&v.src[0]) == Some(3)
+                || read_op(inst, &v.src[0]).is_some_and(|sv| {
+                    plain_const_val_with(ir, st, sv, pattern_b_guard_ok) == Some(3)
+                        || is_old_state_val(sv)
+                }))
+                && !read_old_dst(inst, w).is_some_and(|ov| {
+                    let sov = strip_cand_mov(ov);
+                    handled_state_writes.contains(&ov)
+                        || handled_state_writes.contains(&sov)
+                        || pattern_b_state_cndmasks.contains(&ov)
+                        || pattern_b_state_cndmasks.contains(&sov)
+                        || validated_state_merge_phis.contains(&ov)
+                        || validated_state_merge_phis.contains(&sov)
+                });
+            let forwards_validated_state = is_cb_entry_guard(site, inst, st.guards[site.0][site.1])
+                && read_op(inst, &v.src[0]).is_some_and(|sv| {
+                    let ssv = strip_cand_mov(sv);
+                    handled_state_writes.contains(&ssv)
+                        || pattern_b_state_cndmasks.contains(&ssv)
+                        || validated_state_merge_phis.contains(&ssv)
+                });
+            if feeds_latch_state_check(ir, st, w, loop_blocks)
                 && state_write_reaches_unhandled_latch(w)
+                && !preserves_state
+                && !forwards_validated_state
             {
                 return Err("unhandled abort state write in callback".to_owned());
             }
