@@ -798,8 +798,8 @@ fn parse_bury_beside(raw: Option<&str>) -> bool {
     raw.is_none_or(|v| v.trim() != "0")
 }
 
-/// Whether retired objects are dropped on a dedicated low-priority background
-/// thread (`VICTORY_BURY_BESIDE=0` restores inline drops in [`bury`]). Offloading
+/// Whether retired objects are dropped on a dedicated background thread
+/// (`VICTORY_BURY_BESIDE=0` restores inline drops in [`bury`]). Offloading
 /// `ID3D12Resource::Release` keeps relay landings from burning tens of
 /// milliseconds per frame contending with command-list translation threads.
 fn bury_beside() -> bool {
@@ -807,19 +807,38 @@ fn bury_beside() -> bool {
     *ON.get_or_init(|| parse_bury_beside(std::env::var("VICTORY_BURY_BESIDE").ok().as_deref()))
 }
 
+/// Matches [`DEFAULT_REAPER_LIMIT`] so retired batches cannot pile up unbounded
+/// under memory or pagefile pressure.
+const DEFAULT_GRAVEYARD_LIMIT: usize = DEFAULT_REAPER_LIMIT;
+
+fn send_grave_or_drop_inline(
+    send: Option<&std::sync::mpsc::SyncSender<Vec<(u64, Retired)>>>,
+    done: Vec<(u64, Retired)>,
+) {
+    if let Some(send) = send {
+        match send.try_send(done) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::TrySendError::Full(done))
+            | Err(std::sync::mpsc::TrySendError::Disconnected(done)) => drop(done),
+        }
+    } else {
+        drop(done);
+    }
+}
+
 /// Sends `done` to the dedicated `victory-graveyard` drop thread, or drops it
-/// inline if the background thread could not be created or exited.
+/// inline if the bounded queue is full or the worker is unavailable/shutting down.
 fn graveyard(done: Vec<(u64, Retired)>) {
-    type Grave = std::sync::mpsc::Sender<Vec<(u64, Retired)>>;
-    static GRAVE: OnceLock<Option<Mutex<Grave>>> = OnceLock::new();
+    type Grave = std::sync::mpsc::SyncSender<Vec<(u64, Retired)>>;
+    static GRAVE: OnceLock<Option<Grave>> = OnceLock::new();
     let grave = GRAVE.get_or_init(|| {
-        let (send, receive) = std::sync::mpsc::channel::<Vec<(u64, Retired)>>();
+        let (send, receive) = std::sync::mpsc::sync_channel::<Vec<(u64, Retired)>>(DEFAULT_GRAVEYARD_LIMIT);
         let made = std::thread::Builder::new().name("victory-graveyard".into()).spawn(move || {
             #[cfg(windows)]
-            // SAFETY: sets this worker thread's own scheduling priority below normal.
+            // SAFETY: sets this worker thread's own scheduling priority to normal.
             unsafe {
-                use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
-                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL};
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
             }
             while let Ok(done) = receive.recv() {
                 drop(done);
@@ -828,7 +847,7 @@ fn graveyard(done: Vec<(u64, Retired)>) {
         match made {
             Ok(_) => {
                 tracing::info!("retired GPU objects drop on background graveyard thread (VICTORY_BURY_BESIDE=0: inline)");
-                Some(Mutex::new(send))
+                Some(send)
             }
             Err(e) => {
                 tracing::warn!(error = %e, "could not start graveyard thread; dropping retired objects inline");
@@ -836,11 +855,7 @@ fn graveyard(done: Vec<(u64, Retired)>) {
             }
         }
     });
-    if let Some(send) = grave
-        && let Err(err) = send.lock().unwrap_or_else(|e| e.into_inner()).send(done)
-    {
-        drop(err.0);
-    }
+    send_grave_or_drop_inline(grave.as_ref(), done);
 }
 
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
@@ -874,79 +889,7 @@ fn bury(finished: u64) {
 }
 
 #[cfg(test)]
-mod graveyard_tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use super::{RETIRED, Retired, bury, graveyard, parse_bury_beside, push_retired};
-
-    #[test]
-    fn bury_beside_defaults_on_and_honors_zero_opt_out() {
-        assert!(parse_bury_beside(None));
-        assert!(parse_bury_beside(Some("1")));
-        assert!(!parse_bury_beside(Some("0")));
-        assert!(!parse_bury_beside(Some(" 0 ")));
-    }
-
-    #[test]
-    fn graveyard_drops_retired_objects_on_worker_thread() {
-        struct Notify(std::sync::mpsc::Sender<std::thread::ThreadId>);
-        impl Drop for Notify {
-            fn drop(&mut self) {
-                let _ = self.0.send(std::thread::current().id());
-            }
-        }
-        let caller = std::thread::current().id();
-        let (tx, rx) = std::sync::mpsc::channel();
-        graveyard(vec![(0, Retired::Any(Box::new(Notify(tx))))]);
-        let dropped_on = rx
-            .recv_timeout(std::time::Duration::from_secs(2))
-            .expect("graveyard worker must drop retired objects promptly");
-        assert_ne!(dropped_on, caller);
-    }
-
-    #[test]
-    fn sharded_retired_queues_drain_across_threads_in_order() {
-        struct CountDrop(std::sync::Arc<AtomicUsize>);
-        impl Drop for CountDrop {
-            fn drop(&mut self) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-        // Clear any leftover entries from earlier tests in the same process.
-        bury(u64::MAX);
-        // Wait briefly for graveyard thread if bury_beside is enabled.
-        let dropped = std::sync::Arc::new(AtomicUsize::new(0));
-        let base_sub = 1_000_000u64;
-        let threads: Vec<_> = (0..4u64)
-            .map(|t| {
-                let dropped = dropped.clone();
-                std::thread::spawn(move || {
-                    push_retired(base_sub + t * 10, Retired::Any(Box::new(CountDrop(dropped.clone()))));
-                    push_retired(base_sub + 100 + t * 10, Retired::Any(Box::new(CountDrop(dropped))));
-                })
-            })
-            .collect();
-        for th in threads {
-            th.join().unwrap();
-        }
-        // `bury(finished)` subtracts `bury_lag()`; account for `bury_lag()` when choosing cutoffs.
-        let lag = super::bury_lag();
-        bury(base_sub + 35 + lag);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while dropped.load(Ordering::SeqCst) < 4 && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        assert_eq!(dropped.load(Ordering::SeqCst), 4, "only entries <= base_sub+35 must drain");
-
-        bury(base_sub + 150 + lag);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while dropped.load(Ordering::SeqCst) < 8 && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        assert_eq!(dropped.load(Ordering::SeqCst), 8, "remaining entries must drain");
-        assert!(RETIRED.iter().all(|s| s.oldest.load(Ordering::Acquire) == u64::MAX));
-    }
-}
+mod graveyard_tests;
 
 /// Objects [`retire`] dropped at once (no submission was running) and
 /// kept until a running submission finished, since the start.
