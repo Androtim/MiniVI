@@ -2619,3 +2619,187 @@ fn post_dom_matches_reference_bitset_across_cfgs() {
         }
     }
 }
+
+#[test]
+fn slot_memory_pure_load_reuses_directory_across_fault_branch_and_validates() {
+    use super::super::bitcode::census;
+    use super::super::validator;
+    use super::super::{SLOT_FAULTS, SLOT_MEMORY};
+
+    // Two consecutive scalar MEMORY loads at the same (s0, s1) 40-bit address:
+    // each emits a SLOT_MEMORY rawBufferLoad followed by a conditional SLOT_FAULTS
+    // rawBufferStore. Marking the SLOT_MEMORY load pure lets CSE reuse the first
+    // directory lookup across the intervening fault store branch.
+    let words = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF400_0200, // s_load_dword s8, s[0:1], 0  (MEMORY lookup #1)
+        0xFA00_0000,
+        0xF400_0240, // s_load_dword s9, s[0:1], 0  (MEMORY lookup #2, same page)
+        0xFA00_0000,
+        0xF408_0102, // s_load_dwordx4 s[4:7], s[4:5], 0 (table UAV descriptor)
+        0xFA00_0000,
+        0xBF8C_0070, // s_waitcnt vmcnt(0) lgkmcnt(0)
+        0x8008_0908, // s_add_u32 s8, s8, s9
+        0x7E00_0208, // v_mov_b32 v0, s8
+        0xE070_0000, // buffer_store_dword v0, off, s[4:7], 0
+        0x8001_0000,
+        S_ENDPGM,
+    ];
+    let lowered = census::counting(|| {
+        lower_with(
+            &words,
+            vec![
+                RootParam {
+                    sgprs: 4,
+                    ..root(RootType::Constants, 0, 0)
+                },
+                root(RootType::Table, 4, 1),
+            ],
+            vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+        )
+    })
+    .expect("consecutive smem MEMORY loads lower");
+
+    assert!(lowered.root_srvs.contains(&SLOT_MEMORY));
+    assert!(lowered.root_uavs.contains(&SLOT_FAULTS));
+    let c = census::take(&lowered.dxil).expect("census recorded");
+    let load_idx = census::KINDS
+        .iter()
+        .position(|&k| k == "buffer_load")
+        .unwrap();
+    // 1 reused SLOT_MEMORY directory load + 2 UAV-annotated memory_words data loads = 3
+    // (without pure_loads, SLOT_FAULTS breaks CSE and produces 4 buffer_loads).
+    assert_eq!(
+        c.counts[load_idx], 3,
+        "expected SLOT_MEMORY directory load to be reused across SLOT_FAULTS branch, got {:?}",
+        c.counts
+    );
+    #[cfg(windows)]
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = lowered.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+}
+
+#[test]
+fn raw_srv_cse_in_lowered_shader_preserves_lds_write_and_invalidates_on_uav_store() {
+    use super::super::bitcode::census;
+    use super::super::validator;
+
+    let layout = || {
+        vec![
+            RootParam {
+                sgprs: 2,
+                ..root(RootType::Constants, 0, 0)
+            },
+            root(RootType::Table, 2, 1),
+        ]
+    };
+    let used = || {
+        vec![
+            UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 2,
+                slot: 1,
+            },
+            UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 4,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 2,
+                slot: 1,
+            },
+        ]
+    };
+    let load_idx = census::KINDS
+        .iter()
+        .position(|&k| k == "buffer_load")
+        .unwrap();
+
+    // Case 1: LDS write/read between two identical RawBuffer SRV loads -> CSE reuses the SRV load.
+    let lds_between = [
+        0xBE83_0380, // s_mov_b32 s3, 0
+        0xF408_0101, // s_load_dwordx4 s[4:7], s[2:3], 0   (SRV descriptor)
+        0xFA00_0000,
+        0xF408_0201, // s_load_dwordx4 s[8:11], s[2:3], 16 (UAV descriptor)
+        0xFA00_0000,
+        0xBF8C_0070, // s_waitcnt vmcnt(0) lgkmcnt(0)
+        0xE030_0000, // buffer_load_dword v1, off, s[4:7], 0
+        0x8001_0100,
+        0xBF8C_0F70, // s_waitcnt vmcnt(0)
+        0xD834_0000, // ds_write_b32 v0, v1
+        0x0000_0100,
+        0xD8D8_0000, // ds_read_b32 v2, v0
+        0x0200_0000,
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xE030_0000, // buffer_load_dword v3, off, s[4:7], 0
+        0x8001_0300,
+        0xBF8C_0F70, // s_waitcnt vmcnt(0)
+        0x4A02_0602, // v_add_nc_u32 v1, v2, v3
+        0xE070_0000, // buffer_store_dword v1, off, s[8:11], 0
+        0x8002_0100,
+        S_ENDPGM,
+    ];
+    let lowered_lds =
+        census::counting(|| lower_with(&lds_between, layout(), used())).expect("LDS case lowers");
+    let c_lds = census::take(&lowered_lds.dxil).expect("census recorded");
+    assert_eq!(
+        c_lds.counts[load_idx], 1,
+        "RawBuffer SRV load must be reused across LDS store/load, got {:?}",
+        c_lds.counts
+    );
+
+    // Case 2: UAV buffer_store_dword between two identical RawBuffer SRV loads -> must NOT reuse.
+    let uav_between = [
+        0xBE83_0380, // s_mov_b32 s3, 0
+        0xF408_0101, // s_load_dwordx4 s[4:7], s[2:3], 0   (SRV descriptor)
+        0xFA00_0000,
+        0xF408_0201, // s_load_dwordx4 s[8:11], s[2:3], 16 (UAV descriptor)
+        0xFA00_0000,
+        0xBF8C_0070, // s_waitcnt vmcnt(0) lgkmcnt(0)
+        0xE030_0000, // buffer_load_dword v1, off, s[4:7], 0
+        0x8001_0100,
+        0xBF8C_0F70, // s_waitcnt vmcnt(0)
+        0xE070_0000, // buffer_store_dword v1, off, s[8:11], 0
+        0x8002_0100,
+        0xE030_0000, // buffer_load_dword v3, off, s[4:7], 0
+        0x8001_0300,
+        0xBF8C_0F70, // s_waitcnt vmcnt(0)
+        0xE070_0004, // buffer_store_dword v3, off, s[8:11], 0 offset:4
+        0x8002_0300,
+        S_ENDPGM,
+    ];
+    let lowered_uav =
+        census::counting(|| lower_with(&uav_between, layout(), used())).expect("UAV case lowers");
+    let c_uav = census::take(&lowered_uav.dxil).expect("census recorded");
+    assert_eq!(
+        c_uav.counts[load_idx], 2,
+        "UAV buffer_store_dword must strictly invalidate RawBuffer SRV CSE, got {:?}",
+        c_uav.counts
+    );
+
+    #[cfg(windows)]
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy1 = lowered_lds.dxil.clone();
+        v.validate(&mut copy1).expect("DXIL validation failed (LDS case)");
+        let mut copy2 = lowered_uav.dxil.clone();
+        v.validate(&mut copy2).expect("DXIL validation failed (UAV case)");
+    }
+}
