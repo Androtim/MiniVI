@@ -4454,7 +4454,8 @@ impl HostHeap {
                     return None;
                 }
                 let twin = twinned(&view);
-                let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
+                let twin_slot = listed_twin_slot(twin, twins, views.slot(at + 1));
+                let kept = make_twinned(&view, views.slot(at), twin_slot)?;
                 let stride_word = view_stride_word(&view);
                 let address = view_address(&view).unwrap_or(0);
                 let listed = Listed {
@@ -4463,20 +4464,36 @@ impl HostHeap {
                     ready: (0, 0, false),
                     tabled: None,
                 };
-                views.made.insert(words, ListView { view, at, twin, stride_word, address, kept, listed });
+                views.made.insert(
+                    words,
+                    ListView { view, at, twin, twin_made: twin_slot.is_some(), stride_word, address, kept, listed },
+                );
+            }
+            let (made_at, made_twin, made_twin_made) = {
+                let m = &views.made[&words];
+                (m.at, m.twin, m.twin_made)
+            };
+            if made_twin && twins && !made_twin_made {
+                let main_slot = views.slot(made_at);
+                let twin_slot = views.slot(made_at + 1);
+                let m = views.made.get_mut(&words)?;
+                m.kept = make_twinned(&m.view, main_slot, Some(twin_slot))?;
+                m.twin_made = true;
             }
             let made = &views.made[&words];
+            let main_slot = views.slot(made.at);
             #[cfg(feature = "diagnostics")]
             if let Some(written) = self.written.get(index as usize) {
                 written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
             }
-            copies.push(self.cpu_inner(index, true), views.slot(made.at));
+            copies.push(self.cpu_inner(index, true), main_slot);
             if made.twin && twins {
+                let twin_slot = views.slot(made.at + 1);
                 #[cfg(feature = "diagnostics")]
                 if let Some(written) = self.written.get((self.raw + index) as usize) {
                     written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
                 }
-                copies.push(self.cpu_inner(self.raw + index, true), views.slot(made.at + 1));
+                copies.push(self.cpu_inner(self.raw + index, true), twin_slot);
                 self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
             } else {
                 self.clear_twin_inner(index, true);
@@ -9086,11 +9103,23 @@ pub(crate) struct Listed {
     pub(crate) tabled: Option<(u32, bool)>,
 }
 
+/// Returns `Some(slot)` only when both the view kind supports raw twins and the
+/// target heap has raw-twin backing slots (`self.twins`).
+#[inline]
+fn listed_twin_slot(
+    twin: bool,
+    twins: bool,
+    slot: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    (twin && twins).then_some(slot)
+}
+
 struct ListView {
     view: View,
     /// Its descriptor's slot in [`ListViews`]; its raw twin's is the next.
     at: u32,
     twin: bool,
+    twin_made: bool,
     stride_word: u32,
     address: u64,
     kept: Kept,
@@ -9820,6 +9849,16 @@ mod texture_safe_show_policy_tests {
         if std::env::var_os("VICTORY_SHOW_UPLOADED").is_none() {
             assert!(!show_uploaded());
         }
+    }
+
+    #[test]
+    fn listed_views_skip_raw_twin_when_heap_has_no_twins() {
+        use super::{D3D12_CPU_DESCRIPTOR_HANDLE, listed_twin_slot};
+        let slot = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0x1234 };
+        assert!(listed_twin_slot(true, false, slot).is_none());
+        assert!(listed_twin_slot(false, false, slot).is_none());
+        assert!(listed_twin_slot(false, true, slot).is_none());
+        assert_eq!(listed_twin_slot(true, true, slot).map(|h| h.ptr), Some(0x1234));
     }
 }
 

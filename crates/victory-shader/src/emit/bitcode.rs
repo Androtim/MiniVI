@@ -5,7 +5,7 @@
 //! it is written: functions, then constants (all at module level), then the
 //! instructions of `main` in block order.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub mod census;
 mod finite;
@@ -227,6 +227,10 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
     tags: HashMap<u32, Tag>,
+    /// Loads from host-immutable runtime tables (e.g. the `SLOT_MEMORY` page
+    /// directory) that stay constant for the entire shader invocation and can
+    /// be CSE'd past stores (adapted from GPL-3.0 `lobomfz/VIctory-xmem` PR #166).
+    pure_loads: HashSet<u32>,
 }
 
 impl Module {
@@ -496,6 +500,15 @@ impl Module {
             && census::enabled()
         {
             self.tags.insert(i, tag);
+        }
+    }
+
+    /// Marks a load instruction as pure across the entire shader invocation
+    /// (e.g. host-immutable `SLOT_MEMORY` directory reads), allowing CSE past
+    /// conditional fault stores (adapted from GPL-3.0 `lobomfz/VIctory-xmem` PR #166).
+    pub fn mark_pure(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.pure_loads.insert(i);
         }
     }
 
