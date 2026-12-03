@@ -2601,5 +2601,30 @@ mod tests {
             role_decision(Role::Resolve, RolePolicy { kept: false, ..policy }),
             RoleDecision::Skip { note_miss_not_ready: false }
         );
+
+        // Verify exact `raise` band arithmetic for `VICTORY_AMBIENT_RT=0.5,2.0,0.8`:
+        // - Unlit/starved SW-RT block (`was = 0.0`) is lifted to `found * least` (`0.5 * found`).
+        // - Normal traced diffuse (`was = found`) is preserved untouched.
+        // - Overbright spike (`was = 5.0 * found`) is capped to `most * found` (`2.0 * found`).
+        let luma = [0.2126f32, 0.7152, 0.0722];
+        let dot_luma = |c: [f32; 3]| c[0] * luma[0] + c[1] * luma[1] + c[2] * luma[2];
+        let apply_raise_band = |was: [f32; 3], found: [f32; 3], least: f32, most: f32| -> [f32; 3] {
+            let top = (dot_luma(found) * most).max(1e-6);
+            let has = dot_luma(was);
+            let scale = 1.0f32.min(top / has.max(1e-6));
+            [
+                (was[0] * scale).max(found[0] * least),
+                (was[1] * scale).max(found[1] * least),
+                (was[2] * scale).max(found[2] * least),
+            ]
+        };
+        let found = [0.4f32 * band.level; 3]; // 0.32
+        let (least, most) = bounds_for(Some(band), true, 4.0);
+        let lifted = apply_raise_band([0.0, 0.0, 0.0], found, least, most);
+        assert!((lifted[0] - found[0] * 0.5).abs() < 1e-6);
+        let kept = apply_raise_band(found, found, least, most);
+        assert!((kept[0] - found[0]).abs() < 1e-6);
+        let capped = apply_raise_band([found[0] * 5.0; 3], found, least, most);
+        assert!((capped[0] - found[0] * 2.0).abs() < 1e-6);
     }
 }
