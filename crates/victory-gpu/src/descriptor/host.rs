@@ -394,6 +394,12 @@ pub(crate) struct HostHeap {
     remap_cursor: Mutex<u64>,
 }
 
+impl Drop for HostHeap {
+    fn drop(&mut self) {
+        purge_pending_for_heap(std::ptr::from_ref(self) as usize);
+    }
+}
+
 /// Since the last frame line: writes that left `placed` alone
 /// ([`spans_quick`]), writes that took its lock.
 pub(crate) static SPANS_QUICK: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -735,6 +741,47 @@ pub(crate) fn show_new_later() -> bool {
 /// held back is held once, not again at each draw that reads it.)
 static NEW_PENDING: std::sync::LazyLock<Mutex<std::collections::HashSet<(usize, u32, u64)>>> =
     std::sync::LazyLock::new(Default::default);
+
+/// Purges deferred upload/flip entries targeting `heap` so a destroyed
+/// shader-visible heap cannot retain `Arc<HostTexture>` references or alias a
+/// future heap allocated at the same address.
+fn purge_pending_for_heap(heap: usize) {
+    let mut dropped_copies = Vec::new();
+    {
+        let mut waiting = UPLOAD_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = waiting.as_mut() {
+            let mut empty_keys = Vec::new();
+            for (&key, (_, slots, _)) in map.iter_mut() {
+                slots.retain(|&(h, _, _, _)| h != heap);
+                if slots.is_empty() {
+                    empty_keys.push(key);
+                }
+            }
+            for key in empty_keys {
+                if let Some((copy, _, _)) = map.remove(&key) {
+                    dropped_copies.push(copy);
+                }
+            }
+        }
+    }
+    drop(dropped_copies);
+
+    if PENDING_LIST_COUNT.load(std::sync::atomic::Ordering::Acquire) > 0 {
+        let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+        pending.retain(|p| p.flip.heap != heap);
+        PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
+    }
+
+    FLIPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|f| f.heap != heap);
+
+    NEW_PENDING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|&(h, _, _)| h != heap);
+}
 
 /// Slots held back by [`show_new_later`] since the start.
 pub(crate) static NEW_LATER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -9193,6 +9240,58 @@ mod bake_flip_tests {
         assert_eq!(cb1(), None);
         drop(cb2);
         assert!(take_pending_list_flip(id2).is_none(), "dropping uncalled closure cleans up entry");
+    }
+
+    #[test]
+    fn purge_pending_for_heap_clears_target_heap_entries_only() {
+        let target = 0xfeed_faceusize;
+        let other = 0xbabe_cafeusize;
+        let id_target = NEXT_PENDING_FLIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let id_other = NEXT_PENDING_FLIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        {
+            let mut new_pending = NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+            new_pending.insert((target, 1, 101));
+            new_pending.insert((other, 2, 202));
+        }
+        {
+            let mut flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+            flips.push(Flip { after: 0, heap: target, index: 1, handle: 0, key: 101, late: Some(1) });
+            flips.push(Flip { after: 0, heap: other, index: 2, handle: 0, key: 202, late: Some(1) });
+        }
+        {
+            let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+            pending.push(PendingListFlip {
+                id: id_target,
+                origin: (10, 1),
+                flip: Flip { after: 0, heap: target, index: 1, handle: 0, key: 101, late: Some(1) },
+            });
+            pending.push(PendingListFlip {
+                id: id_other,
+                origin: (20, 1),
+                flip: Flip { after: 0, heap: other, index: 2, handle: 0, key: 202, late: Some(1) },
+            });
+            PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
+        }
+
+        purge_pending_for_heap(target);
+
+        {
+            let new_pending = NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!new_pending.contains(&(target, 1, 101)));
+            assert!(new_pending.contains(&(other, 2, 202)));
+        }
+        {
+            let flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!flips.iter().any(|f| f.heap == target));
+            assert!(flips.iter().any(|f| f.heap == other));
+        }
+        {
+            let pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!pending.iter().any(|p| p.flip.heap == target));
+            assert!(pending.iter().any(|p| p.flip.heap == other));
+        }
+
+        purge_pending_for_heap(other);
     }
 
     #[test]
