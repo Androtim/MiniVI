@@ -608,60 +608,179 @@ fn exit_successors(st: &Structured) -> Option<Vec<Vec<usize>>> {
     Some(succ)
 }
 
-fn post_dominators(succ: &[Vec<usize>]) -> Vec<Vec<u64>> {
-    let n = succ.len();
-    let words = n.div_ceil(64);
-    let full = vec![u64::MAX; words];
-    let mut pdom: Vec<Vec<u64>> = (0..n)
-        .map(|b| {
-            if succ[b].is_empty() {
-                let mut v = vec![0; words];
-                v[b / 64] |= 1 << (b % 64);
-                v
-            } else {
-                full.clone()
-            }
-        })
-        .collect();
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for b in (0..n).rev() {
-            if succ[b].is_empty() {
-                continue;
-            }
-            let mut v = full.clone();
-            for &t in &succ[b] {
-                for w in 0..words {
-                    v[w] &= pdom[t][w];
-                }
-            }
-            v[b / 64] |= 1 << (b % 64);
-            if v != pdom[b] {
-                pdom[b] = v;
-                changed = true;
-            }
-        }
-    }
-    pdom
+/// Post-dominator tree over [`exit_successors`] built via the iterative
+/// Cooper-Harvey-Kennedy immediate post-dominator algorithm and Euler intervals
+/// for `O(1)` post-dominance queries (`post_dominates(cand, node)`).
+struct PostDom {
+    n: usize,
+    tin: Vec<u32>,
+    tout: Vec<u32>,
 }
 
-fn branch_region(succ: &[Vec<usize>], pdom: &[Vec<u64>], d: usize, loops: bool) -> Vec<bool> {
-    let mut seen = vec![false; succ.len()];
-    let mut stack: Vec<usize> = succ[d].clone();
-    while let Some(b) = stack.pop() {
-        if seen[b] || pdom[d][b / 64] >> (b % 64) & 1 == 1 && !(loops && b == d) {
-            continue;
+impl PostDom {
+    fn new(succ: &[Vec<usize>]) -> Self {
+        let n = succ.len();
+        let root = n;
+        let mut rev: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+        for (b, edges) in succ.iter().enumerate() {
+            if edges.is_empty() {
+                rev[root].push(b);
+            } else {
+                for &t in edges {
+                    rev[t].push(b);
+                }
+            }
         }
-        seen[b] = true;
-        stack.extend(succ[b].iter().copied());
+
+        // Iterative postorder DFS on the reverse CFG starting from virtual `root`.
+        let mut seen = vec![false; n + 1];
+        let mut postorder = Vec::with_capacity(n + 1);
+        let mut stack: Vec<(usize, usize)> = vec![(root, 0)];
+        seen[root] = true;
+        while let Some((v, next_edge)) = stack.last_mut() {
+            let v = *v;
+            if *next_edge < rev[v].len() {
+                let c = rev[v][*next_edge];
+                *next_edge += 1;
+                if !seen[c] {
+                    seen[c] = true;
+                    stack.push((c, 0));
+                }
+            } else {
+                postorder.push(v);
+                stack.pop();
+            }
+        }
+
+        // Reverse-CFG RPO (virtual `root` is at index 0 with highest `post_num`).
+        let mut post_num = vec![usize::MAX; n + 1];
+        for (idx, &v) in postorder.iter().enumerate() {
+            post_num[v] = idx;
+        }
+        let mut ipdom = vec![usize::MAX; n + 1];
+        ipdom[root] = root;
+
+        let intersect = |ipdom: &[usize], post_num: &[usize], mut a: usize, mut b: usize| -> usize {
+            while a != b {
+                while post_num[a] < post_num[b] {
+                    a = ipdom[a];
+                }
+                while post_num[b] < post_num[a] {
+                    b = ipdom[b];
+                }
+            }
+            a
+        };
+
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in postorder[..postorder.len().saturating_sub(1)].iter().rev() {
+                let new_ipdom = if succ[b].is_empty() {
+                    root
+                } else {
+                    let mut chosen = usize::MAX;
+                    for &s in &succ[b] {
+                        if ipdom[s] != usize::MAX {
+                            chosen = if chosen == usize::MAX {
+                                s
+                            } else {
+                                intersect(&ipdom, &post_num, s, chosen)
+                            };
+                        }
+                    }
+                    chosen
+                };
+                if new_ipdom != usize::MAX && ipdom[b] != new_ipdom {
+                    ipdom[b] = new_ipdom;
+                    changed = true;
+                }
+            }
+        }
+
+        // Build post-dominator tree children and assign Euler entry/exit times.
+        let mut children: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+        for (b, &p) in ipdom.iter().enumerate().take(n) {
+            if p != usize::MAX {
+                children[p].push(b);
+            }
+        }
+        let mut tin = vec![u32::MAX; n + 1];
+        let mut tout = vec![0u32; n + 1];
+        let mut timer = 0u32;
+        let mut tree_stack: Vec<(usize, usize)> = vec![(root, 0)];
+        tin[root] = 0;
+        while let Some((v, next_child)) = tree_stack.last_mut() {
+            let v = *v;
+            if *next_child < children[v].len() {
+                let c = children[v][*next_child];
+                *next_child += 1;
+                timer += 1;
+                tin[c] = timer;
+                tree_stack.push((c, 0));
+            } else {
+                tout[v] = timer;
+                tree_stack.pop();
+            }
+        }
+
+        Self { n, tin, tout }
     }
-    seen
+
+    /// True when `cand` post-dominates `node` (matching the bitset behavior where
+    /// blocks with no path to any exit treat all blocks as post-dominators).
+    fn post_dominates(&self, cand: usize, node: usize) -> bool {
+        debug_assert!(cand < self.n && node < self.n);
+        if self.tin[node] == u32::MAX {
+            return true;
+        }
+        if self.tin[cand] == u32::MAX {
+            return false;
+        }
+        self.tin[cand] <= self.tin[node] && self.tout[node] <= self.tout[cand]
+    }
+}
+
+struct RegionWalker<'a> {
+    succ: &'a [Vec<usize>],
+    pdom: &'a PostDom,
+    seen: Vec<u32>,
+    stamp: u32,
+    stack: Vec<usize>,
+}
+
+impl<'a> RegionWalker<'a> {
+    fn new(succ: &'a [Vec<usize>], pdom: &'a PostDom) -> Self {
+        Self {
+            seen: vec![0; succ.len()],
+            succ,
+            pdom,
+            stamp: 0,
+            stack: Vec::new(),
+        }
+    }
+
+    fn visit(&mut self, d: usize, loops: bool, mut f: impl FnMut(usize)) {
+        self.stamp += 1;
+        let stamp = self.stamp;
+        self.stack.clear();
+        self.stack.extend(self.succ[d].iter().copied());
+        while let Some(b) = self.stack.pop() {
+            if self.seen[b] == stamp || (self.pdom.post_dominates(b, d) && !(loops && b == d)) {
+                continue;
+            }
+            self.seen[b] = stamp;
+            f(b);
+            self.stack.extend(self.succ[b].iter().copied());
+        }
+    }
 }
 
 fn lane_regions_for(st: &Structured, group: bool, loops: bool) -> Option<Vec<(usize, Vec<bool>)>> {
     let succ = exit_successors(st)?;
-    let pdom = post_dominators(&succ);
+    let pdom = PostDom::new(&succ);
+    let n = succ.len();
+    let mut walker = RegionWalker::new(&succ, &pdom);
     let mut regions = Vec::new();
     for (d, e) in st.exits.iter().enumerate() {
         let LaneExit::Branch { when, .. } = *e else { continue };
@@ -671,7 +790,9 @@ fn lane_regions_for(st: &Structured, group: bool, loops: bool) -> Option<Vec<(us
         {
             continue; // a wave-wide or uniform branch: all lanes go the same way
         }
-        regions.push((d, branch_region(&succ, &pdom, d, loops)));
+        let mut region = vec![false; n];
+        walker.visit(d, loops, |b| region[b] = true);
+        regions.push((d, region));
     }
     Some(regions)
 }
@@ -692,7 +813,8 @@ fn uniform_scalars(
     let Some(succ) = exit_successors(st) else {
         return HashSet::new();
     };
-    let pdom = post_dominators(&succ);
+    let n = succ.len();
+    let pdom = PostDom::new(&succ);
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
     let mut same: HashSet<Value> = HashSet::new();
     for &(reg, v) in &p.inputs {
@@ -700,6 +822,8 @@ fn uniform_scalars(
             same.insert(v);
         }
     }
+    let mut cleared = vec![false; n];
+    let mut walker = RegionWalker::new(&succ, &pdom);
     for b in crate::ir::reverse_postorder(&p.blocks) {
         let block = &p.blocks[b];
         let whole = uniform_block[b]
@@ -749,18 +873,18 @@ fn uniform_scalars(
                 }
             }
         }
-        if let LaneExit::Branch { when, .. } = st.exits[b]
+        if !cleared[b]
+            && let LaneExit::Branch { when, .. } = st.exits[b]
             && st
                 .bools
                 .support(when)
                 .iter()
                 .any(|a| matches!(a, Atom::Uniform(u) if !same.contains(u)))
         {
-            for (target, in_region) in branch_region(&succ, &pdom, b, true).into_iter().enumerate() {
-                if in_region {
-                    uniform_block[target] = false;
-                }
-            }
+            walker.visit(b, true, |target| {
+                cleared[target] = true;
+                uniform_block[target] = false;
+            });
         }
     }
     same
@@ -2061,9 +2185,17 @@ impl<'a> Lower<'a> {
             let mut wave = if x.native.wave64 { 64 } else { 32 };
             let group = cs.threads.iter().product::<u32>();
             let one_wave = group <= wave;
+            let host_wave = host_max_wave();
+            // Multi-wave Wave64 LDS compute shaders without intra-wave barriers only
+            // require explicit WaveSize(64) on hosts supporting 64-lane waves (RDNA 4);
+            // Wave32-only hosts only enter `split_lds` for single-wave LDS sharing.
+            let lds_wave = s.lds_dwords > 0 && (one_wave || (x.native.wave64 && host_wave >= 64));
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
             // within one wave, where the console compiler leaves out barriers.
+            // On Wave32-only hosts, non-waterfall `v_readfirstlane_b32` lowers directly via
+            // `waveReadLaneFirst` without forcing `console_lanes`/`halves` onto multi-wave
+            // 32 KiB LDS shaders, while Wave64 hosts keep `[WaveSize(64)]`.
             console_lanes = insts().any(|i| {
                 let n = i.name();
                 n.starts_with("ds_swizzle")
@@ -2071,7 +2203,8 @@ impl<'a> Lower<'a> {
                     || n.starts_with("v_permlane")
                     || n.starts_with("v_mbcnt")
                     || matches!(n, "v_readlane_b32" | "v_writelane_b32")
-                    || (group > 1
+                    || (host_wave >= 64
+                        && group > 1
                         && n == "v_readfirstlane_b32"
                         && !i
                             .writes
@@ -2083,19 +2216,15 @@ impl<'a> Lower<'a> {
             }) || lane_constant_masks(x.st)
                 // (a branch the wave takes together asks the wave)
                 || !x.st.wide.is_empty();
-            // Multi-wave Wave64 LDS compute shaders without intra-wave barriers only
-            // require explicit WaveSize(64) on hosts supporting 64-lane waves (RDNA 4);
-            // Wave32-only hosts only enter `split_lds` for single-wave LDS sharing.
-            let lds_wave = s.lds_dwords > 0 && (one_wave || (x.native.wave64 && host_max_wave() >= 64));
             // A host whose waves are at most 32 lanes (NVIDIA) refuses `WaveSize(64)`. A console
             // wave64 program whose cross-lane code stays inside 32-lane halves – DPP rows,
             // `ds_swizzle`, `v_permlane16` / `v_permlanex16`, which the ISA confines there – runs
             // exactly in waves of 32: the thread relabelling makes each host wave one half of a
             // console wave (lanes 32k..32k+31). Not when it crosses halves (`v_mbcnt`,
             // `v_readlane`, `v_writelane`, `ds_(b)permute`, masks as numbers or lane-constant
-            // masks), nor when LDS may be shared within the console wave without barriers (a
-            // group over 32 threads with LDS): those still need 64-lane waves.
-            if wave == 64 && host_max_wave() == 32 && (console_lanes || lds_wave) {
+            // masks), nor when single-wave LDS may be shared within the console wave without barriers
+            // (32 < group <= 64 with LDS): those still need 64-lane waves or `split_lds`.
+            if wave == 64 && host_wave == 32 && (console_lanes || lds_wave) {
                 let crosses = insts().any(|i| {
                     let n = i.name();
                     n.starts_with("v_mbcnt")
@@ -2105,7 +2234,7 @@ impl<'a> Lower<'a> {
                         || reads_mask_as_data(x.st, i)
                 }) || lane_constant_masks(x.st)
                     || !x.st.wide.is_empty();
-                if !crosses && (s.lds_dwords == 0 || group <= 32) {
+                if !crosses && (!lds_wave || group <= 32) {
                     wave = 32;
                 } else {
                     // (Groups of several console waves too: each console wave is two host
@@ -5736,10 +5865,12 @@ impl<'a> Lower<'a> {
         let divergent = !all_lane_blocks_native(self.x.st)
             .is_some_and(|all| all.get(b).copied().unwrap_or(false))
             || !self.all_lanes(b);
+        let unknown_elsewhere = self.x.st.vcc_unknown_exec.contains(&b) && divergent && !vcc_in_block;
+        let outside = self.x.st.vcc_outside_exec.contains(&b) || unknown_elsewhere;
         if wide {
-            divergent && (self.x.st.vcc_outside_exec.contains(&b) || !vcc_in_block)
+            divergent && outside
         } else {
-            self.x.st.vcc_outside_exec.contains(&b) || (divergent && !vcc_in_block)
+            outside
         }
     }
 

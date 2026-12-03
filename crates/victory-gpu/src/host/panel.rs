@@ -289,7 +289,7 @@ fn generated(fps: f64, per: u32) -> String {
 fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, host: &Host) -> Vec<String> {
     let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
     let (working, private) = process_memory();
-    let [budget, used, _, shared] = host.video_memory().unwrap_or_default();
+    let [budget, used, _, shared] = host.system_video_memory().unwrap_or_default();
     let idle = (c[1] / 1e3).min(ms);
     let fps = 1e3 / ms.max(0.001);
     let [cpu, free] = pc_lines(pc);
@@ -459,7 +459,7 @@ impl Panel {
         };
         let (free, total, commit_left) = pc_memory();
         let (_, private) = process_memory();
-        let [budget, used, ..] = host.video_memory().unwrap_or_default();
+        let [budget, used, ..] = host.system_video_memory().unwrap_or_default();
         let ratio = |a: u64, b: u64| if b == 0 { 0.0 } else { a as f32 / b as f32 };
         let samples = [(fps / 60.0) as f32, (cpu_game / 100.0) as f32, ratio(private, total), ratio(used, budget)];
         for (graph, sample) in self.history.iter_mut().zip(samples) {

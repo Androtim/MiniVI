@@ -425,15 +425,15 @@ fn settings_with_vram(
     if low_vram {
         let is_4k = !series_s && res == "4k";
         if is_4k {
-            set("VICTORY_TEXTURE_ROOM_PERCENT", "88");
+            set("VICTORY_TEXTURE_ROOM_PERCENT", "84");
         }
         set(
             "VICTORY_SLOT_EVICT_PERCENT",
-            if framegen { "84" } else if is_4k { "85" } else { "86" },
+            if is_4k { "82" } else if framegen { "84" } else { "86" },
         );
         set(
             "VICTORY_SLOT_EVICT_LOW_PERCENT",
-            if framegen { "78" } else if is_4k { "78" } else { "80" },
+            if is_4k { "74" } else if framegen { "78" } else { "80" },
         );
         if !series_s {
             // Burst catch-up on 8 GB Series X (1440p) overshoots the tighter budget
@@ -1417,9 +1417,9 @@ mod tests {
         assert_eq!(get_low("VICTORY_CARD_BUFFERS_MB"), Some("384"));
         assert_eq!(get_low("VICTORY_CARD_WINDOWS_MB"), Some("128"));
         assert_eq!(get_low("VICTORY_CARD_ROOM_FOR_TARGETS_MB"), Some("2048"));
-        assert_eq!(get_low("VICTORY_TEXTURE_ROOM_PERCENT"), Some("88"));
-        assert_eq!(get_low("VICTORY_SLOT_EVICT_PERCENT"), Some("85"));
-        assert_eq!(get_low("VICTORY_SLOT_EVICT_LOW_PERCENT"), Some("78"));
+        assert_eq!(get_low("VICTORY_TEXTURE_ROOM_PERCENT"), Some("84"));
+        assert_eq!(get_low("VICTORY_SLOT_EVICT_PERCENT"), Some("82"));
+        assert_eq!(get_low("VICTORY_SLOT_EVICT_LOW_PERCENT"), Some("74"));
 
         let (high_s, _) = settings_with_vram(&o, &[], Some(Path::new("x")), Some(16384));
         let get_high = |k: &str| high_s.get(k).map(String::as_str);

@@ -196,13 +196,19 @@ struct Translate<F> {
     ran: AtomicBool,
 }
 
+/// Disk cache format version passed into [`Converter::version`].
+///
+/// Bump whenever translator codegen or cache-key semantics change so older
+/// cached DXIL blobs (for example from pre-`#370` / `#356` / `#358` builds)
+/// are never reused even if env defaults match.
+pub(crate) const SHADER_CACHE_VERSION: u32 = 2;
+
 impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
     fn id(&self) -> &'static str {
         "shader.dxil"
     }
     fn version(&self) -> u32 {
-        // The build fingerprint in the input does the versioning.
-        1
+        SHADER_CACHE_VERSION
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
@@ -627,5 +633,16 @@ mod tests {
         assert_ne!(unset, zero);
         assert_ne!(unset, exact);
         assert_ne!(zero, exact);
+    }
+
+    #[test]
+    fn shader_cache_version_auto_invalidates_v1_entries() {
+        const { assert!(SHADER_CACHE_VERSION >= 2) };
+        let t = Translate {
+            translate: |_: &[u8]| Ok(shader()),
+            ran: AtomicBool::new(false),
+        };
+        assert_eq!(t.version(), SHADER_CACHE_VERSION);
+        assert_ne!(t.version(), 1);
     }
 }

@@ -103,13 +103,67 @@ pub(super) fn init() {
     });
 }
 
-/// Polls `F12` once more on the present path and consumes any pending trigger.
+/// Parses comma-separated screenshot delay thresholds in seconds (`VICTORY_SCREENSHOT_AT_S`).
+fn parse_schedule(value: Option<&OsStr>) -> Vec<u64> {
+    let Some(value) = value else {
+        return Vec::new();
+    };
+    let mut times: Vec<u64> = value
+        .to_string_lossy()
+        .split([',', ';', ' '])
+        .filter_map(|part| part.trim().parse::<u64>().ok().filter(|&s| s > 0))
+        .collect();
+    times.sort_unstable();
+    times.dedup();
+    times
+}
+
+struct Schedule {
+    started: Instant,
+    slots: Vec<(u64, AtomicBool)>,
+}
+
+impl Schedule {
+    fn from_value(value: Option<&OsStr>, started: Instant) -> Option<Self> {
+        let times = parse_schedule(value);
+        if times.is_empty() {
+            return None;
+        }
+        Some(Self {
+            started,
+            slots: times.into_iter().map(|s| (s, AtomicBool::new(false))).collect(),
+        })
+    }
+
+    fn take_due(&self, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.started).as_secs();
+        let mut due = false;
+        for (sec, fired) in &self.slots {
+            if elapsed >= *sec && !fired.swap(true, Ordering::Relaxed) {
+                due = true;
+            }
+        }
+        due
+    }
+}
+
+fn schedule() -> Option<&'static Schedule> {
+    static SCHEDULE: OnceLock<Option<Schedule>> = OnceLock::new();
+    SCHEDULE
+        .get_or_init(|| Schedule::from_value(std::env::var_os("VICTORY_SCREENSHOT_AT_S").as_deref(), Instant::now()))
+        .as_ref()
+}
+
+/// Polls `F12` once more on the present path (and checks any opt-in
+/// `VICTORY_SCREENSHOT_AT_S` schedule) and consumes any pending trigger.
 fn take_request() -> bool {
     if !enabled() {
         return false;
     }
     poll_key_once();
-    KEY_STATE.lock().unwrap_or_else(|e| e.into_inner()).take_pending()
+    let scheduled = schedule().is_some_and(|s| s.take_due(Instant::now()));
+    let keyed = KEY_STATE.lock().unwrap_or_else(|e| e.into_inner()).take_pending();
+    scheduled || keyed
 }
 
 /// A backbuffer copy recorded onto a command list, ready for readback after submission.
@@ -1133,5 +1187,20 @@ mod tests {
         assert!(wait_for_fence_with(&idle, 0, true, Duration::from_millis(10), Duration::from_millis(5)));
         assert!(wait_for_fence_with(&idle, 25, true, Duration::from_millis(10), Duration::from_millis(5)));
         assert_eq!(idle.set_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn screenshot_schedule_parses_and_triggers_once_per_threshold() {
+        assert!(parse_schedule(None).is_empty());
+        assert!(parse_schedule(Some(OsStr::new("0, ,abc"))).is_empty());
+        assert_eq!(parse_schedule(Some(OsStr::new("120, 45, 120; 90"))), vec![45, 90, 120]);
+
+        let t0 = Instant::now();
+        let sched = Schedule::from_value(Some(OsStr::new("10, 20")), t0).expect("schedule");
+        assert!(!sched.take_due(t0 + Duration::from_secs(9)));
+        assert!(sched.take_due(t0 + Duration::from_secs(10)));
+        assert!(!sched.take_due(t0 + Duration::from_secs(15)), "must fire only once per threshold");
+        assert!(sched.take_due(t0 + Duration::from_secs(25)));
+        assert!(!sched.take_due(t0 + Duration::from_secs(30)));
     }
 }
