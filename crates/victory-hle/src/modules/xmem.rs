@@ -454,6 +454,9 @@ pub extern "system" fn XMemVirtualAlloc(
         materialize_for(base as usize, size, Touch::TitleCall);
     }
     let (lowest, highest) = address_range(flags);
+    let _window_guard = (highest >= victory_gpu::window::TITLE.0
+        && lowest <= victory_gpu::window::TITLE.1)
+        .then(victory_gpu::window::allocating);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
         HighestEndingAddress: highest as *mut c_void,

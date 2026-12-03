@@ -4295,6 +4295,17 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
+        // Dead RT compute passes (resolve, skin/hair BVH feeds, BVH probe/vbuffer
+        // traces) do nothing when RT is off (`upsidedownstack/VIctory-Performance` 487fc68).
+        if crate::pipeline::dead_rt_left_out(self.pipeline as This) {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            {
+                crate::pipeline::note_why("a dead RT compute pass while ray tracing is off".to_owned());
+                self.list_dropped_roots([x, y, z]);
+            }
+            return;
+        }
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -5835,6 +5846,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             crate::pipeline::note_drop(self.pipeline as This);
+            return false;
+        }
+        if crate::pipeline::dead_rt_left_out(self.pipeline as This) {
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {

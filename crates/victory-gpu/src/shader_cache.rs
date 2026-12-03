@@ -63,6 +63,10 @@ const TRANSLATOR_ENV_KEYS: &[&str] = &[
     "VICTORY_LDS_LOOP_ATOMICS",
     "VICTORY_LDS_BOUNDS",
     "VICTORY_HDR_CLAMP",
+    "VICTORY_NAN_SCRUB",
+    "VICTORY_NAN_SCRUB_INF",
+    "VICTORY_NAN_SCRUB_STORE_INF",
+    "VICTORY_NAN_EXACT",
     "VICTORY_CODE_TABLE_PRIVATE",
     // Exact rewrites in `victory_shader::emit::cost` and legacy-mul mode.
     "VICTORY_MINMAX_NONZERO",
@@ -201,9 +205,10 @@ struct Translate<F> {
 /// Disk cache format version passed into [`Converter::version`].
 ///
 /// Bump whenever translator codegen or cache-key semantics change so older
-/// cached DXIL blobs (for example from pre-`#370` / `#356` / `#358` builds)
+/// cached DXIL blobs (for example from pre-`#370` / `#356` / `#358`,
+/// pre-image-store-`VICTORY_NAN_SCRUB`, or pre-`#401` loop-header-pinning builds)
 /// are never reused even if env defaults match.
-pub(crate) const SHADER_CACHE_VERSION: u32 = 2;
+pub(crate) const SHADER_CACHE_VERSION: u32 = 4;
 
 impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
     fn id(&self) -> &'static str {
@@ -666,5 +671,26 @@ mod tests {
         let unset = translator_env_key_for("VICTORY_OPT_INTERP_LIVE", None);
         let off = translator_env_key_for("VICTORY_OPT_INTERP_LIVE", Some("0"));
         assert_ne!(unset, off);
+    }
+
+    #[test]
+    fn nan_scrub_env_keys_change_shader_cache_key_and_bump_version() {
+        const { assert!(SHADER_CACHE_VERSION >= 3) };
+        for key in [
+            "VICTORY_NAN_SCRUB",
+            "VICTORY_NAN_SCRUB_INF",
+            "VICTORY_NAN_SCRUB_STORE_INF",
+            "VICTORY_NAN_EXACT",
+        ] {
+            assert!(TRANSLATOR_ENV_KEYS.contains(&key), "missing {key}");
+        }
+        assert_ne!(
+            translator_env_key_for("VICTORY_NAN_SCRUB", None),
+            translator_env_key_for("VICTORY_NAN_SCRUB", Some("1"))
+        );
+        assert_ne!(
+            translator_env_key_for("VICTORY_NAN_SCRUB", Some("1")),
+            translator_env_key_for("VICTORY_NAN_SCRUB", Some("2"))
+        );
     }
 }

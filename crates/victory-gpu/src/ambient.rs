@@ -170,25 +170,90 @@ fn set() -> Set {
     *SET.get_or_init(|| parse(&std::env::var("VICTORY_AMBIENT").unwrap_or_default()))
 }
 
+/// With software ray tracing (`VICTORY_AMBIENT_RT=<least>[,<most>[,<level>]]`;
+/// unset or `0`: disabled when `builder_runs()` is active so clean SW/HW RT is
+/// untouched): bounds the diffuse light resolved by the title's tracer between
+/// `least` and `most` times the screen-space irradiance estimate. When SW-RT
+/// pages are exhausted or miss indoors, `least` prevents unlit blocks from
+/// collapsing to black stipple (`Aleksesipenko/VIctory-RTX` / `lobomfz/VIctory-xmem`,
+/// GPL-3.0).
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Band {
+    least: f32,
+    most: f32,
+    level: f32,
+}
+
+fn parse_band(set: &str) -> Option<Band> {
+    if set.trim() == "0" {
+        return None;
+    }
+    let mut parts = set
+        .split(',')
+        .map(|p| p.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0));
+    let least = parts.next().flatten()?;
+    let most = parts.next().flatten().unwrap_or(4.0).max(least).max(1e-3);
+    let level = parts.next().flatten().filter(|v| *v > 0.0).unwrap_or(0.8);
+    Some(Band { least, most, level })
+}
+
+fn rt_band_from(asked: Option<&str>) -> Option<Band> {
+    parse_band(asked?)
+}
+
+fn rt_band() -> Option<Band> {
+    static SET: OnceLock<Option<Band>> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let asked = std::env::var("VICTORY_AMBIENT_RT").ok();
+        let band = rt_band_from(asked.as_deref())?;
+        tracing::info!(
+            least = band.least,
+            most = band.most,
+            level = band.level,
+            "the stand-in keeps the traced indirect light in a band (VICTORY_AMBIENT_RT)"
+        );
+        Some(band)
+    })
+}
+
 /// Whether the title's own ray tracing is active (software BVH builder or
 /// DXR 1.1 hardware ray tracing).
 pub(crate) fn title_rt_active() -> bool {
     crate::pipeline::builder_runs() || crate::hwrt::active()
 }
 
-fn standin_enabled(set: Set, specular_on: bool, builder_runs: bool, hwrt_active: bool) -> bool {
-    (set != Set::Off || specular_on) && !builder_runs && !hwrt_active
+fn standin_enabled(
+    set: Set,
+    specular_on: bool,
+    rt_band: Option<Band>,
+    builder_runs: bool,
+    hwrt_active: bool,
+) -> bool {
+    !hwrt_active
+        && if builder_runs {
+            rt_band.is_some()
+        } else {
+            set != Set::Off || specular_on
+        }
 }
 
-/// Whether a stand-in is on (for the diffuse light or for reflections):
-/// set, and the title's rays find nothing.
+/// Whether a stand-in is on (for the diffuse light, for reflections, or
+/// bounded SW-RT resolve via `VICTORY_AMBIENT_RT`).
 pub(crate) fn on() -> bool {
     standin_enabled(
         set(),
         specular().is_some(),
+        rt_band(),
         crate::pipeline::builder_runs(),
         crate::hwrt::active(),
     )
+}
+
+fn bounds_for(rt_band: Option<Band>, builder_runs: bool, most: f32) -> (f32, f32) {
+    match rt_band {
+        Some(b) if builder_runs => (b.least, b.most),
+        _ => (1.0, most),
+    }
 }
 
 /// `VICTORY_AMBIENT_SPECULAR=<share>[,<sky>]`: reflections whose rays found
@@ -434,10 +499,41 @@ fn shade() -> [f32; 2] {
     })
 }
 
+fn parse_clean(raw: Option<&str>) -> bool {
+    raw.map(str::trim) != Some("0")
+}
+
+/// Caps specular reflection stand-in luminance (`min(found, 1.5)`) via
+/// `#define CLEAN` (default on; `VICTORY_AMBIENT_CLEAN=0` disables).
+/// Ported from `HUAXIANs/VIctory-RTX` (`e49340b`, GPL-3.0).
+fn clean_define() -> &'static str {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if *ON.get_or_init(|| parse_clean(std::env::var("VICTORY_AMBIENT_CLEAN").ok().as_deref())) {
+        "#define CLEAN\n"
+    } else {
+        ""
+    }
+}
+
+fn parse_chroma_scrub(raw: Option<&str>) -> bool {
+    raw.map(str::trim) != Some("0")
+}
+
+/// Chromatic probe-garbage scrub for reflections and diffuse resolves
+/// (default on; `VICTORY_AMBIENT_CHROMA_SCRUB=0` disables): drops acid-green
+/// and electric-cyan probe spikes alongside magenta/blue-violet garbage.
+/// Ported from `HUAXIANs/VIctory-RTX` (`e49340b`, GPL-3.0).
+fn chroma_scrub() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_chroma_scrub(std::env::var("VICTORY_AMBIENT_CHROMA_SCRUB").ok().as_deref()))
+}
+
+const WORDS: usize = 19;
+
 const SOURCE: &str = r#"
 // The depth range is volatile: keep and mean do not read depth and pass the
 // image UAV handle in that table slot instead.
-#define RS "RootConstants(num32BitConstants=17, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=19, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -448,7 +544,7 @@ cbuffer Set : register(b0) {
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float once;
     float jump; float fresh; float dt; float fill;
-    float filter;
+    float filter; uint chroma_scrub; float least;
 };
 #ifndef BOUND
 Texture2D<float> depth : register(t0);
@@ -778,8 +874,19 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     found = clamp(found, 0.1 * all, 3.0 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
+#ifdef CLEAN
+    found = min(found, 1.5);
+#endif
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
+    // Drop magenta/violet/blue/chromatic probe garbage before mixing sky reflections
+    // so specular reflections never tint surfaces green or purple.
+    if (filter > 0.5 && was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    if (filter > 1.5 && was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
+    if (chroma_scrub != 0) {
+        if (was.g > 2.5 * max(was.r, was.b) && was.g > 0.02) was = 0.0;
+        if (was.r < 0.35 * min(was.g, was.b) && max(was.g, was.b) > 0.02) was = 0.0;
+    }
     float has = dot(was, LUMA);
     was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, constant);
@@ -787,7 +894,7 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
 #endif
 
 #ifdef BOUND
-#define RS_BOUND "RootConstants(num32BitConstants=17, b0), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS_BOUND "RootConstants(num32BitConstants=19, b0), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 RWTexture2D<float3> reflected : register(u0);
 // Fallback when the miss program has no scene depth among its tables:
 // use the gathered screen points around the surface texel regardless of direction,
@@ -807,8 +914,17 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
     }
     found *= level;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
+#ifdef CLEAN
+    found = min(found, 1.5);
+#endif
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
+    if (filter > 0.5 && was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    if (filter > 1.5 && was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
+    if (chroma_scrub != 0) {
+        if (was.g > 2.5 * max(was.r, was.b) && was.g > 0.02) was = 0.0;
+        if (was.r < 0.35 * min(was.g, was.b) && max(was.g, was.b) > 0.02) was = 0.0;
+    }
     float has = dot(was, LUMA);
     was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, constant);
@@ -922,6 +1038,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // a faint violet by the line above. The sky's light keeps green above
     // 0.4x blue, sunsets keep blue low, so neither is touched.
     if (filter > 1.5 && was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
+    if (filter > 0.5 && chroma_scrub != 0 && was.r < 0.35 * min(was.g, was.b) && max(was.g, was.b) > 0.02) was = 0.0;
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
     // For `fresh` seconds after the light around jumped (a new room) the
@@ -939,7 +1056,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     was = lerp(was, min(was, found / capScale), reject);
 #endif
     was *= min(1.0, top / max(has, 1e-6));
-    float3 now = max(was, found);
+    float3 now = max(was, found * least);
     light[p] = pack(now);
     if (once > 0.0) {
         // At the places the next keep reads, the share of the light that is
@@ -987,9 +1104,10 @@ unsafe impl Send for Pass {}
 unsafe impl Sync for Pass {}
 
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
+    let clean = clean_define();
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        let code = crate::host::compile(&format!("#define {part}\n{clean}{SOURCE}"), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -1019,7 +1137,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let alpha = pipeline("ALPHA", s!("bound_alpha"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
     let bound = (|| -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
-        let code = crate::host::compile(&format!("#define BOUND\n{SOURCE}"), s!("bound_light"), s!("cs_5_1"))?;
+        let code = crate::host::compile(&format!("#define BOUND\n{clean}{SOURCE}"), s!("bound_light"), s!("cs_5_1"))?;
         // SAFETY: the root signature is embedded in the compiled shader; plain creations.
         unsafe {
             let bound_root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
@@ -1267,17 +1385,19 @@ pub(crate) fn without_depth(list: &HostList, image: D3D12_GPU_DESCRIPTOR_HANDLE,
     list.keep(&pass.cells);
     list.keep(&pass.points);
     let gathered = if GATHERED.load(Ordering::Relaxed) { 1.0f32 } else { 0.0 };
-    let mut words = [0u32; 17];
+    let mut words = [0u32; WORDS];
     for (to, v) in words.iter_mut().zip([share, sky, gathered]) {
         *to = v.to_bits();
     }
+    words[16] = filter().to_bits();
+    words[17] = u32::from(chroma_scrub());
     let l = &list.list;
     // SAFETY: an open list with the view heap set; image is already in UAV state
     // and RS_BOUND matches bound_light's UAV/root-UAV slots with no unused SRV table.
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(bound_root);
-        l.SetComputeRoot32BitConstants(0, 17, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, image);
         l.SetComputeRootUnorderedAccessView(2, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(3, pass.points.GetGPUVirtualAddress());
@@ -1288,9 +1408,14 @@ pub(crate) fn without_depth(list: &HostList, image: D3D12_GPU_DESCRIPTOR_HANDLE,
     true
 }
 
+fn miss_needs_gather(set: Set, gathered: bool) -> bool {
+    !(matches!(set, Set::Estimate(_)) && gathered)
+}
+
 #[derive(Clone, Copy)]
 struct RolePolicy {
     set: Set,
+    rt_band: Option<Band>,
     specular: Option<Specular>,
     air: f32,
     alpha: f32,
@@ -1310,12 +1435,29 @@ fn role_decision(role: Role, policy: RolePolicy) -> RoleDecision {
     if !standin_enabled(
         policy.set,
         policy.specular.is_some(),
+        policy.rt_band,
         policy.builder_runs,
         policy.hwrt_active,
     ) {
         return RoleDecision::Skip {
             note_miss_not_ready: false,
         };
+    }
+    if policy.builder_runs {
+        // Under software RT (`VICTORY_AMBIENT_RT`), bound diffuse radiance/resolve
+        // only; leave reflections, air, and alpha volumes to the title's tracer.
+        if !matches!(role, Role::Radiance | Role::Resolve) {
+            return RoleDecision::Skip {
+                note_miss_not_ready: false,
+            };
+        }
+        if role == Role::Resolve && !policy.kept {
+            return RoleDecision::Skip {
+                note_miss_not_ready: false,
+            };
+        }
+        let level = policy.rt_band.map_or(0.0, |b| b.level);
+        return RoleDecision::Run { level, constant: 0.0 };
     }
     // The share of the estimate, and the constant (for reflections: the
     // share of the title's sky kept); the keep runs for either stand-in.
@@ -1361,10 +1503,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     use std::sync::atomic::Ordering;
     let builder_runs = crate::pipeline::builder_runs();
     let hwrt_active = crate::hwrt::active();
+    let rt_band = rt_band();
     let (level, constant) = match role_decision(
         role,
         RolePolicy {
             set: set(),
+            rt_band,
             specular: specular(),
             air: air(),
             alpha: alpha(),
@@ -1399,14 +1543,15 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.points);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 17];
+    let mut words = [0u32; WORDS];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
     words[6] = views.depth_size[0];
     words[7] = views.depth_size[1];
     words[8] = follow(role).to_bits();
-    words[9] = most().to_bits();
+    let (least, most) = bounds_for(rt_band, builder_runs, most());
+    words[9] = most.to_bits();
     words[10] = if role == Role::Alpha { alpha() } else { air() }.to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     words[12] = settle().map_or(0.0, |s| s.jump).to_bits();
@@ -1416,6 +1561,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         words[15] = floor().to_bits();
     }
     words[16] = filter().to_bits();
+    words[17] = u32::from(chroma_scrub());
+    words[18] = least.to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -1423,7 +1570,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 17, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
@@ -1468,15 +1615,21 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 uav_barrier(l);
             }
             Role::Miss => {
-                // The points afresh, from this frame's depth: the diffuse
-                // stand-in makes them later in the frame.
-                l.SetPipelineState(&pass.place);
-                l.Dispatch(8, 9, 1);
-                uav_barrier_for(l, &pass.cells);
-                l.SetPipelineState(&pass.gather);
-                l.Dispatch(20, 12, 1);
-                uav_barrier_for(l, &pass.points);
-                GATHERED.store(true, Ordering::Relaxed);
+                // Reuse the room points already gathered by `Role::Resolve`
+                // once populated when `VICTORY_AMBIENT` is an estimate (saving
+                // a redundant 160x90x2304 gather pass, ~5 ms GPU, while
+                // `reflect_light` still computes per-texel normals and
+                // reflection rays from this frame's depth).
+                // Ported from `HUAXIANs/VIctory-RTX` (`e49340b`, GPL-3.0).
+                if miss_needs_gather(set(), GATHERED.load(Ordering::Relaxed)) {
+                    l.SetPipelineState(&pass.place);
+                    l.Dispatch(8, 9, 1);
+                    uav_barrier_for(l, &pass.cells);
+                    l.SetPipelineState(&pass.gather);
+                    l.Dispatch(20, 12, 1);
+                    uav_barrier_for(l, &pass.points);
+                    GATHERED.store(true, Ordering::Relaxed);
+                }
                 l.SetPipelineState(&pass.reflect);
                 l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
                 uav_barrier(l);
@@ -1565,6 +1718,7 @@ mod tests {
     fn standin_and_alpha_stay_disabled_when_rt_active() {
         let base = RolePolicy {
             set: Set::Estimate(0.8),
+            rt_band: None,
             specular: Some(Specular { share: 0.6, sky: 0.25 }),
             air: 1.0,
             alpha: 1.0,
@@ -1574,10 +1728,32 @@ mod tests {
             hwrt_active: false,
         };
 
-        assert!(standin_enabled(base.set, true, false, false));
-        assert!(!standin_enabled(base.set, true, true, false));
-        assert!(!standin_enabled(base.set, true, false, true));
-        assert!(!standin_enabled(Set::Off, false, false, false));
+        assert!(standin_enabled(base.set, true, None, false, false));
+        assert!(!standin_enabled(base.set, true, None, true, false));
+        assert!(standin_enabled(
+            Set::Off,
+            false,
+            Some(Band {
+                least: 0.5,
+                most: 2.0,
+                level: 0.8
+            }),
+            true,
+            false
+        ));
+        assert!(!standin_enabled(
+            base.set,
+            true,
+            Some(Band {
+                least: 0.5,
+                most: 2.0,
+                level: 0.8
+            }),
+            true,
+            true
+        ));
+        assert!(!standin_enabled(base.set, true, None, false, true));
+        assert!(!standin_enabled(Set::Off, false, None, false, false));
 
         assert!(alpha_enabled(base.set, 1.0, false, false));
         assert!(!alpha_enabled(base.set, 1.0, true, false));
@@ -1799,21 +1975,409 @@ mod tests {
     }
 
     #[test]
+    fn clean_and_chroma_scrub_default_on_with_zero_kill_switch() {
+        assert!(parse_clean(None));
+        assert!(parse_clean(Some("")));
+        assert!(parse_clean(Some("1")));
+        assert!(!parse_clean(Some("0")));
+        assert!(!parse_clean(Some(" 0 ")));
+
+        assert!(parse_chroma_scrub(None));
+        assert!(parse_chroma_scrub(Some("")));
+        assert!(parse_chroma_scrub(Some("1")));
+        assert!(!parse_chroma_scrub(Some("0")));
+        assert!(!parse_chroma_scrub(Some(" 0 ")));
+    }
+
+    #[test]
+    fn miss_reuses_gathered_points_in_estimate_mode() {
+        assert!(!miss_needs_gather(Set::Estimate(0.8), true));
+        assert!(miss_needs_gather(Set::Estimate(0.8), false));
+        assert!(miss_needs_gather(Set::Constant(0.4), true));
+        assert!(miss_needs_gather(Set::Off, true));
+    }
+
+    #[test]
     fn diffuse_probe_outlier_and_core_shaders_compile() {
-        for (part, entry) in [
-            ("KEEP", s!("keep")),
-            ("KEEP", s!("mean")),
-            ("PLACE", s!("place")),
-            ("GATHER", s!("gather")),
-            ("RAISE", s!("raise")),
-            ("RAISE_OUTLIERS", s!("raise")),
-            ("AIR", s!("clear_air")),
-            ("ALPHA", s!("bound_alpha")),
-            ("REFLECT", s!("reflect_light")),
-            ("BOUND", s!("bound_light")),
+        for (define, entry) in [
+            ("#define KEEP\n", s!("keep")),
+            ("#define KEEP\n", s!("mean")),
+            ("#define PLACE\n", s!("place")),
+            ("#define GATHER\n", s!("gather")),
+            ("#define RAISE\n", s!("raise")),
+            ("#define RAISE_OUTLIERS\n", s!("raise")),
+            ("#define AIR\n", s!("clear_air")),
+            ("#define ALPHA\n", s!("bound_alpha")),
+            ("#define REFLECT\n", s!("reflect_light")),
+            ("#define REFLECT\n#define CLEAN\n", s!("reflect_light")),
+            ("#define BOUND\n", s!("bound_light")),
+            ("#define BOUND\n#define CLEAN\n", s!("bound_light")),
         ] {
-            let code = format!("#define {part}\n{SOURCE}");
+            let code = format!("{define}{SOURCE}");
             crate::host::compile(&code, entry, s!("cs_5_1")).unwrap();
+        }
+    }
+
+    /// Executes `reflect_light` and `bound_light` on the WARP software D3D12
+    /// device to verify `#define CLEAN`'s `1.5` luminance cap and chromatic
+    /// probe-garbage scrubbing (`magenta`, `blue-violet`, `acid-green`,
+    /// `electric-cyan`) while keeping natural colors intact.
+    #[test]
+    fn reflect_and_bound_clean_cap_and_chroma_scrub_on_gpu() {
+        use std::mem::ManuallyDrop;
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+        };
+        use windows::Win32::Graphics::Dxgi::{
+            CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory4,
+        };
+        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+        use windows::core::Interface;
+
+        let _turn = crate::indirect::tests::warp_turn();
+        // SAFETY: self-contained WARP device creation and resource readback.
+        unsafe {
+            let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) else { return };
+            let Ok(adapter) = factory.EnumWarpAdapter::<IDXGIAdapter>() else { return };
+            let Ok(desc) = adapter.cast::<IDXGIAdapter1>().and_then(|a| a.GetDesc1()) else { return };
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0 {
+                return;
+            }
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
+                return;
+            }
+            let device = device.unwrap();
+            let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+            if device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS,
+                    (&mut opts as *mut D3D12_FEATURE_DATA_D3D12_OPTIONS).cast(),
+                    std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS>() as u32,
+                )
+                .is_err()
+                || !opts.TypedUAVLoadAdditionalFormats.as_bool()
+            {
+                return;
+            }
+
+            let make_buf = |size: u64, heap_type: D3D12_HEAP_TYPE, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES| {
+                let mut res: Option<ID3D12Resource> = None;
+                device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: heap_type, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: size,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            Format: DXGI_FORMAT_UNKNOWN,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            Flags: flags,
+                            ..Default::default()
+                        },
+                        state,
+                        None,
+                        &mut res,
+                    )
+                    .unwrap();
+                res.unwrap()
+            };
+            let make_tex = |format, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES| {
+                let mut res: Option<ID3D12Resource> = None;
+                device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                            Width: 8,
+                            Height: 8,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            Format: format,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Flags: flags,
+                            ..Default::default()
+                        },
+                        state,
+                        None,
+                        &mut res,
+                    )
+                    .unwrap();
+                res.unwrap()
+            };
+
+            let cells_bytes = ((CELLS as usize + 4) * 16) as u64;
+            let points_bytes = (160 * 90 * 3 * 16) as u64;
+            let tex_row_pitch = 256u64;
+            let tex_bytes = tex_row_pitch * 8;
+
+            let cells_up = make_buf(cells_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let mut ptr = std::ptr::null_mut();
+            cells_up.Map(0, None, Some(&mut ptr)).unwrap();
+            let cells_slice = std::slice::from_raw_parts_mut(ptr.cast::<[f32; 4]>(), CELLS as usize + 4);
+            cells_slice.fill([0.0; 4]);
+            cells_slice[CELLS as usize] = [2.0, 2.0, 2.0, 1.0];
+            cells_up.Unmap(0, None);
+
+            let points_up = make_buf(points_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+            points_up.Map(0, None, Some(&mut ptr)).unwrap();
+            let points_slice = std::slice::from_raw_parts_mut(ptr.cast::<[f32; 4]>(), 160 * 90 * 3);
+            points_slice.fill([0.0, 0.0, 0.0, 4.0]);
+            points_up.Unmap(0, None);
+
+            let depth_up = make_buf(tex_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+            depth_up.Map(0, None, Some(&mut ptr)).unwrap();
+            for row in 0..8usize {
+                let row_ptr = ptr.cast::<u8>().add(row * tex_row_pitch as usize).cast::<f32>();
+                std::slice::from_raw_parts_mut(row_ptr, 8).fill(0.5);
+            }
+            depth_up.Unmap(0, None);
+
+            let seed_pixels: [[f32; 4]; 8] = [
+                [1.0, 0.1, 1.0, 1.0],   // (0,0) magenta probe garbage
+                [0.1, 0.05, 1.0, 1.0],  // (1,0) blue-violet probe garbage
+                [0.1, 1.0, 0.1, 1.0],   // (2,0) acid-green probe spike
+                [0.05, 1.0, 1.0, 1.0],  // (3,0) electric-cyan probe spike
+                [0.6, 0.45, 0.25, 1.0], // (4,0) natural warm surface
+                [0.3, 0.6, 0.2, 1.0],   // (5,0) natural foliage green
+                [0.4, 0.65, 0.9, 1.0],  // (6,0) natural sky blue
+                [0.8, 0.8, 0.8, 1.0],   // (7,0) natural neutral
+            ];
+            let refl_up = make_buf(tex_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+            refl_up.Map(0, None, Some(&mut ptr)).unwrap();
+            for row in 0..8usize {
+                let row_ptr = ptr.cast::<u8>().add(row * tex_row_pitch as usize).cast::<[f32; 4]>();
+                std::slice::from_raw_parts_mut(row_ptr, 8).copy_from_slice(&seed_pixels);
+            }
+            refl_up.Unmap(0, None);
+            let readback = make_buf(tex_bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+
+            let cells = make_buf(cells_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+            let points = make_buf(points_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+            let depth = make_tex(DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+            let reflected = make_tex(DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+
+            let heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 2,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    ..Default::default()
+                })
+                .unwrap();
+            let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let cpu0 = heap.GetCPUDescriptorHandleForHeapStart();
+            let cpu1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu0.ptr + step };
+            let gpu0 = heap.GetGPUDescriptorHandleForHeapStart();
+            let gpu1 = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu0.ptr + step as u64 };
+            device.CreateShaderResourceView(
+                &depth,
+                Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_FLOAT,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+                    },
+                }),
+                cpu0,
+            );
+            device.CreateUnorderedAccessView(
+                &reflected,
+                None,
+                Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                    ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                    ..Default::default()
+                }),
+                cpu1,
+            );
+
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .unwrap();
+            let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let event = CreateEventW(None, false, false, None).unwrap();
+            let mut fence_val = 0u64;
+
+            let transition = |res: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES| {
+                D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                            pResource: ManuallyDrop::new(Some(res.clone())),
+                            Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            StateBefore: before,
+                            StateAfter: after,
+                        }),
+                    },
+                }
+            };
+
+            let copy_tex = |dst: &ID3D12Resource, dst_is_buf: bool, src: &ID3D12Resource, src_is_buf: bool, format| {
+                let buf_loc = |res: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: ManuallyDrop::new(Some(res.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: format,
+                                Width: 8,
+                                Height: 8,
+                                Depth: 1,
+                                RowPitch: tex_row_pitch as u32,
+                            },
+                        },
+                    },
+                };
+                let tex_loc = |res: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: ManuallyDrop::new(Some(res.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let d = if dst_is_buf { buf_loc(dst) } else { tex_loc(dst) };
+                let s = if src_is_buf { buf_loc(src) } else { tex_loc(src) };
+                list.CopyTextureRegion(&d, 0, 0, 0, &s, None);
+            };
+
+            // Upload cells, points, depth once.
+            list.CopyBufferRegion(&cells, 0, &cells_up, 0, cells_bytes);
+            list.CopyBufferRegion(&points, 0, &points_up, 0, points_bytes);
+            copy_tex(&depth, false, &depth_up, true, DXGI_FORMAT_R32_FLOAT);
+            list.ResourceBarrier(&[
+                transition(&cells, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                transition(&points, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                transition(&depth, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            ]);
+            list.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(list.clone().into())]);
+            fence_val += 1;
+            queue.Signal(&fence, fence_val).unwrap();
+            if fence.GetCompletedValue() < fence_val {
+                fence.SetEventOnCompletion(fence_val, event).unwrap();
+                WaitForSingleObject(event, INFINITE);
+            }
+
+            let make_pass = |define: &str, entry| {
+                let code = crate::host::compile(&format!("{define}{SOURCE}"), entry, s!("cs_5_1")).unwrap();
+                let root: ID3D12RootSignature = device.CreateRootSignature(0, &code).unwrap();
+                let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: ManuallyDrop::new(Some(root.clone())),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                    ..Default::default()
+                };
+                let pso: ID3D12PipelineState = device.CreateComputePipelineState(&pso_desc).unwrap();
+                (root, pso)
+            };
+
+            let reflect_raw = make_pass("#define REFLECT\n", s!("reflect_light"));
+            let reflect_clean = make_pass("#define REFLECT\n#define CLEAN\n", s!("reflect_light"));
+            let bound_clean = make_pass("#define BOUND\n#define CLEAN\n", s!("bound_light"));
+
+            let mut run = |(root, pso): &(ID3D12RootSignature, ID3D12PipelineState), bound: bool, constant_mix: f32, filter_val: f32, scrub_val: u32| -> [[f32; 4]; 8] {
+                let mut words = [0u32; WORDS];
+                words[0] = 1.0f32.to_bits(); // level
+                words[1] = constant_mix.to_bits(); // constant
+                words[2] = 1.0f32.to_bits(); // strength
+                words[4] = 1.0f32.to_bits(); // near
+                words[5] = 1.0f32.to_bits(); // tan_y
+                words[6] = 8u32; // width
+                words[7] = 8u32; // height
+                words[16] = filter_val.to_bits();
+                words[17] = scrub_val;
+
+                alloc.Reset().unwrap();
+                list.Reset(&alloc, None).unwrap();
+                list.ResourceBarrier(&[transition(&reflected, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                copy_tex(&reflected, false, &refl_up, true, DXGI_FORMAT_R32G32B32A32_FLOAT);
+                list.ResourceBarrier(&[transition(&reflected, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+
+                list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                list.SetComputeRootSignature(root);
+                list.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
+                if bound {
+                    list.SetComputeRootDescriptorTable(1, gpu1);
+                    list.SetComputeRootUnorderedAccessView(2, cells.GetGPUVirtualAddress());
+                    list.SetComputeRootUnorderedAccessView(3, points.GetGPUVirtualAddress());
+                } else {
+                    list.SetComputeRootDescriptorTable(1, gpu0);
+                    list.SetComputeRootDescriptorTable(2, gpu1);
+                    list.SetComputeRootUnorderedAccessView(3, cells.GetGPUVirtualAddress());
+                    list.SetComputeRootUnorderedAccessView(4, points.GetGPUVirtualAddress());
+                }
+                list.SetPipelineState(pso);
+                list.Dispatch(1, 1, 1);
+
+                list.ResourceBarrier(&[transition(&reflected, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                copy_tex(&readback, true, &reflected, false, DXGI_FORMAT_R32G32B32A32_FLOAT);
+                list.ResourceBarrier(&[transition(&reflected, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+                list.Close().unwrap();
+                queue.ExecuteCommandLists(&[Some(list.clone().into())]);
+                fence_val += 1;
+                queue.Signal(&fence, fence_val).unwrap();
+                if fence.GetCompletedValue() < fence_val {
+                    fence.SetEventOnCompletion(fence_val, event).unwrap();
+                    WaitForSingleObject(event, INFINITE);
+                }
+
+                let mut out_ptr = std::ptr::null_mut();
+                readback.Map(0, None, Some(&mut out_ptr)).unwrap();
+                let mut row0 = [[0.0f32; 4]; 8];
+                std::ptr::copy_nonoverlapping(out_ptr.cast::<[f32; 4]>(), row0.as_mut_ptr(), 8);
+                readback.Unmap(0, None);
+                row0
+            };
+
+            // 1. #define CLEAN caps stand-in reflection `found` from 3.6 down to 1.5.
+            let uncap = run(&reflect_raw, false, 0.0, 2.0, 1);
+            assert!((uncap[0][0] - 3.6).abs() < 1e-3, "expected uncapped 3.6, got {:?}", uncap[0]);
+            for (name, pass, bound) in [("reflect_light", &reflect_clean, false), ("bound_light", &bound_clean, true)] {
+                let capped = run(pass, bound, 0.0, 2.0, 1);
+                assert!((capped[4][0] - 1.5).abs() < 1e-3, "{name}: expected CLEAN cap 1.5, got {:?}", capped[4]);
+                assert!((capped[4][1] - 1.5).abs() < 1e-3 && (capped[4][2] - 1.5).abs() < 1e-3);
+
+                // 2. With chroma_scrub = 1, magenta + blue-violet + acid-green + electric-cyan are zeroed;
+                //    natural warm / foliage / sky / neutral pixels remain intact.
+                let scrubbed = run(pass, bound, 1.0, 2.0, 1);
+                for (idx, label) in [(0, "magenta"), (1, "blue-violet"), (2, "acid-green"), (3, "electric-cyan")] {
+                    assert!(
+                        scrubbed[idx][0] < 1e-4 && scrubbed[idx][1] < 1e-4 && scrubbed[idx][2] < 1e-4,
+                        "{name}: expected {label} scrubbed to zero, got {:?}",
+                        scrubbed[idx]
+                    );
+                }
+                for (idx, label) in [(4, "warm"), (5, "foliage"), (6, "sky"), (7, "neutral")] {
+                    assert!(
+                        (scrubbed[idx][0] - seed_pixels[idx][0]).abs() < 1e-3
+                            && (scrubbed[idx][1] - seed_pixels[idx][1]).abs() < 1e-3
+                            && (scrubbed[idx][2] - seed_pixels[idx][2]).abs() < 1e-3,
+                        "{name}: expected {label} preserved {:?}, got {:?}",
+                        seed_pixels[idx],
+                        scrubbed[idx]
+                    );
+                }
+
+                // 3. With chroma_scrub = 0, magenta & blue-violet are still filtered by `filter = 2.0`,
+                //    while acid-green and electric-cyan are left untouched.
+                let no_chroma = run(pass, bound, 1.0, 2.0, 0);
+                assert!(no_chroma[0][0] < 1e-4 && no_chroma[1][2] < 1e-4, "{name}: expected filter to still catch magenta/blue");
+                assert!((no_chroma[2][1] - 1.0).abs() < 1e-3, "{name}: expected acid-green kept when chroma_scrub=0, got {:?}", no_chroma[2]);
+                assert!((no_chroma[3][1] - 1.0).abs() < 1e-3 && (no_chroma[3][2] - 1.0).abs() < 1e-3, "{name}: expected cyan kept when chroma_scrub=0, got {:?}", no_chroma[3]);
+            }
+            let _ = windows::Win32::Foundation::CloseHandle(event);
         }
     }
 
@@ -1963,6 +2527,39 @@ mod tests {
             "compute: {:.1} us before, {:.1} us now",
             time(&|c| role_before(c).is_some()),
             time(&|c| role(c).is_some()),
+        );
+    }
+
+    #[test]
+    fn rt_band_parses_and_bounds_diffuse_resolve_under_sw_rt() {
+        assert_eq!(rt_band_from(None), None);
+        assert_eq!(rt_band_from(Some("0")), None);
+        let band = rt_band_from(Some("0.5, 2.0, 0.8")).expect("parses VICTORY_AMBIENT_RT");
+        assert_eq!(band, Band { least: 0.5, most: 2.0, level: 0.8 });
+        assert_eq!(rt_band_from(Some("0.7,1.5")), Some(Band { least: 0.7, most: 1.5, level: 0.8 }));
+        assert_eq!(bounds_for(Some(band), true, 4.0), (0.5, 2.0));
+        assert_eq!(bounds_for(Some(band), false, 4.0), (1.0, 4.0));
+        assert_eq!(bounds_for(None, true, 4.0), (1.0, 4.0));
+
+        let policy = RolePolicy {
+            set: Set::Off,
+            rt_band: Some(band),
+            specular: Some(Specular { share: 1.0, sky: 0.0 }),
+            air: 1.5,
+            alpha: 1.0,
+            kept: true,
+            gathered: true,
+            builder_runs: true,
+            hwrt_active: false,
+        };
+        assert_eq!(role_decision(Role::Radiance, policy), RoleDecision::Run { level: 0.8, constant: 0.0 });
+        assert_eq!(role_decision(Role::Resolve, policy), RoleDecision::Run { level: 0.8, constant: 0.0 });
+        assert_eq!(role_decision(Role::Miss, policy), RoleDecision::Skip { note_miss_not_ready: false });
+        assert_eq!(role_decision(Role::Air, policy), RoleDecision::Skip { note_miss_not_ready: false });
+        assert_eq!(role_decision(Role::Alpha, policy), RoleDecision::Skip { note_miss_not_ready: false });
+        assert_eq!(
+            role_decision(Role::Resolve, RolePolicy { kept: false, ..policy }),
+            RoleDecision::Skip { note_miss_not_ready: false }
         );
     }
 }

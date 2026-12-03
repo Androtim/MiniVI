@@ -131,6 +131,8 @@ mod upload;
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]
+pub mod window;
+#[cfg(windows)]
 mod texback;
 
 pub use ds_hold::{PendingWrite as PendingTitleWrite, enabled as ds_hold_enabled, register as title_memory_write_pending};
@@ -168,6 +170,40 @@ pub fn frame_phase() -> u32 {
 pub fn frames_begun() -> u64 {
     frame::current()
 }
+
+/// What the host has left to commit (physical memory and page file), in
+/// bytes, if reported by Windows.
+#[cfg(windows)]
+pub fn commit_left() -> Option<u64> {
+    host::commit_left()
+}
+
+#[cfg(not(windows))]
+pub fn commit_left() -> Option<u64> {
+    None
+}
+
+/// Whether the host has `<= 18 GiB` total physical RAM (e.g. 16 GB PCs).
+#[cfg(windows)]
+pub fn tiny_host_ram() -> bool {
+    residency::tiny_host_ram()
+}
+
+#[cfg(not(windows))]
+pub fn tiny_host_ram() -> bool {
+    false
+}
+
+/// Registers an external cache trim callback invoked by the periodic host
+/// memory sweep whenever host commit/RAM is pressured (`critical == true`
+/// requests an aggressive drain).
+#[cfg(windows)]
+pub fn register_pressure_trim(cb: fn(bool)) {
+    host::register_pressure_trim(cb);
+}
+
+#[cfg(not(windows))]
+pub fn register_pressure_trim(_cb: fn(bool)) {}
 #[cfg(windows)]
 pub use inplace::{
     SectionWindow, title_memory_freeing, title_memory_section, title_memory_section_gone,

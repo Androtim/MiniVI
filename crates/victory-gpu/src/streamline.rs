@@ -75,9 +75,10 @@ pub struct Asked {
     /// without the interface is copied or tagged where the title draws its
     /// interface into the frame (Series X).
     pub hudless: bool,
-    /// `VICTORY_STREAMLINE_PRESENT=1`: with DLSS and no frame generation,
-    /// our swap chain is Streamline's proxy of it, so that Streamline sees
-    /// the presents (its bookkeeping per frame).
+    /// `VICTORY_STREAMLINE_PRESENT=0`: disables wrapping the swap chain with
+    /// Streamline's proxy when DLSS runs without frame generation (default: on
+    /// so Streamline observes every present, updates its VRAM budget, and frees
+    /// retired resources instead of logging `presentCommon() was not observed`).
     pub present_hook: bool,
     /// `VICTORY_FSR_FRAMEGEN=1`: AMD FSR 3 frame generation where DLSS Frame
     /// Generation does not run ([`fsr`]), from `fidelityfx_dir`
@@ -130,7 +131,7 @@ impl Asked {
             reactive: var("VICTORY_DLSS_REACTIVE").is_none_or(|v| v.trim() != "0"),
             log_dir: var("VICTORY_STREAMLINE_LOG").filter(|v| !v.trim().is_empty() && v.trim() != "0").map(PathBuf::from),
             hudless: var("VICTORY_FRAMEGEN_HUDLESS").is_none_or(|v| v.trim() != "0"),
-            present_hook: on("VICTORY_STREAMLINE_PRESENT"),
+            present_hook: var("VICTORY_STREAMLINE_PRESENT").is_none_or(|v| v.trim() != "0"),
             fsr_framegen,
             fidelityfx_dir: fsr::dir_from_env(),
             series_s: var("VICTORY_MENU_CONSOLE").is_some_and(|c| c.trim() == "series-s"),
@@ -286,6 +287,9 @@ struct Calls {
     optimal: Vec<([u32; 2], u32, Option<[u32; 2]>)>,
     /// The mode, sizes and preset the last options named.
     last: Option<(u32, [u32; 2], [u32; 2])>,
+    /// Last render frame that evaluated DLSS SR (used to detect skipped-frame
+    /// discontinuities such as pause menu / loading transitions).
+    last_eval_frame: Option<u64>,
     /// Frame generation: on, the frames for each rendered one last asked of it (0 off), and
     /// the frame whose simulation began.
     framegen_on: bool,
@@ -296,6 +300,7 @@ struct Calls {
 static CALLS: Mutex<Calls> = Mutex::new(Calls {
     optimal: Vec::new(),
     last: None,
+    last_eval_frame: None,
     framegen_on: false,
     framegen_times: 0,
     simulating: None,
@@ -562,6 +567,9 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
         preset = asked.preset,
         "Streamline loaded (manual hooking, no downloads)"
     );
+    if dlss || framegen {
+        preload_cuda();
+    }
     let _ = PLAN.set(Plan { asked: asked.clone(), dlss, framegen });
     Ok(Available { dlss, framegen, fsr_framegen: false })
 }
@@ -844,6 +852,68 @@ pub fn upscaling() -> bool {
     PLAN.get().is_some_and(|p| p.dlss)
 }
 
+/// Whether CUDA was already initialized before the title ran ([`preload_cuda`]).
+static CUDA_PRELOADED: AtomicBool = AtomicBool::new(false);
+
+fn should_fence_device_made(preloaded: bool) -> bool {
+    !preloaded
+}
+
+fn preload_cuda_with(enabled: bool, init_cuda: impl FnOnce() -> (bool, Option<i32>)) -> bool {
+    if !enabled {
+        return false;
+    }
+    let started = std::time::Instant::now();
+    let fence = crate::window::fence_title();
+    let (loaded, code) = init_cuda();
+    drop(fence);
+    let ok = code == Some(0);
+    tracing::info!(
+        loaded,
+        cu_init = ?code,
+        millis = started.elapsed().as_millis() as u64,
+        "CUDA started before the title, its room above the title's window (VICTORY_CUDA_PRELOAD=0: at DLSS's start instead)"
+    );
+    ok
+}
+
+/// Initializes CUDA (`cuInit(0)`) while Streamline loads and before the title
+/// starts, holding `[4 GiB, 2^37)` for those few milliseconds so CUDA's large
+/// virtual reservations land above `2^37`. Only runs when DLSS or DLSS Frame
+/// Generation is supported on the active adapter (AMD/Intel GPUs skip this
+/// completely, and missing `nvcuda.dll` or failed `cuInit` falls back cleanly
+/// to fencing during `slSetD3DDevice`).
+/// `VICTORY_CUDA_PRELOAD=0`: disabled (fence at DLSS's start instead).
+///
+/// Ported from `SandBar-developer/VIctory-SandBar` (`0fd6d57`, GPL-3.0).
+fn preload_cuda() {
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
+    let ok = preload_cuda_with(crate::toggled!("VICTORY_CUDA_PRELOAD"), || {
+        let name = wide(Path::new("nvcuda.dll"));
+        // SAFETY: NUL-terminated System32-only load; kept loaded for the process lifetime.
+        let module = unsafe {
+            LoadLibraryExW(
+                name.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        if module.is_null() {
+            return (false, None);
+        }
+        // SAFETY: loaded module handle and NUL-terminated export name.
+        let code = unsafe { GetProcAddress(module, c"cuInit".as_ptr().cast()) }.map(|f| {
+            // SAFETY: `CUresult CUDAAPI cuInit(unsigned int Flags)`, flags = 0.
+            let cu_init: unsafe extern "system" fn(u32) -> i32 = unsafe { std::mem::transmute(f) };
+            unsafe { cu_init(0) }
+        });
+        (true, code)
+    });
+    CUDA_PRELOADED.store(ok, Relaxed);
+}
+
 /// The host device is made: Streamline is given it (`slSetD3DDevice`), the
 /// feature functions are fetched, and, for frame generation, the direct
 /// queue is made through Streamline's device proxy. The native queue to use
@@ -851,8 +921,25 @@ pub fn upscaling() -> bool {
 pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     let plan = PLAN.get()?;
     let sl = SL.get()?;
+    // DLSS starts here, and with it CUDA, which would otherwise reserve 52 GB
+    // inside [4 GiB, 2^37): hold the window unless CUDA already initialized
+    // before the title started (`preload_cuda`).
+    let free_before = crate::window::title_free();
+    let fence = should_fence_device_made(CUDA_PRELOADED.load(Relaxed))
+        .then(crate::window::fence_title)
+        .flatten();
+    let held = fence.is_some();
     // SAFETY: the native device.
     let code = unsafe { (sl.set_d3d_device)(device.as_raw()) };
+    drop(fence);
+    let free_after = crate::window::title_free();
+    tracing::info!(
+        before_mb = free_before >> 20,
+        after_mb = free_after >> 20,
+        taken_mb = free_before.saturating_sub(free_after) >> 20,
+        held,
+        "the title's window around DLSS's start (slSetD3DDevice)"
+    );
     if code != 0 {
         tracing::warn!(
             "Streamline: slSetD3DDevice failed: {} ({code}); DLSS and frame generation stay off",
@@ -1017,9 +1104,11 @@ pub(crate) fn swap_chain_made(proxied: bool, error: Option<&windows::core::Error
 /// `VICTORY_STREAMLINE_PRESENT=1`, DLSS without frame generation: Streamline's
 /// proxy of `swap_chain`, whose Present, ResizeBuffers and GetBuffer run
 /// Streamline's hooks first (its common plugin frees what it retired and
+/// With DLSS and no frame generation (`VICTORY_STREAMLINE_PRESENT=0` disables):
+/// Streamline's proxy of `swap_chain` so it sees our presents (Streamline
 /// keeps its video memory budget at each present; without it, it logs
 /// "presentCommon() was not observed" after 60 upscalings and frees nothing
-/// it retired). `swap_chain` itself if the switch is off, frame generation
+/// it retired). `swap_chain` itself if disabled (`=0`), frame generation
 /// owns the swap chain, or the upgrade fails.
 pub(crate) fn present_hooked(swap_chain: IDXGISwapChain3) -> IDXGISwapChain3 {
     let (Some(plan), Some(sl)) = (PLAN.get(), SL.get()) else { return swap_chain };
@@ -1037,7 +1126,7 @@ pub(crate) fn present_hooked(swap_chain: IDXGISwapChain3) -> IDXGISwapChain3 {
         );
         return swap_chain;
     }
-    tracing::info!("Streamline: our swap chain is Streamline's proxy of it (VICTORY_STREAMLINE_PRESENT=1): it sees every present");
+    tracing::info!("Streamline: our swap chain is Streamline's proxy of it (VICTORY_STREAMLINE_PRESENT!=0): it sees every present");
     PRESENT_HOOKED.store(true, Release);
     // SAFETY: the proxy's one reference, now ours; it implements the swap
     // chain interfaces up to IDXGISwapChain4 and holds the swap chain.
@@ -1278,8 +1367,8 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
             display_motion_vectors = camera.display_motion_vectors(),
             jitter = ?recorded.jitter,
             mvec_scale = ?recorded.mvec_scale,
-            near = camera.near,
-            far = camera.far,
+            near = recorded.near,
+            far = recorded.far,
             fov = camera.fov_y,
             formats = ?formats(&textures),
             evaluations = all,
@@ -1312,6 +1401,12 @@ struct Recorded {
     changed: bool,
     jitter: [f32; 2],
     mvec_scale: [f32; 2],
+    near: f32,
+    far: f32,
+}
+
+fn should_reset_dlss(raw_reset: bool, changed: bool, last_frame: Option<u64>, cur_frame: u64) -> bool {
+    raw_reset || changed || last_frame.is_some_and(|prev| cur_frame.saturating_sub(prev) > 2)
 }
 
 /// The DLSS evaluation of `textures` recorded into the open command list
@@ -1346,7 +1441,14 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
         calls.optimal.push((output, mode, size));
         size
     };
-    let sizes: Vec<(u32, Option<[u32; 2]>)> = plan::MODES.iter().map(|&m| (m, optimal(&mut calls, m))).collect();
+    // Query supported DLSS Super Resolution modes only (`DLSS_ULTRA_QUALITY` is
+    // rejected by Streamline 2.x NGX with a `0 x 0` warning).
+    let sizes: Vec<(u32, Option<[u32; 2]>)> = plan::MODES
+        .iter()
+        .copied()
+        .filter(|&m| m != abi::DLSS_ULTRA_QUALITY)
+        .map(|m| (m, optimal(&mut calls, m)))
+        .collect();
     let optimal_of_mode = |m: u32| sizes.iter().find(|s| s.0 == m).and_then(|s| s.1);
     let mode = match plan::pick_mode_by(camera.render, output, optimal_of_mode) {
         Some(mode) => mode,
@@ -1376,8 +1478,13 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
         return Err(format!("slDLSSSetOptions: {} ({code})", abi::result_name(code)));
     }
     let changed = calls.last != Some((mode, camera.render, output));
+    let cur_frame = crate::frame::current();
+    let reset = should_reset_dlss(camera.reset, changed, calls.last_eval_frame, cur_frame);
     calls.last = Some((mode, camera.render, output));
+    calls.last_eval_frame = Some(cur_frame);
     let token = frame_token(sl, id as u32).ok_or("no frame token")?;
+    let mut camera = camera.planes_in_order();
+    camera.reset = reset;
     let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
     // SAFETY: constants for this frame and viewport.
     let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
@@ -1412,7 +1519,15 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     if let Some(began) = began {
         spent(T_UPSCALE, began);
     }
-    Ok(Recorded { mode, optimal: optimal_of_mode(mode), changed, jitter: constants.jitter_offset, mvec_scale: constants.mvec_scale })
+    Ok(Recorded {
+        mode,
+        optimal: optimal_of_mode(mode),
+        changed,
+        jitter: constants.jitter_offset,
+        mvec_scale: constants.mvec_scale,
+        near: constants.camera_near,
+        far: constants.camera_far,
+    })
 }
 
 /// The title's FidelityFX upscaler `context` is destroyed: what DLSS made
@@ -1426,6 +1541,7 @@ pub fn upscaler_destroyed(context: usize) {
     // SAFETY: our viewport; nothing that names it is in flight.
     let code = unsafe { (sl.free_resources)(abi::FEATURE_DLSS, &viewport) };
     calls.last = None;
+    calls.last_eval_frame = None;
     tracing::info!(code, result = abi::result_name(code), "DLSS: the title's upscaler was destroyed; DLSS let go of its resources");
 }
 
@@ -2085,8 +2201,11 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
         Err(why) => return vec![why],
     };
     asked.dlss = true;
-    // (`VICTORY_STREAMLINE_PRESENT=1` is for DLSS without frame generation.)
-    asked.framegen = !asked.present_hook;
+    // If `VICTORY_STREAMLINE_PRESENT=1` was explicitly asked for, check DLSS
+    // without frame generation; otherwise keep FG probing enabled (and when
+    // disabled, `asked.present_hook` stays on by default).
+    let explicit_present_only = std::env::var_os("VICTORY_STREAMLINE_PRESENT").is_some_and(|v| v == "1");
+    asked.framegen = !explicit_present_only;
     let available = match load_and_init(&asked, false) {
         Ok(available) => available,
         Err(why) => return vec![format!("Streamline did not load from {}: {why}", asked.dir.display())],
@@ -2375,5 +2494,77 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.contains("VICTORY_DLSS_PRESET=unknown"));
+    }
+
+    #[test]
+    fn cuda_preload_holds_window_on_init_and_falls_back_cleanly_when_absent() {
+        let _turn = crate::window::test_turn();
+        // Disabled (`VICTORY_CUDA_PRELOAD=0`): never fences or calls cuInit.
+        let mut called = false;
+        assert!(!preload_cuda_with(false, || {
+            called = true;
+            (true, Some(0))
+        }));
+        assert!(!called);
+
+        // Absent `nvcuda.dll` (e.g. non-NVIDIA host): fences cleanly, releases
+        // everything back, returns false so `device_made` keeps its fallback fence.
+        let before = crate::window::title_free();
+        assert!(!preload_cuda_with(true, || (false, None)));
+        assert!(crate::window::title_free() >= before.saturating_sub(64 << 20));
+        assert!(should_fence_device_made(false));
+
+        // Failed `cuInit` (e.g. CUDA_ERROR_NO_DEVICE = 100): clean fallback.
+        assert!(!preload_cuda_with(true, || (true, Some(100))));
+        assert!(crate::window::title_free() >= before.saturating_sub(64 << 20));
+        assert!(should_fence_device_made(false));
+
+        // Successful `cuInit(0)`: window is held during init, released after,
+        // and `device_made` skips holding the window while the title runs.
+        let mut during = usize::MAX;
+        assert!(preload_cuda_with(true, || {
+            during = crate::window::title_free();
+            (true, Some(0))
+        }));
+        assert!(during < before / 50, "expected window fenced during cuInit: during={during} before={before}");
+        assert!(crate::window::title_free() >= before.saturating_sub(64 << 20));
+        assert!(!should_fence_device_made(true));
+    }
+
+    #[test]
+    fn present_hook_defaults_on_and_disables_only_when_zero() {
+        let default = Asked::from_lookup(|_| None).expect("default asked");
+        assert!(default.present_hook);
+        let one = Asked::from_lookup(|name| (name == "VICTORY_STREAMLINE_PRESENT").then(|| "1".to_owned())).unwrap();
+        assert!(one.present_hook);
+        let off = Asked::from_lookup(|name| (name == "VICTORY_STREAMLINE_PRESENT").then(|| "0".to_owned())).unwrap();
+        assert!(!off.present_hook);
+    }
+
+    #[test]
+    fn should_reset_dlss_detects_cuts_and_menu_gaps_and_orders_planes() {
+        assert!(!should_reset_dlss(false, false, None, 0));
+        assert!(!should_reset_dlss(false, false, Some(10), 11));
+        assert!(!should_reset_dlss(false, false, Some(10), 12));
+        assert!(should_reset_dlss(false, false, Some(10), 13));
+        assert!(should_reset_dlss(true, false, Some(10), 11));
+        assert!(should_reset_dlss(false, true, Some(10), 11));
+
+        let camera = plan::Camera {
+            jitter: [0.25, -0.25],
+            motion_scale: [1664.0, 936.0],
+            render: [1664, 936],
+            output: [2560, 1440],
+            near: 10_000.0,
+            far: 0.15,
+            fov_y: 0.47,
+            reset: false,
+            flags: plan::FFX_DEPTH_INVERTED | plan::FFX_HIGH_DYNAMIC_RANGE,
+        };
+        let ordered = camera.planes_in_order().constants([1.0, 1.0], [1.0, 1.0]);
+        assert_eq!(ordered.camera_near, 0.15);
+        assert_eq!(ordered.camera_far, 10_000.0);
+        // Must produce a finite reverse-Z projection row `[2][2] != 0`, not the infinite fallback.
+        assert!(ordered.camera_view_to_clip[2][2].abs() > 1e-6);
     }
 }

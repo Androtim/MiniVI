@@ -102,6 +102,7 @@ $settings = @{
     VICTORY_SPANS_QUICK             = '1'
     VICTORY_SYNC_FINE               = '1'
     VICTORY_HEAP_SYNC_AT_SUBMIT     = '1'
+    VICTORY_DYNAMIC_CHUNK           = '256'
     VICTORY_AMBIENT                 = '0.8'
     VICTORY_AMBIENT_AIR             = '1.5'
     VICTORY_AMBIENT_SPECULAR        = '1'

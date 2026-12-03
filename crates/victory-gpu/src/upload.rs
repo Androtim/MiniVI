@@ -81,6 +81,7 @@ fn allocate_in_window(len: usize, kind: u32) -> Result<usize, u32> {
     use windows_sys::Win32::System::Memory::{
         MEM_ADDRESS_REQUIREMENTS, MEM_EXTENDED_PARAMETER, MemExtendedParameterAddressRequirements, PAGE_READWRITE, VirtualAlloc2,
     };
+    let _guard = crate::window::allocating();
     // The directory of memory by address (`MEMORY_PAGES`, 64 KiB a page below
     // 2^37) never fills its last entry: addresses past it read that one, so
     // it stays empty (`crate::memory`, the shaders' clamp). Memory there is
@@ -394,6 +395,7 @@ mod tests {
 
     #[test]
     fn blocks_lie_below_40_bits_and_are_used_again_zeroed() {
+        let _turn = crate::window::test_turn();
         let mut a = Upload::new(100).unwrap();
         let mut b = Upload::new(BLOCK + 1).unwrap();
         let (pa, pb) = (a.start(), b.start());
@@ -416,6 +418,7 @@ mod tests {
 
     #[test]
     fn the_pool_is_reserved_in_the_window_and_handed_out_once() {
+        let _turn = crate::window::test_turn();
         reserve_space();
         const SENTINEL_START: usize = (1usize << 37) - (64 << 10);
         assert!(
