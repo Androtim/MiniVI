@@ -228,24 +228,28 @@ fn headless_restart() -> bool {
 }
 
 /// Builds the PowerShell command line used to relaunch the launcher after a short delay.
-/// In headless mode (`headless = true`), PowerShell runs hidden and omits the interactive
-/// `Read-Host` prompt that would otherwise hang invisibly without a console.
+/// Clears any inherited `VICTORY_RESTART_EXIT_CODE` so a self-spawned child does not later
+/// exit into an unsupervised PowerShell host expecting a parent launcher to relaunch it.
+/// In headless mode (`headless = true`), PowerShell runs non-interactively and hidden,
+/// pipes `$null` into the child's stdin so `CREATE_NO_WINDOW`'s `CONIN$` cannot block reads,
+/// and omits the interactive `Read-Host` prompt that would otherwise hang invisibly.
 fn restart_command_line(play: &str, args: &str, preload: bool, headless: bool) -> String {
     let play = play.replace('\'', "''");
     // The preload is asked by VICTORY_PRELOAD=1, which both launchers read (victory.exe's is
     // `--preload`, the script's `-Preload`: the script's flag given to victory.exe was refused,
     // and the window closed before it could be read, 2026-11-27). In console mode, a launcher
     // that fails keeps its window until Enter.
+    let clear_restart_code = "Remove-Item Env:VICTORY_RESTART_EXIT_CODE -ErrorAction SilentlyContinue; ";
     let preload_prefix = if preload { "$env:VICTORY_PRELOAD='1'; " } else { "" };
     if headless {
-        let command = format!("Start-Sleep 3; {preload_prefix}& '{play}' {args}");
+        let command = format!("Start-Sleep 3; {clear_restart_code}{preload_prefix}$null | & '{play}' {args}");
         format!(
-            "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -Command \"{}\"",
+            "powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -Command \"{}\"",
             command.replace('"', "\\\"")
         )
     } else {
         let command = format!(
-            "Start-Sleep 3; {preload_prefix}& '{play}' {args}; if ($LASTEXITCODE) {{ Read-Host 'The start failed (see above). Press Enter to close this window' }}"
+            "Start-Sleep 3; {clear_restart_code}{preload_prefix}& '{play}' {args}; if ($LASTEXITCODE) {{ Read-Host 'The start failed (see above). Press Enter to close this window' }}"
         );
         format!("powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"{}\"", command.replace('"', "\\\""))
     }
@@ -1331,27 +1335,34 @@ mod tests {
     fn restart_command_line_differs_between_console_and_headless_modes() {
         let play = r"C:\Games\Launcher's Dir\MiniVI.exe";
         let args = r"play 'C:\Games\title.exe'";
+        let clear = "Remove-Item Env:VICTORY_RESTART_EXIT_CODE -ErrorAction SilentlyContinue; ";
+        let invoke = r"& 'C:\Games\Launcher''s Dir\MiniVI.exe' play 'C:\Games\title.exe'";
 
         let console = restart_command_line(play, args, false, false);
         assert!(!console.contains("-WindowStyle Hidden"), "{console}");
+        assert!(!console.contains("-NonInteractive"), "{console}");
+        assert!(!console.contains("$null |"), "{console}");
         assert!(console.contains("Read-Host 'The start failed (see above). Press Enter to close this window'"), "{console}");
-        assert!(console.contains(r"& 'C:\Games\Launcher''s Dir\MiniVI.exe' play 'C:\Games\title.exe'"), "{console}");
+        assert!(console.contains(&format!("Start-Sleep 3; {clear}{invoke}")), "{console}");
         assert!(!console.contains("VICTORY_PRELOAD"), "{console}");
 
         let console_preload = restart_command_line(play, args, true, false);
         assert!(!console_preload.contains("-WindowStyle Hidden"), "{console_preload}");
-        assert!(console_preload.contains("$env:VICTORY_PRELOAD='1'; "), "{console_preload}");
+        assert!(!console_preload.contains("-NonInteractive"), "{console_preload}");
+        assert!(console_preload.contains(&format!("{clear}$env:VICTORY_PRELOAD='1'; {invoke}")), "{console_preload}");
         assert!(console_preload.contains("Read-Host"), "{console_preload}");
 
         let headless = restart_command_line(play, args, false, true);
+        assert!(headless.contains("-NonInteractive"), "{headless}");
         assert!(headless.contains("-WindowStyle Hidden"), "{headless}");
         assert!(!headless.contains("Read-Host"), "{headless}");
-        assert!(headless.contains(r"Start-Sleep 3; & 'C:\Games\Launcher''s Dir\MiniVI.exe' play 'C:\Games\title.exe'"), "{headless}");
+        assert!(headless.contains(&format!("Start-Sleep 3; {clear}$null | {invoke}")), "{headless}");
         assert!(!headless.contains("VICTORY_PRELOAD"), "{headless}");
 
         let headless_preload = restart_command_line(play, args, true, true);
+        assert!(headless_preload.contains("-NonInteractive"), "{headless_preload}");
         assert!(headless_preload.contains("-WindowStyle Hidden"), "{headless_preload}");
-        assert!(headless_preload.contains("$env:VICTORY_PRELOAD='1'; "), "{headless_preload}");
+        assert!(headless_preload.contains(&format!("{clear}$env:VICTORY_PRELOAD='1'; $null | {invoke}")), "{headless_preload}");
         assert!(!headless_preload.contains("Read-Host"), "{headless_preload}");
     }
 }
