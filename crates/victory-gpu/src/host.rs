@@ -1769,6 +1769,14 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    /// Monotonic identifier assigned on creation and bumped on every
+    /// [`HostList::reset`]; no two recordings share a `use_id`.
+    use_id: std::sync::atomic::AtomicU64,
+    /// Monotonic identifier bumped on creation, [`HostList::reset`], and any
+    /// texture state or depth-twin mutation (`transition`, `settle`, `twin_use`,
+    /// `twins_written`); lets `draw::State::prepare_for` elide redundant
+    /// per-draw RTV/DSV state checks within an unchanged render pass.
+    state_epoch: std::sync::atomic::AtomicU64,
     /// The title calls that may record into the list ([`HostList::title_call`]).
     title_calls: std::sync::atomic::AtomicU64,
     /// The run of indirect executions the list's last one belongs to
@@ -6262,6 +6270,8 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                use_id: std::sync::atomic::AtomicU64::new(next_use_id()),
+                state_epoch: std::sync::atomic::AtomicU64::new(next_state_epoch()),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
                 indirect_run: Mutex::default(),
                 holding: std::sync::atomic::AtomicBool::new(false),
@@ -9294,6 +9304,8 @@ impl HostList {
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
         self.changed_something();
+        self.use_id.store(next_use_id(), Ordering::Relaxed);
+        self.state_epoch.store(next_state_epoch(), Ordering::Relaxed);
         self.holding.store(false, Ordering::Relaxed);
         *self.indirect_run.lock().unwrap_or_else(|e| e.into_inner()) = None;
         #[cfg(feature = "diagnostics")]
@@ -9358,6 +9370,21 @@ impl HostList {
         self.epoch.load(Ordering::Relaxed)
     }
 
+    /// Unique recording id for this list, bumped on every [`HostList::reset`].
+    pub(crate) fn use_id(&self) -> u64 {
+        self.use_id.load(Ordering::Relaxed)
+    }
+
+    /// Unique texture/twin state generation for this list, bumped on reset and
+    /// on any state transition or depth-twin mutation.
+    pub(crate) fn state_epoch(&self) -> u64 {
+        self.state_epoch.load(Ordering::Relaxed)
+    }
+
+    fn bump_state_epoch(&self) {
+        self.state_epoch.store(next_state_epoch(), Ordering::Relaxed);
+    }
+
     /// A title call that may record into the list (all but indirect
     /// executions and calls that only change what the next draw or dispatch
     /// binds, `crate::list`): the indirect execution held back, if one is,
@@ -9414,14 +9441,16 @@ impl HostList {
     }
 
     /// Moves a title texture's host copy to `wanted` (a host state) in this
-    /// list: the host texture and the state it leaves, if that is a change.
+    /// list: returns `None` when the resource has no host copy yet, or
+    /// `Some(barrier)` where `barrier` is `Some((texture, before))` if a
+    /// transition barrier is needed.
     /// The list's first use of a texture records nothing: its prelude brings
     /// the texture there at submission.
-    pub(crate) fn transition(
+    pub(crate) fn transition_checked(
         &self,
         resource: crate::object::This,
         wanted: u32,
-    ) -> Option<(&'static ID3D12Resource, u32)> {
+    ) -> Option<Option<(&'static ID3D12Resource, u32)>> {
         let copy = crate::resource::host_copy(resource)?;
         // SAFETY: as in `crate::resource::host_resource`; the list's states
         // hold the copy from here on.
@@ -9432,16 +9461,28 @@ impl HostList {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy));
                 self.changed_something();
-                None
+                self.bump_state_epoch();
+                Some(None)
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
                 let before = std::mem::replace(&mut o.get_mut().1, wanted);
                 if before != wanted {
                     self.changed_something();
+                    self.bump_state_epoch();
                 }
-                (before != wanted).then_some((texture, before))
+                Some((before != wanted).then_some((texture, before)))
             }
         }
+    }
+
+    /// Moves a title texture's host copy to `wanted` (a host state) in this
+    /// list: the host texture and the state it leaves, if that is a change.
+    pub(crate) fn transition(
+        &self,
+        resource: crate::object::This,
+        wanted: u32,
+    ) -> Option<(&'static ID3D12Resource, u32)> {
+        self.transition_checked(resource, wanted).flatten()
     }
 
     /// Moves host texture `copy` to `wanted` (a host state) in this list,
@@ -9451,6 +9492,7 @@ impl HostList {
     fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
         let wanted = legal_for(copy.flags(), wanted);
         self.changed_something();
+        self.bump_state_epoch();
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
@@ -9533,6 +9575,7 @@ impl HostList {
         }
         if was != (u.needs, u.behind, u.writing) || copy || colour {
             self.changed_something();
+            self.bump_state_epoch();
         }
         // shortcut: the depth plane's twin is not drawn into the plane
         // here: the pass sets a pipeline and a target of ours, which a list
@@ -9668,6 +9711,7 @@ impl HostList {
             u.writing = false;
             u.behind[0] = Some(true);
             self.changed_something();
+            self.bump_state_epoch();
         }
     }
 
@@ -10555,6 +10599,18 @@ impl HostList {
 
 /// The numbers of [`HostList::epoch`].
 fn next_epoch() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The numbers of [`HostList::use_id`].
+fn next_use_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The numbers of [`HostList::state_epoch`].
+fn next_state_epoch() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
@@ -11789,6 +11845,52 @@ impl Batch {
         self.textures.clear();
     }
 
+    /// Filters provably unchanged spans out of `spans` using a lock-free
+    /// `ahead` snapshot and returns how many spans were skipped.
+    fn filter_unchanged(
+        ahead_snap: &mut Vec<(usize, usize)>,
+        spans: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    ) -> usize {
+        if spans.is_empty() {
+            return 0;
+        }
+        crate::watch::ahead_snapshot_into(ahead_snap);
+        let before = spans.len();
+        let snap = ahead_snap.as_slice();
+        spans.retain(|(shadow, from, to)| !shadow.nothing_new_with(snap, *from, *to - *from));
+        before - spans.len()
+    }
+
+    /// Queries write-watches ahead for surviving `spans` when `ask_once` does
+    /// not hold (`!kept`) and re-filters any spans now proven unchanged.
+    /// Returns whether [`crate::watch::ask_ahead`] was invoked so the caller
+    /// pairs [`crate::watch::ask_ahead_done`].
+    fn ask_ahead_and_filter(
+        ahead_snap: &mut Vec<(usize, usize)>,
+        spans: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+        kept: bool,
+        light: bool,
+    ) -> bool {
+        if kept || spans.len() <= 1 {
+            return false;
+        }
+        let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
+        if ranges.len() < 2 {
+            return false;
+        }
+        crate::watch::ask_ahead(&ranges);
+        if light {
+            crate::watch::ahead_snapshot_into(ahead_snap);
+            if !ahead_snap.is_empty() {
+                let before = spans.len();
+                let snap = ahead_snap.as_slice();
+                spans.retain(|(shadow, from, to)| !shadow.nothing_new_with(snap, *from, *to - *from));
+                FLUSHES[2].fetch_add((before - spans.len()) as u64, Ordering::Relaxed);
+            }
+        }
+        true
+    }
+
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
     /// submission beginning at each of `parts`.
     fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize]) {
@@ -11819,7 +11921,7 @@ impl Batch {
             }
         }
         let found = front_spans(self.touches.drain(..));
-        let spans: Vec<_> = found
+        let mut spans: Vec<_> = found
             .into_iter()
             .filter_map(|(key, from, to)| Some((self.spans.get(*self.spans_at.get(&key)?)?.0.clone(), from, to)))
             .collect();
@@ -11842,57 +11944,40 @@ impl Batch {
         let _flush = crate::timeline::span("refreshes of copies");
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
-        // Those known to copy nothing are said so here, unless they are very
-        // many: then beside the others.
-        const FEW: usize = 32;
-        const MANY_CHUNK: usize = 8;
-        let mut spans = spans;
-        let many = spans.len() > FEW;
+        // Always pre-filter provably unchanged spans lock-free on the
+        // submitting thread before querying write-watches or waking workers,
+        // keeping only genuinely dirty or uncertain spans for dispatch.
+        let light = crate::watch::light();
+        if light {
+            let skipped = Self::filter_unchanged(&mut self.ahead_snap, &mut spans);
+            if skipped > 0 {
+                FLUSHES[2].fetch_add(skipped as u64, Ordering::Relaxed);
+            }
+        }
         let kept = crate::watch::is_kept();
-        if !many {
-            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
-            let all = spans.len();
-            let ahead_snap = &self.ahead_snap;
-            spans.retain(|(shadow, from, to)| !shadow.nothing_new_with(ahead_snap, *from, *to - *from));
-            FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
-        }
-        let ahead = !kept && spans.len() > 1;
-        if ahead {
-            let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
-            crate::watch::ask_ahead(&ranges);
-        }
-        if many || ahead {
-            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
-        }
-        let ahead_snap = &self.ahead_snap;
-        FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        // When `!many`, no-ops were already filtered out so every remaining span
-        // is real copy work: schedule 1 per task (or `VICTORY_WIDE_CHUNK`) for
-        // maximum parallelism.
-        let chunk = if many { MANY_CHUNK } else { crate::shadow::wide_chunk() };
+        let ahead = Self::ask_ahead_and_filter(&mut self.ahead_snap, &mut spans, kept, light);
+        let chunk = crate::shadow::wide_chunk();
         let span_chunks = spans.len().div_ceil(chunk);
-        crate::shadow::wide_each_scoped(due.len() + span_chunks, 1, &|lo, hi| {
-            let mut noops = 0u64;
-            for job in lo..hi {
-                // The textures first: they are the longer pieces.
-                let Some(ci) = job.checked_sub(due.len()) else {
-                    due[job].refresh();
-                    continue;
-                };
-                let start = ci * chunk;
-                let end = (start + chunk).min(spans.len());
-                for (shadow, from, to) in &spans[start..end] {
-                    if many && shadow.nothing_new_with(ahead_snap, *from, *to - *from) {
-                        noops += 1;
+        let jobs = due.len() + span_chunks;
+        if jobs > 0 {
+            if jobs >= 2 && wide_refresh() {
+                FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
+            }
+            crate::shadow::wide_each_scoped(jobs, 1, &|lo, hi| {
+                for job in lo..hi {
+                    // The textures first: they are the longer pieces.
+                    let Some(ci) = job.checked_sub(due.len()) else {
+                        due[job].refresh();
                         continue;
+                    };
+                    let start = ci * chunk;
+                    let end = (start + chunk).min(spans.len());
+                    for (shadow, from, to) in &spans[start..end] {
+                        Self::update(shadow, *from, *to);
                     }
-                    Self::update(shadow, *from, *to);
                 }
-            }
-            if noops > 0 {
-                FLUSHES[2].fetch_add(noops, Ordering::Relaxed);
-            }
-        });
+            });
+        }
         if ahead {
             crate::watch::ask_ahead_done();
         }
@@ -11925,7 +12010,7 @@ impl Batch {
                 });
             }
         }
-        let due: Vec<_> = written_spans(touches.into_iter())
+        let mut due: Vec<_> = written_spans(touches.into_iter())
             .into_iter()
             .filter_map(|(key, from, to)| Some((copies.get(&key)?.clone(), from, to)))
             .collect();
@@ -11944,15 +12029,16 @@ impl Batch {
         }
         let started = std::time::Instant::now();
         let before = PREPARING[0].load(Ordering::Relaxed);
-        crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
-        let ahead_snap = &self.ahead_snap;
-        crate::shadow::wide_each_scoped(due.len(), if due.len() > 256 { 8 } else { 1 }, &|lo, hi| {
-            for (shadow, from, to) in &due[lo..hi] {
-                if !shadow.nothing_new_with(ahead_snap, *from, *to - *from) {
+        if crate::watch::light() {
+            Self::filter_unchanged(&mut self.ahead_snap, &mut due);
+        }
+        if !due.is_empty() {
+            crate::shadow::wide_each_scoped(due.len(), crate::shadow::wide_chunk(), &|lo, hi| {
+                for (shadow, from, to) in &due[lo..hi] {
                     Self::update(shadow, *from, *to);
                 }
-            }
-        });
+            });
+        }
         // The time counted is the time it took, not the threads' sum.
         let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
         PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
@@ -12041,37 +12127,31 @@ impl Batch {
     }
 
     fn flush_all(&mut self) {
-        // Most of a flush's copies are as they were: they are told so here,
-        // from what the submission's asking found, before anything is asked
-        // and any thread woken. (Thousands of them, the heap's buffer views
-        // once a frame: on the threads, below.)
-        const FEW: usize = 32;
-        const MANY_CHUNK: usize = 8;
+        // Most of a flush's copies are as they were: pre-filter all provably
+        // unchanged spans lock-free on the submitting thread before querying
+        // write-watches or waking worker chunks.
         let light = crate::watch::light();
         let kept = crate::watch::is_kept();
-        if light && self.refreshes.len() <= FEW {
+        if light {
             let started = std::time::Instant::now();
-            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
-            let all = self.refreshes.len();
-            let ahead_snap = &self.ahead_snap;
-            self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new_with(ahead_snap, *from, *to - *from));
+            let skipped = Self::filter_unchanged(&mut self.ahead_snap, &mut self.refreshes);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-            FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
+            if skipped > 0 {
+                FLUSHES[2].fetch_add(skipped as u64, Ordering::Relaxed);
+            }
         }
         // One write-watch asking for the copies that lie close together,
         // not one per copy.
-        let ahead = !kept && self.refreshes.len() > 1;
-        if ahead {
+        let ahead = if !kept && self.refreshes.len() > 1 {
             let started = std::time::Instant::now();
-            let ranges: Vec<(usize, usize)> = self
-                .refreshes
-                .iter()
-                .filter(|r| r.0.asked_ahead())
-                .map(|r| (r.1, r.2))
-                .collect();
-            crate::watch::ask_ahead(&ranges);
-            PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-        }
+            let ran = Self::ask_ahead_and_filter(&mut self.ahead_snap, &mut self.refreshes, kept, light);
+            if ran {
+                PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
+            ran
+        } else {
+            false
+        };
         if wide_refresh() && self.refreshes.len() >= 2 {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
@@ -12080,25 +12160,11 @@ impl Batch {
             let before = PREPARING[0].load(Ordering::Relaxed);
             FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
             if light {
-                // Zero-alloc scoped pass: grain 1 when no-ops were already filtered out,
-                // grain 8 when checking thousands of no-ops in parallel.
-                let check_noop = self.refreshes.len() > FEW;
-                if check_noop || ahead {
-                    crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
-                }
-                let ahead_snap = &self.ahead_snap;
-                let grain = if check_noop { MANY_CHUNK } else { 1 };
-                crate::shadow::wide_each_scoped(self.refreshes.len(), grain, &|lo, hi| {
-                    let mut noops = 0u64;
+                // Zero-alloc scoped pass: no-ops were already filtered out above,
+                // so every remaining entry is work scheduled at `wide_chunk()` grain.
+                crate::shadow::wide_each_scoped(self.refreshes.len(), crate::shadow::wide_chunk(), &|lo, hi| {
                     for (shadow, from, to) in &self.refreshes[lo..hi] {
-                        if check_noop && shadow.nothing_new_with(ahead_snap, *from, *to - *from) {
-                            noops += 1;
-                            continue;
-                        }
                         Self::update(shadow, *from, *to);
-                    }
-                    if noops > 0 {
-                        FLUSHES[2].fetch_add(noops, Ordering::Relaxed);
                     }
                 });
                 self.refreshes.clear();
