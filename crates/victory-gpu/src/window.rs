@@ -169,6 +169,13 @@ impl Drop for Fence {
     }
 }
 
+/// Serializes tests that reserve or measure the process-global [`TITLE`] window.
+#[cfg(test)]
+pub(crate) fn test_turn() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TURN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,6 +201,7 @@ mod tests {
 
     #[test]
     fn fence_reserves_title_window_and_releases_it_on_drop() {
+        let _turn = test_turn();
         let before = title_free();
         assert!(before > 0, "expected free space in [4 GiB, 2^37)");
         let fence = fence_title_unconditional();

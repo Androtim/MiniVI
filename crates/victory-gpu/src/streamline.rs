@@ -2461,6 +2461,7 @@ mod tests {
 
     #[test]
     fn cuda_preload_holds_window_on_init_and_falls_back_cleanly_when_absent() {
+        let _turn = crate::window::test_turn();
         // Disabled (`VICTORY_CUDA_PRELOAD=0`): never fences or calls cuInit.
         let mut called = false;
         assert!(!preload_cuda_with(false, || {
