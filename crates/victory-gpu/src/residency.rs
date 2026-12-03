@@ -182,9 +182,9 @@ pub(crate) fn tiny_host_ram() -> bool {
 fn next_pressure(was: bool, physical: u64, commit: u64, tiny: bool) -> bool {
     if tiny {
         if was {
-            physical < (11 * GIB) / 2 || commit < 8 * GIB
+            physical < (9 * GIB) / 2 || commit < 8 * GIB
         } else {
-            physical <= 4 * GIB || commit <= 6 * GIB
+            physical <= 3 * GIB || commit <= 6 * GIB
         }
     } else if was {
         physical < 5 * GIB || commit < 6 * GIB
@@ -339,13 +339,14 @@ mod tests {
         assert!(next_pressure(true, 6 * GIB, 5 * GIB, false));
         assert!(!next_pressure(true, 5 * GIB, 6 * GIB, false));
         assert!(!next_pressure(false, 4 * GIB, 5 * GIB, false));
-        // <= 18 GiB (16 GB) hosts trigger pressure earlier to stay ahead of paging stalls.
-        assert!(next_pressure(false, 4 * GIB, 10 * GIB, true));
+        // <= 18 GiB (16 GB) hosts trigger commit pressure earlier while keeping
+        // physical recovery reachable (~4.5 GiB free) during gameplay.
+        assert!(next_pressure(false, 3 * GIB, 10 * GIB, true));
         assert!(next_pressure(false, 8 * GIB, 6 * GIB, true));
-        assert!(!next_pressure(false, 5 * GIB, 7 * GIB, true));
-        assert!(next_pressure(true, 5 * GIB, 9 * GIB, true));
-        assert!(next_pressure(true, 6 * GIB, 7 * GIB, true));
-        assert!(!next_pressure(true, 6 * GIB, 8 * GIB, true));
+        assert!(!next_pressure(false, 4 * GIB, 7 * GIB, true));
+        assert!(next_pressure(true, 4 * GIB, 9 * GIB, true));
+        assert!(next_pressure(true, 5 * GIB, 7 * GIB, true));
+        assert!(!next_pressure(true, (9 * GIB) / 2, 8 * GIB, true));
     }
 
     #[test]

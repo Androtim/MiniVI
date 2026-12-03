@@ -9273,8 +9273,13 @@ impl HostList {
         let Some(prelude) = self.prelude.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             return;
         };
+        let cap = if crate::residency::pressured() {
+            prelude_pressure_keep(crate::residency::critical_commit())
+        } else {
+            preludes_kept()
+        };
         let mut kept = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
-        if kept.len() < preludes_kept() {
+        if kept.len() < cap {
             kept.push(prelude);
         } else {
             drop(kept);

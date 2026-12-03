@@ -2846,15 +2846,18 @@ impl HwRtManager {
     }
 }
 
-/// Releases idle HW-RT spare pools (`leases`, `readbacks`, and under critical
-/// commit `as_pool`) off-thread when host RAM is pressured.
+static MGR: OnceLock<Option<HwRtManager>> = OnceLock::new();
+
+/// Releases idle HW-RT spare pools (`readbacks`, and under critical commit
+/// VRAM `leases` and `as_pool`) off-thread when host RAM is pressured.
+/// Never initializes `HwRtManager` or `Host` if HW-RT has not yet started.
 pub(crate) fn trim_on_pressure(critical: bool) {
-    let Some(mgr) = manager() else {
+    let Some(mgr) = MGR.get().and_then(Option::as_ref) else {
         return;
     };
-    let mut dropped = mgr.leases.lock().unwrap_or_else(|e| e.into_inner()).drain_all();
-    dropped.extend(mgr.readbacks.lock().unwrap_or_else(|e| e.into_inner()).drain_all());
+    let mut dropped = mgr.readbacks.lock().unwrap_or_else(|e| e.into_inner()).drain_all();
     if critical {
+        dropped.extend(mgr.leases.lock().unwrap_or_else(|e| e.into_inner()).drain_all());
         dropped.extend(mgr.as_pool.lock().unwrap_or_else(|e| e.into_inner()).drain());
     }
     if !dropped.is_empty() {
@@ -2866,7 +2869,6 @@ fn manager() -> Option<&'static HwRtManager> {
     if !requested() {
         return None;
     }
-    static MGR: OnceLock<Option<HwRtManager>> = OnceLock::new();
     MGR.get_or_init(|| {
         let host = host()?;
         if !supported(&host.device) {
