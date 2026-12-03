@@ -7670,7 +7670,53 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    lookup(address, len, false)
+    lookup(address, len, false, false)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_STREAM_BOUND: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_WINDOW: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_STREAM_BOUND=0` disables (default on): bounds root SRV stream
+/// lookups at the next live texture in `crate::texture::next_texture_after`
+/// instead of spanning full cell/tail windows into adjacent textures
+/// (ported from `SandBar-developer/VIctory-SandBar` `e414204`, GPL-3.0).
+/// Only takes effect with a sub-cell grid (`VICTORY_WINDOW_KB` < 4096).
+fn stream_bound() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_STREAM_BOUND.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STREAM_BOUND").is_none_or(|v| v != "0"))
+}
+
+/// [`find`] for a root shader resource view at `address`, which carries no
+/// length: always checks registered title buffers (`BUFFERS`) with `len = 1`
+/// first, and only applies [`stream_len`] on the `loose` fallback when
+/// [`stream_bound`] and a sub-cell grid (`window() < WINDOW`) are active.
+pub(crate) fn find_stream(address: u64) -> Option<Arc<Shadow>> {
+    lookup(address, 1, false, true)
+}
+
+/// Bounded length for a stream lookup at `address`: reaches up to the next
+/// live texture `next(address, limit)` in `(address, cell_end + reach)` (at
+/// least 64 KiB, clamped not to pass `limit`), or `None` if no texture starts
+/// in that range.
+fn stream_len(
+    address: u64,
+    reach: u64,
+    next: impl Fn(u64, u64) -> Option<u64>,
+) -> Option<u64> {
+    let limit = (address & !(WINDOW - 1)).checked_add(WINDOW + reach)?;
+    let next = next(address, limit)?;
+    Some(
+        next.saturating_sub(address)
+            .max(64 << 10)
+            .min(limit - address),
+    )
 }
 
 /// As [`find`], for an ask that is done with the copy when its list has
@@ -7695,7 +7741,7 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
     if !fine() {
         return find(address, len);
     }
-    lookup(address, len, true)
+    lookup(address, len, true, false)
 }
 
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
@@ -7713,7 +7759,22 @@ pub(crate) fn wake_quiet(address: u64) {
     }
 }
 
-fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+fn loose_for(address: u64, len: u64, end: u64, any: bool, stream: bool) -> Option<Arc<Shadow>> {
+    let (end, unbounded) = if stream
+        && stream_bound()
+        && window() < WINDOW
+        && let Some(slen) = stream_len(address, 0, |a, limit| {
+            crate::texture::next_texture_after(a as usize, limit as usize).map(|n| n as u64)
+        })
+    {
+        (address.checked_add(slen)?, slen <= 1)
+    } else {
+        (end, len <= 1)
+    };
+    loose(address, end, unbounded, any)
+}
+
+fn lookup(address: u64, len: u64, any: bool, stream: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
         return Some(shadow);
@@ -7733,14 +7794,14 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             Some(_) => {}
             None => {
                 drop(state);
-                return loose(address, end, len <= 1, any);
+                return loose_for(address, len, end, any, stream);
             }
         }
     }
     let mut state = buffers();
     let Some(key) = state.find(address, end) else {
         drop(state);
-        return loose(address, end, len <= 1, any);
+        return loose_for(address, len, end, any, stream);
     };
     let entry = state.map.get_mut(&key)?;
     if entry.shadow.is_none() {
@@ -7860,6 +7921,10 @@ const WINDOW: u64 = 4 << 20;
 /// window counts has shown what the finer grids give; the same memory
 /// asked for with different ranges then lies in more than one window.
 fn window() -> u64 {
+    #[cfg(test)]
+    if let Some(w) = TEST_WINDOW.get() {
+        return w;
+    }
     static GRID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *GRID.get_or_init(|| {
         let kb = std::env::var("VICTORY_WINDOW_KB").ok().and_then(|v| v.trim().parse::<u64>().ok());
@@ -9440,5 +9505,96 @@ mod card_staging_tests {
         assert!(!super::card_copy_vram_fits(8 * GIB, (8 * GIB) * 93 / 100, 64 * MIB, 0, true));
         assert!(super::card_copy_vram_fits(16 * GIB, (16 * GIB) * 95 / 100, 64 * MIB, 0, true));
         assert!(!super::card_copy_vram_fits(16 * GIB, (16 * GIB) * 85 / 100, 64 * MIB, 0, false));
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    /// A stream reaches to the next texture (at least 64 KiB) without crossing
+    /// its cell end, and returns `None` when no texture lies ahead in range.
+    #[test]
+    fn a_stream_reaches_to_the_next_texture() {
+        let reach = 0;
+        let at = 5 * WINDOW + 0x3000;
+        let limit = 6 * WINDOW + reach;
+        let next = |n: Option<u64>| move |a: u64, l: u64| {
+            assert_eq!((a, l), (at, limit));
+            n
+        };
+        assert_eq!(
+            stream_len(at, reach, next(Some(at + 0x2_0000))),
+            Some(0x2_0000)
+        );
+        assert_eq!(
+            stream_len(at, reach, next(Some(at + 0x100))),
+            Some(64 << 10),
+            "64 KiB minimum"
+        );
+        assert_eq!(stream_len(at, reach, next(None)), None);
+        // Near cell end: 64 KiB floor is clamped at the cell limit.
+        let near = 6 * WINDOW - 0x1000;
+        assert_eq!(stream_len(near, 0, |_, l| Some(l - 0x800)), Some(0x1000));
+        // Overflow guard near u64::MAX.
+        assert_eq!(stream_len(u64::MAX - 0x100, reach, |_, _| Some(u64::MAX)), None);
+    }
+
+    #[test]
+    fn find_stream_only_uses_bounded_ask_when_enabled_and_sub_cell_grid() {
+        // Guard against calling D3D12 while still verifying the gating predicate
+        // with TEST_STREAM_BOUND.
+        let prev = TEST_STREAM_BOUND.replace(Some(false));
+        assert!(!stream_bound());
+        TEST_STREAM_BOUND.set(Some(true));
+        assert!(stream_bound());
+        TEST_STREAM_BOUND.set(prev);
+    }
+
+    #[test]
+    fn find_stream_hits_registered_buffer_before_stream_bound_fallback() {
+        // Place a small registered title buffer `B` (4 KiB) in a cell that also
+        // contains a live texture 128 KiB ahead. With `STREAM_BOUND` and a
+        // sub-cell grid active, `stream_len` returns 128 KiB (> B's length),
+        // so `find_stream` must check `BUFFERS` with `len = 1` first rather
+        // than passing the bounded length into `BUFFERS` and missing `B`.
+        let start = 0x7100_0000u64;
+        let len = 0x1000u64;
+        let tex_start = (start + 0x2_0000) as usize;
+        let buf_resource = 0xBEEF_0404usize;
+        let tex_resource = 0xCAFE_0404usize;
+
+        // SAFETY: dummy handle never dereferenced; test only checks `Arc::ptr_eq`.
+        let dummy = unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
+        let expected = Arc::new(Shadow::new(dummy, std::ptr::null_mut(), 0, start, len));
+        // Keep a forgotten ref so Drop never calls COM Release on the dummy handle.
+        std::mem::forget(expected.clone());
+
+        {
+            let mut state = buffers();
+            state.insert(buf_resource, start, len, true);
+            state
+                .map
+                .get_mut(&(start, buf_resource))
+                .expect("registered buffer entry")
+                .shadow = Some(expected.clone());
+        }
+        crate::texture::test_live_add(tex_resource, tex_start);
+
+        let prev_bound = TEST_STREAM_BOUND.replace(Some(true));
+        let prev_window = TEST_WINDOW.replace(Some(256 << 10));
+
+        let hit1 = find_stream(start + 0x100);
+        let hit2 = find_stream(start + 0x100);
+
+        TEST_WINDOW.set(prev_window);
+        TEST_STREAM_BOUND.set(prev_bound);
+        crate::texture::forget(tex_resource);
+        let _ = buffers().remove(buf_resource, start);
+
+        let hit1 = hit1.expect("find_stream must hit registered buffer B");
+        let hit2 = hit2.expect("find_stream second call must hit FOUND cache for B");
+        assert!(Arc::ptr_eq(&hit1, &expected));
+        assert!(Arc::ptr_eq(&hit2, &expected));
     }
 }

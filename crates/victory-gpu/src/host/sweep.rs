@@ -168,14 +168,14 @@ pub(crate) fn bury_lag() -> u64 {
 
 fn parse_landed_lag(raw: Option<&str>, bury_lag: u64) -> usize {
     raw.and_then(|v| v.trim().parse().ok())
-        .unwrap_or(8usize)
+        .unwrap_or(0usize)
         .min(bury_lag as usize)
 }
 
-/// Completed submissions held in `line.landed` before `list::recycle` resets
-/// their `HostList`s, releases dynamic descriptor slots, and returns pooled
-/// scratch/upload chunks. Defaults to `8` (bounded by [`bury_lag`]; override
-/// with `VICTORY_LANDED_LAG`).
+/// Completed submissions held in `line.landed` before `list::recycle_landed`
+/// resets their `HostList`s and returns them to the idle pool. Defaults to `0`
+/// now that `HostList::take_held` retires all GPU-referenced state through
+/// `bury_lag` (override with `VICTORY_LANDED_LAG`).
 pub(super) fn landed_lag() -> usize {
     static LAG: OnceLock<usize> = OnceLock::new();
     *LAG.get_or_init(|| parse_landed_lag(std::env::var("VICTORY_LANDED_LAG").ok().as_deref(), bury_lag()))
@@ -203,10 +203,10 @@ mod tests {
         assert_eq!(parse_bury_lag(None), 16);
         assert_eq!(parse_bury_lag(Some("32")), 32);
         assert_eq!(parse_bury_lag(Some("bad")), 16);
-        assert_eq!(parse_landed_lag(None, 16), 8);
+        assert_eq!(parse_landed_lag(None, 16), 0);
         assert_eq!(parse_landed_lag(Some("12"), 16), 12);
         assert_eq!(parse_landed_lag(Some("24"), 16), 16);
-        assert_eq!(parse_landed_lag(None, 4), 4);
+        assert_eq!(parse_landed_lag(Some("8"), 4), 4);
     }
 
     #[test]
