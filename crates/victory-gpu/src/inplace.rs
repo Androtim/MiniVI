@@ -234,6 +234,7 @@ pub(crate) enum From {
 
 /// Opens a heap on memory the process has.
 pub(crate) fn open(device: &ID3D12Device, from: From) -> windows::core::Result<ID3D12Heap> {
+    let _trim_guard = crate::trim::open_heap_guard();
     match from {
         From::Region(at) => crate::trim::opened_whole(at),
         From::Part(at, bytes) => crate::trim::opened_part(at, bytes),

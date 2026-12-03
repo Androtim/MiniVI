@@ -3235,21 +3235,37 @@ pub fn title_memory_write_combined(at: usize, len: usize) {
         return;
     }
     let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
-    all.push((at as u64, (at + len) as u64));
+    all.push((at as u64, at.saturating_add(len) as u64));
+    drop(all);
+    crate::trim::write_combined_changed();
 }
 
 /// The title let go of `[at, at + len)` (`len` 0: of the allocation at `at`):
-/// write-combined regions in it are forgotten.
+/// write-combined regions in it are forgotten (splitting partial decommits so
+/// surviving sub-ranges remain tracked).
 pub(crate) fn write_combined_freed(at: usize, len: usize) {
     let (at, end) = (at as u64, at.saturating_add(len) as u64);
     let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
-    all.retain(|&(from, to)| {
-        if len == 0 {
-            from != at
-        } else {
-            to <= at || from >= end
+    if len == 0 {
+        all.retain(|&(from, _)| from != at);
+    } else {
+        let mut next = Vec::with_capacity(all.len());
+        for &(from, to) in all.iter() {
+            if to <= at || from >= end {
+                next.push((from, to));
+            } else {
+                if from < at {
+                    next.push((from, at));
+                }
+                if to > end {
+                    next.push((end, to));
+                }
+            }
         }
-    });
+        *all = next;
+    }
+    drop(all);
+    crate::trim::write_combined_changed();
 }
 
 pub(crate) fn write_combined_ranges() -> Vec<(u64, u64)> {

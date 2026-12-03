@@ -14,6 +14,11 @@
 //! mapped sections, images, guard pages, write-combined memory, and GPU-shared
 //! driver allocations are never touched by gentle trimming.
 //!
+//! Each `16 MiB` `VirtualUnlock` chunk is re-verified immediately before unlock
+//! under `OPEN_LOCK.read()` (mutually exclusive with `inplace::open`'s write
+//! guard and synchronized via `STATE_GEN` + a fresh `VirtualQuery`), eliminating
+//! any TOCTOU window with newly opened in-place heaps or freed/reused VA space.
+//!
 //! - **`VICTORY_TRIM_BELOW_MB=<MB>`:** trigger threshold of available physical
 //!   RAM in MiB (`0` disables explicitly). When unset, defaults to **`1536`**
 //!   MiB on hosts with `<= 20 GiB` total physical RAM (e.g. 16 GiB PCs) and
@@ -25,7 +30,8 @@
 //! originally derived from `tshadofr/Leila` patches 0012 and 0055).
 
 use std::collections::BTreeSet;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, RwLock, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS,
@@ -78,6 +84,30 @@ static TITLE: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
 /// outlive the title's free until in-flight GPU work completes.
 static OPENED: Mutex<(BTreeSet<usize>, Vec<(usize, usize)>)> = Mutex::new((BTreeSet::new(), Vec::new()));
 
+/// Monotonic generation bumped whenever `TITLE` loses an entry, `OPENED` grows,
+/// or a write-combined range is added so an in-progress trim refreshes its
+/// exclusion snapshot before unlocking any further chunk.
+static STATE_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Serializes D3D12 in-place heap opening (`write`) against individual
+/// `VirtualUnlock` chunk calls (`read`) so a newly opened in-place heap can
+/// never race with an in-flight unlock on the same region.
+///
+/// Lock ordering: `OPEN_LOCK` is always acquired *before* leaf locks
+/// (`TITLE`, `OPENED`, `shadow::WRITE_COMBINED`), which are never nested.
+static OPEN_LOCK: RwLock<()> = RwLock::new(());
+
+fn bump_gen() {
+    STATE_GEN.fetch_add(1, Ordering::Release);
+}
+
+/// Holds the write side of `OPEN_LOCK` while `inplace::open` records a host
+/// heap and opens it via `OpenExistingHeapFromAddress*`. Returns `None` when
+/// trimming is disabled so there is zero overhead on the default 32+ GiB path.
+pub(crate) fn open_heap_guard() -> Option<RwLockWriteGuard<'static, ()>> {
+    on().then(|| OPEN_LOCK.write().unwrap_or_else(|e| e.into_inner()))
+}
+
 fn allocation_base(at: usize) -> Option<usize> {
     // SAFETY: plain data filled in by VirtualQuery.
     let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
@@ -93,22 +123,26 @@ pub(crate) fn title_allocated(at: usize) {
     }
 }
 
-/// The title frees or decommits `[at, at + len)` (`len == 0`: whole allocation
-/// released at `at`): tracked allocation bases in that range are removed so
-/// reused address space is never misclassified as title-private memory.
+/// The title frees or decommits `[at, at + len)`:
+/// - `len == 0` (`MEM_RELEASE` of the allocation at `at`): removes `at` from
+///   `TITLE` so any later OS/driver reuse of that address is never trimmed.
+/// - `len > 0` (`MEM_DECOMMIT` of a sub-range): keeps the reservation's
+///   `AllocationBase` in `TITLE` (`VirtualQuery` skips uncommitted pages via
+///   `m.State == MEM_COMMIT`) while bumping `STATE_GEN` so any active trim
+///   re-queries before unlocking.
 pub(crate) fn title_freed(at: usize, len: usize) {
     if !on() {
         return;
     }
-    let mut title = TITLE.lock().unwrap_or_else(|e| e.into_inner());
     if len == 0 {
-        title.remove(&at);
-        return;
+        TITLE.lock().unwrap_or_else(|e| e.into_inner()).remove(&at);
     }
-    let end = at.saturating_add(len);
-    let gone: Vec<usize> = title.range(at..end).copied().collect();
-    for base in gone {
-        title.remove(&base);
+    bump_gen();
+}
+
+pub(crate) fn write_combined_changed() {
+    if on() {
+        bump_gen();
     }
 }
 
@@ -116,6 +150,7 @@ pub(crate) fn opened_whole(at: usize) {
     if on() {
         let base = allocation_base(at).unwrap_or(at);
         OPENED.lock().unwrap_or_else(|e| e.into_inner()).0.insert(base);
+        bump_gen();
     }
 }
 
@@ -126,6 +161,8 @@ pub(crate) fn opened_part(at: usize, len: usize) {
         if !opened.1.contains(&range) {
             opened.1.push(range);
         }
+        drop(opened);
+        bump_gen();
     }
 }
 
@@ -210,20 +247,44 @@ fn subtract(start: usize, end: usize, out: &[(usize, usize)]) -> (Vec<(usize, us
     (pieces, taken)
 }
 
-/// Walks committed address-space regions and returns trimmable title-private
-/// pieces plus committed byte totals left untouched per [`Class`].
-fn scan() -> (Vec<(usize, usize)>, [u64; CLASSES]) {
+struct Snapshot {
+    epoch: u64,
+    title: BTreeSet<usize>,
+    whole: BTreeSet<usize>,
+    in_place_len: usize,
+    out: Vec<(usize, usize)>,
+}
+
+fn snapshot() -> Snapshot {
+    let epoch = STATE_GEN.load(Ordering::Acquire);
     let title = TITLE.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let (whole, mut out) = {
         let opened = OPENED.lock().unwrap_or_else(|e| e.into_inner());
         (opened.0.clone(), opened.1.clone())
     };
-    let in_place = out.len();
+    let in_place_len = out.len();
     out.extend(
         crate::shadow::write_combined_ranges()
             .into_iter()
             .map(|(a, b)| (a as usize, b as usize)),
     );
+    Snapshot {
+        epoch,
+        title,
+        whole,
+        in_place_len,
+        out,
+    }
+}
+
+fn intersects_any(start: usize, end: usize, ranges: &[(usize, usize)]) -> bool {
+    ranges.iter().any(|&(a, b)| a < end && b > start)
+}
+
+/// Walks committed address-space regions and returns trimmable title-private
+/// pieces, the snapshot used, and committed byte totals left untouched per [`Class`].
+fn scan() -> (Vec<(usize, usize)>, Snapshot, [u64; CLASSES]) {
+    let snap = snapshot();
     let (mut pieces, mut skipped) = (Vec::new(), [0u64; CLASSES]);
     let mut at = 0usize;
     loop {
@@ -238,12 +299,17 @@ fn scan() -> (Vec<(usize, usize)>, [u64; CLASSES]) {
             break;
         };
         if m.State == MEM_COMMIT {
-            let class = classify(m.Type, m.Protect, title.contains(&allocation), whole.contains(&allocation));
+            let class = classify(
+                m.Type,
+                m.Protect,
+                snap.title.contains(&allocation),
+                snap.whole.contains(&allocation),
+            );
             if class == Class::Title {
-                let (left, in_place_taken) = subtract(base, end, &out[..in_place]);
+                let (left, in_place_taken) = subtract(base, end, &snap.out[..snap.in_place_len]);
                 skipped[Class::InPlace as usize] += in_place_taken as u64;
                 for (a, b) in left {
-                    let (kept, wc_taken) = subtract(a, b, &out[in_place..]);
+                    let (kept, wc_taken) = subtract(a, b, &snap.out[snap.in_place_len..]);
                     skipped[Class::TitleKept as usize] += wc_taken as u64;
                     pieces.extend(kept);
                 }
@@ -257,24 +323,70 @@ fn scan() -> (Vec<(usize, usize)>, [u64; CLASSES]) {
             break;
         }
     }
-    (pieces, skipped)
+    (pieces, snap, skipped)
 }
 
-/// Removes `pieces` from the process working set in paced `16 MiB` chunks.
-fn trim_gently(pieces: &[(usize, usize)]) -> u64 {
+/// Removes `pieces` from the process working set in paced `16 MiB` chunks,
+/// re-verifying every chunk under `OPEN_LOCK.read()` against live OS PTEs and
+/// current `TITLE` / `OPENED` / `WRITE_COMBINED` sets immediately prior to
+/// `VirtualUnlock`.
+fn trim_gently(pieces: &[(usize, usize)], mut snap: Snapshot) -> u64 {
     let (mut calls, mut since_bytes, mut since_calls) = (0u64, 0usize, 0u64);
     for &(start, end) in pieces {
         let mut from = start;
         while from < end {
-            let n = PIECE.min(end - from);
-            // SAFETY: VirtualUnlock on unlocked committed pages in our process
-            // returns FALSE with ERROR_NOT_LOCKED and removes them from the
-            // working set as documented by Win32.
-            unsafe { VirtualUnlock(from as *const _, n) };
-            calls += 1;
-            since_calls += 1;
-            since_bytes += n;
-            from += n;
+            let mut n = PIECE.min(end - from);
+            let unlocked = {
+                let _read_guard = OPEN_LOCK.read().unwrap_or_else(|e| e.into_inner());
+                if STATE_GEN.load(Ordering::Acquire) != snap.epoch {
+                    snap = snapshot();
+                }
+                // SAFETY: plain data filled in by VirtualQuery.
+                let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+                // SAFETY: valid output pointer of the given byte size.
+                if unsafe { VirtualQuery(from as *const _, &mut m, size_of_val(&m)) } != 0 {
+                    let base = m.BaseAddress as usize;
+                    let region_end = base.saturating_add(m.RegionSize);
+                    let allocation = m.AllocationBase as usize;
+                    let class = classify(
+                        m.Type,
+                        m.Protect,
+                        snap.title.contains(&allocation),
+                        snap.whole.contains(&allocation),
+                    );
+                    if m.State == MEM_COMMIT && class == Class::Title && region_end > from {
+                        n = n.min(region_end - from);
+                        let chunk_end = from.saturating_add(n);
+                        if !intersects_any(from, chunk_end, &snap.out) {
+                            // SAFETY: verified committed, title-owned, non-WC, non-in-place
+                            // private memory under OPEN_LOCK.read(). VirtualUnlock returns
+                            // FALSE (ERROR_NOT_LOCKED) and removes the pages from the working set.
+                            unsafe { VirtualUnlock(from as *const _, n) };
+                            true
+                        } else {
+                            // Sub-range became excluded; split around updated exclusions.
+                            let (sub_pieces, _) = subtract(from, chunk_end, &snap.out);
+                            for (sa, sb) in sub_pieces {
+                                unsafe { VirtualUnlock(sa as *const _, sb - sa) };
+                                calls += 1;
+                                since_calls += 1;
+                                since_bytes += sb - sa;
+                            }
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if unlocked {
+                calls += 1;
+                since_calls += 1;
+                since_bytes += n;
+            }
+            from = from.saturating_add(n);
             if since_bytes >= PAUSE_BYTES || since_calls >= PAUSE_CALLS {
                 std::thread::sleep(Duration::from_millis(2));
                 (since_bytes, since_calls) = (0, 0);
@@ -314,9 +426,9 @@ fn run() {
         let since_last_s = last.map(|t| t.elapsed().as_secs());
         let started = Instant::now();
         let (ok, calls, asked, skipped) = if gently {
-            let (pieces, skipped) = scan();
+            let (pieces, snap, skipped) = scan();
             let asked: usize = pieces.iter().map(|&(a, b)| b - a).sum();
-            (true, trim_gently(&pieces), asked as u64, skipped)
+            (true, trim_gently(&pieces, snap), asked as u64, skipped)
         } else {
             (empty_working_set(), 1, 0, [0; CLASSES])
         };
@@ -410,5 +522,7 @@ mod tests {
         );
         assert_eq!(subtract(10, 20, &[(0, 10), (20, 30)]), (vec![(10, 20)], 0));
         assert_eq!(subtract(10, 20, &[(0, 30)]), (vec![], 10));
+        assert!(intersects_any(20, 40, &[(0, 10), (35, 50)]));
+        assert!(!intersects_any(20, 40, &[(0, 20), (40, 60)]));
     }
 }
