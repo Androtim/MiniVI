@@ -7650,12 +7650,13 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    lookup(address, len, false)
+    lookup(address, len, false, false)
 }
 
 #[cfg(test)]
 thread_local! {
     static TEST_STREAM_BOUND: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_WINDOW: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// `VICTORY_STREAM_BOUND=0` disables (default on): bounds root SRV stream
@@ -7673,19 +7674,11 @@ fn stream_bound() -> bool {
 }
 
 /// [`find`] for a root shader resource view at `address`, which carries no
-/// length: when [`stream_bound`] and a sub-cell grid (`window() < WINDOW`) are
-/// active, bounds the window up to the next live texture in the cell (64 KiB
-/// minimum); otherwise falls back to an unsized lookup (`len = 1`).
+/// length: always checks registered title buffers (`BUFFERS`) with `len = 1`
+/// first, and only applies [`stream_len`] on the `loose` fallback when
+/// [`stream_bound`] and a sub-cell grid (`window() < WINDOW`) are active.
 pub(crate) fn find_stream(address: u64) -> Option<Arc<Shadow>> {
-    if stream_bound()
-        && window() < WINDOW
-        && let Some(len) = stream_len(address, 0, |a, limit| {
-            crate::texture::next_texture_after(a as usize, limit as usize).map(|n| n as u64)
-        })
-    {
-        return find(address, len);
-    }
-    find(address, 1)
+    lookup(address, 1, false, true)
 }
 
 /// Bounded length for a stream lookup at `address`: reaches up to the next
@@ -7728,7 +7721,7 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
     if !fine() {
         return find(address, len);
     }
-    lookup(address, len, true)
+    lookup(address, len, true, false)
 }
 
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
@@ -7746,7 +7739,22 @@ pub(crate) fn wake_quiet(address: u64) {
     }
 }
 
-fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+fn loose_for(address: u64, len: u64, end: u64, any: bool, stream: bool) -> Option<Arc<Shadow>> {
+    let (end, unbounded) = if stream
+        && stream_bound()
+        && window() < WINDOW
+        && let Some(slen) = stream_len(address, 0, |a, limit| {
+            crate::texture::next_texture_after(a as usize, limit as usize).map(|n| n as u64)
+        })
+    {
+        (address.checked_add(slen)?, slen <= 1)
+    } else {
+        (end, len <= 1)
+    };
+    loose(address, end, unbounded, any)
+}
+
+fn lookup(address: u64, len: u64, any: bool, stream: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
         return Some(shadow);
@@ -7766,14 +7774,14 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             Some(_) => {}
             None => {
                 drop(state);
-                return loose(address, end, len <= 1, any);
+                return loose_for(address, len, end, any, stream);
             }
         }
     }
     let mut state = buffers();
     let Some(key) = state.find(address, end) else {
         drop(state);
-        return loose(address, end, len <= 1, any);
+        return loose_for(address, len, end, any, stream);
     };
     let entry = state.map.get_mut(&key)?;
     if entry.shadow.is_none() {
@@ -7893,6 +7901,10 @@ const WINDOW: u64 = 4 << 20;
 /// window counts has shown what the finer grids give; the same memory
 /// asked for with different ranges then lies in more than one window.
 fn window() -> u64 {
+    #[cfg(test)]
+    if let Some(w) = TEST_WINDOW.get() {
+        return w;
+    }
     static GRID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *GRID.get_or_init(|| {
         let kb = std::env::var("VICTORY_WINDOW_KB").ok().and_then(|v| v.trim().parse::<u64>().ok());
@@ -9398,5 +9410,52 @@ mod stream_tests {
         TEST_STREAM_BOUND.set(Some(true));
         assert!(stream_bound());
         TEST_STREAM_BOUND.set(prev);
+    }
+
+    #[test]
+    fn find_stream_hits_registered_buffer_before_stream_bound_fallback() {
+        // Place a small registered title buffer `B` (4 KiB) in a cell that also
+        // contains a live texture 128 KiB ahead. With `STREAM_BOUND` and a
+        // sub-cell grid active, `stream_len` returns 128 KiB (> B's length),
+        // so `find_stream` must check `BUFFERS` with `len = 1` first rather
+        // than passing the bounded length into `BUFFERS` and missing `B`.
+        let start = 0x7100_0000u64;
+        let len = 0x1000u64;
+        let tex_start = (start + 0x2_0000) as usize;
+        let buf_resource = 0xBEEF_0404usize;
+        let tex_resource = 0xCAFE_0404usize;
+
+        // SAFETY: dummy handle never dereferenced; test only checks `Arc::ptr_eq`.
+        let dummy = unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
+        let expected = Arc::new(Shadow::new(dummy, std::ptr::null_mut(), 0, start, len));
+        // Keep a forgotten ref so Drop never calls COM Release on the dummy handle.
+        std::mem::forget(expected.clone());
+
+        {
+            let mut state = buffers();
+            state.insert(buf_resource, start, len, true);
+            state
+                .map
+                .get_mut(&(start, buf_resource))
+                .expect("registered buffer entry")
+                .shadow = Some(expected.clone());
+        }
+        crate::texture::test_live_add(tex_resource, tex_start);
+
+        let prev_bound = TEST_STREAM_BOUND.replace(Some(true));
+        let prev_window = TEST_WINDOW.replace(Some(256 << 10));
+
+        let hit1 = find_stream(start + 0x100);
+        let hit2 = find_stream(start + 0x100);
+
+        TEST_WINDOW.set(prev_window);
+        TEST_STREAM_BOUND.set(prev_bound);
+        crate::texture::forget(tex_resource);
+        let _ = buffers().remove(buf_resource, start);
+
+        let hit1 = hit1.expect("find_stream must hit registered buffer B");
+        let hit2 = hit2.expect("find_stream second call must hit FOUND cache for B");
+        assert!(Arc::ptr_eq(&hit1, &expected));
+        assert!(Arc::ptr_eq(&hit2, &expected));
     }
 }

@@ -976,12 +976,19 @@ fn next_after(
         .filter(|&start| start < limit)
 }
 
+#[cfg(test)]
+pub(crate) fn test_live_add(resource: usize, start: usize) {
+    live_add(resource, start);
+}
+
 /// The title released a resource.
 pub(crate) fn forget(resource: usize) {
-    live_remove(resource);
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(map) = map.as_mut() {
-        map.remove(&resource);
+    {
+        let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = map.as_mut() {
+            map.remove(&resource);
+        }
+        live_remove(resource);
     }
     let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(set) = set.as_mut() {
@@ -4008,5 +4015,29 @@ mod live_tests {
         assert_eq!(next_after(&set, 0x9000, 0x10000), None);
         live_remove_from(&mut set, &mut starts, 11);
         assert!(set.is_empty());
+    }
+
+    #[test]
+    fn forget_serializes_live_remove_with_staging_lock() {
+        let resource = 0xDEAD_0404usize;
+        let addr = 0x7200_4000usize;
+
+        // Hold `STAGING` to simulate `staging()` in progress; spawn `forget(resource)`
+        // which must wait on `STAGING` before removing from `LIVE`.
+        let staging_guard = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+        let handle = std::thread::spawn(move || {
+            forget(resource);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // `staging()` publishes to `LIVE` while still holding `STAGING`.
+        live_add(resource, addr);
+        drop(staging_guard);
+
+        handle.join().expect("forget thread");
+        assert_eq!(
+            next_texture_after(addr - 0x1000, addr + 0x1000),
+            None,
+            "forget must not leave a stale entry in LIVE when racing with staging()"
+        );
     }
 }

@@ -684,7 +684,9 @@ impl<'a> InterpReach<'a> {
                         let mut check: Vec<(Bool, bool)> =
                             avoided.iter().map(|&g| (g, false)).collect();
                         check.push((reach, true));
-                        if let Some(gu) = guard {
+                        if !reads_inactive_lanes(inst)
+                            && let Some(gu) = guard
+                        {
                             check.push((gu, true));
                         }
                         if self.st.bools.meet(&check) {
@@ -710,6 +712,23 @@ impl<'a> InterpReach<'a> {
     }
 }
 
+/// Whether `inst` can read a VGPR operand from lanes outside the current EXEC
+/// mask (e.g. `v_readlane_b32`, `v_permlane*` with `fetch_inactive`, DPP, or
+/// cross-lane DS swizzle/permute), so an earlier EXEC-guarded overwrite does
+/// not kill the old VGPR value for this use.
+fn reads_inactive_lanes(inst: &Inst) -> bool {
+    let name = inst.name();
+    match &inst.fields {
+        Fields::Valu(v) => {
+            v.dpp.is_some()
+                || name == "v_readlane_b32"
+                || (matches!(name, "v_permlane16_b32" | "v_permlanex16_b32") && v.opsel & 1 != 0)
+        }
+        Fields::Ds { .. } => name.starts_with("ds_swizzle") || name.contains("permute"),
+        _ => false,
+    }
+}
+
 /// Whether `inst` completely overwrites all 32 bits of VGPR `reg` on every
 /// active lane without reading `reg`'s prior value (so `(reg, old_val)` in
 /// `inst.reads` exists solely to preserve inactive EXEC lanes).
@@ -726,7 +745,12 @@ fn is_full_vgpr_overwrite(p: &Program, inst: &Inst, reg: Reg) -> bool {
             if v.sdwa.is_some() || v.dpp.is_some() {
                 return false;
             }
-            if name.starts_with("v_fmac_")
+            if name.starts_with("v_cvt_f16_")
+                || name.starts_with("v_cvt_u16_")
+                || name.starts_with("v_cvt_i16_")
+                || name.starts_with("v_cvt_norm_i16_")
+                || name.starts_with("v_cvt_norm_u16_")
+                || name.starts_with("v_fmac_")
                 || name.starts_with("v_mac_")
                 || name.starts_with("v_dot")
                 || name.starts_with("v_pk_fmac")
@@ -821,12 +845,16 @@ fn live_non_folded_values(
                 .iter()
                 .any(|&(r, _)| matches!(r, Reg::S(126) | Reg::S(127)));
             if !folded.contains(&site) {
-                let use_g = match st {
-                    Some(s) => match s.guards.get(b).and_then(|g| g.get(i)).copied().flatten() {
-                        Some(gb) => UseGuard::Guard(b, gb),
-                        None => UseGuard::Mixed,
-                    },
-                    None => UseGuard::Epoch(b, exec_epoch),
+                let use_g = if reads_inactive_lanes(inst) {
+                    UseGuard::Mixed
+                } else {
+                    match st {
+                        Some(s) => match s.guards.get(b).and_then(|g| g.get(i)).copied().flatten() {
+                            Some(gb) => UseGuard::Guard(b, gb),
+                            None => UseGuard::Mixed,
+                        },
+                        None => UseGuard::Epoch(b, exec_epoch),
+                    }
                 };
                 for &(reg, val) in &inst.reads {
                     if is_full_vgpr_overwrite(p, inst, reg) {
@@ -1699,6 +1727,141 @@ mod tests {
                 .iter()
                 .any(|(_, i)| matches!(i, Interp::Weighted { .. })),
             "loop-carried read after guarded overwrite must stay Interp::Weighted"
+        );
+    }
+
+    #[test]
+    fn v_cvt_f16_f32_keeps_first_half_weighted() {
+        let _guard = OptInterpLiveGuard::set(true);
+        let mut attr_f16 = TEXCOORD;
+        attr_f16.fp16 = true;
+
+        // `v_cvt_f16_f32 v2, v3` writes only one 16-bit half of `v2` and preserves
+        // the other half of `v2` (from `v_interp_p1ll_f16`), so it must NOT count
+        // as a full 32-bit overwrite even though its mnemonic ends with `_f32`.
+        let p = program(&[
+            0xD742_0002,
+            0x0002_0000, // 0: v_interp_p1ll_f16 v2, v0, attr0.x
+            0xD75A_0003,
+            0x040A_0200, // 1: v_interp_p2_f16 v3, v1, attr0.x, v2
+            0x7E04_1503, // 2: v_cvt_f16_f32 v2, v3 (VOP1 op 0x0A, dst=v2, src0=v3)
+            0xF800_180F,
+            0x0202_0202, // 3: exp mrt0, v2, v2, v2, v2 done vm
+            S_ENDPGM,
+        ]);
+        assert_eq!(p.blocks[0].insts[2].name(), "v_cvt_f16_f32");
+        assert!(
+            !is_full_vgpr_overwrite(&p, &p.blocks[0].insts[2], Reg::V(2)),
+            "v_cvt_f16_f32 writes a 16-bit half and must not be treated as a full 32-bit overwrite"
+        );
+        let st = crate::structure::structure(&p).unwrap();
+        let io_st = raise_structured(&p, &pixel(vec![attr_f16], 2), Some(&st)).unwrap();
+        assert!(
+            io_st
+                .interps
+                .iter()
+                .any(|(_, i)| matches!(i, Interp::Weighted { .. })),
+            "v_cvt_f16_f32 preserving upper half of p1ll VGPR must keep Interp::Weighted: {:?}",
+            io_st.interps
+        );
+        let io_unstructured = raise(&p, &pixel(vec![attr_f16], 2)).unwrap();
+        assert!(
+            io_unstructured
+                .interps
+                .iter()
+                .any(|(_, i)| matches!(i, Interp::Weighted { .. })),
+            "unstructured raise must also keep Interp::Weighted for v_cvt_f16_f32"
+        );
+    }
+
+    #[test]
+    fn cross_lane_inactive_reads_under_matching_guard_keep_first_half_weighted() {
+        let _guard = OptInterpLiveGuard::set(true);
+        let mut attr_f16 = TEXCOORD;
+        attr_f16.fp16 = true;
+
+        // Case A: `v_readlane_b32 s4, v2, 0` runs under the same EXEC guard as
+        // `v_mov_b32 v2, 0`, but can read lane 0 even when lane 0 is inactive
+        // (holding `v_interp_p1ll_f16`'s value).
+        let p_readlane = program(&[
+            0xD742_0002,
+            0x0002_0000, // 0: v_interp_p1ll_f16 v2, v0, attr0.x
+            0xD75A_0003,
+            0x040A_0200, // 1: v_interp_p2_f16 v3, v1, attr0.x, v2
+            0x7D88_0084, // 2: v_cmp_gt_u32 vcc_lo, 4, v0
+            0xBE86_3C6A, // 3: s_and_saveexec_b32 s6, vcc_lo
+            0x7E04_0280, // 4: v_mov_b32 v2, 0
+            0xD760_0004,
+            0x0001_0102, // 5: v_readlane_b32 s4, v2, 0
+            0x7E08_0204, // 6: v_mov_b32 v4, s4
+            0x887E_067E, // 7: s_or_b32 exec_lo, exec_lo, s6
+            0xF800_180F,
+            0x0404_0303, // 8: exp mrt0, v3, v3, v4, v4 done vm
+            S_ENDPGM,
+        ]);
+        assert_eq!(p_readlane.blocks[0].insts[5].name(), "v_readlane_b32");
+        assert!(reads_inactive_lanes(&p_readlane.blocks[0].insts[5]));
+        let st_rl = crate::structure::structure(&p_readlane).unwrap();
+        assert!(st_rl.guards[0][4].is_some() && st_rl.guards[0][4] == st_rl.guards[0][5]);
+        let io_rl = raise_structured(&p_readlane, &pixel(vec![attr_f16], 2), Some(&st_rl)).unwrap();
+        assert!(
+            io_rl
+                .interps
+                .iter()
+                .any(|(_, i)| matches!(i, Interp::Weighted { .. })),
+            "v_readlane_b32 under matching EXEC guard must keep Interp::Weighted: {:?}",
+            io_rl.interps
+        );
+        let io_rl_unstructured = raise(&p_readlane, &pixel(vec![attr_f16], 2)).unwrap();
+        assert!(
+            io_rl_unstructured
+                .interps
+                .iter()
+                .any(|(_, i)| matches!(i, Interp::Weighted { .. })),
+            "unstructured raise must keep Interp::Weighted for v_readlane_b32 under same EXEC epoch"
+        );
+
+        // Case B: `v_permlane16_b32 v4, v2, s0, s1` with `opsel & 1 != 0` (`fetch_inactive`)
+        // under the same EXEC guard as `v_mov_b32 v2, 0` can fetch from an inactive lane.
+        let v_permlane16_fi = [
+            0xD400_0000 | (0x377 << 16) | (1 << 11) | 4,
+            258 | (1 << 18), // dst = v4, src0 = v2 (258), src1 = s0, src2 = s1, opsel = 1 (fetch_inactive)
+        ];
+        let p_perm = program(&[
+            0xD742_0002,
+            0x0002_0000, // 0: v_interp_p1ll_f16 v2, v0, attr0.x
+            0xD75A_0003,
+            0x040A_0200, // 1: v_interp_p2_f16 v3, v1, attr0.x, v2
+            0x7D88_0084, // 2: v_cmp_gt_u32 vcc_lo, 4, v0
+            0xBE86_3C6A, // 3: s_and_saveexec_b32 s6, vcc_lo
+            0x7E04_0280, // 4: v_mov_b32 v2, 0
+            v_permlane16_fi[0],
+            v_permlane16_fi[1], // 5: v_permlane16_b32 v4, v2, s0, s1 (fetch_inactive)
+            0x887E_067E,        // 6: s_or_b32 exec_lo, exec_lo, s6
+            0xF800_180F,
+            0x0404_0303, // 7: exp mrt0, v3, v3, v4, v4 done vm
+            S_ENDPGM,
+        ]);
+        assert_eq!(p_perm.blocks[0].insts[5].name(), "v_permlane16_b32");
+        assert!(reads_inactive_lanes(&p_perm.blocks[0].insts[5]));
+        let st_perm = crate::structure::structure(&p_perm).unwrap();
+        assert!(st_perm.guards[0][4].is_some() && st_perm.guards[0][4] == st_perm.guards[0][5]);
+        let io_perm = raise_structured(&p_perm, &pixel(vec![attr_f16], 2), Some(&st_perm)).unwrap();
+        assert!(
+            io_perm
+                .interps
+                .iter()
+                .any(|(_, i)| matches!(i, Interp::Weighted { .. })),
+            "v_permlane16_b32 (fetch_inactive) under matching EXEC guard must keep Interp::Weighted: {:?}",
+            io_perm.interps
+        );
+        let io_perm_unstructured = raise(&p_perm, &pixel(vec![attr_f16], 2)).unwrap();
+        assert!(
+            io_perm_unstructured
+                .interps
+                .iter()
+                .any(|(_, i)| matches!(i, Interp::Weighted { .. })),
+            "unstructured raise must keep Interp::Weighted for v_permlane16_b32 (fetch_inactive)"
         );
     }
 }
