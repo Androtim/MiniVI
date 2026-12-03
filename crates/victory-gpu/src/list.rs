@@ -311,8 +311,14 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
-fn default_idle_most(limited_ram: bool) -> usize {
-    if limited_ram { 384 } else { 512 }
+fn default_idle_most(limited_ram: bool, tiny_ram: bool) -> usize {
+    if tiny_ram {
+        128
+    } else if limited_ram {
+        384
+    } else {
+        512
+    }
 }
 
 #[cfg(windows)]
@@ -324,21 +330,27 @@ fn idle_most() -> usize {
             .or_else(|| std::env::var("VICTORY_LIST_POOL_MOST").ok())
             .and_then(|v| v.trim().parse().ok());
         set.map_or_else(
-            || default_idle_most(crate::residency::limited_host_ram()),
+            || default_idle_most(crate::residency::limited_host_ram(), crate::residency::tiny_host_ram()),
             |n: usize| n.clamp(16, 4096),
         )
     })
 }
 
-fn pressure_idle_cap(idle_most: usize, critical: bool) -> usize {
-    (if critical { 128 } else { 256 }).min(idle_most)
+fn pressure_idle_cap(idle_most: usize, critical: bool, tiny_ram: bool) -> usize {
+    let cap = match (tiny_ram, critical) {
+        (true, true) => 64,
+        (true, false) => 96,
+        (false, true) => 128,
+        (false, false) => 256,
+    };
+    cap.min(idle_most)
 }
 
 /// Drops excess idle host lists under host RAM pressure (retaining a frame's
 /// working set until commit is critically low) and retires them off-thread.
 #[cfg(windows)]
 pub(crate) fn trim_on_pressure(critical: bool) {
-    let keep = pressure_idle_cap(idle_most(), critical);
+    let keep = pressure_idle_cap(idle_most(), critical, crate::residency::tiny_host_ram());
     let mut dropped = Vec::new();
     {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1073,15 +1085,20 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 }
 
 /// Moves a title texture's host copy to `state` in the list, if needed.
+/// Returns `true` when `resource` has a live host copy tracked in `list`.
 #[cfg(windows)]
-pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: u32) {
+pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: u32) -> bool {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
-    if let Some((texture, before)) = list.transition(resource, state) {
+    let Some(changed) = list.transition_checked(resource, state) else {
+        return false;
+    };
+    if let Some((texture, before)) = changed {
         let state = crate::host::legal_state(texture, state);
         let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
         // SAFETY: an open list and a live texture.
         unsafe { list.list.ResourceBarrier(&[barrier]) };
     }
+    true
 }
 
 #[cfg(windows)]
@@ -3039,11 +3056,14 @@ mod tests {
 
     #[test]
     fn pressure_idle_cap_preserves_frame_working_set_until_critical() {
-        assert_eq!(super::default_idle_most(false), 512);
-        assert_eq!(super::default_idle_most(true), 384);
-        assert_eq!(super::pressure_idle_cap(512, false), 256);
-        assert_eq!(super::pressure_idle_cap(512, true), 128);
-        assert_eq!(super::pressure_idle_cap(12, false), 12);
+        assert_eq!(super::default_idle_most(false, false), 512);
+        assert_eq!(super::default_idle_most(true, false), 384);
+        assert_eq!(super::default_idle_most(true, true), 128);
+        assert_eq!(super::pressure_idle_cap(512, false, false), 256);
+        assert_eq!(super::pressure_idle_cap(512, true, false), 128);
+        assert_eq!(super::pressure_idle_cap(128, false, true), 96);
+        assert_eq!(super::pressure_idle_cap(128, true, true), 64);
+        assert_eq!(super::pressure_idle_cap(12, false, false), 12);
     }
 
     #[test]

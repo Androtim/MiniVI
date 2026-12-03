@@ -185,6 +185,11 @@ pub(crate) struct Shadow {
     /// Of a copy with two sides: only the dwords the title changed go up,
     /// as with [`send_changed`] ([`by_address`]).
     changes_only: std::sync::atomic::AtomicBool,
+    /// With [`copy_filter`]: for every 256 bytes of a single-sided upload copy,
+    /// a hash of what [`Shadow::copy_filtered`] last wrote there (0: unknown),
+    /// keyed with `filter_epoch` (bumped whenever any other path writes `data`).
+    filter: std::sync::OnceLock<Box<[AtomicU64]>>,
+    filter_epoch: AtomicU64,
     /// Whether its title memory is write-combined ([`Shadow::write_combined`]):
     /// 0 not known yet, 1 no, 2 yes.
     wc: AtomicU8,
@@ -3387,6 +3392,77 @@ fn wc_mapped_for(size: u64, written: bool) -> Option<(ID3D12Resource, *mut u8)> 
 /// What it cannot know: that the title wrote a value over the same value.
 /// Where a shader wrote in between, through a view nobody declared, the
 /// shader's stays.
+/// Whether a single-sided copy into GPU-readable write-combined memory skips
+/// 256-byte blocks whose contents match what was last copied there (on by
+/// default; `VICTORY_COPY_FILTER=0`: off; `check`: read back and verify every
+/// skipped block). Adapted from `ReZOnGithub/VIctory-lap` `0388407` (GPL-3.0).
+/// 0: off, 1: on, 2: check.
+fn copy_filter() -> u8 {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_COPY_FILTER") {
+        return u8::from(on && crate::copystat::mode() == 0);
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_COPY_FILTER").as_deref() {
+        Ok("0") => 0,
+        Ok("check") => 2,
+        _ => {
+            #[cfg(feature = "diagnostics")]
+            if crate::copystat::mode() != 0 {
+                return 0;
+            }
+            1
+        }
+    })
+}
+
+/// Bytes [`Shadow::copy_filtered`] inspected, skipped as unchanged, written,
+/// and (with `check`) skipped erroneously; reset on each telemetry line.
+static FILTER: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Fast 64-bit hash over a block of up to 256 bytes (8-byte chunks + tail bytes).
+fn block_hash(bytes: &[u8]) -> u64 {
+    const K: [u64; 4] = [
+        0x9e37_79b9_7f4a_7c15,
+        0xc2b2_ae3d_27d4_eb4f,
+        0x1656_67b1_9e37_79f9,
+        0x27d4_eb2f_1656_67c5,
+    ];
+    let mut lanes = [
+        0x243f_6a88_85a3_08d3u64,
+        0x1319_8a2e_0370_7344,
+        0xa409_3822_299f_31d0,
+        0x082e_fa98_ec4e_6c89,
+    ];
+    let (words, rest) = bytes.as_chunks::<8>();
+    for four in words.chunks(4) {
+        for (lane, word) in four.iter().enumerate() {
+            lanes[lane] = (lanes[lane] ^ u64::from_le_bytes(*word)).wrapping_mul(K[lane]).rotate_left(29);
+        }
+    }
+    let mut h = lanes[0] ^ lanes[1].rotate_left(17) ^ lanes[2].rotate_left(31) ^ lanes[3].rotate_left(47);
+    for &b in rest {
+        h = (h ^ u64::from(b)).wrapping_mul(K[0]);
+    }
+    h = (h ^ bytes.len() as u64).wrapping_mul(K[1]);
+    h ^ (h >> 32)
+}
+
+/// Telemetry summary of [`copy_filter`] per frame.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn filter_line(frames: f64) -> Option<String> {
+    let f = [0, 1, 2, 3].map(|i| FILTER[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    (f[0] > 0.0).then(|| {
+        format!(
+            "copies into GPU-readable upload memory, per frame (VICTORY_COPY_FILTER): {:.1} MB inspected, {:.1} MB skipped unchanged, {:.1} MB written; check mismatches: {:.0} bytes",
+            f[0] / 1e6,
+            f[1] / 1e6,
+            f[2] / 1e6,
+            f[3]
+        )
+    })
+}
+
 fn send_changed() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -4471,6 +4547,8 @@ impl Shadow {
             card: None,
             window: false,
             changes_only: Default::default(),
+            filter: std::sync::OnceLock::new(),
+            filter_epoch: AtomicU64::new(1),
             wc: AtomicU8::new(0),
             mapped: false,
             retired: AtomicBool::new(false),
@@ -4511,7 +4589,8 @@ impl Shadow {
             && (self.mapped || wc_no_back_cutoff().is_some_and(|min| self.len >= min))
             && self.write_combined()
         {
-            self.written.store(true, Ordering::Relaxed);
+            self.written.store(true, Ordering::Release);
+            self.unfiltered();
             WC_LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
             return;
         }
@@ -4522,7 +4601,8 @@ impl Shadow {
                 return;
             }
         }
-        self.written.store(true, Ordering::Relaxed);
+        self.written.store(true, Ordering::Release);
+        self.unfiltered();
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
@@ -4691,6 +4771,7 @@ impl Shadow {
     /// [`Shadow::copy_back`]; `found`, if given, is the pieces of the range
     /// that differ from the snapshot, found beforehand ([`find_all`]).
     pub(crate) fn copy_back_with(&self, address: usize, len: usize, found: Option<Vec<(usize, usize)>>) -> usize {
+        self.unfiltered();
         if self.place.is_some() {
             return 0;
         }
@@ -5073,6 +5154,7 @@ impl Shadow {
         if !self.has_pending.load(Ordering::Acquire) {
             return false;
         }
+        self.unfiltered();
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
@@ -5463,6 +5545,11 @@ impl Shadow {
         if !self.has_pending.load(Ordering::Acquire) {
             return check_gap(from, to);
         }
+        // Fast lock-free whole-range check: if every page in `[from, to)` is
+        // already known clean, every sub-gap outside `pending` is clean too.
+        if check_gap(from, to) {
+            return true;
+        }
         let mut busy: Vec<(usize, usize)> = self
             .pending
             .lock()
@@ -5472,7 +5559,7 @@ impl Shadow {
             .filter(|&(a, e)| a < to && e > from)
             .collect();
         if busy.is_empty() {
-            return check_gap(from, to);
+            return false;
         }
         busy.sort_unstable();
         let mut at = from;
@@ -5502,7 +5589,7 @@ impl Shadow {
         }
         let all_copied = self.uncopied_pages.load(Ordering::Acquire) == 0;
         let same = self.gaps_nothing_new(from, to, |a, b| {
-            crate::watch::nothing_new_single(a, b, start / PAGE, &self.copied, self.ranged_lockfree(a, b), all_copied)
+            crate::watch::nothing_new_single(a, b, start / PAGE, &self.copied, || self.ranged_lockfree(a, b), all_copied)
         });
         #[cfg(feature = "diagnostics")]
         if same {
@@ -5515,7 +5602,7 @@ impl Shadow {
 
     /// Lock-free [`Shadow::nothing_new`] using a pre-snapshotted `ahead` list
     /// from [`crate::watch::ahead_snapshot_into`]. Acquires zero locks on the
-    /// common (no pending shader writes) path.
+    /// common (no pending shader writes, or provably clean whole range) path.
     pub(crate) fn nothing_new_with(&self, ahead: &[(usize, usize)], address: usize, len: usize) -> bool {
         if self.place.is_some() {
             return true;
@@ -5525,12 +5612,12 @@ impl Shadow {
         if from >= to {
             return true;
         }
-        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
+        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) || !crate::watch::light() {
             return false;
         }
         let all_copied = self.uncopied_pages.load(Ordering::Acquire) == 0;
         let same = self.gaps_nothing_new(from, to, |a, b| {
-            crate::watch::nothing_new_with(ahead, a, b, start / PAGE, &self.copied, self.ranged_lockfree(a, b), all_copied)
+            crate::watch::nothing_new_with(ahead, a, b, start / PAGE, &self.copied, || self.ranged_lockfree(a, b), all_copied)
         });
         #[cfg(feature = "diagnostics")]
         if same {
@@ -6004,8 +6091,21 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        if from < to
+            && self.card.is_none()
+            && self.place.is_none()
+            && !self.written()
+            && !self.changes_only.load(Ordering::Relaxed)
+        {
+            let mode = copy_filter();
+            if mode != 0 {
+                return self.copy_filtered(from, to, mode == 2);
+            }
+        }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
+        // Non-filtered path: invalidate cached block hashes.
+        self.unfiltered();
         if self.card.is_some() && from < to && crate::host::upcheck::on() {
             for_pieces_of(from - start, to - start, |a, b| {
                 let was = self.card_held(a, b - a);
@@ -6020,6 +6120,98 @@ impl Shadow {
         self.changed(from - start, to - start);
         self.card_changed(from - start, to - start);
         to - from
+    }
+
+    /// [`Shadow::copy`] for single-sided GPU-readable upload copies never written
+    /// by shaders (`VICTORY_COPY_FILTER`, adapted from `ReZOnGithub/VIctory-lap`
+    /// `0388407`, GPL-3.0): reads title memory once into a thread-local buffer and
+    /// skips writing whole 256-byte blocks whose hash matches what was last written.
+    fn copy_filtered(&self, from: usize, to: usize, check: bool) -> usize {
+        const BLOCK: usize = 256;
+        thread_local! {
+            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let start = self.start as usize;
+        let len = self.len as usize;
+        let filter = self
+            .filter
+            .get_or_init(|| (0..len.div_ceil(BLOCK)).map(|_| AtomicU64::new(0)).collect());
+        let raw_epoch = self.filter_epoch.load(Ordering::Acquire);
+        let epoch = raw_epoch.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let (mut same, mut sent, mut wrong) = (0u64, 0u64, 0u64);
+        TITLE.with_borrow_mut(|title| {
+            title.resize(PIECE, 0);
+            let mut at = from;
+            while at < to {
+                // Pieces end on 64 KiB boundaries relative to `start`, keeping 256-byte blocks intact.
+                let n = (PIECE - (at - start) % PIECE).min(to - at);
+                // Unmapped pages read as zeros.
+                crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+                let first = at - start;
+                let mut o = first;
+                while o < first + n {
+                    let b = o / BLOCK;
+                    let block_end = ((b + 1) * BLOCK).min(len);
+                    let (lo, hi) = (o, (first + n).min(block_end));
+                    let bytes = &title[lo - first..hi - first];
+                    let whole = lo == b * BLOCK && hi == block_end;
+                    let hash = (block_hash(bytes) ^ epoch) | 1;
+                    if whole
+                        && filter[b].load(Ordering::Relaxed) == hash
+                        && self.filter_epoch.load(Ordering::Acquire) == raw_epoch
+                    {
+                        same += (hi - lo) as u64;
+                        if check {
+                            // SAFETY: inside the copy's mapping; diagnostic readback verification.
+                            let held = unsafe { std::slice::from_raw_parts(self.data.add(lo).cast_const(), hi - lo) };
+                            if held != bytes {
+                                wrong += (hi - lo) as u64;
+                                // SAFETY: inside the copy's mapping.
+                                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.add(lo), hi - lo) };
+                            }
+                        }
+                    } else {
+                        // SAFETY: inside the copy's mapping; refresh parts are disjoint.
+                        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.add(lo), hi - lo) };
+                        let store = if whole && self.filter_epoch.load(Ordering::Acquire) == raw_epoch {
+                            hash
+                        } else {
+                            0
+                        };
+                        filter[b].store(store, Ordering::Relaxed);
+                        sent += (hi - lo) as u64;
+                    }
+                    o = hi;
+                }
+                at += n;
+            }
+        });
+        FILTER[0].fetch_add((to - from) as u64, Ordering::Relaxed);
+        FILTER[1].fetch_add(same, Ordering::Relaxed);
+        FILTER[2].fetch_add(sent, Ordering::Relaxed);
+        FILTER[3].fetch_add(wrong, Ordering::Relaxed);
+        if wrong != 0 {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(
+                    id = self.id,
+                    wrong,
+                    from = from - start,
+                    to = to - start,
+                    "blocks skipped by copy filter disagreed with buffer contents (VICTORY_COPY_FILTER=check)"
+                );
+            }
+        }
+        self.changed(from - start, to - start);
+        to - from
+    }
+
+    /// Invalidates all cached [`copy_filtered`] block hashes because another path
+    /// wrote (or enabled GPU writes to) the copy.
+    fn unfiltered(&self) {
+        if self.filter.get().is_some() {
+            self.filter_epoch.fetch_add(1, Ordering::Release);
+        }
     }
 
     /// Whether shaders read and write this copy in the card's own memory
@@ -6108,7 +6300,7 @@ impl Shadow {
 
     /// Whether shaders were ever declared to write it.
     pub(crate) fn written(&self) -> bool {
-        self.written.load(Ordering::Relaxed)
+        self.written.load(Ordering::Acquire)
     }
 
     /// `bytes` were put into title memory at `address`, and the submission
@@ -6118,6 +6310,7 @@ impl Shadow {
     /// is then what differs from them when the submission has run. The range
     /// is declared written by it, and its sends are taken.
     pub(crate) fn placed_copy(&self, address: usize, bytes: &[u8]) {
+        self.unfiltered();
         let (from, to) = self.inside(address, bytes.len());
         if from >= to || self.place.is_some() {
             return;
@@ -6488,6 +6681,7 @@ impl Shadow {
     /// The third of each piece is the address of its bytes, which stay as
     /// they are during the call.
     pub(crate) unsafe fn land_card(&self, pieces: &[(usize, usize, usize)], fetched_after: u64, notes: &mut crate::land::Notes) -> u64 {
+        self.unfiltered();
         let Some(card) = &self.card else {
             return 0;
         };
@@ -6539,6 +6733,7 @@ impl Shadow {
     /// as [`Shadow::land_card`]. The copy is read once and never written.
     /// Returns the bytes put into title memory.
     pub(crate) fn land_back(&self, at: usize, n: usize, notes: &mut crate::land::Notes) -> u64 {
+        self.unfiltered();
         if self.card.is_some() || n == 0 || at + n > self.len as usize {
             return 0;
         }
@@ -8373,6 +8568,112 @@ mod hash_pool_tests {
     }
 
     #[test]
+    fn nothing_new_with_skips_clean_and_pending_lock_while_retaining_dirty_unwatched_pending_ranged() {
+        use super::{NOT_WATCHED, PAGE, Shadow};
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+        let mut backing_raw = vec![0x11u8; 5 * PAGE];
+        let align_off = backing_raw.as_ptr().align_offset(PAGE);
+        let backing = &mut backing_raw[align_off..align_off + 4 * PAGE];
+        let mut side = vec![0u8; 4 * PAGE];
+        let base_addr = backing.as_ptr() as usize;
+        let shadow = Shadow::unbacked(base_addr as u64, side.as_mut_ptr(), (4 * PAGE) as u64, false);
+        shadow.watched.store(1, super::Ordering::Relaxed);
+        shadow.copy_stale(base_addr, base_addr + 4 * PAGE, 10, &[]);
+        let ahead = vec![(base_addr / PAGE, base_addr / PAGE + 4)];
+
+        // Clean span is skipped, even when `has_pending` is true and `pending` lock is held.
+        shadow.writing(base_addr + PAGE, PAGE);
+        {
+            let _hold_pending = shadow.pending.lock().unwrap();
+            assert!(
+                shadow.nothing_new_with(&ahead, base_addr, 4 * PAGE),
+                "clean whole range must skip pending.lock()"
+            );
+        }
+        shadow.copy_back_done(&[(base_addr + PAGE, base_addr + 2 * PAGE)]);
+
+        // Unwatched shadow (`NOT_WATCHED`) is always retained.
+        shadow.watched.store(NOT_WATCHED, super::Ordering::Relaxed);
+        assert!(shadow.unwatched());
+        assert!(!shadow.nothing_new_with(&ahead, base_addr, 4 * PAGE));
+        shadow.watched.store(1, super::Ordering::Relaxed);
+
+        // Dirty write-watched shadow (written after copy) is retained.
+        // SAFETY: dedicated write-watched allocation freed at end of test.
+        let watched_addr = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                2 * PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            ) as usize
+        };
+        assert_ne!(watched_addr, 0);
+        let mut watched_side = vec![0u8; 2 * PAGE];
+        let watched = Shadow::unbacked(watched_addr as u64, watched_side.as_mut_ptr(), (2 * PAGE) as u64, false);
+        watched.update(watched_addr, 2 * PAGE);
+        let watched_ahead = vec![(watched_addr / PAGE, watched_addr / PAGE + 2)];
+        // SAFETY: committed allocation.
+        unsafe { (watched_addr as *mut u8).write_volatile(0x5A) };
+        let _ = crate::watch::writes(watched_addr, watched_addr + 2 * PAGE, false);
+        assert!(!watched.nothing_new_with(&watched_ahead, watched_addr, 2 * PAGE));
+        // SAFETY: owned allocation.
+        unsafe { VirtualFree(watched_addr as *mut _, 0, MEM_RELEASE) };
+
+        // Pending shadow: uncopied gap is retained, while a fully covered pending span is skipped.
+        let mut partial_raw = vec![0u8; 4 * PAGE];
+        let p_off = partial_raw.as_ptr().align_offset(PAGE);
+        let partial_backing = &mut partial_raw[p_off..p_off + 3 * PAGE];
+        let mut partial_side = vec![0u8; 3 * PAGE];
+        let p_addr = partial_backing.as_mut_ptr() as usize;
+        let partial = Shadow::unbacked(p_addr as u64, partial_side.as_mut_ptr(), (3 * PAGE) as u64, false);
+        partial.watched.store(1, super::Ordering::Relaxed);
+        partial.writing(p_addr + PAGE, PAGE);
+        let partial_ahead = vec![(p_addr / PAGE, p_addr / PAGE + 3)];
+        assert!(!partial.nothing_new_with(&partial_ahead, p_addr, 3 * PAGE));
+        partial.writing(p_addr, 3 * PAGE);
+        assert!(partial.nothing_new_with(&partial_ahead, p_addr, 3 * PAGE));
+
+        // Partial-page range covered by `ranged` is skipped until `ranged_seq` publishes a narrower range.
+        let mut ranged_raw = vec![0u8; 4 * PAGE];
+        let r_off = ranged_raw.as_ptr().align_offset(PAGE);
+        let ranged_backing = &mut ranged_raw[r_off..r_off + 3 * PAGE];
+        let mut ranged_side = vec![0u8; 3 * PAGE];
+        let r_addr = ranged_backing.as_mut_ptr() as usize;
+        let ranged = Shadow::unbacked(r_addr as u64, ranged_side.as_mut_ptr(), (3 * PAGE) as u64, false);
+        ranged.watched.store(1, super::Ordering::Relaxed);
+        ranged.copy_stale(r_addr + 512, r_addr + 2 * PAGE + 512, 20, &[]);
+        let ranged_ahead = vec![(r_addr / PAGE, r_addr / PAGE + 3)];
+        assert!(ranged.nothing_new_with(&ranged_ahead, r_addr + 512, 2 * PAGE));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let observed = std::thread::scope(|s| {
+            let ranged_ref = &ranged;
+            s.spawn(move || {
+                let seq = ranged_ref.ranged_seq.load(super::Ordering::Relaxed);
+                ranged_ref.ranged_seq.store(seq + 1, super::Ordering::Relaxed);
+                std::sync::atomic::fence(super::Ordering::Release);
+                tx.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                ranged_ref.ranged[0].0.store(r_addr + PAGE, super::Ordering::Relaxed);
+                ranged_ref.ranged[0].1.store(r_addr + 2 * PAGE, super::Ordering::Relaxed);
+                ranged_ref.ranged[0].2.store(25, super::Ordering::Relaxed);
+                ranged_ref.ranged[1].0.store(r_addr + PAGE, super::Ordering::Relaxed);
+                ranged_ref.ranged[1].1.store(r_addr + 2 * PAGE, super::Ordering::Relaxed);
+                ranged_ref.ranged[1].2.store(25, super::Ordering::Relaxed);
+                ranged_ref.ranged_seq.store(seq + 2, super::Ordering::Release);
+            });
+            rx.recv().unwrap();
+            ranged.nothing_new_with(&ranged_ahead, r_addr + 512, 2 * PAGE)
+        });
+        assert!(!observed, "ranged_seq update to non-covering range must retain span");
+    }
+
+    #[test]
     fn memory_card_budget_keeps_tier_ceiling_with_override() {
         const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
@@ -8438,5 +8739,34 @@ mod tiered_lookup_tests {
         assert_eq!(state.max_size(), 4096);
         assert!(state.remove(1, base).is_some());
         assert_eq!(state.max_size(), 0);
+    }
+}
+
+#[cfg(test)]
+mod copy_filter_tests {
+    use super::block_hash;
+
+    #[test]
+    fn block_hash_detects_single_bit_and_length_changes() {
+        let base = [0xA5u8; 256];
+        let h_base = block_hash(&base);
+        assert_eq!(h_base, block_hash(&base));
+
+        // Flip every byte position across full 256-byte block.
+        for pos in [0, 1, 7, 8, 15, 31, 32, 63, 127, 128, 254, 255] {
+            let mut mutated = base;
+            mutated[pos] ^= 1;
+            assert_ne!(block_hash(&mutated), h_base, "missed flip at byte {pos}");
+        }
+
+        // Tail-byte sensitivity on non-multiple-of-8 short final blocks.
+        let short = [0x3Cu8; 37];
+        let h_short = block_hash(&short);
+        for pos in [0, 7, 31, 32, 36] {
+            let mut mutated = short;
+            mutated[pos] ^= 0x80;
+            assert_ne!(block_hash(&mutated), h_short, "missed short-block flip at byte {pos}");
+        }
+        assert_ne!(block_hash(&[0u8; 16]), block_hash(&[0u8; 24]));
     }
 }
