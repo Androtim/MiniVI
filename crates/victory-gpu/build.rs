@@ -28,40 +28,46 @@ fn resolve_git_dir(root: &Path) -> Option<PathBuf> {
     Some(if path.is_absolute() { path } else { root.join(path) })
 }
 
-fn watch_git_head(root: &Path) {
-    let Some(git_dir) = resolve_git_dir(root) else { return };
+fn watch_ref(base: &Path, ref_name: &str) {
+    let ref_path = base.join(ref_name);
+    if ref_path.is_file() {
+        println!("cargo:rerun-if-changed={}", ref_path.display());
+    } else if let Some(parent) = ref_path.parent()
+        && parent.is_dir()
+    {
+        println!("cargo:rerun-if-changed={}", parent.display());
+    }
+}
+
+fn watch_git_head(root: &Path) -> bool {
+    let Some(git_dir) = resolve_git_dir(root) else { return false };
+    let common_dir = std::fs::read_to_string(git_dir.join("commondir"))
+        .ok()
+        .map(|rel| git_dir.join(rel.trim()));
     let head = git_dir.join("HEAD");
     if head.is_file() {
         println!("cargo:rerun-if-changed={}", head.display());
         if let Ok(contents) = std::fs::read_to_string(&head)
             && let Some(ref_name) = contents.trim().strip_prefix("ref:")
         {
-            let ref_path = git_dir.join(ref_name.trim());
-            if ref_path.is_file() {
-                println!("cargo:rerun-if-changed={}", ref_path.display());
+            let ref_name = ref_name.trim();
+            watch_ref(&git_dir, ref_name);
+            if let Some(ref common) = common_dir {
+                watch_ref(common, ref_name);
             }
         }
     }
-    let packed = git_dir.join("packed-refs");
-    if packed.is_file() {
-        println!("cargo:rerun-if-changed={}", packed.display());
-    }
-    let tags = git_dir.join("refs").join("tags");
-    if tags.is_dir() {
-        println!("cargo:rerun-if-changed={}", tags.display());
-    }
-    let common = git_dir.join("commondir");
-    if let Ok(rel) = std::fs::read_to_string(&common) {
-        let common_dir = git_dir.join(rel.trim());
-        let common_packed = common_dir.join("packed-refs");
-        if common_packed.is_file() {
-            println!("cargo:rerun-if-changed={}", common_packed.display());
+    for dir in std::iter::once(&git_dir).chain(common_dir.as_ref()) {
+        let packed = dir.join("packed-refs");
+        if packed.is_file() {
+            println!("cargo:rerun-if-changed={}", packed.display());
         }
-        let common_tags = common_dir.join("refs").join("tags");
-        if common_tags.is_dir() {
-            println!("cargo:rerun-if-changed={}", common_tags.display());
+        let tags = dir.join("refs").join("tags");
+        if tags.is_dir() {
+            println!("cargo:rerun-if-changed={}", tags.display());
         }
     }
+    true
 }
 
 fn git_output(root: &Path, args: &[&str]) -> Option<String> {
@@ -88,7 +94,7 @@ fn build_version(root: &Path) -> String {
     println!("cargo:rerun-if-env-changed=MINIVI_BUILD_VERSION");
     println!("cargo:rerun-if-env-changed=GITHUB_REF");
     println!("cargo:rerun-if-env-changed=GITHUB_REF_NAME");
-    watch_git_head(root);
+    let has_git = watch_git_head(root);
 
     if let Ok(v) = std::env::var("MINIVI_BUILD_VERSION")
         && let Some(clean) = sanitize_version(&v)
@@ -101,15 +107,17 @@ fn build_version(root: &Path) -> String {
     {
         return clean;
     }
-    if let Some(tag) = git_output(root, &["describe", "--tags", "--exact-match"])
-        && let Some(clean) = sanitize_version(&tag)
-    {
-        return clean;
-    }
-    if let Some(sha) = git_output(root, &["rev-parse", "--short=7", "HEAD"])
-        && let Some(clean) = sanitize_version(&sha)
-    {
-        return clean;
+    if has_git {
+        if let Some(tag) = git_output(root, &["describe", "--tags", "--exact-match"])
+            && let Some(clean) = sanitize_version(&tag)
+        {
+            return clean;
+        }
+        if let Some(sha) = git_output(root, &["rev-parse", "--short=7", "HEAD"])
+            && let Some(clean) = sanitize_version(&sha)
+        {
+            return clean;
+        }
     }
     std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "unknown".to_owned())
 }

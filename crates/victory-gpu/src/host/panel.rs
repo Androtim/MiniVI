@@ -307,6 +307,14 @@ fn rt_label(hw_rt: bool, sw_rt: bool) -> &'static str {
     }
 }
 
+/// Active ray-tracing mode matching the actual `hwrt` / `VICTORY_BVH_BUILDER == "1"` gates.
+fn rt_active_label() -> &'static str {
+    let hw_rt = crate::hwrt::active();
+    let sw_rt = !crate::hwrt::requested()
+        && std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
+    rt_label(hw_rt, sw_rt)
+}
+
 /// The frame generation + ray-tracing mode line: `per` frames shown for each one rendered.
 fn generated(fps: f64, per: u32, rt: &str) -> String {
     match per {
@@ -324,7 +332,7 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, host: &Host
     let idle = (c[1] / 1e3).min(ms);
     let fps = 1e3 / ms.max(0.001);
     let [cpu, free] = pc_lines(pc);
-    let rt = rt_label(crate::hwrt::active(), crate::switch::on("VICTORY_BVH_BUILDER"));
+    let rt = rt_active_label();
     vec![
         header(crate::BUILD_VERSION),
         format!("FPS {fps:.1}  FRAME {ms:.1} MS  LONGEST {worst:.0}"),
