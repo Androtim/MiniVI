@@ -489,3 +489,35 @@ fn each_wide_sub_visits_every_index_once_when_concurrent_or_nested() {
         assert!(wc.iter().all(|c| c.load(Ordering::Relaxed) == 1));
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn wide_sub_workers_run_at_normal_priority() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_NORMAL};
+
+    // Warm the pool first so thread spawn + CPU-set setup settles before measuring.
+    each_wide_sub(8, &|_| {});
+
+    let worker_hits = AtomicUsize::new(0);
+    let wrong_priority = AtomicUsize::new(0);
+    each_wide_sub(64, &|_| {
+        let is_worker = std::thread::current()
+            .name()
+            .is_some_and(|n| n.starts_with("victory-wide-sub-"));
+        if is_worker {
+            worker_hits.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: queries this worker thread's own priority.
+            let prio = unsafe { GetThreadPriority(GetCurrentThread()) };
+            if prio != THREAD_PRIORITY_NORMAL {
+                wrong_priority.fetch_add(1, Ordering::Relaxed);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        } else if worker_hits.load(Ordering::Relaxed) == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    });
+    assert_eq!(wrong_priority.load(Ordering::Relaxed), 0);
+    if std::thread::available_parallelism().is_ok_and(|n| n.get() >= 4) {
+        assert!(worker_hits.load(Ordering::Relaxed) > 0, "expected wide-sub workers to run");
+    }
+}

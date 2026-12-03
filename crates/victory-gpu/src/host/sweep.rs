@@ -1,11 +1,11 @@
-//! Periodic background idle-memory sweeping (`VICTORY_SWEEP_ASYNC=0`: inline)
+//! Periodic background idle-memory sweeping (`VICTORY_SWEEP_ASYNC=1`: off the submit thread)
 //! and submission retirement lag tuning (`VICTORY_BURY_LAG`, `VICTORY_LANDED_LAG`).
 
 use super::*;
 
-/// Parses `VICTORY_SWEEP_ASYNC` (default enabled; `"0"` runs inline on the submit thread).
+/// Parses `VICTORY_SWEEP_ASYNC` (default off; `"1"` runs off the submit thread).
 fn parse_sweep_async(raw: Option<&str>) -> bool {
-    raw.is_none_or(|v| v.trim() != "0")
+    raw.is_some_and(|v| v.trim() == "1")
 }
 
 pub(super) fn sweep_async_on() -> bool {
@@ -13,10 +13,11 @@ pub(super) fn sweep_async_on() -> bool {
     *ON.get_or_init(|| parse_sweep_async(std::env::var("VICTORY_SWEEP_ASYNC").ok().as_deref()))
 }
 
-/// Once a second, runs idle-memory sweeping off the submission thread
+/// Once a second, runs idle-memory sweeping on the submit thread (or off it
+/// when `VICTORY_SWEEP_ASYNC=1`)
 /// (copies of windows of title memory, staging buffers, host copies of
 /// textures the title fills, empty pool blocks, and spare chunks).
-/// `VICTORY_SWEEP=0` keeps everything; `VICTORY_SWEEP_ASYNC=0` runs inline.
+/// `VICTORY_SWEEP=0` keeps everything; `VICTORY_SWEEP_ASYNC=1` runs off-thread.
 pub(super) fn trigger_sweep() {
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
@@ -152,11 +153,13 @@ mod tests {
     use super::{parse_bury_lag, parse_landed_lag, parse_sweep_async};
 
     #[test]
-    fn sweep_async_defaults_on_and_honors_zero_override() {
-        assert!(parse_sweep_async(None));
-        assert!(parse_sweep_async(Some("1")));
+    fn sweep_async_defaults_off_and_honors_one_override() {
+        assert!(!parse_sweep_async(None));
+        assert!(!parse_sweep_async(Some("")));
         assert!(!parse_sweep_async(Some("0")));
         assert!(!parse_sweep_async(Some(" 0 ")));
+        assert!(parse_sweep_async(Some("1")));
+        assert!(parse_sweep_async(Some(" 1 ")));
     }
 
     #[test]

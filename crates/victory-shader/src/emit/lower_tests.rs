@@ -1281,8 +1281,9 @@ fn legacy_mul_data_mode_elides_zero_guards_for_finite_data_and_guards_rcp() {
         .position(|&k| k == "select")
         .unwrap();
 
-    // Two buffer loads multiplied with v_mul_legacy_f32 v0, v1, v2:
-    let finite_words = [
+    // Raw buffer loads can carry +Inf/NaN (HDR bloom/starburst passes), so Data
+    // mode must preserve the zero-guard select on un-clamped buffer reads.
+    let loaded_words = [
         0xBE85_0380, // s_mov_b32 s5, 0
         0xF408_0202,
         0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
@@ -1298,12 +1299,37 @@ fn legacy_mul_data_mode_elides_zero_guards_for_finite_data_and_guards_rcp() {
         0x8002_0000, // buffer_store_dword v0, off, s[8:11], 0
         S_ENDPGM,
     ];
+    let loaded_data_census = lower_cs(&loaded_words, super::LegacyForm::Data);
+    assert_eq!(
+        loaded_data_census.counts[select_idx], 1,
+        "un-clamped buffer loads must keep zero-guard select in Data mode"
+    );
+
+    // Two provably finite values (v_cvt_f32_u32) multiplied with v_mul_legacy_f32 v0, v1, v2:
+    let finite_words = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+        0x7E00_0280, // v_mov_b32 v0, 0
+        0xDC30_8000,
+        0x0100_0000, // global_load_dword v1, v0, s[0:1]
+        0xDC30_8004,
+        0x0200_0000, // global_load_dword v2, v0, s[0:1] offset:4
+        0xBF8C_0F70, // s_waitcnt vmcnt(0)
+        0x7E02_0D01, // v_cvt_f32_u32 v1, v1
+        0x7E04_0D02, // v_cvt_f32_u32 v2, v2
+        0xD507_0000,
+        0x0002_0501, // v_mul_legacy_f32 v0, v1, v2
+        0xE070_0000,
+        0x8002_0000, // buffer_store_dword v0, off, s[8:11], 0
+        S_ENDPGM,
+    ];
     let exact_census = lower_cs(&finite_words, super::LegacyForm::Exact);
     let data_census = lower_cs(&finite_words, super::LegacyForm::Data);
     assert!(exact_census.counts[select_idx] > data_census.counts[select_idx]);
     assert_eq!(data_census.counts[select_idx], 0, "finite-data legacy mul must omit zero select guards");
 
-    // One factor from v_rcp_f32 (potentially non-finite) and one finite buffer load:
+    // One factor from v_rcp_f32 (potentially non-finite) and one provably finite factor:
     // Data mode keeps a single zero-guard select on the finite operand.
     let rcp_words = [
         0xBE85_0380, // s_mov_b32 s5, 0
@@ -1316,6 +1342,7 @@ fn legacy_mul_data_mode_elides_zero_guards_for_finite_data_and_guards_rcp() {
         0x0200_0000, // global_load_dword v2, v0, s[0:1] offset:4
         0xBF8C_0F70, // s_waitcnt vmcnt(0)
         0x7E02_5501, // v_rcp_f32 v1, v1
+        0x7E04_0D02, // v_cvt_f32_u32 v2, v2
         0xD507_0000,
         0x0002_0501, // v_mul_legacy_f32 v0, v1, v2
         0xE070_0000,

@@ -229,6 +229,10 @@ impl Pool {
     }
 
     fn new(name: &'static str, threads: usize) -> &'static Pool {
+        Self::new_with_priority(name, threads, true)
+    }
+
+    fn new_with_priority(name: &'static str, threads: usize, elevate_priority: bool) -> &'static Pool {
         let pool: &'static Pool = Box::leak(Box::new(Pool {
             state: Mutex::new(State { work: None, count: 0, running: 0, panicked: false }),
             more: Condvar::new(),
@@ -245,15 +249,25 @@ impl Pool {
                 } else {
                     crate::cores::keep_many_on_fast_cores(name);
                 }
-                pool.help()
+                if !elevate_priority {
+                    #[cfg(windows)]
+                    // SAFETY: demotes wide-sub workers to normal priority so they cannot starve audio or title threads.
+                    unsafe {
+                        use windows_sys::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL,
+                        };
+                        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+                    }
+                }
+                pool.help(elevate_priority)
             });
         }
         pool
     }
 
-    fn help(&self) {
+    fn help(&self, elevate_priority: bool) {
         // (The thread that calls `each` waits for this one's share.)
-        let mut priority = crate::cores::Priority::new();
+        let mut priority = elevate_priority.then(crate::cores::Priority::new);
         let mut state = self.state();
         loop {
             let Some(work) = state.work else {
@@ -282,7 +296,9 @@ impl Pool {
                     break;
                 }
             }
-            priority.keep();
+            if let Some(priority) = priority.as_mut() {
+                priority.keep();
+            }
             state = self.state();
             state.running -= 1;
             state.panicked |= panicked;
@@ -387,11 +403,13 @@ pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
 /// Separate nested [`Pool::each`] for large single-copy range splits
 /// (`Shadow::take_all`) so calls originating inside `victory-wide` never
 /// contend on `victory-wide` or stall on nested turn locks.
+/// Runs helper threads at `THREAD_PRIORITY_NORMAL` so wide refresh helpers
+/// cannot starve audio or title threads.
 pub(crate) fn each_wide_sub(count: usize, f: &(dyn Fn(usize) + Sync)) {
     static POOL: OnceLock<&'static Pool> = OnceLock::new();
     POOL.get_or_init(|| {
         let default = std::thread::available_parallelism().map_or(4, |n| (n.get() / 4).clamp(4, 8));
-        Pool::new("victory-wide-sub", default)
+        Pool::new_with_priority("victory-wide-sub", default, false)
     })
     .each_or_inline(count, f);
 }

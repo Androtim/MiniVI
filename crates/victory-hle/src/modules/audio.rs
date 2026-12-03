@@ -757,6 +757,15 @@ fn dump_input(index: u32, context: Context) {
     let _ = std::fs::write(dir.join(format!("{n:02}-{index}.xma")), input.unwrap_or_default());
 }
 
+fn set_decoder_priority() {
+    #[cfg(windows)]
+    // SAFETY: sets this audio decoder thread's own priority above all GPU worker pools.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
+}
+
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from.
 fn wake_decoder() {
@@ -766,6 +775,7 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("victory XMA decoder".into())
                 .spawn(|| {
+                    set_decoder_priority();
                     loop {
                         xma().pump();
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
@@ -1566,5 +1576,23 @@ mod tests {
         assert_eq!((m.message_count)(acp), 1, "disconnected");
         (m.release)(acp);
         assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn decoder_thread_priority_outranks_gpu_worker_pools() {
+        let prio = std::thread::spawn(|| {
+            set_decoder_priority();
+            // SAFETY: queries this test thread's own scheduling priority.
+            unsafe {
+                use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+                GetThreadPriority(GetCurrentThread())
+            }
+        })
+        .join()
+        .unwrap();
+        use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST};
+        assert_eq!(prio, THREAD_PRIORITY_HIGHEST);
+        assert!(prio > THREAD_PRIORITY_ABOVE_NORMAL);
     }
 }
