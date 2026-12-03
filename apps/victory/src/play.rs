@@ -105,6 +105,7 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_SPANS_QUICK", "1"),
     ("VICTORY_SYNC_FINE", "1"),
     ("VICTORY_HEAP_SYNC_AT_SUBMIT", "1"),
+    ("VICTORY_DYNAMIC_CHUNK", "256"),
     // Light without the title's ray tracing
     ("VICTORY_AMBIENT", "0.8"),
     ("VICTORY_AMBIENT_AIR", "1"),
@@ -141,6 +142,8 @@ const KEPT: &[&str] = &[
     "VICTORY_LOG",
     "VICTORY_INPUT_RECORD",
     "VICTORY_INPUT_PLAY",
+    "VICTORY_NO_CONSOLE",
+    "VICTORY_RESTART_EXIT_CODE",
 ];
 
 const FG_TYPES: [&str; 3] = ["auto", "dlss", "fsr"];
@@ -433,15 +436,31 @@ fn settings_with_vram(
     if low_vram {
         let is_4k = !series_s && res == "4k";
         if is_4k {
-            set("VICTORY_TEXTURE_ROOM_PERCENT", "84");
+            // `host::planned_budget()` already reserves 640 MiB off DXGI's budget,
+            // so 84% collapsed below 4K render-target+scene demand and deadlocked uploads.
+            // Pair a reachable 90% (86% FG) room line with earlier eviction and smaller card caps.
+            set("VICTORY_TEXTURE_ROOM_PERCENT", if framegen { "86" } else { "90" });
+            set("VICTORY_CARD_BUFFERS_MIN_KB", "512");
         }
         set(
             "VICTORY_SLOT_EVICT_PERCENT",
-            if is_4k { "82" } else if framegen { "84" } else { "86" },
+            if is_4k {
+                if framegen { "84" } else { "86" }
+            } else if framegen {
+                "84"
+            } else {
+                "86"
+            },
         );
         set(
             "VICTORY_SLOT_EVICT_LOW_PERCENT",
-            if is_4k { "74" } else if framegen { "78" } else { "80" },
+            if is_4k {
+                if framegen { "76" } else { "80" }
+            } else if framegen {
+                "78"
+            } else {
+                "80"
+            },
         );
         if !series_s {
             // Burst catch-up on 8 GB Series X (1440p) overshoots the tighter budget
@@ -449,8 +468,8 @@ fn settings_with_vram(
             set("VICTORY_TEXTURE_CATCHUP", "0");
             set("VICTORY_TEXTURE_STAGE_MS", "16");
         }
-        set("VICTORY_CARD_BUFFERS_MB", if is_4k { "384" } else if rt_on { "512" } else { "1024" });
-        set("VICTORY_CARD_WINDOWS_MB", if is_4k { "128" } else { "256" });
+        set("VICTORY_CARD_BUFFERS_MB", if is_4k { "320" } else if rt_on { "512" } else { "1024" });
+        set("VICTORY_CARD_WINDOWS_MB", if is_4k { "64" } else { "256" });
         set("VICTORY_CARD_ROOM_FOR_TARGETS_MB", if is_4k { "2048" } else { "512" });
         set("VICTORY_DSTORAGE_STAGING_MB", "64");
         if rt_on {
@@ -581,11 +600,47 @@ pub(crate) fn get_dlss() -> Result<()> {
     fetch(&to)
 }
 
+/// Whether this process has an attached console window (false in a `CREATE_NO_WINDOW`
+/// windowless console session, where `stdin().is_terminal()` still reports true on `CONIN$`).
+#[cfg(windows)]
+fn has_console_window() -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetConsoleWindow() -> *mut std::ffi::c_void;
+    }
+    // SAFETY: plain Win32 query returning the console HWND (or null when headless).
+    unsafe { !GetConsoleWindow().is_null() }
+}
+
+#[cfg(not(windows))]
+fn has_console_window() -> bool {
+    true
+}
+
+/// Pure gate for interactive stdin prompts: requires a terminal stdin, a visible
+/// console window, and that `VICTORY_NO_CONSOLE=1` is not set.
+fn is_interactive_console(
+    stdin_is_terminal: bool,
+    no_console: Option<&std::ffi::OsStr>,
+    has_console_window: bool,
+) -> bool {
+    stdin_is_terminal && has_console_window && !no_console.is_some_and(|v| v == "1")
+}
+
+/// Whether a human can actually see and answer an interactive stdin prompt.
+fn interactive_console() -> bool {
+    is_interactive_console(
+        std::io::stdin().is_terminal(),
+        std::env::var_os("VICTORY_NO_CONSOLE").as_deref(),
+        has_console_window(),
+    )
+}
+
 /// Asks once, at a start without NVIDIA's files, whether to fetch them.
 fn offer_dlss() {
     let Ok(to) = nvidia_home() else { return };
     let declined = to.join("declined");
-    if declined.exists() || !std::io::stdin().is_terminal() {
+    if declined.exists() || !interactive_console() {
         println!("No NVIDIA files: running without DLSS and frame generation (`MiniVI get-dlss` fetches them).");
         return;
     }
@@ -635,7 +690,7 @@ pub(crate) fn get_fsr() -> Result<()> {
 fn offer_fsr(card: &str) {
     let Ok(to) = amd_home() else { return };
     let declined = to.join("declined");
-    if declined.exists() || !std::io::stdin().is_terminal() {
+    if declined.exists() || !interactive_console() {
         println!("No AMD FSR 3 files: frame generation stays off on this card (`MiniVI get-fsr` fetches them).");
         return;
     }
@@ -716,7 +771,7 @@ pub(crate) fn get_mfg() -> Result<()> {
 fn offer_mfg(card: &str, menu_file: &Path) -> bool {
     let Ok(to) = mfg_home() else { return false };
     let declined = to.join("declined");
-    if declined.exists() || !std::io::stdin().is_terminal() {
+    if declined.exists() || !interactive_console() {
         return false;
     }
     println!("This card ({card}) runs DLSS, but NVIDIA's DLSS frame generation only on RTX 40 and later.");
@@ -856,7 +911,7 @@ fn check_shader_model() -> Result<()> {
         }
         println!("It is Microsoft's own, under Microsoft's licence, from nuget.org (about 22 MB, once),");
         println!("and goes into {}.", to.display());
-        let yes = if std::io::stdin().is_terminal() {
+        let yes = if interactive_console() {
             print!("Download it now? [Y/n] ");
             let _ = std::io::stdout().flush();
             let mut answer = String::new();
@@ -1124,7 +1179,7 @@ fn restart_args(exe: &Path, o: &Play) -> String {
 /// After a start that went wrong in a window of its own (a double click):
 /// the text stays until a key is pressed.
 pub(crate) fn hold_window() {
-    if std::io::stdin().is_terminal() {
+    if interactive_console() {
         print!("Press Enter to close this window.");
         let _ = std::io::stdout().flush();
         let _ = std::io::stdin().read_line(&mut String::new());
@@ -1415,6 +1470,7 @@ mod tests {
         assert_eq!(get("VICTORY_TEXTURE_STAGE_MS"), Some("24"));
         assert_eq!(get("VICTORY_TEXTURE_MIP_DROP"), None);
         assert_eq!(get("VICTORY_CARD_BUFFERS_MB"), None);
+        assert_eq!(get("VICTORY_DYNAMIC_CHUNK"), Some("256"));
     }
 
     #[test]
@@ -1423,16 +1479,26 @@ mod tests {
         o.res = "4k".to_owned();
         let (low_s, _) = settings_with_vram(&o, &[], Some(Path::new("x")), Some(7949));
         let get_low = |k: &str| low_s.get(k).map(String::as_str);
-        assert_eq!(get_low("VICTORY_CARD_BUFFERS_MB"), Some("384"));
-        assert_eq!(get_low("VICTORY_CARD_WINDOWS_MB"), Some("128"));
+        assert_eq!(get_low("VICTORY_CARD_BUFFERS_MB"), Some("320"));
+        assert_eq!(get_low("VICTORY_CARD_WINDOWS_MB"), Some("64"));
+        assert_eq!(get_low("VICTORY_CARD_BUFFERS_MIN_KB"), Some("512"));
         assert_eq!(get_low("VICTORY_CARD_ROOM_FOR_TARGETS_MB"), Some("2048"));
-        assert_eq!(get_low("VICTORY_TEXTURE_ROOM_PERCENT"), Some("84"));
-        assert_eq!(get_low("VICTORY_SLOT_EVICT_PERCENT"), Some("82"));
-        assert_eq!(get_low("VICTORY_SLOT_EVICT_LOW_PERCENT"), Some("74"));
+        assert_eq!(get_low("VICTORY_TEXTURE_ROOM_PERCENT"), Some("90"));
+        assert_eq!(get_low("VICTORY_SLOT_EVICT_PERCENT"), Some("86"));
+        assert_eq!(get_low("VICTORY_SLOT_EVICT_LOW_PERCENT"), Some("80"));
+
+        let mut low_fg = o.clone();
+        low_fg.framegen = Some(2);
+        let (low_fg_s, _) = settings_with_vram(&low_fg, &[], Some(Path::new("x")), Some(7949));
+        let get_fg = |k: &str| low_fg_s.get(k).map(String::as_str);
+        assert_eq!(get_fg("VICTORY_TEXTURE_ROOM_PERCENT"), Some("86"));
+        assert_eq!(get_fg("VICTORY_SLOT_EVICT_PERCENT"), Some("84"));
+        assert_eq!(get_fg("VICTORY_SLOT_EVICT_LOW_PERCENT"), Some("76"));
 
         let (high_s, _) = settings_with_vram(&o, &[], Some(Path::new("x")), Some(16384));
         let get_high = |k: &str| high_s.get(k).map(String::as_str);
         assert_eq!(get_high("VICTORY_CARD_BUFFERS_MB"), None);
+        assert_eq!(get_high("VICTORY_CARD_BUFFERS_MIN_KB"), Some("64"));
         assert_eq!(get_high("VICTORY_CARD_ROOM_FOR_TARGETS_MB"), None);
         assert_eq!(get_high("VICTORY_TEXTURE_ROOM_PERCENT"), None);
         assert_eq!(get_high("VICTORY_SLOT_EVICT_PERCENT"), None);
@@ -1524,5 +1590,26 @@ mod tests {
     fn kept_preserves_input_script_env_vars() {
         assert!(KEPT.contains(&"VICTORY_INPUT_RECORD"));
         assert!(KEPT.contains(&"VICTORY_INPUT_PLAY"));
+    }
+
+    #[test]
+    fn kept_preserves_silent_restart_env_vars() {
+        assert!(KEPT.contains(&"VICTORY_NO_CONSOLE"));
+        assert!(KEPT.contains(&"VICTORY_RESTART_EXIT_CODE"));
+    }
+
+    #[test]
+    fn interactive_console_blocks_prompts_when_headless_or_non_tty() {
+        use std::ffi::OsStr;
+        assert!(is_interactive_console(true, None, true));
+        assert!(is_interactive_console(true, Some(OsStr::new("0")), true));
+        assert!(is_interactive_console(true, Some(OsStr::new("")), true));
+        // GUI launcher set VICTORY_NO_CONSOLE=1
+        assert!(!is_interactive_console(true, Some(OsStr::new("1")), true));
+        // CREATE_NO_WINDOW creates a windowless console where stdin.is_terminal() is true on CONIN$
+        assert!(!is_interactive_console(true, None, false));
+        // Piped or NUL stdin
+        assert!(!is_interactive_console(false, None, true));
+        assert!(!is_interactive_console(false, Some(OsStr::new("1")), false));
     }
 }
