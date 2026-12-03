@@ -1270,6 +1270,10 @@ pub(crate) struct HostTexture {
     pub(crate) holds: std::sync::Arc<Holds>,
     /// Who makes its first upload (`crate::texture::ahead`).
     pub(crate) ahead: std::sync::atomic::AtomicU8,
+    /// Host submission number carrying its first upload from title memory
+    /// (`u64::MAX`: none yet; `0`: completed off-queue ahead), stamped under
+    /// `VICTORY_SHOW_UPLOADED=1`.
+    pub(crate) uploaded_in: std::sync::atomic::AtomicU64,
     /// Host submission number of the first GPU copy into this host copy (`0` until sent).
     sent: std::sync::atomic::AtomicU64,
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
@@ -3091,6 +3095,25 @@ fn slot_evict_idle_ms(budget: u64, used: u64, high: u64) -> u64 {
 /// shortcut: as the sweep's, a thread that took a view of the copy and has
 /// not yet recorded its use is protected by the idle time alone.
 /// Called by the sweep with the table of textures let go; holds it itself.
+/// Thresholds for [`block_wasteful`] (`1 GiB` free on <=8 GiB cards, `2 GiB` otherwise).
+#[cfg(windows)]
+fn block_waste_floor(budget: u64) -> u64 {
+    if budget > 0 && (budget >> 20) <= 7_500 {
+        1 << 30
+    } else {
+        2 << 30
+    }
+}
+
+/// True when pooled card texture blocks are predominantly holes (`free >= floor`
+/// and more than half of allocated block bytes are unallocated room).
+///
+/// Adapted cleanly from `TrustNo1/Darner` commit `cf5f2ea` (GPL-3.0).
+#[cfg(windows)]
+fn block_wasteful(budget: u64, held: u64, free: u64) -> bool {
+    free >= block_waste_floor(budget) && free.saturating_mul(2) > held
+}
+
 #[cfg(windows)]
 fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -3117,14 +3140,22 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
     // Above 96% of budget, lift the per-sweep cap so scene-transition bursts
     // drain the full excess over `low` in one sweep rather than trailing behind.
     let effective_cap = if used >= budget / 100 * 96 { u64::MAX } else { cap };
-    let (on, need) = slot_plan(EVICTING.load(Relaxed), budget, used, high, low, effective_cap);
+    let (on, mut need) = slot_plan(EVICTING.load(Relaxed), budget, used, high, low, effective_cap);
     EVICTING.store(on, Relaxed);
     SLOT_STATE[0].store(u64::from(on), Relaxed);
+    let mut waste_only = false;
+    if need == 0 && crate::switch::on("VICTORY_PARK_COMPACT_WASTE") {
+        let (held_blocks, free_blocks) = crate::pool::block_waste();
+        if block_wasteful(budget, held_blocks, free_blocks) {
+            waste_only = true;
+            need = cap.min(free_blocks / 2).max(crate::pool::BLOCK_BYTES);
+        }
+    }
     if need == 0 {
         return;
     }
     // Emergency cutoff when VRAM exceeds 95% before `idle_ms` of history accumulates.
-    let Some(cutoff) = cutoff.or_else(|| (used >= budget / 100 * 95).then(|| frame.saturating_sub(frames))) else {
+    let Some(cutoff) = cutoff.or_else(|| (!waste_only && used >= budget / 100 * 95).then(|| frame.saturating_sub(frames))) else {
         return;
     };
     // Phase 1: gather candidates under `textures()` and release it before any
@@ -3186,6 +3217,9 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
             .get(&at)
             .and_then(|raw| block_used.get(raw).copied())
             .unwrap_or(crate::pool::BLOCK_BYTES);
+        if waste_only && bu >= crate::pool::BLOCK_BYTES / 2 {
+            continue;
+        }
         prioritized.push((at, used_ts, bytes, bu));
     }
     let evict_victims = |victims: Vec<usize>| -> (u64, u64) {
@@ -3416,10 +3450,28 @@ fn upload_landed(sent: &std::sync::atomic::AtomicU64, ahead_done: bool, finished
     }
 }
 
+/// Whether a host copy upload stamped `at` (`HostTexture::uploaded_in`) has run,
+/// given the newest submission `finished` whose work has completed.
+#[cfg(windows)]
+pub(crate) fn upload_stamp_ran(at: u64, finished: u64) -> bool {
+    at != u64::MAX && at <= finished
+}
+
 #[cfg(windows)]
 impl HostTexture {
     pub(crate) fn flags(&self) -> u32 {
         self.flags
+    }
+
+    pub(crate) fn filled(&self) -> bool {
+        self.filled
+    }
+
+    pub(crate) fn upload_ran(&self) -> bool {
+        upload_stamp_ran(
+            self.uploaded_in.load(std::sync::atomic::Ordering::Acquire),
+            crate::host::submissions().1,
+        )
     }
 
     /// Records the host submission number of the first GPU copy into this host copy.
@@ -3468,6 +3520,7 @@ impl HostTexture {
             grown: Default::default(),
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
+            uploaded_in: std::sync::atomic::AtomicU64::new(u64::MAX),
             sent: std::sync::atomic::AtomicU64::new(0),
             flags,
         }
@@ -3494,6 +3547,7 @@ impl HostTexture {
             grown: Default::default(),
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
+            uploaded_in: std::sync::atomic::AtomicU64::new(u64::MAX),
             sent: std::sync::atomic::AtomicU64::new(0),
             flags,
         }
@@ -6435,5 +6489,18 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(!super::upload_landed(&sent2, false, 41));
         assert!(super::upload_landed(&sent2, false, 42));
         assert!(super::upload_landed(&sent2, false, 50));
+    }
+
+    #[test]
+    fn sparse_texture_blocks_trigger_waste_compaction_over_half_free() {
+        const MB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        // 16 GB+ card: 2 GiB waste floor, >50% free.
+        assert!(super::block_wasteful(14 * GIB, 8768 * MB, 6672 * MB));
+        assert!(!super::block_wasteful(14 * GIB, 3000 * MB, 1900 * MB));
+        assert!(!super::block_wasteful(14 * GIB, 4200 * MB, 2100 * MB));
+        // <= 8 GB card (budget ~6.7 GiB): 1 GiB waste floor, >50% free.
+        assert!(super::block_wasteful(6654 * MB, 2048 * MB, 1280 * MB));
+        assert!(!super::block_wasteful(6654 * MB, 2048 * MB, 900 * MB));
     }
 }

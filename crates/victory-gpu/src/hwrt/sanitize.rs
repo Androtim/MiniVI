@@ -98,6 +98,10 @@ pub(crate) enum OwnedGeometry {
         index_buffer: u64,
         vertex_buffer: u64,
         vertex_stride: u64,
+        /// The 12 floats of `transform3x4` snapshotted when the build was recorded,
+        /// and the frame number it was recorded in (`TrustNo1/Darner` `fa84f7e`, GPL-3.0).
+        tx_copy: Option<[u32; 12]>,
+        asked: u64,
     },
     Aabbs {
         flags: u32,
@@ -184,6 +188,8 @@ pub(super) fn read_geometries(inputs: &XboxBuildInputs) -> Vec<OwnedGeometry> {
         index_buffer: 0,
         vertex_buffer: 0,
         vertex_stride: 0,
+        tx_copy: None,
+        asked: 0,
     };
     let mut out = Vec::with_capacity(n);
     let mut nulls = Vec::new();
@@ -213,9 +219,13 @@ pub(super) fn read_geometries(inputs: &XboxBuildInputs) -> Vec<OwnedGeometry> {
             continue;
         };
         if g.kind == 0 {
+            let transform3x4 = g.data[0];
+            let tx_copy = (transform3x4 != 0)
+                .then(|| read_value::<[u32; 12]>(transform3x4 as *const [u32; 12]))
+                .flatten();
             out.push(OwnedGeometry::Triangles {
                 flags: g.flags & 0x3,
-                transform3x4: g.data[0],
+                transform3x4,
                 index_format: g.data[1] as u32,
                 vertex_format: (g.data[1] >> 32) as u32,
                 index_count: g.data[2] as u32,
@@ -223,6 +233,8 @@ pub(super) fn read_geometries(inputs: &XboxBuildInputs) -> Vec<OwnedGeometry> {
                 index_buffer: g.data[3],
                 vertex_buffer: g.data[4],
                 vertex_stride: g.data[5],
+                tx_copy,
+                asked: crate::frame::current(),
             });
         } else {
             out.push(OwnedGeometry::Aabbs {
@@ -654,5 +666,53 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn read_geometries_snapshots_transform3x4_at_queue_time() {
+        let mut matrix = [
+            1.0f32.to_bits(),
+            0,
+            0,
+            10.0f32.to_bits(),
+            0,
+            1.0f32.to_bits(),
+            0,
+            20.0f32.to_bits(),
+            0,
+            0,
+            1.0f32.to_bits(),
+            30.0f32.to_bits(),
+        ];
+        let g0 = XboxGeometryDesc {
+            kind: 0,
+            flags: 1,
+            data: [
+                matrix.as_ptr() as u64,
+                57 | (2u64 << 32),
+                3 | (4u64 << 32),
+                0x2000,
+                0x3000,
+                12,
+            ],
+        };
+        let ptrs: [*const XboxGeometryDesc; 1] = [&raw const g0];
+        let inputs = XboxBuildInputs {
+            kind: 1,
+            flags: 0,
+            num_descs: 1,
+            descs_layout: 1,
+            descs: ptrs.as_ptr() as u64,
+        };
+        let out = read_geometries(&inputs);
+        // Simulate title reusing the transform buffer in a later frame.
+        matrix.fill(0xDEAD_BEEF);
+        let OwnedGeometry::Triangles { tx_copy, .. } = out[0] else {
+            panic!("expected Triangles");
+        };
+        let snap = tx_copy.expect("transform3x4 should be snapshotted at queue time");
+        assert_eq!(snap[3], 10.0f32.to_bits());
+        assert_eq!(snap[7], 20.0f32.to_bits());
+        assert_eq!(snap[11], 30.0f32.to_bits());
     }
 }

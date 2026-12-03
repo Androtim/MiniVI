@@ -961,7 +961,7 @@ impl<'a> Lower<'a> {
             }
             AttrKind::SynthTriVertex(0) => {
                 let z = self.s.m.i32(0);
-                for comp in 0..3u8 {
+                for comp in 0..3u16 {
                     self.write(inst, Reg::V(reg + comp), z, guard);
                 }
                 return Ok(());
@@ -978,7 +978,7 @@ impl<'a> Lower<'a> {
                 if al.candidate {
                     let words = self.emit_rq_attr_words(rq, true, al.kind);
                     for (comp, w) in words.into_iter().enumerate() {
-                        self.write(inst, Reg::V(reg + comp as u8), w, guard);
+                        self.write(inst, Reg::V(reg + comp as u16), w, guard);
                     }
                 } else {
                     // Guard both active lanes and `CommittedStatus() == COMMITTED_TRIANGLE_HIT` (1)
@@ -1030,7 +1030,7 @@ impl<'a> Lower<'a> {
                         phis.push(phi);
                     }
                     for (comp, phi) in phis.into_iter().enumerate() {
-                        self.write(inst, Reg::V(reg + comp as u8), phi, guard);
+                        self.write(inst, Reg::V(reg + comp as u16), phi, guard);
                     }
                 }
             }
@@ -1116,7 +1116,7 @@ impl<'a> Lower<'a> {
                     phis.push(phi);
                 }
                 for (comp, phi) in phis.into_iter().enumerate() {
-                    self.write(inst, Reg::V(reg + comp as u8), phi, guard);
+                    self.write(inst, Reg::V(reg + comp as u16), phi, guard);
                 }
             }
         }

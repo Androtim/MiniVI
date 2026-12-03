@@ -439,6 +439,9 @@ fn finish(jobs: Vec<Arc<Job>>, ok: bool) {
             job.staging.dirty.store(false, Relaxed);
             job.staging.note_held();
             job.copy.ahead.store(DONE, Release);
+            if crate::descriptor::host::show_uploaded() {
+                job.copy.uploaded_in.store(0, std::sync::atomic::Ordering::Release);
+            }
             BYTES.fetch_sub(job.staging.read as u64, Relaxed);
         }
         for job in &jobs {

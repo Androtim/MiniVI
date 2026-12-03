@@ -18,6 +18,7 @@ fn memory_status() -> Option<MEMORYSTATUSEX> {
 // The texture sweep may run for seconds inside a single submitted frame.
 static NEXT_COMMIT_SAMPLE: AtomicU64 = AtomicU64::new(0);
 static AVAILABLE_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);
+static AVAILABLE_PHYS: AtomicU64 = AtomicU64::new(u64::MAX);
 static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn allocation_error(error: &windows::core::Error) {
@@ -51,8 +52,74 @@ fn sample_commit(now: u64) -> u64 {
         && let Some(status) = memory_status()
     {
         AVAILABLE_COMMIT.store(status.ullAvailPageFile, Ordering::Relaxed);
+        AVAILABLE_PHYS.store(status.ullAvailPhys, Ordering::Relaxed);
     }
     AVAILABLE_COMMIT.load(Ordering::Relaxed)
+}
+
+fn floor_mb(name: &str, default_mb: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(default_mb)
+        << 20
+}
+
+fn phys_floor() -> u64 {
+    static FLOOR: OnceLock<u64> = OnceLock::new();
+    *FLOOR.get_or_init(|| floor_mb("VICTORY_TEX_PARK_PHYS_FLOOR_MB", 1024))
+}
+
+fn commit_floor() -> u64 {
+    static FLOOR: OnceLock<u64> = OnceLock::new();
+    *FLOOR.get_or_init(|| floor_mb("VICTORY_TEX_PARK_COMMIT_FLOOR_MB", 2048))
+}
+
+/// Shared host-RAM and commit headroom remaining above safety floors and DXGI shared budget reserve.
+///
+/// Adapted cleanly from `TrustNo1/Darner` commit `b010323` (GPL-3.0): physical RAM and commit
+/// floors continuously clamp new shared/staging growth to what remains above them rather than only
+/// acting as a binary gate once already below the floor.
+pub(crate) fn shared_headroom(
+    memory: Option<[u64; 4]>,
+    phys_free: Option<u64>,
+    phys_floor: u64,
+    commit_free: Option<u64>,
+    commit_floor: u64,
+    critical: bool,
+) -> u64 {
+    if critical {
+        return 0;
+    }
+    let mut headroom = u64::MAX;
+    if phys_floor > 0
+        && let Some(free) = phys_free
+    {
+        headroom = headroom.min(free.saturating_sub(phys_floor));
+    }
+    if commit_floor > 0
+        && let Some(free) = commit_free
+    {
+        headroom = headroom.min(free.saturating_sub(commit_floor));
+    }
+    if let Some([_, _, shared_budget, shared_used]) = memory
+        && shared_budget > 0
+    {
+        let reserve = (shared_budget / 5).min(3_072 * MIB);
+        let cap = shared_budget.saturating_sub(reserve);
+        headroom = headroom.min(cap.saturating_sub(shared_used));
+    }
+    headroom
+}
+
+/// Live staging growth headroom (bytes) under current host RAM, OS commit, and DXGI shared budget.
+pub(crate) fn staging_headroom(memory: Option<[u64; 4]>) -> u64 {
+    let now = crate::host::coarse_ms();
+    let commit = sample_commit(now);
+    let phys = AVAILABLE_PHYS.load(Ordering::Relaxed);
+    let phys_free = (phys != u64::MAX).then_some(phys);
+    let commit_free = (commit != u64::MAX).then_some(commit);
+    shared_headroom(memory, phys_free, phys_floor(), commit_free, commit_floor(), critical_commit())
 }
 
 fn has_upload_reserve(commit: u64, bake: bool) -> bool {
@@ -87,7 +154,17 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
         return false;
     }
-    has_growth_reserve(sample_commit(now), bake)
+    let commit = sample_commit(now);
+    if !has_growth_reserve(commit, bake) {
+        return false;
+    }
+    if bake {
+        return true;
+    }
+    let phys = AVAILABLE_PHYS.load(Ordering::Relaxed);
+    let phys_free = (phys != u64::MAX).then_some(phys);
+    let commit_free = (commit != u64::MAX).then_some(commit);
+    shared_headroom(None, phys_free, phys_floor(), commit_free, commit_floor(), false) >= 64 * MIB
 }
 
 pub(crate) fn limited_host_ram() -> bool {
@@ -275,5 +352,37 @@ mod tests {
         assert_eq!(reservation_target(4096 * MIB, 4050 * MIB), None);
         assert_eq!(reservation_target(4096 * MIB, 4200 * MIB), Some(4096 * MIB));
         assert_eq!(reservation_target(4096 * MIB, 3900 * MIB), Some(4096 * MIB));
+    }
+
+    #[test]
+    fn shared_headroom_caps_growth_continuously_above_ram_and_commit_floors() {
+        // Healthy 32 GB host with 15,167 MB shared budget (3,033 MB 20% reserve -> cap 12,134 MB)
+        // and 8,600 MB shared used: headroom = 3,534 MB.
+        let healthy = Some([22_162 * MIB, 18_766 * MIB, 15_167 * MIB, 8_600 * MIB]);
+        let expected_cap = 15_167 * MIB - (15_167 * MIB) / 5 - 8_600 * MIB;
+        assert_eq!(
+            shared_headroom(healthy, Some(8_000 * MIB), 1_024 * MIB, Some(8_000 * MIB), 2_048 * MIB, false),
+            expected_cap,
+        );
+        // Physical RAM 2,000 MB (> 1,024 MB floor): clamped to 976 MB left above floor, not 3.5 GB.
+        assert_eq!(
+            shared_headroom(healthy, Some(2_000 * MIB), 1_024 * MIB, Some(8_000 * MIB), 2_048 * MIB, false),
+            (2_000 - 1_024) * MIB,
+        );
+        // Instant commit 3,000 MB (> 2,048 MB floor): clamped to 952 MB above commit floor.
+        assert_eq!(
+            shared_headroom(healthy, Some(8_000 * MIB), 1_024 * MIB, Some(3_000 * MIB), 2_048 * MIB, false),
+            (3_000 - 2_048) * MIB,
+        );
+        // A floor of 0 turns that cap off.
+        assert_eq!(
+            shared_headroom(healthy, Some(500 * MIB), 0, Some(500 * MIB), 0, false),
+            expected_cap,
+        );
+        // Critical commit always returns 0.
+        assert_eq!(
+            shared_headroom(healthy, Some(8_000 * MIB), 1_024 * MIB, Some(8_000 * MIB), 2_048 * MIB, true),
+            0,
+        );
     }
 }

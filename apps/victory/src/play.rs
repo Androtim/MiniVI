@@ -92,6 +92,8 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_NAN_SCRUB", "1"),
     ("VICTORY_PRELUDE_UPLOADS", "1"),
     ("VICTORY_SHOW_NEW_LATER", "1"),
+    ("VICTORY_SHOW_UPLOADED", "1"),
+    ("VICTORY_PARK_COMPACT_WASTE", "1"),
     ("VICTORY_TABLED_REREAD", "1"),
     ("VICTORY_QUEUE_HOST_TEXTURES", "0"),
     // Descriptor heaps' records
@@ -109,6 +111,9 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_EARLY_DEPTH", "1"),
     // Left out: the decal heap's defragmentation and the heat-haze pass
     ("VICTORY_LEAVE_OUT", "02384a60fda6f2d0,731a39171b568298"),
+    // Reflections temporal-resolve wide-wave shaders folded for exact 64-lane wave semantics
+    // (`TrustNo1/Darner` #74/#210/#267, GPL-3.0; SSR pre-pass stays excluded)
+    ("VICTORY_EXACT64", "71883e40620a567a+7168dd781ca7efb9"),
     // Pipelines the title makes are written down, for `victory warm`
     ("VICTORY_PIPELINE_BOOK", "1"),
     // Memory stack (skornuta): texture slots left unused are given back under pressure,

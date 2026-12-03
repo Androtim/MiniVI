@@ -214,7 +214,7 @@ fn raise_with_halves<'a>(
             // A pixel shader exports no parameters; `[]` never reaches `Unread`.
             let loaded = ps_vgprs(*input_addr)
                 .into_iter()
-                .map(|(r, i)| (Reg::V(r), i))
+                .map(|(r, i)| (Reg::V(u16::from(r)), i))
                 .collect();
             (loaded, &inputs[..], &[][..])
         }
@@ -230,7 +230,7 @@ fn raise_with_halves<'a>(
                         row: i.row,
                         channel,
                     };
-                    let reg = Reg::V(i.vgpr + channel);
+                    let reg = Reg::V(u16::from(i.vgpr + channel));
                     // An attribute in a system value's VGPR would be masked by
                     // the earlier system-value entry and misread as vertex,
                     // primitive, or instance id.
@@ -250,7 +250,7 @@ fn raise_with_halves<'a>(
         (StageIo::Cs(cs), HwStage::Cs) => {
             let (ids, info) = cs.system_sgprs();
             let mut loaded: Vec<(Reg, Input)> = (0..cs.thread_id_vgprs())
-                .map(|c| (Reg::V(c), Input::ThreadIdInGroup(c)))
+                .map(|c| (Reg::V(u16::from(c)), Input::ThreadIdInGroup(c)))
                 .collect();
             for (c, s) in ids.into_iter().enumerate() {
                 if let Some(s) = s {

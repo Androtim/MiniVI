@@ -44,6 +44,7 @@ const TRANSLATOR_ENV_KEYS: &[&str] = &[
     "VICTORY_WAVE_DEEP_SKIPS",
     "VICTORY_WAVE_OWN_BITS",
     "VICTORY_WAVE_LOCAL",
+    "VICTORY_EXACT64",
     "VICTORY_F16_NEAREST",
     "VICTORY_FILTER_3D",
     "VICTORY_HELPER_OWN",
@@ -614,22 +615,23 @@ mod tests {
         );
     }
 
+    fn translator_env_key_for(target: &str, val: Option<&str>) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        append_translator_env(&mut bytes, |name| {
+            (name == target)
+                .then_some(val)
+                .flatten()
+                .map(std::ffi::OsString::from)
+        });
+        bytes
+    }
+
     #[test]
     fn legacy_mul_env_changes_shader_cache_key() {
         assert!(TRANSLATOR_ENV_KEYS.contains(&"VICTORY_LEGACY_MUL"));
-        let key_for = |val: Option<&str>| {
-            let mut bytes = Vec::new();
-            append_translator_env(&mut bytes, |name| {
-                (name == "VICTORY_LEGACY_MUL")
-                    .then_some(val)
-                    .flatten()
-                    .map(std::ffi::OsString::from)
-            });
-            bytes
-        };
-        let unset = key_for(None);
-        let zero = key_for(Some("0"));
-        let exact = key_for(Some("exact"));
+        let unset = translator_env_key_for("VICTORY_LEGACY_MUL", None);
+        let zero = translator_env_key_for("VICTORY_LEGACY_MUL", Some("0"));
+        let exact = translator_env_key_for("VICTORY_LEGACY_MUL", Some("exact"));
         assert_ne!(unset, zero);
         assert_ne!(unset, exact);
         assert_ne!(zero, exact);
@@ -644,5 +646,16 @@ mod tests {
         };
         assert_eq!(t.version(), SHADER_CACHE_VERSION);
         assert_ne!(t.version(), 1);
+    }
+
+    #[test]
+    fn exact64_env_changes_shader_cache_key() {
+        assert!(TRANSLATOR_ENV_KEYS.contains(&"VICTORY_EXACT64"));
+        let unset = translator_env_key_for("VICTORY_EXACT64", None);
+        let one = translator_env_key_for("VICTORY_EXACT64", Some("71883e40620a567a+7168dd781ca7efb9"));
+        let partial = translator_env_key_for("VICTORY_EXACT64", Some("71883e40620a567a"));
+        assert_ne!(unset, one);
+        assert_ne!(unset, partial);
+        assert_ne!(one, partial);
     }
 }
