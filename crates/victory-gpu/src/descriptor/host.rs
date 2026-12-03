@@ -851,11 +851,12 @@ enum Stand {
 
 static NEUTRALS: [std::sync::OnceLock<Option<ID3D12Resource>>; 8] = [const { std::sync::OnceLock::new() }; 8];
 
-/// Whether the neutral stand-in uses opaque alpha (`0xff` instead of `0x80`),
-/// preventing alpha-tested cutout foliage/fences from vanishing when unuploaded
-/// (`VICTORY_STANDIN_OPAQUE=0` restores `0x80` alpha).
+/// Whether the neutral stand-in uses opaque alpha (`0xff` instead of `0x80`).
+/// Default off (`0x80` alpha) so unmapped/evicted overlay, decal, puddle, and
+/// mask textures do not evaluate as 100% opaque; opt in with
+/// `VICTORY_STANDIN_OPAQUE=1` to keep alpha-tested cutouts visible when unuploaded.
 fn standin_opaque() -> bool {
-    crate::toggled!("VICTORY_STANDIN_OPAQUE")
+    crate::asked_for!("VICTORY_STANDIN_OPAQUE")
 }
 
 /// Stand-in texel: neutral `0x80` chroma/luma (`~0.502`, preventing YCbCr/BC5
@@ -940,7 +941,9 @@ fn integer_format(format: u32) -> bool {
 }
 
 /// Whether `0.5` gray is a safe picture stand-in for `format`, excluding linear
-/// depth/distance float/16-bit unorm data, depth-stencil, and signed normal formats.
+/// depth/distance float/16-bit unorm data, HDR lighting/reflection float/BC6H
+/// maps, single-channel roughness/wetness/mask formats (`R8_UNORM`, `BC4_UNORM`),
+/// depth-stencil, and signed normal formats.
 fn gray_fits(format: u32) -> bool {
     !matches!(
         DXGI_FORMAT(format as i32),
@@ -948,10 +951,18 @@ fn gray_fits(format: u32) -> bool {
             | DXGI_FORMAT_R32G32B32_FLOAT
             | DXGI_FORMAT_R32G32_FLOAT
             | DXGI_FORMAT_R32_FLOAT
+            | DXGI_FORMAT_R16G16B16A16_FLOAT
+            | DXGI_FORMAT_R11G11B10_FLOAT
             | DXGI_FORMAT_R16G16_FLOAT
             | DXGI_FORMAT_R16_FLOAT
+            | DXGI_FORMAT_BC6H_TYPELESS
+            | DXGI_FORMAT_BC6H_UF16
+            | DXGI_FORMAT_BC6H_SF16
             | DXGI_FORMAT_R16G16_UNORM
             | DXGI_FORMAT_R16_UNORM
+            | DXGI_FORMAT_R8_UNORM
+            | DXGI_FORMAT_BC4_TYPELESS
+            | DXGI_FORMAT_BC4_UNORM
             | DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
             | DXGI_FORMAT_R24_UNORM_X8_TYPELESS
             | DXGI_FORMAT_D32_FLOAT
@@ -8020,6 +8031,7 @@ mod tests {
 
     #[test]
     fn neutral_standin_rules_and_texel_formats() {
+        assert!(!standin_opaque(), "VICTORY_STANDIN_OPAQUE must default off");
         assert_eq!(standin_texel(true), [0x80, 0x80, 0x80, 0xff]);
         assert_eq!(standin_texel(false), [0x80, 0x80, 0x80, 0x80]);
 
@@ -8028,9 +8040,16 @@ mod tests {
         assert!(!integer_format(DXGI_FORMAT_BC7_UNORM.0 as u32));
 
         assert!(gray_fits(DXGI_FORMAT_BC7_UNORM.0 as u32));
+        assert!(gray_fits(DXGI_FORMAT_BC5_UNORM.0 as u32));
         assert!(gray_fits(DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32));
         assert!(!gray_fits(DXGI_FORMAT_R32_FLOAT.0 as u32));
+        assert!(!gray_fits(DXGI_FORMAT_R16G16B16A16_FLOAT.0 as u32));
+        assert!(!gray_fits(DXGI_FORMAT_R11G11B10_FLOAT.0 as u32));
+        assert!(!gray_fits(DXGI_FORMAT_BC6H_UF16.0 as u32));
+        assert!(!gray_fits(DXGI_FORMAT_BC6H_SF16.0 as u32));
         assert!(!gray_fits(DXGI_FORMAT_R16_UNORM.0 as u32));
+        assert!(!gray_fits(DXGI_FORMAT_R8_UNORM.0 as u32));
+        assert!(!gray_fits(DXGI_FORMAT_BC4_UNORM.0 as u32));
         assert!(!gray_fits(DXGI_FORMAT_D32_FLOAT.0 as u32));
         assert!(!gray_fits(DXGI_FORMAT_R8G8_SNORM.0 as u32));
         assert!(!gray_fits(DXGI_FORMAT_BC5_SNORM.0 as u32));
