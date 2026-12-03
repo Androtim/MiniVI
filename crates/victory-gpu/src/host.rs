@@ -5341,6 +5341,7 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+mod check_cut;
 pub(crate) mod heap_order;
 pub(crate) mod indirects;
 mod keep;
@@ -7672,7 +7673,8 @@ impl Host {
             SEND_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         let card = h.take.take().and_then(|take| self.card_record(take, None, h.flown));
-        if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
+        let card_check = card.as_ref().and_then(|c| c.check.clone());
+        if let Some(check) = card_check.clone() {
             h.lists.push(Some(check));
         }
         if let Some(card) = card {
@@ -7717,7 +7719,8 @@ impl Host {
             h.firsts.iter_mut().for_each(|first| *first += 1);
         }
         let mut barriers = PooledPreludes::default();
-        let cuts: Vec<usize> = h.parts.iter().filter(|&&n| n > 0).filter_map(|&n| h.firsts.get(n).copied()).collect();
+        let mut cuts: Vec<usize> = h.parts.iter().filter(|&&n| n > 0).filter_map(|&n| h.firsts.get(n).copied()).collect();
+        check_cut::push_card_check_cut(&mut cuts, &h.lists, card_check.as_ref());
         let (prepared, inside_len) = self.prepare_part_barriers(h.lists, &cuts, &mut barriers);
         // SAFETY: closed lists; fence value was assigned monotonically under `self.submitted`.
         let signalled = unsafe {
@@ -8191,7 +8194,8 @@ impl Host {
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
             let mut barriers = PooledPreludes::default();
-            let cuts: Vec<usize> = parts.iter().filter(|&&n| n > 0).filter_map(|&n| firsts.get(n).copied()).collect();
+            let mut cuts: Vec<usize> = parts.iter().filter(|&&n| n > 0).filter_map(|&n| firsts.get(n).copied()).collect();
+            check_cut::push_card_check_cut(&mut cuts, &lists, card.as_ref().and_then(|c| c.check.as_ref()));
             let (prepared, inside_len) = self.prepare_part_barriers(lists, &cuts, &mut barriers);
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
@@ -8243,10 +8247,10 @@ impl Host {
                 .map(|(&a, &b)| &lists[a..b])
                 .collect()
         } else {
-            vec![&lists[..]]
+            check_cut::split_groups_before_check(&lists, card.as_ref().and_then(|c| c.check.as_ref()))
         };
         #[cfg(not(feature = "diagnostics"))]
-        let groups = [&lists[..]];
+        let groups = check_cut::split_groups_before_check(&lists, card.as_ref().and_then(|c| c.check.as_ref()));
         submitting(2, runs.len());
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;

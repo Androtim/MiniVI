@@ -4917,11 +4917,9 @@ impl Shadow {
             return;
         }
         let len = len.min(self.left(address));
-        if self.card.is_some() {
-            let (from, to) = self.inside(address as usize, len as usize);
-            if self.quiet.should_skip(from, to) {
-                return;
-            }
+        let (from, to) = self.inside(address as usize, len as usize);
+        if self.quiet.should_skip(from, to) {
+            return;
         }
         self.written.store(true, Ordering::Release);
         self.unfiltered();
@@ -4935,9 +4933,6 @@ impl Shadow {
 
     /// Notes the result of comparing title-address `[from, to)` after GPU execution.
     pub(crate) fn note_quiet_compared_address(&self, from: usize, to: usize, changed_bytes: usize) {
-        if self.card.is_none() {
-            return;
-        }
         let (local_from, local_to) = self.inside(from, to.saturating_sub(from));
         self.quiet.note_compared(local_from, local_to, changed_bytes);
     }
@@ -9505,6 +9500,47 @@ mod card_staging_tests {
         assert!(!super::card_copy_vram_fits(8 * GIB, (8 * GIB) * 93 / 100, 64 * MIB, 0, true));
         assert!(super::card_copy_vram_fits(16 * GIB, (16 * GIB) * 95 / 100, 64 * MIB, 0, true));
         assert!(!super::card_copy_vram_fits(16 * GIB, (16 * GIB) * 85 / 100, 64 * MIB, 0, false));
+    }
+
+    #[test]
+    fn non_carded_shadow_suppresses_quiet_gpu_writes_after_zero_change_compares_and_wakes() {
+        let mut host = vec![0u8; 2 * PAGE];
+        let start = 0x1_0000_0000u64;
+        let shadow = Shadow::unbacked(start, host.as_mut_ptr(), (2 * PAGE) as u64, false);
+        let addr = start as usize + 64;
+        let len = 4096usize;
+        let (from, to) = shadow.inside(addr, len);
+
+        assert!(!shadow.quiet.should_skip(from, to));
+        for _ in 0..crate::quiet::QUIET_AFTER {
+            shadow.note_quiet_compared_address(addr, addr + len, 0);
+        }
+        // Concurrently checking skip status, feeding zero-change compares, and waking must stay consistent.
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..64 {
+                        let _ = shadow.quiet.should_skip(from, to);
+                    }
+                });
+            }
+        });
+        assert!(
+            shadow.quiet.should_skip(from, to),
+            "non-carded fallback shadow must quiet zero-change GPU write ranges"
+        );
+
+        // Non-zero write wakes quiet immediately; periodic audit does not suppress all compares.
+        shadow.note_quiet_compared_address(addr, addr + len, 4);
+        assert!(!shadow.quiet.should_skip(from, to));
+
+        // Explicit CPU wake also clears quiet state.
+        for _ in 0..crate::quiet::QUIET_AFTER {
+            shadow.note_quiet_compared(from, to, 0);
+        }
+        assert!(shadow.quiet.should_skip(from, to));
+        shadow.quiet.wake();
+        assert!(!shadow.quiet.should_skip(from, to));
     }
 }
 
