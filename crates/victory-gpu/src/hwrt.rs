@@ -3871,9 +3871,9 @@ mod tests {
 
     #[test]
     fn allows_uav_checks_unordered_access_flag() {
-        assert!(!super::Manager::allows_uav(D3D12_RESOURCE_FLAG_NONE));
-        assert!(super::Manager::allows_uav(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
-        assert!(super::Manager::allows_uav(
+        assert!(!super::HwRtManager::allows_uav(D3D12_RESOURCE_FLAG_NONE));
+        assert!(super::HwRtManager::allows_uav(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
+        assert!(super::HwRtManager::allows_uav(
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
         ));
     }
