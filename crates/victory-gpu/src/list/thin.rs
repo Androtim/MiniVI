@@ -1209,6 +1209,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         super::QUIET.set(Some(0));
         Quiet
     });
+    let _state_hold = super::StateHold::acquire(list);
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
         let w = &stream[i + 1..i + 1 + len];

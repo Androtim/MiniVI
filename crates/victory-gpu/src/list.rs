@@ -163,6 +163,74 @@ fn with_binding(this: This, f: impl FnOnce(&mut crate::draw::State)) {
     with_state_on(host_list_held(this), this, |_, s| f(s));
 }
 
+#[cfg(windows)]
+thread_local! {
+    /// Active `(list_ptr, state_ptr)` while [`StateHold`] keeps `List::state`
+    /// locked across a chunk of translated commands.
+    static HELD_STATE: std::cell::Cell<(usize, *mut crate::draw::State)> =
+        const { std::cell::Cell::new((0, std::ptr::null_mut())) };
+}
+
+/// Holds a [`List`]'s draw-state mutex across an entire `thin::translate` chunk
+/// so per-call handlers reuse the held lock instead of acquiring and releasing
+/// it for every command in the stream.
+#[cfg(windows)]
+pub(super) struct StateHold<'a> {
+    prev: (usize, *mut crate::draw::State),
+    _guard: Option<std::sync::MutexGuard<'a, crate::draw::State>>,
+}
+
+#[cfg(windows)]
+impl StateHold<'_> {
+    pub(super) fn acquire(this: This) -> Self {
+        let prev = HELD_STATE.get();
+        if this.is_null() || prev.0 == this as usize {
+            return Self { prev, _guard: None };
+        }
+        // SAFETY: `this` names a live `List` for the scope of this guard, and
+        // `thin` serializes translation of a recording across chunks.
+        let state = unsafe { &(*this.cast::<List>()).state };
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        let ptr: *mut crate::draw::State = &mut *guard;
+        HELD_STATE.set((this as usize, ptr));
+        Self {
+            prev,
+            _guard: Some(guard),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for StateHold<'_> {
+    fn drop(&mut self) {
+        HELD_STATE.set(self.prev);
+    }
+}
+
+/// Runs `f` with `&mut List::state`, reusing the mutex guard held by
+/// [`StateHold`] on this thread when translating `this`.
+#[cfg(windows)]
+fn with_locked_state<R>(this: This, f: impl FnOnce(&mut crate::draw::State) -> R) -> R {
+    let current = HELD_STATE.get();
+    if current.0 == this as usize && !current.1.is_null() {
+        // Clear TLS across `f` so nested accesses cannot create aliasing `&mut`.
+        struct Restore((usize, *mut crate::draw::State));
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                HELD_STATE.set(self.0);
+            }
+        }
+        HELD_STATE.set((0, std::ptr::null_mut()));
+        let _restore = Restore(current);
+        // SAFETY: `StateHold` keeps the mutex locked exclusively on this thread
+        // and no overlapping `&mut State` exists while `HELD_STATE` is cleared.
+        return f(unsafe { &mut *current.1 });
+    }
+    // SAFETY: the title passes one of our lists.
+    let state = unsafe { &(*this.cast::<List>()).state };
+    f(&mut state.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// As [`with_state`], with `list`, the host list of `this` as it was taken.
 #[cfg(windows)]
 fn with_state_on(
@@ -173,9 +241,7 @@ fn with_state_on(
     let Some(list) = list else { return };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
-    // SAFETY: the title passes one of our lists.
-    let state = unsafe { &(*this.cast::<List>()).state };
-    f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
+    with_locked_state(this, |s| f(list, s));
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
 }
@@ -579,10 +645,7 @@ fn cut(this: This, wait: ValueWait) {
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
-        list.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replay(host);
+        with_locked_state(this, |s| s.replay(host));
     }
 }
 
@@ -2738,10 +2801,7 @@ fn value_written(this: This, address: u64, value: u64) {
             list.earlier.push(Part { waits, host: done });
         }
         if let Some(host) = list.host.as_ref() {
-            list.state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .replay(host);
+            with_locked_state(this, |s| s.replay(host));
         }
     }
     #[cfg(not(windows))]
@@ -3162,5 +3222,34 @@ mod bc_copy_tests {
         list.close();
         host.execute(&[&list]);
         assert_eq!(host.log_messages(), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn state_hold_reuses_held_mutex_across_calls_and_releases_on_drop() {
+        use crate::object::slot;
+        let null = std::ptr::null();
+        let mut allocator = null;
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        let mut list = null;
+        assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list), S_OK);
+        {
+            let _hold = StateHold::acquire(list);
+            // SAFETY: valid test list created above.
+            let raw_state = unsafe { &(*list.cast::<List>()).state };
+            assert!(raw_state.try_lock().is_err(), "StateHold must hold mutex across chunk");
+            let mut ran = false;
+            with_locked_state(list, |_| {
+                ran = true;
+            });
+            assert!(ran);
+        }
+        // SAFETY: valid test list created above.
+        assert!(unsafe { &(*list.cast::<List>()).state }.try_lock().is_ok());
+        // Null list must be a safe no-op.
+        let _null_hold = StateHold::acquire(null);
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        assert_eq!(release(list), 0);
+        assert_eq!(release(allocator), 0);
     }
 }
