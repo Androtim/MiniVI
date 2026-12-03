@@ -1769,6 +1769,14 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    /// Monotonic identifier assigned on creation and bumped on every
+    /// [`HostList::reset`]; no two recordings share a `use_id`.
+    use_id: std::sync::atomic::AtomicU64,
+    /// Monotonic identifier bumped on creation, [`HostList::reset`], and any
+    /// texture state or depth-twin mutation (`transition`, `settle`, `twin_use`,
+    /// `twins_written`); lets `draw::State::prepare_for` elide redundant
+    /// per-draw RTV/DSV state checks within an unchanged render pass.
+    state_epoch: std::sync::atomic::AtomicU64,
     /// The title calls that may record into the list ([`HostList::title_call`]).
     title_calls: std::sync::atomic::AtomicU64,
     /// The run of indirect executions the list's last one belongs to
@@ -6262,6 +6270,8 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                use_id: std::sync::atomic::AtomicU64::new(next_use_id()),
+                state_epoch: std::sync::atomic::AtomicU64::new(next_state_epoch()),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
                 indirect_run: Mutex::default(),
                 holding: std::sync::atomic::AtomicBool::new(false),
@@ -9294,6 +9304,8 @@ impl HostList {
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
         self.changed_something();
+        self.use_id.store(next_use_id(), Ordering::Relaxed);
+        self.state_epoch.store(next_state_epoch(), Ordering::Relaxed);
         self.holding.store(false, Ordering::Relaxed);
         *self.indirect_run.lock().unwrap_or_else(|e| e.into_inner()) = None;
         #[cfg(feature = "diagnostics")]
@@ -9358,6 +9370,21 @@ impl HostList {
         self.epoch.load(Ordering::Relaxed)
     }
 
+    /// Unique recording id for this list, bumped on every [`HostList::reset`].
+    pub(crate) fn use_id(&self) -> u64 {
+        self.use_id.load(Ordering::Relaxed)
+    }
+
+    /// Unique texture/twin state generation for this list, bumped on reset and
+    /// on any state transition or depth-twin mutation.
+    pub(crate) fn state_epoch(&self) -> u64 {
+        self.state_epoch.load(Ordering::Relaxed)
+    }
+
+    fn bump_state_epoch(&self) {
+        self.state_epoch.store(next_state_epoch(), Ordering::Relaxed);
+    }
+
     /// A title call that may record into the list (all but indirect
     /// executions and calls that only change what the next draw or dispatch
     /// binds, `crate::list`): the indirect execution held back, if one is,
@@ -9414,14 +9441,16 @@ impl HostList {
     }
 
     /// Moves a title texture's host copy to `wanted` (a host state) in this
-    /// list: the host texture and the state it leaves, if that is a change.
+    /// list: returns `None` when the resource has no host copy yet, or
+    /// `Some(barrier)` where `barrier` is `Some((texture, before))` if a
+    /// transition barrier is needed.
     /// The list's first use of a texture records nothing: its prelude brings
     /// the texture there at submission.
-    pub(crate) fn transition(
+    pub(crate) fn transition_checked(
         &self,
         resource: crate::object::This,
         wanted: u32,
-    ) -> Option<(&'static ID3D12Resource, u32)> {
+    ) -> Option<Option<(&'static ID3D12Resource, u32)>> {
         let copy = crate::resource::host_copy(resource)?;
         // SAFETY: as in `crate::resource::host_resource`; the list's states
         // hold the copy from here on.
@@ -9432,16 +9461,28 @@ impl HostList {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy));
                 self.changed_something();
-                None
+                self.bump_state_epoch();
+                Some(None)
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
                 let before = std::mem::replace(&mut o.get_mut().1, wanted);
                 if before != wanted {
                     self.changed_something();
+                    self.bump_state_epoch();
                 }
-                (before != wanted).then_some((texture, before))
+                Some((before != wanted).then_some((texture, before)))
             }
         }
+    }
+
+    /// Moves a title texture's host copy to `wanted` (a host state) in this
+    /// list: the host texture and the state it leaves, if that is a change.
+    pub(crate) fn transition(
+        &self,
+        resource: crate::object::This,
+        wanted: u32,
+    ) -> Option<(&'static ID3D12Resource, u32)> {
+        self.transition_checked(resource, wanted).flatten()
     }
 
     /// Moves host texture `copy` to `wanted` (a host state) in this list,
@@ -9451,6 +9492,7 @@ impl HostList {
     fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
         let wanted = legal_for(copy.flags(), wanted);
         self.changed_something();
+        self.bump_state_epoch();
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
@@ -9533,6 +9575,7 @@ impl HostList {
         }
         if was != (u.needs, u.behind, u.writing) || copy || colour {
             self.changed_something();
+            self.bump_state_epoch();
         }
         // shortcut: the depth plane's twin is not drawn into the plane
         // here: the pass sets a pipeline and a target of ours, which a list
@@ -9668,6 +9711,7 @@ impl HostList {
             u.writing = false;
             u.behind[0] = Some(true);
             self.changed_something();
+            self.bump_state_epoch();
         }
     }
 
@@ -10555,6 +10599,18 @@ impl HostList {
 
 /// The numbers of [`HostList::epoch`].
 fn next_epoch() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The numbers of [`HostList::use_id`].
+fn next_use_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The numbers of [`HostList::state_epoch`].
+fn next_state_epoch() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
