@@ -3457,6 +3457,10 @@ struct Deferred {
     steps_raw: Vec<Step>,
     /// Per-copy refresh ranges coalesced between barriers: `(shadow, from, to)`.
     pending: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    /// Incremental [`front::ListFront`] accumulator updated during recording.
+    front: front::FrontAcc,
+    /// Index in `steps_raw` of the first `Step::GpuWrite`, if any.
+    first_gpu_write: Option<usize>,
     uploads: Vec<ID3D12Resource>,
     /// Standalone upload footprints kept through this list's fence (movie planes).
     plane_uploads: Vec<(Chunk, u64)>,
@@ -3550,6 +3554,7 @@ impl Deferred {
         if len == 0 {
             return;
         }
+        self.front.on_refresh(shadow, address, len);
         if !refresh_gather() {
             if !self.pending.is_empty() {
                 self.flush_refreshes();
@@ -3570,6 +3575,24 @@ impl Deferred {
         } else {
             self.pending.push((shadow.clone(), from, to));
         }
+    }
+
+    /// Prepends `steps` (each a `Step::Refresh`) at index 0 of `steps_raw`,
+    /// keeping `front` and `first_gpu_write` exact.
+    pub(super) fn prepend_refreshes(&mut self, steps: Vec<Step>) {
+        if steps.is_empty() {
+            return;
+        }
+        let count = steps.len();
+        for step in &steps {
+            if let Step::Refresh(shadow, from, len) = step {
+                self.front.on_refresh_before_write(shadow, *from, *len);
+            }
+        }
+        if let Some(first) = &mut self.first_gpu_write {
+            *first += count;
+        }
+        self.steps_raw.splice(0..0, steps);
     }
 
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
@@ -3634,6 +3657,8 @@ impl Deferred {
         }
         clamp_vec(&mut self.steps_raw, 4096, 1024);
         clamp_vec(&mut self.pending, 256, 64);
+        self.front.clear(4096, 1024);
+        self.first_gpu_write = None;
         clamp_vec(&mut self.prelude_uploads, 1024, 256);
         clamp_vec(&mut self.hoisted_uploads, 1024, 256);
         clamp_vec(&mut self.kept, 4096, 1024);
@@ -4475,6 +4500,14 @@ fn copy_blocked(written: &[(usize, usize)], dst: usize, src: usize, len: usize) 
 /// may write (in order, joined); `count` whether the kind of read is
 /// counted for the frame line.
 fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Option<usize> {
+    blocked_with(written, runs, count, place::fill_card())
+}
+
+/// [`blocked_by`]; `fills`: whether a fill that the card reads out of a copy
+/// at its place is no read on the CPU (`VICTORY_PLACED_FILL_CARD`). Only
+/// where `written` is what flights in the air write and the submission is
+/// prepared by [`Host::submit`], which points those fills' slots.
+fn blocked_with(written: &[(usize, usize)], runs: &[&HostList], count: bool, fills: bool) -> Option<usize> {
     if written.is_empty() {
         return None;
     }
@@ -4545,7 +4578,11 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
             }
         }
     }
-    (!placed.is_empty() && place::read_by(runs, placed)).then_some(WHY_READ)
+    let read = !placed.is_empty() && place::read_by(runs, written, placed, fills, count);
+    if read && count && fills {
+        place::fills_stayed(runs, written);
+    }
+    read.then_some(WHY_READ)
 }
 
 /// With flights in the air, after the submission's write-watch asking:
@@ -4647,7 +4684,7 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
     }
     let mut joined = Vec::new();
     join_ranges(&mut joined, written);
-    blocked_by(&joined, next, false).is_none()
+    blocked_with(&joined, next, false, false).is_none()
 }
 
 /// Whether a bottom-of-pipe write of `list` meets `wait`.
@@ -5322,6 +5359,7 @@ fn late_line(frames: f64) {
             t[2],
             t[3],
         );
+        place::log_fills(frames);
     }
     card_steps::log(frames);
     crate::port::log(frames);
@@ -5350,6 +5388,7 @@ use keep::{allocator_refresh, command_memory_line};
 use keep::parse_allocator_trim;
 pub(crate) mod lazy;
 mod font;
+mod front;
 mod menu;
 mod panel;
 mod parts;
@@ -7833,10 +7872,15 @@ impl Host {
         // the planning of steps done on the card and the look at flights.
         let first_heaps = (late && heaps_mark == 0 && heap_sync_first()).then(crate::descriptor::begin_sync_heaps);
         let mut batch = Batch::reused();
+        let mut fronts = (front::on() && (refresh_front() || crate::watch::once())).then(|| front::collect(runs));
         let mut settled_before_prep = false;
         let mut asked_once = if late && crate::watch::once() && crate::watch::ask_overlap() {
             let collect = std::time::Instant::now();
-            batch.copy_spans(runs);
+            if let Some(fronts) = fronts.as_deref() {
+                batch.copy_spans_from_fronts(fronts);
+            } else {
+                batch.copy_spans(runs);
+            }
             let Batch { spans, ranges, .. } = &mut batch;
             ranges.clear();
             ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
@@ -7903,6 +7947,9 @@ impl Host {
         let with: Vec<&HostList>;
         let runs = match &own {
             Some(own) => {
+                if let Some(fronts) = fronts.as_mut() {
+                    fronts.insert(0, front::collect_one(own.list()));
+                }
                 with = std::iter::once(own.list()).chain(runs.iter().copied()).collect();
                 &with[..]
             }
@@ -7967,7 +8014,15 @@ impl Host {
         if crate::watch::once() {
             if let Some(handle) = asked_once.take() {
                 let ext = std::time::Instant::now();
-                let extra_ranges = own.as_ref().map(|o| batch.extend_copy_spans(o.list())).unwrap_or_default();
+                let extra_ranges = if own.is_some() {
+                    if let Some(fronts) = fronts.as_deref() {
+                        batch.extend_copy_spans_from_front(&fronts[0])
+                    } else {
+                        own.as_ref().map(|o| batch.extend_copy_spans(o.list())).unwrap_or_default()
+                    }
+                } else {
+                    Vec::new()
+                };
                 SPLIT[8].fetch_add(ext.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 handle.finish();
                 if settled_before_prep {
@@ -7978,7 +8033,11 @@ impl Host {
                     crate::watch::ask_once_extend(&extra_ranges);
                 }
             } else {
-                batch.copy_spans(runs);
+                if let Some(fronts) = fronts.as_deref() {
+                    batch.copy_spans_from_fronts(fronts);
+                } else {
+                    batch.copy_spans(runs);
+                }
                 let Batch { spans, ranges, .. } = &mut batch;
                 ranges.clear();
                 ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
@@ -8013,9 +8072,17 @@ impl Host {
         split.part(1);
         // What flights in the air may write.
         let air = line().written.clone();
+        // Fills that read a copy at its place which those keep out of title
+        // memory: the card reads the copy's host copy for them
+        // (`VICTORY_PLACED_FILL_CARD`; none without it).
+        let carded = place::fills_on_card(runs, &air, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         stage.next("submit: refreshes ahead of writes");
         if refresh_front() {
-            batch.refresh_front(runs, &parts);
+            if let Some(fronts) = fronts.as_deref() {
+                batch.refresh_front_from_fronts(fronts, &parts);
+            } else {
+                batch.refresh_front(runs, &parts);
+            }
         } else if ahead_of_writes() {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
@@ -8028,7 +8095,9 @@ impl Host {
         };
         let first_title_run = usize::from(own.is_some());
         for (run_idx, list) in runs.iter().enumerate() {
-            list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+            list.run_deferred(&mut batch, &air, |i| {
+                own.as_ref().is_some_and(|own| own.takes(list, i)) || carded.takes(list, i)
+            });
             firsts.push(lists.len());
             let mut claimed = if run_idx == first_title_run && !hoisted.is_empty() {
                 list.claim_hoisted(&mut batch, std::mem::take(&mut hoisted))
@@ -8803,10 +8872,26 @@ impl HostList {
             return;
         };
         let found = coming.wait();
+        if found.is_empty() {
+            return;
+        }
         let mut deferred = self.deferred();
-        let steps = deferred.steps();
-        let at = at.min(steps.len());
-        steps.splice(at..at, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
+        let len = deferred.steps().len();
+        let at = at.min(len);
+        if deferred.first_gpu_write.is_none_or(|first| at <= first) {
+            for (shadow, from, to) in &found {
+                let n = to.saturating_sub(*from) as usize;
+                deferred.front.on_refresh_before_write(shadow, *from as usize, n);
+            }
+            if let Some(first) = &mut deferred.first_gpu_write {
+                *first += found.len();
+            }
+        } else {
+            deferred.front.dirty = true;
+        }
+        deferred
+            .steps_raw
+            .splice(at..at, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
     }
 
     /// A new host list for one of the title's lists (`crate::list::detach`),
@@ -9336,9 +9421,13 @@ impl HostList {
         len: usize,
     ) {
         let mut deferred = self.deferred();
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        let shadow_key = std::sync::Arc::as_ptr(shadow) as usize;
+        let key = (shadow_key, address, len);
         if deferred.gpu_written.insert(key) || !declare_once() {
-            deferred.steps().push(Step::GpuWrite(shadow.clone(), address, len));
+            let idx = deferred.steps().len();
+            deferred.first_gpu_write.get_or_insert(idx);
+            deferred.steps_raw.push(Step::GpuWrite(shadow.clone(), address, len));
+            deferred.front.on_gpu_write(shadow_key);
         }
     }
 
@@ -9750,7 +9839,9 @@ impl HostList {
     /// Brings a texture's staging buffer up to date when the list is
     /// submitted, keeping it alive until the list is reset.
     pub(crate) fn defer_texture(&self, staging: std::sync::Arc<crate::texture::Staging>) {
-        self.deferred().steps_raw.push(Step::Texture(staging));
+        let mut deferred = self.deferred();
+        deferred.front.on_texture(&staging);
+        deferred.steps_raw.push(Step::Texture(staging));
     }
 
     /// [`HostList::defer_texture`] for an upload detiled on the card: its slices
@@ -9768,7 +9859,9 @@ impl HostList {
     /// (`crate::texture::prelude_uploads`; [`HostList::prelude_uploads`]).
     pub(crate) fn defer_prelude_upload(&self, upload: crate::texture::PreludeUpload) {
         let mut deferred = self.deferred();
-        deferred.steps_raw.push(Step::Texture(upload.staging()));
+        let staging = upload.staging();
+        deferred.front.on_texture(&staging);
+        deferred.steps_raw.push(Step::Texture(staging));
         deferred.prelude_uploads.push(upload);
     }
 
@@ -11094,6 +11187,24 @@ impl Batch {
         self.flush_spilled(gap);
     }
 
+    /// Populates `self.spans` from pre-folded [`front::ListFront`]s without
+    /// rescanning every step of every list (`VICTORY_LIST_FRONTS`).
+    fn copy_spans_from_fronts(&mut self, fronts: &[front::ListFront]) {
+        self.spans.clear();
+        self.spans_at.clear();
+        self.spans_extra.clear();
+        let (envelope, gap) = (span_envelope(), span_gap());
+        let mut last = (0, 0);
+        for front in fronts {
+            for (shadow, from, to) in &front.whole {
+                if *from < *to {
+                    self.merge_span(shadow, *from, *to - *from, envelope, gap, &mut last);
+                }
+            }
+        }
+        self.flush_spilled(gap);
+    }
+
     /// Incrementally merges `Step::Refresh` spans from `list` (e.g. `own.list()`)
     /// into an existing batch collected from `runs`, returning new `asked_ahead` ranges.
     fn extend_copy_spans(&mut self, list: &HostList) -> Vec<(usize, usize)> {
@@ -11109,6 +11220,33 @@ impl Batch {
                 && shadow.asked_ahead()
             {
                 let range = (*address, *address + *len);
+                if extra.last() != Some(&range) {
+                    extra.push(range);
+                }
+            }
+        }
+        self.flush_spilled(gap);
+        if !extra.is_empty() {
+            self.ranges.extend_from_slice(&extra);
+        }
+        extra
+    }
+
+    /// Incrementally merges a pre-folded [`front::ListFront`] (e.g. `own.list()`)
+    /// into an existing batch, returning new `asked_ahead` ranges.
+    fn extend_copy_spans_from_front(&mut self, front: &front::ListFront) -> Vec<(usize, usize)> {
+        self.spans_extra.clear();
+        let (envelope, gap) = (span_envelope(), span_gap());
+        let mut last = (0, 0);
+        let mut extra = Vec::new();
+        for (shadow, from, to) in &front.whole {
+            if *from >= *to {
+                continue;
+            }
+            if self.merge_span(shadow, *from, *to - *from, envelope, gap, &mut last)
+                && shadow.asked_ahead()
+            {
+                let range = (*from, *to);
                 if extra.last() != Some(&range) {
                     extra.push(range);
                 }
@@ -11347,10 +11485,36 @@ impl Batch {
             }
         }
         let found = front_spans(self.touches.drain(..));
-        let mut spans: Vec<_> = found
+        let spans: Vec<_> = found
             .into_iter()
             .filter_map(|(key, from, to)| Some((self.spans.get(*self.spans_at.get(&key)?)?.0.clone(), from, to)))
             .collect();
+        self.refresh_front_spans(spans, due);
+    }
+
+    /// [`Batch::refresh_front`] using pre-folded [`front::ListFront`]s
+    /// (`VICTORY_LIST_FRONTS`), avoiding rescanning every step of every list.
+    fn refresh_front_from_fronts(&mut self, fronts: &[front::ListFront], parts: &[usize]) {
+        let mut due = Vec::new();
+        if wide_textures() {
+            for front in fronts {
+                for staging in &front.textures {
+                    if self.texture_due(staging) {
+                        due.push(staging.clone());
+                    }
+                }
+            }
+        }
+        let spans = front::join_fronts(fronts, parts);
+        self.refresh_front_spans(spans, due);
+    }
+
+    /// Runs the front refresh pass over `spans` and `due` textures.
+    fn refresh_front_spans(
+        &mut self,
+        mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+        due: Vec<std::sync::Arc<crate::texture::Staging>>,
+    ) {
         self.front = true;
         for (shadow, from, to) in &spans {
             match self.ahead.entry(std::sync::Arc::as_ptr(shadow) as usize) {

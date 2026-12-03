@@ -109,22 +109,549 @@ pub(super) enum Waits {
     Yes,
 }
 
-/// Whether a step of `runs` reads one of `ranges` on the CPU.
-pub(super) fn read_by(runs: &[&HostList], mut ranges: Vec<(usize, usize)>) -> bool {
+/// Whether a step of `runs` reads one of `ranges` on the CPU (the
+/// destinations of the copies at their place that flights writing `written`
+/// keep out of title memory). With `fills` ([`fill_card`], where the
+/// submission is prepared behind those flights): not a fill that the card
+/// reads out of the copy's host copy instead ([`kept_fills`]). With
+/// [`order_aware`]: not a step that stands ahead of every such copy whose
+/// destination it reads. `count`: whether this is the one look of a
+/// submission that the frame-rate line counts ([`ORDER`]).
+///
+/// Ported from `vi-rdna4/VIctory-9070XT` (`7b47335`, GPL-3.0).
+pub(super) fn read_by(runs: &[&HostList], written: &[(usize, usize)], ranges: Vec<(usize, usize)>, fills: bool, count: bool) -> bool {
+    let (read, spared) = read_by_left(runs, written, ranges, fills, |_, _| false);
+    if count && order_aware() {
+        if read {
+            ORDER[1].fetch_add(1, Ordering::Relaxed);
+        } else if spared {
+            ORDER[0].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    read
+}
+
+/// [`read_by`], but for the copies and fills that `taken` names (their list
+/// by address, their place in it): those are done on the card in front of the
+/// lists ([`card_steps`]) and read nothing on the CPU. With the answer, and
+/// only with [`order_aware`]: whether a step that the rule without it waits
+/// for was let go on for its place ([`read_in_order`]).
+fn read_by_left(
+    runs: &[&HostList],
+    written: &[(usize, usize)],
+    mut ranges: Vec<(usize, usize)>,
+    fills: bool,
+    taken: impl Fn(usize, usize) -> bool,
+) -> (bool, bool) {
     join_ranges(&mut ranges, []);
-    runs.iter().any(|list| {
-        list.deferred().steps().iter().any(|step| match step {
-            &Step::Copy(_, src, len) | &Step::Fill(_, src, len, _) => touches(&ranges, src, src + len),
-            Step::Texture(staging) => {
-                let (at, len) = staging.memory();
-                touches(&ranges, at, at + len)
+    let carded = if fills { carded_steps(&kept_fills(runs, written)) } else { Vec::new() };
+    let order = order_aware();
+    // With `order`: the steps that read one of `ranges` or keep a
+    // destination out of title memory, in the submission's order.
+    let mut steps: Vec<InOrder> = Vec::new();
+    for list in runs {
+        let at = std::ptr::from_ref::<HostList>(list) as usize;
+        for (i, step) in list.deferred().steps().iter().enumerate() {
+            // What it reads on the CPU.
+            let read: Option<(usize, usize)> = match step {
+                Step::Fill(..) if !carded.is_empty() && carded.contains(&(at, i)) => None,
+                Step::Copy(..) | Step::Fill(..) if taken(at, i) => None,
+                &Step::Copy(_, src, len) | &Step::Fill(_, src, len, _) => Some((src, src + len)),
+                Step::Texture(staging) | Step::GpuTexture(staging, _) => {
+                    let (at, len) = staging.memory();
+                    Some((at, at + len))
+                }
+                &Step::Plane((at, len), _) => Some((at, at.saturating_add(len))),
+                Step::Host(_, (from, to)) => Some((*from, *to)),
+                Step::Placed(p) if p.from.is_some() => Some((p.src, p.src + p.len)),
+                _ => None,
+            };
+            let read = read.filter(|r| touches(&ranges, r.0, r.1));
+            if !order {
+                if read.is_some() {
+                    return (true, false);
+                }
+                continue;
             }
-            &Step::Plane((at, len), _) => touches(&ranges, at, at.saturating_add(len)),
-            Step::Host(_, (from, to)) => touches(&ranges, *from, *to),
-            Step::Placed(p) => p.from.is_some() && touches(&ranges, p.src, p.src + p.len),
-            _ => false,
-        })
-    })
+            let kept = match step {
+                Step::Placed(p) if !matches!(p.waits(written), Waits::No) => Some((p.dst, p.dst + p.len)),
+                _ => None,
+            };
+            if read.is_some() || kept.is_some() {
+                steps.push((read, kept));
+            }
+        }
+    }
+    if !order {
+        return (false, false);
+    }
+    read_in_order(&steps, written)
+}
+
+/// Whether a step that reads the destination of a copy at its place on the
+/// CPU waits for flights only where it stands behind that copy
+/// (`VICTORY_PLACED_ORDER_AWARE`, on by default; `0` to disable).
+pub(super) fn order_aware() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_ORDER_AWARE").is_none_or(|v| v != "0"))
+}
+
+/// Since the last frame-rate line, with [`order_aware`], of the one counted
+/// look a submission ([`read_by`]): waits not taken, every step that reads a
+/// copy kept out of title memory standing ahead of it; and waits taken still.
+static ORDER: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// A step, as [`read_in_order`] sees it: the title memory it reads on the
+/// CPU (from, to) if that meets the destination of a copy at its place kept
+/// out of title memory, anywhere in the submission; and the destination it
+/// keeps out itself, if it is such a copy.
+type InOrder = (Option<(usize, usize)>, Option<(usize, usize)>);
+
+/// With [`order_aware`], for the `steps` of a submission in their order and
+/// flights that may write `written` (in order, joined): whether one of them
+/// waits (it reads a destination kept out by a copy ahead of it, or bytes
+/// that flights may write), and whether one ahead of that was let go on.
+fn read_in_order(steps: &[InOrder], written: &[(usize, usize)]) -> (bool, bool) {
+    // The destinations kept out so far.
+    let mut ahead: Vec<(usize, usize)> = Vec::new();
+    let mut spared = false;
+    for &(read, kept) in steps {
+        if let Some((from, to)) = read {
+            if ahead.iter().any(|r| from < r.1 && r.0 < to) || touches(written, from, to) {
+                return (true, spared);
+            }
+            spared = true;
+        }
+        // (Behind its own read: a copy does not read what it writes.)
+        ahead.extend(kept);
+    }
+    (false, spared)
+}
+
+/// Whether a fill of upload memory that reads the destination of a copy at
+/// its place, behind that copy, is left to the card where flights keep the
+/// copy out of title memory (`VICTORY_PLACED_FILL_CARD`, on by default; `0`
+/// to disable).
+pub(super) fn fill_card() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILL_CARD").is_none_or(|v| v != "0"))
+}
+
+/// With [`fill_card`]: whether a fill whose bytes several copies at their
+/// place write between them is left to the card too
+/// (`VICTORY_PLACED_FILL_MULTI`, on by default; `0` to disable).
+pub(super) fn fill_multi() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| fill_card() && std::env::var_os("VICTORY_PLACED_FILL_MULTI").is_none_or(|v| v != "0"))
+}
+
+/// Whether steps are not given to the card in front of a submission
+/// ([`card_steps`]) where that would leave a copy at its place read on the CPU
+/// with bytes that are not there yet (`VICTORY_PLACED_STALE_FIX`, on by
+/// default; `0` to disable).
+pub(super) fn stale_fix() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_STALE_FIX").is_none_or(|v| v != "0"))
+}
+
+/// Since the last frame-rate line, with [`stale_fix`]: submissions refused to
+/// [`card_steps`] for a copy at its place that takes its source on the CPU,
+/// and for a step left on the CPU that reads a copy kept out of title memory.
+static STALE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// With [`stale_fix`], before [`card_steps`] gives steps of `runs` to the
+/// card, flights in the air writing `written`: whether a copy at its place
+/// would be read on the CPU with bytes that are not there yet (see
+/// [`stale_fix`]). `taken`: the copies and fills the card would do (their
+/// list by address, their place in it).
+pub(super) fn left_stale(runs: &[&HostList], written: &[(usize, usize)], taken: impl Fn(usize, usize) -> bool) -> bool {
+    let mut placed: Vec<(usize, usize)> = Vec::new();
+    for list in runs {
+        for step in list.deferred().steps().iter() {
+            let Step::Placed(p) = step else {
+                continue;
+            };
+            match p.waits(written) {
+                Waits::No => {}
+                Waits::ForReaders => placed.push((p.dst, p.dst + p.len)),
+                Waits::Yes => {
+                    STALE[0].fetch_add(1, Ordering::Relaxed);
+                    return true;
+                }
+            }
+        }
+    }
+    let stale = !placed.is_empty() && read_by_left(runs, written, placed, fill_card(), taken).0;
+    if stale {
+        STALE[1].fetch_add(1, Ordering::Relaxed);
+    }
+    stale
+}
+
+/// Since the last frame-rate line, with [`fill_card`]: fills left to the
+/// card; fills that waited for flights, by why ([`Stays::place`], 1 to 7);
+/// and, of the fills left to the card, those of several copies
+/// ([`fill_multi`]).
+static FILLS: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+
+/// A step of a submission, as [`fill_from`] sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Seen {
+    /// A copy at its place: its destination, the host copy of it (by
+    /// address), and whether flights keep it out of title memory.
+    Placed { dst: usize, len: usize, shadow: usize, kept: bool },
+    /// A title buffer copy done in title memory: its destination.
+    Copy { dst: usize, len: usize },
+    /// A fill of upload memory: what it reads, and whether a descriptor slot
+    /// of its own shows its memory.
+    Fill { src: usize, len: usize, slot: bool },
+    /// Shaders are declared to write a host copy (by address).
+    Shader { at: usize, len: usize, shadow: usize },
+    /// A step of ours that may write title memory anywhere.
+    Run,
+    /// Anything that writes no title memory and no host copy.
+    Other,
+}
+
+/// Why a fill that reads a copy kept out of title memory waits for flights.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stays {
+    /// Its memory is not shown by a descriptor slot of its own.
+    NoSlot,
+    /// A constant view cannot show its bytes where they lie in the host copy.
+    Place,
+    /// A copy at its place behind it writes bytes it reads (the draws that
+    /// read its slot may stand behind that copy or ahead of it).
+    Behind,
+    /// Several copies at their place ahead of it write its bytes between
+    /// them, and nothing else is in the way: [`fill_multi`] reads them on
+    /// the card.
+    Several,
+    /// It reads bytes that no copy at its place ahead of it writes: title
+    /// memory's own, which the host copy is not brought up to date with here.
+    Partly,
+    /// The copies that write its bytes write two host copies: no one view
+    /// shows them all.
+    Copies,
+    /// Something else of the submission writes its bytes, or may: a copy
+    /// done in title memory, a step of ours that runs, shaders (a declared
+    /// write that is not a copy's own); or its list is named twice in the
+    /// submission and the other time it cannot be read on the card.
+    Other,
+}
+
+impl Stays {
+    /// Its place in [`FILLS`].
+    fn place(self) -> usize {
+        match self {
+            Stays::NoSlot => 1,
+            Stays::Place => 2,
+            Stays::Behind => 3,
+            Stays::Several => 4,
+            Stays::Partly => 5,
+            Stays::Copies => 6,
+            Stays::Other => 7,
+        }
+    }
+}
+
+/// For the fill at `i` of a submission's steps `seen`: the copies at their
+/// place whose host copy holds, behind the last of them, every byte the fill
+/// would read in title memory once nothing in the air kept a copy out of it:
+/// the place of the last, and how many they are (more than one only with
+/// `multi`, [`fill_multi`]). `None`: the fill reads no copy that is kept out,
+/// and is done as ever.
+fn fill_from(seen: &[Seen], i: usize, multi: bool) -> Result<Option<(usize, usize)>, Stays> {
+    let Some(&Seen::Fill { src, len, slot }) = seen.get(i) else {
+        return Ok(None);
+    };
+    let read = (src, src + len);
+    let meets = |at: usize, n: usize| n != 0 && len != 0 && at < read.1 && read.0 < at + n;
+    if !seen.iter().any(|s| matches!(*s, Seen::Placed { dst, len, kept: true, .. } if meets(dst, len))) {
+        return Ok(None);
+    }
+    let mut copies: Vec<(usize, (usize, usize, usize))> = Vec::new();
+    for (k, s) in seen.iter().enumerate() {
+        match *s {
+            Seen::Run => return Err(Stays::Other),
+            Seen::Copy { dst, len } if meets(dst, len) => return Err(Stays::Other),
+            Seen::Placed { dst, len, shadow, .. } if meets(dst, len) => copies.push((k, (shadow, dst, len))),
+            _ => {}
+        }
+    }
+    if seen.iter().any(|s| matches!(*s, Seen::Shader { at, len, shadow } if meets(at, len) && !copies.iter().any(|c| c.1 == (shadow, at, len)))) {
+        return Err(Stays::Other);
+    }
+    let Some(&(last, (into, _, _))) = copies.last() else {
+        return Err(Stays::Other);
+    };
+    if copies.iter().any(|&(k, _)| k > i) {
+        return Err(Stays::Behind);
+    }
+    if copies.iter().any(|&(_, (shadow, _, _))| shadow != into) {
+        return Err(Stays::Copies);
+    }
+    let mut covered: Vec<(usize, usize)> = Vec::new();
+    join_ranges(&mut covered, copies.iter().map(|&(_, (_, dst, n))| (dst, dst + n)));
+    if !covered.iter().any(|r| r.0 <= read.0 && read.1 <= r.1) {
+        return Err(Stays::Partly);
+    }
+    if !slot {
+        return Err(Stays::NoSlot);
+    }
+    if copies.len() > 1 && !multi {
+        return Err(Stays::Several);
+    }
+    Ok(Some((last, copies.len())))
+}
+
+/// Whether a constant view can show `len` bytes at the card address `gpu`
+/// of a buffer that has `room` bytes from there on: views begin at a
+/// multiple of 256 bytes and are of one (64 KiB at most).
+fn fits(gpu: u64, len: usize, room: u64) -> bool {
+    const LARGEST: usize = 64 << 10;
+    len != 0 && len <= LARGEST && gpu.is_multiple_of(256) && (len as u64).next_multiple_of(256) <= room
+}
+
+/// What the card reads for a fill: the host copy, the title address, the
+/// bytes, the fill's slot (title heap, slot), and how many copies at their
+/// place wrote the bytes.
+type FromCopy = (std::sync::Arc<Shadow>, usize, usize, (usize, u32), usize);
+
+/// A fill that reads the destination of a copy at its place which flights
+/// keep out of title memory: its list (by address) and its place in it, and
+/// what the card reads instead, or why it waits.
+struct KeptFill {
+    list: usize,
+    step: usize,
+    how: Result<FromCopy, Stays>,
+    /// Whether it waits by its place too ([`order_aware`]'s rule): a copy
+    /// kept out ahead of it writes bytes it reads, or flights may.
+    behind: bool,
+}
+
+/// Those of `runs`, with flights in the air that may write `written`.
+fn kept_fills(runs: &[&HostList], written: &[(usize, usize)]) -> Vec<KeptFill> {
+    let mut seen = Vec::new();
+    let mut steps = Vec::new();
+    let mut kept: Vec<(usize, usize)> = Vec::new();
+    for list in runs {
+        let at = std::ptr::from_ref::<HostList>(list) as usize;
+        for (i, step) in list.deferred().steps().iter().enumerate() {
+            seen.push(match step {
+                Step::Placed(p) => {
+                    let keeps = !matches!(p.waits(written), Waits::No);
+                    if keeps {
+                        kept.push((p.dst, p.dst + p.len));
+                    }
+                    Seen::Placed {
+                        dst: p.dst,
+                        len: p.len,
+                        shadow: std::sync::Arc::as_ptr(&p.shadow) as usize,
+                        kept: keeps,
+                    }
+                }
+                &Step::Copy(dst, _, len) => Seen::Copy { dst, len },
+                Step::Fill(_, src, len, to) => Seen::Fill {
+                    src: *src,
+                    len: *len,
+                    slot: matches!(to, Some(card_steps::FillTo::Slot(..))),
+                },
+                Step::GpuWrite(shadow, at, len) => Seen::Shader {
+                    at: *at,
+                    len: *len,
+                    shadow: std::sync::Arc::as_ptr(shadow) as usize,
+                },
+                Step::Run(_) => Seen::Run,
+                _ => Seen::Other,
+            });
+            steps.push((at, i));
+        }
+    }
+    if kept.is_empty() {
+        return Vec::new();
+    }
+    join_ranges(&mut kept, []);
+    let multi = fill_multi();
+    let step_of = |(at, i): (usize, usize)| runs.iter().find(|l| std::ptr::from_ref::<HostList>(l) as usize == at).map(|l| (l, i));
+    let mut out = Vec::new();
+    for (i, s) in seen.iter().enumerate() {
+        let &Seen::Fill { src, len, .. } = s else {
+            continue;
+        };
+        if !touches(&kept, src, src + len) {
+            continue;
+        }
+        let how = match fill_from(&seen, i, multi) {
+            Ok(None) => continue,
+            Err(why) => Err(why),
+            Ok(Some((place, copies))) => {
+                let shadow = step_of(steps[place]).and_then(|(list, k)| match list.deferred().steps().get(k) {
+                    Some(Step::Placed(p)) => Some(p.shadow.clone()),
+                    _ => None,
+                });
+                let slot = step_of(steps[i]).and_then(|(list, k)| match list.deferred().steps().get(k) {
+                    Some(Step::Fill(_, _, _, Some(card_steps::FillTo::Slot(heap, index)))) => Some((*heap, *index)),
+                    _ => None,
+                });
+                match (shadow, slot) {
+                    (Some(shadow), Some(slot)) => {
+                        let inside = !shadow.in_place()
+                            && shadow.offset_in(src as u64).is_some()
+                            && shadow.offset_in((src + len - 1) as u64).is_some();
+                        let offset = if inside { shadow.offset(src as u64) } else { 0 };
+                        // SAFETY: a live buffer.
+                        let gpu = unsafe { shadow.buffer.GetGPUVirtualAddress() } + offset;
+                        match inside && fits(gpu, len, shadow.width().saturating_sub(offset)) {
+                            true => Ok((shadow, src, len, slot, copies)),
+                            false => Err(Stays::Place),
+                        }
+                    }
+                    _ => Err(Stays::Other),
+                }
+            }
+        };
+        let meets = |at: usize, n: usize| n != 0 && len != 0 && at < src + len && src < at + n;
+        let behind = touches(written, src, src + len)
+            || seen[..i].iter().any(|s| matches!(*s, Seen::Placed { dst, len, kept: true, .. } if meets(dst, len)));
+        out.push(KeptFill {
+            list: steps[i].0,
+            step: steps[i].1,
+            how,
+            behind,
+        });
+    }
+    out
+}
+
+/// The steps of `fills` that the card reads (their list by address, their
+/// place in it). A list that a submission names twice has each step twice:
+/// only if both can be.
+fn carded_steps(fills: &[KeptFill]) -> Vec<(usize, usize)> {
+    let waits = |f: &KeptFill| fills.iter().any(|g| (g.list, g.step) == (f.list, f.step) && g.how.is_err());
+    fills.iter().filter(|f| !waits(f)).map(|f| (f.list, f.step)).collect()
+}
+
+/// With [`fill_card`], where `runs` are about to wait for the flights that
+/// write `written` because a step reads a copy at its place: the fills among
+/// those steps are counted for the frame-rate line, by why they wait.
+pub(super) fn fills_stayed(runs: &[&HostList], written: &[(usize, usize)]) {
+    if !fill_card() {
+        return;
+    }
+    let fills = kept_fills(runs, written);
+    let carded = carded_steps(&fills);
+    let order = order_aware();
+    for f in &fills {
+        if order && !f.behind {
+            continue;
+        }
+        let why = match &f.how {
+            Err(why) => why.place(),
+            Ok(_) if !carded.contains(&(f.list, f.step)) => Stays::Other.place(),
+            Ok(_) => continue,
+        };
+        FILLS[why].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The fills of a submission that the card reads out of a host copy
+/// ([`fill_card`]): the CPU leaves them out.
+#[derive(Default)]
+pub(super) struct Carded(Vec<(usize, usize)>);
+
+impl Carded {
+    /// Whether step `i` of `list` is one.
+    pub(super) fn takes(&self, list: &HostList, i: usize) -> bool {
+        !self.0.is_empty() && self.0.contains(&(std::ptr::from_ref(list) as usize, i))
+    }
+}
+
+/// Under the submission lock, before the steps of `runs` are done, with
+/// `air` what flights may write now (what the steps go by): the fills that
+/// read a copy at its place which `air` keeps out of title memory, and can
+/// be read on the card ([`fill_card`]), have their slots pointed at the
+/// copy's host copy. Not those `taken` otherwise ([`card_steps`]).
+pub(super) fn fills_on_card(runs: &[&HostList], air: &[(usize, usize)], taken: impl Fn(&HostList, usize) -> bool) -> Carded {
+    if !fill_card() || air.is_empty() {
+        return Carded::default();
+    }
+    // (Most submissions have no copy at its place.)
+    let placed = |l: &&HostList| {
+        l.deferred()
+            .steps()
+            .iter()
+            .any(|s| matches!(s, Step::Placed(p) if !matches!(p.waits(air), Waits::No)))
+    };
+    if !runs.iter().any(placed) {
+        return Carded::default();
+    }
+    let fills = kept_fills(runs, air);
+    let steps = carded_steps(&fills);
+    let mut out = Vec::new();
+    for f in &fills {
+        let Ok((shadow, src, len, (heap, index), copies)) = &f.how else {
+            continue;
+        };
+        let Some(list) = runs.iter().find(|l| std::ptr::from_ref::<HostList>(l) as usize == f.list) else {
+            continue;
+        };
+        if !steps.contains(&(f.list, f.step)) || out.contains(&(f.list, f.step)) || taken(list, f.step) {
+            continue;
+        }
+        // SAFETY: a live buffer.
+        let gpu = unsafe { shadow.buffer.GetGPUVirtualAddress() } + shadow.offset(*src as u64);
+        // (A heap that is gone: nothing can read the slot. The list holds
+        // the host copy via `Step::Placed`; the slot holds its buffer.)
+        crate::descriptor::constant_slot(*heap, *index, &shadow.buffer, gpu, *len as u32);
+        FILLS[0].fetch_add(1, Ordering::Relaxed);
+        if *copies > 1 {
+            FILLS[8].fetch_add(1, Ordering::Relaxed);
+        }
+        out.push((f.list, f.step));
+    }
+    Carded(out)
+}
+
+/// For the frame-rate line.
+pub(super) fn log_fills(frames: f64) {
+    let n: Vec<f64> = FILLS.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let stale: Vec<f64> = STALE.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    if stale_fix() && stale.iter().any(|v| *v != 0.0) {
+        tracing::info!(
+            "submissions refused to card_steps per frame (VICTORY_PLACED_STALE_FIX): {:.2} ({:.2} CPU-source placed copy, {:.2} CPU step reading kept placed copy)",
+            stale[0] + stale[1],
+            stale[0],
+            stale[1],
+        );
+    }
+    let order: Vec<f64> = ORDER.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    if order_aware() && order.iter().any(|v| *v != 0.0) {
+        tracing::info!(
+            "placed-copy waits per frame (VICTORY_PLACED_ORDER_AWARE): {:.2} spared (reader ahead of copy), {:.2} waited",
+            order[0],
+            order[1],
+        );
+    }
+    if n.iter().all(|v| *v == 0.0) {
+        return;
+    }
+    tracing::info!(
+        "placed fills on card per frame (VICTORY_PLACED_FILL_CARD={}, multi={}): {:.2} on card ({:.2} multi-copy); {:.2} waited \
+         (no_slot={:.2}, place={:.2}, behind={:.2}, several={:.2}, partly={:.2}, copies={:.2}, other={:.2})",
+        if fill_card() { "on" } else { "off" },
+        if fill_multi() { "on" } else { "off" },
+        n[0],
+        n[8],
+        n[1..8].iter().sum::<f64>(),
+        n[1],
+        n[2],
+        n[3],
+        n[4],
+        n[5],
+        n[6],
+        n[7],
+    );
 }
 
 /// Whether the host device supports D3D12 Enhanced Barriers (`ID3D12GraphicsCommandList7::Barrier`).
@@ -300,6 +827,214 @@ impl HostList {
 
 #[cfg(test)]
 mod tests {
+    use super::{InOrder, Seen, Stays, fill_from, fits, read_in_order};
+
+    /// A step that reads `from..to`, which meets a destination kept out.
+    fn reads(from: usize, to: usize) -> InOrder {
+        (Some((from, to)), None)
+    }
+
+    /// A copy at its place kept out of title memory, to `from..to`.
+    fn keeps(from: usize, to: usize) -> InOrder {
+        (None, Some((from, to)))
+    }
+
+    /// `VICTORY_PLACED_ORDER_AWARE`: a step ahead of the copy whose
+    /// destination it reads does not wait; one behind it does.
+    #[test]
+    fn a_step_ahead_of_the_copy_it_reads_does_not_wait() {
+        let written = [(0x10_0000, 0x20_0000)];
+        assert_eq!(read_in_order(&[reads(0x1000, 0x1230), keeps(0x1000, 0x1230)], &written), (false, true));
+        assert_eq!(read_in_order(&[keeps(0x1000, 0x1230), reads(0x1000, 0x1230)], &written), (true, false));
+        assert_eq!(read_in_order(&[keeps(0x1000, 0x1230), reads(0x122f, 0x2000)], &written), (true, false));
+        assert_eq!(read_in_order(&[keeps(0x1000, 0x1230), reads(0x800, 0x1001)], &written), (true, false));
+        let steps = [reads(0x1000, 0x1230), keeps(0x1000, 0x1230), reads(0x1000, 0x1230)];
+        assert_eq!(read_in_order(&steps, &written), (true, true));
+        let steps = [
+            keeps(0x1000, 0x1100),
+            reads(0x2000, 0x2100),
+            keeps(0x2000, 0x2100),
+            reads(0x3000, 0x3100),
+            keeps(0x3000, 0x3100),
+        ];
+        assert_eq!(read_in_order(&steps, &written), (false, true));
+        let steps = [keeps(0x1000, 0x1100), keeps(0x2000, 0x2100), reads(0x2000, 0x2100)];
+        assert_eq!(read_in_order(&steps, &written), (true, false));
+        assert_eq!(read_in_order(&[keeps(0x1000, 0x1230)], &written), (false, false));
+        assert_eq!(read_in_order(&[], &written), (false, false));
+    }
+
+    /// A step ahead of the copy waits still where flights may write what it
+    /// reads: the landing would change those bytes under it.
+    #[test]
+    fn a_step_ahead_of_the_copy_waits_for_what_flights_write() {
+        let steps = [reads(0x1000, 0x1230), keeps(0x1000, 0x1230)];
+        for written in [[(0x1000, 0x1230)], [(0x1200, 0x4000)], [(0, 0x1001)]] {
+            assert_eq!(read_in_order(&steps, &written), (true, false), "{written:?}");
+        }
+        for written in [[(0x1230, 0x4000)], [(0, 0x1000)]] {
+            assert_eq!(read_in_order(&steps, &written), (false, true), "{written:?}");
+        }
+        assert_eq!(read_in_order(&steps, &[]), (false, true));
+    }
+
+    /// A copy at its place that takes its source on the CPU is a reader and
+    /// a copy at once: it reads ahead of what it writes, and what stands
+    /// behind it reads its destination.
+    #[test]
+    fn a_copy_that_reads_on_the_cpu_stands_ahead_of_itself() {
+        let written = [(0x10_0000, 0x20_0000)];
+        let both: InOrder = (Some((0x1000, 0x1100)), Some((0x1000, 0x1100)));
+        assert_eq!(read_in_order(&[both], &written), (false, true));
+        assert_eq!(read_in_order(&[both, both], &written), (true, true));
+        let chain: [InOrder; 2] = [(None, Some((0x1000, 0x1100))), (Some((0x1000, 0x1100)), Some((0x2000, 0x2100)))];
+        assert_eq!(read_in_order(&chain, &written), (true, false));
+    }
+
+    fn placed(dst: usize, len: usize, kept: bool) -> Seen {
+        Seen::Placed { dst, len, shadow: 7, kept }
+    }
+
+    fn placed_in(shadow: usize, dst: usize, len: usize) -> Seen {
+        Seen::Placed { dst, len, shadow, kept: true }
+    }
+
+    fn fill(src: usize, len: usize) -> Seen {
+        Seen::Fill { src, len, slot: true }
+    }
+
+    fn both(seen: &[Seen], i: usize) -> [Result<Option<(usize, usize)>, Stays>; 2] {
+        [fill_from(seen, i, false), fill_from(seen, i, true)]
+    }
+
+    #[test]
+    fn a_fill_behind_the_copy_it_reads_is_left_to_the_card() {
+        let own = Seen::Shader { at: 0x1000, len: 0x230, shadow: 7 };
+        let seen = [Seen::Other, own, placed(0x1000, 0x230, true), Seen::Other, fill(0x1000, 0x230), fill(0x9000, 64)];
+        assert_eq!(both(&seen, 4), [Ok(Some((2, 1))); 2]);
+        let seen = [placed(0x1000, 0x230, true), fill(0x1100, 0x130), fill(0x1000, 1), fill(0x1000, 0x230)];
+        for i in [1, 2, 3] {
+            assert_eq!(both(&seen, i), [Ok(Some((0, 1))); 2], "{i}");
+        }
+        let seen = [placed(0x1000, 0x100, true), placed(0x1100, 0x100, true), fill(0x1100, 0x100), fill(0x1000, 0x100)];
+        assert_eq!(both(&seen, 2), [Ok(Some((1, 1))); 2]);
+        assert_eq!(both(&seen, 3), [Ok(Some((0, 1))); 2]);
+    }
+
+    #[test]
+    fn a_fill_that_reads_no_kept_copy_is_the_cpus() {
+        let seen = [placed(0x1000, 0x230, false), fill(0x1000, 0x230), placed(0x2000, 0x100, true), fill(0x2100, 64), fill(0x1ff0, 16)];
+        for i in [1, 3, 4, 0, 2, 9] {
+            assert_eq!(both(&seen, i), [Ok(None); 2], "{i}");
+        }
+        assert_eq!(both(&[placed(0x1000, 0x230, true), fill(0x1000, 0)], 1), [Ok(None); 2]);
+    }
+
+    #[test]
+    fn a_fill_whose_bytes_something_else_writes_waits() {
+        let kept = placed(0x1000, 0x230, true);
+        let stays = |seen: &[Seen], i: usize, why: Stays| assert_eq!(both(seen, i), [Err(why); 2], "{seen:?}");
+        stays(&[fill(0x1000, 0x230), kept], 0, Stays::Behind);
+        stays(&[kept, fill(0x1000, 0x231)], 1, Stays::Partly);
+        stays(&[kept, fill(0xfff, 2)], 1, Stays::Partly);
+        stays(&[kept, fill(0x1000, 0x230), placed(0x1200, 0x100, true)], 1, Stays::Behind);
+        stays(&[kept, Seen::Copy { dst: 0x1220, len: 0x100 }, fill(0x1000, 0x230)], 2, Stays::Other);
+        stays(&[kept, fill(0x1000, 0x230), Seen::Copy { dst: 0x800, len: 0x801 }], 1, Stays::Other);
+        stays(&[kept, fill(0x1000, 0x230), Seen::Run], 1, Stays::Other);
+        stays(&[kept, Seen::Shader { at: 0x1000, len: 0x230, shadow: 8 }, fill(0x1000, 0x230)], 2, Stays::Other);
+        stays(&[kept, fill(0x1000, 0x230), Seen::Shader { at: 0x1000, len: 0x240, shadow: 7 }], 1, Stays::Other);
+        let seen = [
+            kept,
+            Seen::Copy { dst: 0x1230, len: 0x100 },
+            placed(0x800, 0x800, true),
+            Seen::Shader { at: 0x1230, len: 8, shadow: 9 },
+            fill(0x1000, 0x230),
+        ];
+        assert_eq!(both(&seen, 4), [Ok(Some((0, 1))); 2]);
+    }
+
+    #[test]
+    fn a_fill_of_several_copies_ahead_is_left_to_the_card_with_multi() {
+        let several = |seen: &[Seen], i: usize, last: usize, n: usize| {
+            assert_eq!(both(seen, i), [Err(Stays::Several), Ok(Some((last, n)))], "{seen:?}");
+        };
+        let (a, b) = (placed(0x1000, 0x100, true), placed(0x1100, 0x100, true));
+        several(&[a, b, fill(0x1000, 0x200)], 2, 1, 2);
+        several(&[b, Seen::Other, a, fill(0x1080, 0x100)], 3, 2, 2);
+        several(&[placed(0x1000, 0x180, true), Seen::Other, placed(0x1100, 0x130, true), fill(0x1040, 0x1c0)], 3, 2, 2);
+        let kept = placed(0x1000, 0x230, true);
+        several(&[kept, kept, fill(0x1000, 0x230)], 2, 1, 2);
+        several(&[kept, kept, kept, fill(0x1010, 0x20)], 3, 2, 3);
+        several(&[placed(0x1000, 0x10, false), kept, fill(0x1000, 0x230)], 2, 1, 2);
+        several(&[kept, placed(0x1000, 0x10, false), fill(0x1000, 0x230)], 2, 1, 2);
+        let seen = [
+            Seen::Shader { at: 0x1000, len: 0x100, shadow: 7 },
+            a,
+            Seen::Shader { at: 0x1100, len: 0x100, shadow: 7 },
+            b,
+            fill(0x1000, 0x200),
+        ];
+        several(&seen, 4, 3, 2);
+        let seen = [kept, fill(0x1000, 0x230), kept, fill(0x1000, 0x230)];
+        assert_eq!(both(&seen, 1), [Err(Stays::Behind); 2]);
+        several(&seen, 3, 2, 2);
+    }
+
+    #[test]
+    fn a_fill_of_several_copies_waits_where_the_card_would_not_read_the_same() {
+        let (a, b) = (placed(0x1000, 0x100, true), placed(0x1100, 0x100, true));
+        let stays = |seen: &[Seen], i: usize, why: Stays| assert_eq!(both(seen, i), [Err(why); 2], "{seen:?}");
+        stays(&[placed(0x1000, 0xd0, true), placed(0x1100, 0xd0, true), fill(0x1000, 0x1d0)], 2, Stays::Partly);
+        stays(&[a, b, fill(0x1000, 0x201)], 2, Stays::Partly);
+        stays(&[a, b, fill(0xfff, 0x200)], 2, Stays::Partly);
+        stays(&[placed_in(7, 0x1000, 0x100), placed_in(8, 0x1100, 0x100), fill(0x1000, 0x200)], 2, Stays::Copies);
+        stays(&[a, fill(0x1000, 0x200), b], 1, Stays::Behind);
+        stays(&[a, b, Seen::Copy { dst: 0x11f0, len: 0x20 }, fill(0x1000, 0x200)], 3, Stays::Other);
+        stays(&[a, b, fill(0x1000, 0x200), Seen::Run], 2, Stays::Other);
+        stays(&[a, b, Seen::Shader { at: 0x1000, len: 0x200, shadow: 7 }, fill(0x1000, 0x200)], 3, Stays::Other);
+        stays(&[a, b, Seen::Fill { src: 0x1000, len: 0x200, slot: false }], 2, Stays::NoSlot);
+    }
+
+    #[test]
+    fn which_copies_are_kept_out_does_not_change_what_the_card_reads() {
+        let seen = |kept: [bool; 2]| [placed(0x1000, 0x100, kept[0]), placed(0x1100, 0x100, kept[1]), fill(0x1000, 0x200)];
+        for kept in [[true, true], [true, false], [false, true]] {
+            assert_eq!(fill_from(&seen(kept), 2, true), Ok(Some((1, 2))), "{kept:?}");
+        }
+        assert_eq!(both(&seen([false, false]), 2), [Ok(None); 2]);
+        assert_eq!(both(&[placed(0x1000, 0x200, true), fill(0x1000, 0x200)], 1), [Ok(Some((0, 1))); 2]);
+        assert_eq!(both(&[placed(0x1000, 0x200, false), fill(0x1000, 0x200)], 1), [Ok(None); 2]);
+    }
+
+    #[test]
+    fn a_fill_without_a_slot_waits() {
+        let bare = Seen::Fill { src: 0x1000, len: 0x230, slot: false };
+        assert_eq!(both(&[placed(0x1000, 0x230, true), bare], 1), [Err(Stays::NoSlot); 2]);
+        assert_eq!(both(&[bare, placed(0x1000, 0x230, true)], 0), [Err(Stays::Behind); 2]);
+        assert_eq!(both(&[placed(0x1000, 0x230, false), bare], 1), [Ok(None); 2]);
+    }
+
+    #[test]
+    fn every_reason_to_wait_has_its_own_counter() {
+        let all = [Stays::NoSlot, Stays::Place, Stays::Behind, Stays::Several, Stays::Partly, Stays::Copies, Stays::Other];
+        let places: Vec<usize> = all.iter().map(|why| why.place()).collect();
+        assert_eq!(places, (1..=7).collect::<Vec<usize>>());
+        assert_eq!(super::FILLS.len(), 9);
+    }
+
+    #[test]
+    fn a_constant_view_shows_the_host_copy_only_where_it_fits() {
+        for len in [0xd0, 0x120, 0x230] {
+            assert!(fits(0x7_0000, len, 1 << 16));
+        }
+        assert!(fits(0x7_0100, 0x100, 0x100));
+        assert!(!fits(0x7_0100, 0x101, 0x100));
+        assert!(!fits(0x7_0010, 0x40, 1 << 16));
+        assert!(!fits(0x7_0000, 0, 1 << 16));
+        assert!(fits(0x7_0000, 64 << 10, 1 << 16));
+        assert!(!fits(0x7_0000, (64 << 10) + 1, 1 << 20));
+    }
+
     /// What copies with two sides cost to make (ignored: a measurement for
     /// `VICTORY_CARD_ALL`): buffers of 64 KiB on the card and in the PC's
     /// memory.
