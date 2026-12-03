@@ -27,10 +27,11 @@ mod crash;
 pub mod frame_rate;
 mod hooks;
 pub mod prepare;
-pub(crate) mod publish;
-pub mod resolve;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;
+pub(crate) mod publish;
+pub mod resolve;
+pub mod rt_preset;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod stacks;
 #[cfg(windows)]
