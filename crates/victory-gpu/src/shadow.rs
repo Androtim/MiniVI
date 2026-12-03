@@ -3252,6 +3252,10 @@ pub(crate) fn write_combined_freed(at: usize, len: usize) {
     });
 }
 
+pub(crate) fn write_combined_ranges() -> Vec<(u64, u64)> {
+    WRITE_COMBINED.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// Whether all of `[start, start + len)` lies in write-combined title memory
 /// (in one region the title asked for so: regions are hundreds of MB to GB).
 fn is_write_combined(start: u64, len: u64) -> bool {
