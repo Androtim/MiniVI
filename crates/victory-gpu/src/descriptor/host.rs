@@ -10886,6 +10886,1329 @@ mod pending_copies_tests {
         heap.release_batch(&[(heap.id(), s0, 2)]);
         check_alive("after release_batch");
     }
+
+    #[test]
+    fn pending_copies_gpu_readback() {
+        use windows::core::Interface;
+        let Some(host) = host() else {
+            return;
+        };
+        let Some(heap) = HostHeap::new(false, 64) else {
+            return;
+        };
+        const N: usize = 80;
+        let first = heap.dynamic(N as u32).expect("80 dynamic slots");
+        // Also allocate a gap + second dynamic range in the SAME PendingCopies batch so `dst_ranges > 1`
+        // AND `src_ranges > 1` in `CopyDescriptors`!
+        let gap = heap.dynamic(5).expect("gap slots");
+        let second_base = heap.dynamic(12).expect("second table slots");
+        let check_alive = |step: &str| {
+            let reason = unsafe { host.device.GetDeviceRemovedReason() };
+            assert!(reason.is_ok(), "device removed at {step}: {reason:?}");
+        };
+
+        // 1. Constant upload buffer for commit_direct_cbv (5 x 256-byte slices).
+        let (cb_buf, cb_ptr) = host.upload_buffer(5 * 256).expect("cb upload");
+        let cb_base_gpu = unsafe { cb_buf.GetGPUVirtualAddress() };
+        for i in 0..5u32 {
+            // SAFETY: within 5 * 256 mapped upload buffer.
+            unsafe {
+                let p = cb_ptr.add(i as usize * 256).cast::<u32>();
+                p.write(0x1111_0000 + i);
+                p.add(1).write(0xAAAA_0000 + i);
+            }
+        }
+
+        // 2. Shadow-backed memory for Buffer SRVs (`ByteAddressBuffer`).
+        // Allocate aligned region of 72 * 256 bytes.
+        let backing = vec![0u32; (72 * 256 + 4096) / 4];
+        let mem_base = (backing.as_ptr() as u64).next_multiple_of(4096);
+        let mem_len = 72 * 256u64;
+        // Write unique u32 marker at each 256-byte slot BEFORE shadow lookup or copy.
+        for i in 0..72usize {
+            let p = (mem_base as *mut u32).wrapping_add(i * 64);
+            // SAFETY: inside `backing`.
+            unsafe { p.write(0x2222_0000 + i as u32) };
+        }
+        // Build Placed ByteAddressBuffer View helper.
+        let make_raw_view = |idx: usize| -> View {
+            let resource: [u32; 14] = [1, 0, 0, 0, 256, 0, 1, 1 | (1 << 16), 0, 1, 0, 1, 0, 0];
+            let mut desc = [0u32; 16];
+            desc[..10].copy_from_slice(&[39, 1, 5768, 0, 0, 0, 64, 0, 1, 0]);
+            let addr = mem_base + (idx as u64) * 256;
+            desc[10] = addr as u32;
+            desc[11] = (addr >> 32) as u32;
+            View::Placed(false, resource, desc)
+        };
+        // Ensure a single Shadow covers [mem_base..mem_base + mem_len) by calling shadow::find,
+        // and prepare a source upload buffer to copy backing bytes into shadow.buffer.
+        let shadow = crate::shadow::find(mem_base, mem_len).expect("shadow");
+        let (srv_src_up, srv_src_ptr) = host.upload_buffer(shadow.width().max(mem_len)).expect("srv upload");
+        // SAFETY: mapped upload buffer >= mem_len bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(mem_base as *const u8, srv_src_ptr, mem_len as usize);
+        }
+
+        // Record descriptor slots for all 72 SRVs so `make_listed_batched` works.
+        let mut slot_mem = vec![[0u32; 4]; 72];
+        let mut words_list = Vec::with_capacity(72);
+        let mut views_list = Vec::with_capacity(72);
+        for i in 0..72usize {
+            let v = make_raw_view(i);
+            let h = slot_mem[i].as_mut_ptr() as u64;
+            crate::descriptor::record(h, v.clone());
+            words_list.push(crate::descriptor::record_at(h).expect("words"));
+            views_list.push(v);
+        }
+
+        // 3. Create 2 R32_UINT 1x1 Texture2Ds to verify Texture2D descriptors copied via PendingCopies.
+        let make_tex = |tag: &str| -> ID3D12Resource {
+            let mut t: Option<ID3D12Resource> = None;
+            let td = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 1,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                ..Default::default()
+            };
+            let hp = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            unsafe {
+                host.device.CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut t)
+            }
+            .expect(tag);
+            t.unwrap()
+        };
+        let tex0 = make_tex("tex0");
+        let tex1 = make_tex("tex1");
+        let (tex_up, tex_up_ptr) = host.upload_buffer(1024).expect("tex upload");
+        unsafe {
+            tex_up_ptr.cast::<u32>().write(0xCAFE_0001);
+            tex_up_ptr.add(512).cast::<u32>().write(0xCAFE_0002);
+        }
+
+        // Allocate a scratch non-shader-visible heap just to create the 2 Texture2D SRVs into PendingCopies,
+        // exercising mixed non-listed CPU handles as well as ListViews & PendingStage.
+        let tex_cpu_heap: ID3D12DescriptorHeap = unsafe {
+            host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 2,
+                ..Default::default()
+            })
+        }
+        .unwrap();
+        let tex_step = unsafe {
+            host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize
+        };
+        let tex_h0 = unsafe { tex_cpu_heap.GetCPUDescriptorHandleForHeapStart() };
+        let tex_h1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: tex_h0.ptr + tex_step };
+        let tex_srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+            },
+        };
+        unsafe {
+            host.device.CreateShaderResourceView(&tex0, Some(&tex_srv_desc), tex_h0);
+            host.device.CreateShaderResourceView(&tex1, Some(&tex_srv_desc), tex_h1);
+        }
+
+        // Populate all 80 dynamic slots + 12 second-table slots via PendingCopies mixing every path!
+        const TOTAL_OUT: usize = N + 12;
+        let mut expected = [0u32; TOTAL_OUT];
+        {
+            let mut copies = PendingCopies::new();
+            // Slots 0..4: commit_direct_cbv, writing slot 3 before slot 2, then overwriting slot 2!
+            heap.commit_direct_cbv(first, cb_buf.clone(), cb_base_gpu, cb_base_gpu, 256, &mut copies);
+            heap.commit_direct_cbv(first + 1, cb_buf.clone(), cb_base_gpu, cb_base_gpu + 256, 256, &mut copies);
+            heap.commit_direct_cbv(first + 3, cb_buf.clone(), cb_base_gpu, cb_base_gpu + 3 * 256, 256, &mut copies);
+            heap.commit_direct_cbv(first + 2, cb_buf.clone(), cb_base_gpu, cb_base_gpu + 2 * 256, 256, &mut copies);
+            heap.commit_direct_cbv(first + 2, cb_buf.clone(), cb_base_gpu, cb_base_gpu + 4 * 256, 256, &mut copies);
+            expected[0] = 0x1111_0000;
+            expected[1] = 0x1111_0001;
+            expected[2] = 0x1111_0004;
+            expected[3] = 0x1111_0003;
+
+            // Slots 4..76: Buffer SRVs mixing make_listed_batched, make_at_settled, make_null_settled, duplicates, and out-of-order.
+            let rec = 0x7777_0001u64;
+            let mut order: Vec<usize> = (0..72).collect();
+            order.swap(68, 70); // force unsorted flush on second chunk
+            for &i in &order {
+                let slot = first + 4 + i as u32;
+                if i == 10 || i == 65 {
+                    heap.make_null_settled(slot, &mut copies);
+                    expected[4 + i] = 0;
+                } else if i % 5 == 0 {
+                    heap.make_at_settled(slot, &views_list[i], &mut copies);
+                    expected[4 + i] = 0x2222_0000 + i as u32;
+                } else {
+                    // Also make slot 8 and 9 share `words_list[8]` to test repeated ListViews handle in one batch.
+                    let wi = if i == 9 { 8 } else { i };
+                    assert!(heap.make_listed_batched(rec, words_list[wi], slot, &mut copies).is_some());
+                    expected[4 + i] = 0x2222_0000 + wi as u32;
+                }
+            }
+
+            // Slots 76..80: Texture2D SRVs + null, pushing from external non-shader-visible heap into same PendingCopies!
+            copies.bind_heap(heap.id(), heap.step as usize);
+            copies.push_entry(CopyEntry {
+                dst_slot: first + 76,
+                dst: heap.cpu_inner(first + 76, true),
+                src: tex_h0,
+                src_step: tex_step,
+                src_tag: SRC_TAG_LISTED,
+            });
+            copies.push_entry(CopyEntry {
+                dst_slot: first + 77,
+                dst: heap.cpu_inner(first + 77, true),
+                src: tex_h1,
+                src_step: tex_step,
+                src_tag: SRC_TAG_LISTED,
+            });
+            heap.make_null_settled(first + 78, &mut copies);
+            heap.make_null_settled(first + 79, &mut copies);
+            expected[76] = 0xCAFE_0001;
+            expected[77] = 0xCAFE_0002;
+            expected[78] = 0;
+            expected[79] = 0;
+
+            // Second discontiguous range [second_base..second_base+12) in the SAME PendingCopies batch!
+            heap.commit_direct_cbv(second_base, cb_buf.clone(), cb_base_gpu, cb_base_gpu + 256, 256, &mut copies);
+            heap.commit_direct_cbv(second_base + 1, cb_buf.clone(), cb_base_gpu, cb_base_gpu + 3 * 256, 256, &mut copies);
+            expected[80] = 0x1111_0001;
+            expected[81] = 0x1111_0003;
+            for k in 0..10u32 {
+                let slot = second_base + 2 + k;
+                let idx = (k as usize) * 3;
+                if k % 3 == 0 {
+                    heap.make_at_settled(slot, &views_list[idx], &mut copies);
+                } else {
+                    assert!(heap.make_listed_batched(rec, words_list[idx], slot, &mut copies).is_some());
+                }
+                expected[82 + k as usize] = 0x2222_0000 + idx as u32;
+            }
+
+            copies.flush();
+        }
+        check_alive("after PendingCopies flush");
+
+        const SHADER: &str = r#"
+#define RS "DescriptorTable(CBV(b0, numDescriptors=4), SRV(t0, numDescriptors=72), SRV(t0, numDescriptors=4, space=1)), DescriptorTable(CBV(b0, numDescriptors=2, space=2), SRV(t0, numDescriptors=10, space=2)), UAV(u0)"
+struct Cb { uint4 v; };
+ConstantBuffer<Cb> cb[4] : register(b0);
+ByteAddressBuffer srv[72] : register(t0);
+Texture2D<uint> tex[4] : register(t0, space1);
+ConstantBuffer<Cb> cb2[2] : register(b0, space2);
+ByteAddressBuffer srv2[10] : register(t0, space2);
+RWByteAddressBuffer out_buf : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() {
+    for (uint i = 0; i < 4; i++) {
+        out_buf.Store(i * 4, cb[i].v.x);
+    }
+    for (uint j = 0; j < 72; j++) {
+        out_buf.Store((4 + j) * 4, srv[j].Load(0));
+    }
+    for (uint k = 0; k < 4; k++) {
+        out_buf.Store((76 + k) * 4, tex[k].Load(int3(0, 0, 0)));
+    }
+    for (uint m = 0; m < 2; m++) {
+        out_buf.Store((80 + m) * 4, cb2[m].v.x);
+    }
+    for (uint p = 0; p < 10; p++) {
+        out_buf.Store((82 + p) * 4, srv2[p].Load(0));
+    }
+}
+"#;
+        let code = crate::host::compile(SHADER, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+            .expect("compile shader");
+        unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).unwrap();
+            let pso: ID3D12PipelineState = host
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                })
+                .unwrap();
+
+            let mut out_res: Option<ID3D12Resource> = None;
+            let mut rb_res: Option<ID3D12Resource> = None;
+            let buf_desc = |flags, width| D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: width,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: flags,
+                ..Default::default()
+            };
+            host.device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &buf_desc(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, 512),
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    None,
+                    &mut out_res,
+                )
+                .unwrap();
+            host.device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &buf_desc(D3D12_RESOURCE_FLAG_NONE, 512),
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut rb_res,
+                )
+                .unwrap();
+            let out_res = out_res.unwrap();
+            let rb_res = rb_res.unwrap();
+
+            let alloc: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList =
+                host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+
+            let barrier = |res: &ID3D12Resource, before, after| D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: before,
+                        StateAfter: after,
+                    }),
+                },
+            };
+
+            // Upload shadow buffer bytes (only needed if shadow isn't ALREADY upload/same buffer; transition works if DEFAULT)
+            let mut heap_props = D3D12_HEAP_PROPERTIES::default();
+            shadow.buffer.GetHeapProperties(Some(&mut heap_props), None).unwrap();
+            if heap_props.Type == D3D12_HEAP_TYPE_UPLOAD {
+                let mut p = std::ptr::null_mut();
+                shadow.buffer.Map(0, None, Some(&mut p)).unwrap();
+                std::ptr::copy_nonoverlapping(mem_base as *const u8, p.cast::<u8>().add(shadow.offset(mem_base) as usize), mem_len as usize);
+                shadow.buffer.Unmap(0, None);
+            } else {
+                let b_s0 = barrier(&shadow.buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+                list.ResourceBarrier(&[b_s0]);
+                list.CopyBufferRegion(&shadow.buffer, shadow.offset(mem_base), &srv_src_up, 0, mem_len);
+                let b_s1 = barrier(&shadow.buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                list.ResourceBarrier(&[b_s1]);
+            }
+
+            // Upload 1x1 texels for tex0 and tex1.
+            for (tex, src_off) in [(&tex0, 0u64), (&tex1, 512u64)] {
+                let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(tex.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(tex_up.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: src_off,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+                                Width: 1,
+                                Height: 1,
+                                Depth: 1,
+                                RowPitch: 256,
+                            },
+                        },
+                    },
+                };
+                list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+                let bt = barrier(tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                list.ResourceBarrier(&[bt]);
+            }
+
+            list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+            list.SetComputeRootSignature(&root);
+            list.SetPipelineState(&pso);
+            list.SetComputeRootDescriptorTable(0, heap.gpu_handle(first));
+            list.SetComputeRootDescriptorTable(1, heap.gpu_handle(second_base));
+            list.SetComputeRootUnorderedAccessView(2, out_res.GetGPUVirtualAddress());
+            list.Dispatch(1, 1, 1);
+
+            let bo = barrier(&out_res, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            list.ResourceBarrier(&[bo]);
+            list.CopyBufferRegion(&rb_res, 0, &out_res, 0, (TOTAL_OUT * 4) as u64);
+            list.Close().unwrap();
+
+            let cmd: ID3D12CommandList = list.cast().unwrap();
+            host.queue().ExecuteCommandLists(&[Some(cmd)]);
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            host.queue().Signal(&fence, 1).unwrap();
+            if fence.GetCompletedValue() < 1 {
+                fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).unwrap();
+            }
+            check_alive("after GPU execution");
+
+            let mut rb_ptr = std::ptr::null_mut();
+            let range = D3D12_RANGE { Begin: 0, End: TOTAL_OUT * 4 };
+            rb_res.Map(0, Some(&range), Some(&mut rb_ptr)).unwrap();
+            let got = std::slice::from_raw_parts(rb_ptr.cast::<u32>(), TOTAL_OUT).to_vec();
+            rb_res.Unmap(0, None);
+            assert_eq!(got, expected, "GPU descriptor readback mismatch!");
+        }
+
+        heap.release_batch(&[
+            (heap.id(), first, N as u32),
+            (heap.id(), gap, 5),
+            (heap.id(), second_base, 12),
+        ]);
+    }
+
+    #[test]
+    fn pending_copies_multithread_and_textures_gpu_readback() {
+        use windows::core::Interface;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let Some(host) = host() else {
+            return;
+        };
+        let Some(heap) = HostHeap::new(false, 256) else {
+            return;
+        };
+        // 64x64 R32_UINT (Format = 41), 1 mip, 2D texture.
+        let tex_res_desc = [3u32, 0, 0, 0, 64, 0, 64, 0x1_0001, 41, 1, 0, 0, 0, 0];
+        let tex_bytes = crate::resource::placed_bytes(&tex_res_desc).expect("placed_bytes");
+        const TEX_COUNT: usize = 8;
+        let tex_mem = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                tex_bytes as usize * TEX_COUNT,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        } as u64;
+        assert_ne!(tex_mem, 0);
+
+        // Register placed textures via resource::texture_at + host_copy, and build View::Placed words & Views.
+        let mut tex_copies = Vec::with_capacity(TEX_COUNT);
+        let mut tex_views = Vec::with_capacity(TEX_COUNT);
+        let mut tex_slot_mem = [[0u32; 4]; TEX_COUNT];
+        let mut tex_words = Vec::with_capacity(TEX_COUNT);
+        for t in 0..TEX_COUNT {
+            let addr = tex_mem + (t as u64) * tex_bytes;
+            let res_id = crate::resource::texture_at(addr, &tex_res_desc).expect("texture_at");
+            let copy = crate::resource::host_copy(res_id).expect("host_copy");
+            copy.ahead.store(2, std::sync::atomic::Ordering::Release);
+            let mut d = [0u32; 16];
+            d[..10].copy_from_slice(&[41, 4, 5768, 0, 0, 1, 0, 0, 0, 0]);
+            d[10] = addr as u32;
+            d[11] = (addr >> 32) as u32;
+            let v = View::Placed(false, tex_res_desc, d);
+            let h = tex_slot_mem[t].as_mut_ptr() as u64;
+            crate::descriptor::record(h, v.clone());
+            tex_words.push(crate::descriptor::record_at(h).expect("tex words"));
+            tex_views.push(v);
+            tex_copies.push(copy);
+        }
+
+        // CBVs & Shadow buffer SRVs shared across threads.
+        let (cb_buf, cb_ptr) = host.upload_buffer(TEX_COUNT as u64 * 256).expect("cb upload");
+        let cb_base_gpu = unsafe { cb_buf.GetGPUVirtualAddress() };
+        for t in 0..TEX_COUNT {
+            unsafe { cb_ptr.add(t * 256).cast::<u32>().write(0x3333_0000 + t as u32) };
+        }
+
+        let backing = vec![0u32; (TEX_COUNT * 256 + 4096) / 4];
+        let mem_base = (backing.as_ptr() as u64).next_multiple_of(4096);
+        let mem_len = TEX_COUNT as u64 * 256;
+        for t in 0..TEX_COUNT {
+            unsafe { (mem_base as *mut u32).wrapping_add(t * 64).write(0x4444_0000 + t as u32) };
+        }
+        let shadow = crate::shadow::find(mem_base, mem_len).expect("shadow");
+        let (srv_up, srv_up_ptr) = host.upload_buffer(mem_len).expect("srv up");
+        unsafe { std::ptr::copy_nonoverlapping(mem_base as *const u8, srv_up_ptr, mem_len as usize) };
+        let mut buf_views = Vec::with_capacity(TEX_COUNT);
+        let mut buf_words = Vec::with_capacity(TEX_COUNT);
+        let mut buf_slot_mem = [[0u32; 4]; TEX_COUNT];
+        for t in 0..TEX_COUNT {
+            let res: [u32; 14] = [1, 0, 0, 0, 256, 0, 1, 1 | (1 << 16), 0, 1, 0, 1, 0, 0];
+            let mut d = [0u32; 16];
+            d[..10].copy_from_slice(&[39, 1, 5768, 0, 0, 0, 64, 0, 1, 0]);
+            let addr = mem_base + (t as u64) * 256;
+            d[10] = addr as u32;
+            d[11] = (addr >> 32) as u32;
+            let v = View::Placed(false, res, d);
+            let h = buf_slot_mem[t].as_mut_ptr() as u64;
+            crate::descriptor::record(h, v.clone());
+            buf_words.push(crate::descriptor::record_at(h).expect("buf words"));
+            buf_views.push(v);
+        }
+
+        // Register non-placed View::Shader object textures too (go into VIEWS + MirrorCache).
+        let mut obj_slot_mem = [[0u32; 4]; TEX_COUNT];
+        let mut obj_words = Vec::with_capacity(TEX_COUNT);
+        let mut obj_res_ids = Vec::with_capacity(TEX_COUNT);
+        for t in 0..TEX_COUNT {
+            let addr = tex_mem + (t as u64) * tex_bytes;
+            let res_id = crate::resource::texture_at(addr, &tex_res_desc).expect("texture_at obj");
+            obj_res_ids.push(res_id);
+            let d10 = [41u32, 4, 5768, 0, 0, 1, 0, 0, 0, 0];
+            let v = View::Shader(res_id as usize, Some(d10));
+            let h = obj_slot_mem[t].as_mut_ptr() as u64;
+            crate::descriptor::record(h, v);
+            obj_words.push(crate::descriptor::record_at(h).expect("obj words"));
+        }
+
+        // Test mirror_for_table_with on title slots [0..24):
+        //   0..8 placed textures, 8..16 buffer SRVs, 16..24 View::Shader object textures (twice for MirrorCache hit).
+        for t in 0..TEX_COUNT {
+            let h_tex = tex_slot_mem[t].as_ptr() as u64;
+            assert!(heap.mirror_for_table_with(t as u32, h_tex, |_| ()).is_some());
+            assert!(heap.mirror_for_table_with(t as u32, h_tex, |_| ()).is_some());
+            let h_buf = buf_slot_mem[t].as_ptr() as u64;
+            assert!(heap.mirror_for_table_with((8 + t) as u32, h_buf, |_| ()).is_some());
+            assert!(heap.mirror_for_table_with((8 + t) as u32, h_buf, |_| ()).is_some());
+            let h_obj = obj_slot_mem[t].as_ptr() as u64;
+            assert!(heap.mirror_for_table_with((16 + t) as u32, h_obj, |_| ()).is_some());
+            assert!(heap.mirror_for_table_with((16 + t) as u32, h_obj, |_| ()).is_some());
+        }
+        // Overwrite title slot 0 with texture 3 via mirror_for_table_with, and forget/re-record slot 16.
+        tex_slot_mem[0] = tex_slot_mem[3];
+        let overwrite_seen = heap
+            .mirror_for_table_with(0, tex_slot_mem[0].as_ptr() as u64, |v| {
+                matches!(v, View::Placed(_, _, d) if (u64::from(d[10]) | (u64::from(d[11]) << 32)) == tex_mem + 3 * tex_bytes)
+            })
+            .expect("overwrite mirror");
+        assert!(overwrite_seen);
+        // forget obj_res_ids[0] -> invalidate MirrorCache & re-record pointing to texture 5!
+        let old_obj_res = obj_res_ids[0] as usize;
+        crate::descriptor::forget(old_obj_res);
+        assert!(
+            heap.mirror_for_table_with(16, obj_slot_mem[0].as_ptr() as u64, |_| ()).is_none(),
+            "mirror_for_table_with after descriptor::forget must return None"
+        );
+        let alt_res = crate::resource::texture_at(tex_mem + 5 * tex_bytes, &tex_res_desc).expect("alt res");
+        crate::descriptor::record(
+            obj_slot_mem[0].as_mut_ptr() as u64,
+            View::Shader(alt_res as usize, Some([41u32, 4, 5768, 0, 0, 1, 0, 0, 0, 0])),
+        );
+        assert!(heap.mirror_for_table_with(16, obj_slot_mem[0].as_ptr() as u64, |_| ()).is_some());
+        assert!(heap.mirror_for_table_with(16, obj_slot_mem[0].as_ptr() as u64, |_| ()).is_some());
+        obj_words[0] = crate::descriptor::record_at(obj_slot_mem[0].as_ptr() as u64).expect("updated obj words");
+
+        // Spawn 8 concurrent threads building 2 tables each (= 16 dynamic tables of 16 slots each) on the SAME HostHeap!
+        let mut results: Vec<(u32, [u32; 16])> = Vec::new();
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for tid in 0..TEX_COUNT {
+                let heap = &heap;
+                let cb_buf = &cb_buf;
+                let tex_words = &tex_words;
+                let tex_views = &tex_views;
+                let obj_words = &obj_words;
+                let buf_words = &buf_words;
+                let buf_views = &buf_views;
+                handles.push(s.spawn(move || {
+                    let rec = 0x9000 + tid as u64;
+                    let mut out = Vec::new();
+                    let mut copies = PendingCopies::new();
+                    for round in 0..2usize {
+                        let first = heap.dynamic(16).expect("dynamic 16");
+                        let mut exp = [0u32; 16];
+                        // 0..2 CBVs
+                        for c in 0..2usize {
+                            let which = (tid + round + c) % TEX_COUNT;
+                            heap.commit_direct_cbv(
+                                first + c as u32,
+                                cb_buf.clone(),
+                                cb_base_gpu,
+                                cb_base_gpu + (which as u64) * 256,
+                                256,
+                                &mut copies,
+                            );
+                            exp[c] = 0x3333_0000 + which as u32;
+                        }
+                        // 2..10 Buffer SRVs (half make_listed_batched, half make_at_settled)
+                        for b in 0..8usize {
+                            let which = (tid + round + b) % TEX_COUNT;
+                            let slot = first + 2 + b as u32;
+                            if b % 2 == 0 {
+                                assert!(heap.make_listed_batched(rec, buf_words[which], slot, &mut copies).is_some());
+                            } else {
+                                heap.make_at_settled(slot, &buf_views[which], &mut copies);
+                            }
+                            exp[2 + b] = 0x4444_0000 + which as u32;
+                        }
+                        // 10..14 Mix of Placed & View::Shader Texture2D SRVs
+                        for x in 0..4usize {
+                            let which = (tid + round + x) % TEX_COUNT;
+                            let slot = first + 10 + x as u32;
+                            if x % 2 == 0 {
+                                assert!(heap.make_listed_batched(rec, obj_words[which], slot, &mut copies).is_some());
+                                exp[10 + x] = 0xCAFE_1000 + (if which == 0 { 5 } else { which }) as u32;
+                            } else if x == 1 {
+                                assert!(heap.make_listed_batched(rec, tex_words[which], slot, &mut copies).is_some());
+                                exp[10 + x] = 0xCAFE_1000 + which as u32;
+                            } else {
+                                heap.make_at_settled(slot, &tex_views[which], &mut copies);
+                                exp[10 + x] = 0xCAFE_1000 + which as u32;
+                            }
+                        }
+                        // 14..16 Null SRVs
+                        heap.make_null_settled(first + 14, &mut copies);
+                        heap.make_null_settled(first + 15, &mut copies);
+                        out.push((first, exp));
+                    }
+                    copies.flush();
+                    out
+                }));
+            }
+            for h in handles {
+                results.extend(h.join().unwrap());
+            }
+        });
+        // Add title slots [0..24) checked via two synthetic table dispatches:
+        // [0..16): 0..2 CBV zeros (since title slots 0..8 are textures), wait — compute shader expects 0..2 CBV, 2..10 SRV, 10..16 Tex!
+        // Let's also verify title slots directly with a second small shader below.
+
+        const SHADER: &str = r#"
+#define RS "DescriptorTable(CBV(b0, numDescriptors=2), SRV(t0, numDescriptors=8), SRV(t0, numDescriptors=6, space=1)), UAV(u0), RootConstants(num32BitConstants=1, b2)"
+struct Cb { uint4 v; };
+ConstantBuffer<Cb> cb[2] : register(b0);
+ByteAddressBuffer srv[8] : register(t0);
+Texture2D<uint> tex[6] : register(t0, space1);
+RWByteAddressBuffer out_buf : register(u0);
+cbuffer Off : register(b2) { uint out_idx; };
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() {
+    uint base = out_idx * 16;
+    for (uint i = 0; i < 2; i++) out_buf.Store((base + i) * 4, cb[i].v.x);
+    for (uint j = 0; j < 8; j++) out_buf.Store((base + 2 + j) * 4, srv[j].Load(0));
+    for (uint k = 0; k < 6; k++) out_buf.Store((base + 10 + k) * 4, tex[k].Load(int3(0, 0, 0)));
+}
+"#;
+        let code = crate::host::compile(SHADER, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+            .expect("compile shader");
+        let (tex_up, tex_up_ptr) = host.upload_buffer(TEX_COUNT as u64 * 512).expect("tex up");
+        for t in 0..TEX_COUNT {
+            unsafe { tex_up_ptr.add(t * 512).cast::<u32>().write(0xCAFE_1000 + t as u32) };
+        }
+        unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).unwrap();
+            let pso: ID3D12PipelineState = host
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                    ..Default::default()
+                })
+                .unwrap();
+            let buf_desc = |flags, width| D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: width,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: flags,
+                ..Default::default()
+            };
+            let mut out_res: Option<ID3D12Resource> = None;
+            let mut rb_res: Option<ID3D12Resource> = None;
+            let out_bytes = (results.len() * 16 * 4) as u64;
+            host.device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &buf_desc(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, out_bytes),
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    None,
+                    &mut out_res,
+                )
+                .unwrap();
+            host.device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &buf_desc(D3D12_RESOURCE_FLAG_NONE, out_bytes),
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut rb_res,
+                )
+                .unwrap();
+            let (out_res, rb_res) = (out_res.unwrap(), rb_res.unwrap());
+            let alloc: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList =
+                host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+            let barrier = |res: &ID3D12Resource, before, after| D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: before,
+                        StateAfter: after,
+                    }),
+                },
+            };
+
+            let mut heap_props = D3D12_HEAP_PROPERTIES::default();
+            shadow.buffer.GetHeapProperties(Some(&mut heap_props), None).unwrap();
+            if heap_props.Type == D3D12_HEAP_TYPE_UPLOAD {
+                let mut p = std::ptr::null_mut();
+                shadow.buffer.Map(0, None, Some(&mut p)).unwrap();
+                std::ptr::copy_nonoverlapping(mem_base as *const u8, p.cast::<u8>().add(shadow.offset(mem_base) as usize), mem_len as usize);
+                shadow.buffer.Unmap(0, None);
+            } else {
+                list.ResourceBarrier(&[barrier(&shadow.buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                list.CopyBufferRegion(&shadow.buffer, shadow.offset(mem_base), &srv_up, 0, mem_len);
+                list.ResourceBarrier(&[barrier(&shadow.buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+            }
+
+            for (t, copy) in tex_copies.iter().enumerate() {
+                list.ResourceBarrier(&[barrier(&copy.texture, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(copy.texture.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(tex_up.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: (t * 512) as u64,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+                                Width: 1,
+                                Height: 1,
+                                Depth: 1,
+                                RowPitch: 256,
+                            },
+                        },
+                    },
+                };
+                list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+                list.ResourceBarrier(&[barrier(&copy.texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+            }
+
+            const TITLE_SHADER: &str = r#"
+#define TRS "DescriptorTable(SRV(t0, numDescriptors=8, space=1)), DescriptorTable(SRV(t0, numDescriptors=8)), DescriptorTable(SRV(t0, numDescriptors=8, space=2)), UAV(u0)"
+Texture2D<uint> ptex[8] : register(t0, space1);
+ByteAddressBuffer bsrv[8] : register(t0);
+Texture2D<uint> otex[8] : register(t0, space2);
+RWByteAddressBuffer title_out : register(u0);
+[RootSignature(TRS)]
+[numthreads(1, 1, 1)]
+void main() {
+    for (uint i = 0; i < 8; i++) title_out.Store(i * 4, ptex[i].Load(int3(0, 0, 0)));
+    for (uint j = 0; j < 8; j++) title_out.Store((8 + j) * 4, bsrv[j].Load(0));
+    for (uint k = 0; k < 8; k++) title_out.Store((16 + k) * 4, otex[k].Load(int3(0, 0, 0)));
+}
+"#;
+            let tcode = crate::host::compile(TITLE_SHADER, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+                .expect("compile title shader");
+            let troot: ID3D12RootSignature = host.device.CreateRootSignature(0, &tcode).unwrap();
+            let tpso: ID3D12PipelineState = host
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&troot),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: tcode.as_ptr().cast(), BytecodeLength: tcode.len() },
+                    ..Default::default()
+                })
+                .unwrap();
+            let mut tout_res: Option<ID3D12Resource> = None;
+            let mut trb_res: Option<ID3D12Resource> = None;
+            let tout_bytes = 24u64 * 4;
+            host.device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &buf_desc(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, tout_bytes),
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    None,
+                    &mut tout_res,
+                )
+                .unwrap();
+            host.device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &buf_desc(D3D12_RESOURCE_FLAG_NONE, tout_bytes),
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut trb_res,
+                )
+                .unwrap();
+            let (tout_res, trb_res) = (tout_res.unwrap(), trb_res.unwrap());
+
+            list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+            list.SetComputeRootSignature(&root);
+            list.SetPipelineState(&pso);
+            list.SetComputeRootUnorderedAccessView(1, out_res.GetGPUVirtualAddress());
+            for (idx, &(first, _)) in results.iter().enumerate() {
+                list.SetComputeRootDescriptorTable(0, heap.gpu_handle(first));
+                list.SetComputeRoot32BitConstant(2, idx as u32, 0);
+                list.Dispatch(1, 1, 1);
+            }
+            list.SetComputeRootSignature(&troot);
+            list.SetPipelineState(&tpso);
+            list.SetComputeRootDescriptorTable(0, heap.gpu_handle(0));
+            list.SetComputeRootDescriptorTable(1, heap.gpu_handle(8));
+            list.SetComputeRootDescriptorTable(2, heap.gpu_handle(16));
+            list.SetComputeRootUnorderedAccessView(3, tout_res.GetGPUVirtualAddress());
+            list.Dispatch(1, 1, 1);
+
+            list.ResourceBarrier(&[
+                barrier(&out_res, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                barrier(&tout_res, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            ]);
+            list.CopyBufferRegion(&rb_res, 0, &out_res, 0, out_bytes);
+            list.CopyBufferRegion(&trb_res, 0, &tout_res, 0, tout_bytes);
+            list.Close().unwrap();
+
+            let cmd: ID3D12CommandList = list.cast().unwrap();
+            host.queue().ExecuteCommandLists(&[Some(cmd)]);
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            host.queue().Signal(&fence, 1).unwrap();
+            if fence.GetCompletedValue() < 1 {
+                fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).unwrap();
+            }
+            let reason = host.device.GetDeviceRemovedReason();
+            assert!(reason.is_ok(), "device removed: {reason:?}");
+
+            let mut rb_ptr = std::ptr::null_mut();
+            let range = D3D12_RANGE { Begin: 0, End: out_bytes as usize };
+            rb_res.Map(0, Some(&range), Some(&mut rb_ptr)).unwrap();
+            let got = std::slice::from_raw_parts(rb_ptr.cast::<u32>(), results.len() * 16).to_vec();
+            rb_res.Unmap(0, None);
+            for (idx, &(_, exp)) in results.iter().enumerate() {
+                assert_eq!(&got[idx * 16..(idx + 1) * 16], &exp, "table {idx} mismatch");
+            }
+            let mut trb_ptr = std::ptr::null_mut();
+            let trange = D3D12_RANGE { Begin: 0, End: tout_bytes as usize };
+            trb_res.Map(0, Some(&trange), Some(&mut trb_ptr)).unwrap();
+            let tgot = std::slice::from_raw_parts(trb_ptr.cast::<u32>(), 24).to_vec();
+            trb_res.Unmap(0, None);
+            for t in 0..TEX_COUNT {
+                let exp_p = 0xCAFE_1000 + (if t == 0 { 3 } else { t }) as u32;
+                let exp_o = 0xCAFE_1000 + (if t == 0 { 5 } else { t }) as u32;
+                assert_eq!(tgot[t], exp_p, "title placed tex {t}");
+                assert_eq!(tgot[8 + t], 0x4444_0000 + t as u32, "title buf srv {t}");
+                assert_eq!(tgot[16 + t], exp_o, "title obj tex {t}");
+            }
+        }
+        let batch: Vec<(u64, u32, u32)> = results.iter().map(|&(first, _)| (heap.id(), first, 16)).collect();
+        heap.release_batch(&batch);
+    }
+
+    #[test]
+    fn state_tables_over_128_slots_rollover_and_cross_thread_mirror_cache_gpu_readback() {
+        use std::sync::atomic::Ordering;
+        use victory_shader::{ResourceType, RootType, UsedResource};
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let Some(host) = host() else {
+            return;
+        };
+        #[repr(C)]
+        struct ExtendedHeap {
+            kind: u32,
+            count: u32,
+            flags: u32,
+            nodes: u32,
+            address: u64,
+            size: u64,
+        }
+        let desc = ExtendedHeap {
+            kind: 0,
+            count: 256,
+            flags: 1, // SHADER_VISIBLE
+            nodes: 0,
+            address: 0,
+            size: 0,
+        };
+        let heap_iid = crate::object::guid(
+            0x8efb471d,
+            0x616c,
+            0x4f49,
+            [0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51],
+        );
+        let mut heap_this: crate::object::This = std::ptr::null();
+        let hr = crate::descriptor::create_heap(
+            std::ptr::null(),
+            (&raw const desc).cast(),
+            &heap_iid,
+            &mut heap_this,
+        );
+        assert_eq!(hr, crate::object::S_OK);
+        let title_heap = crate::descriptor::heap(heap_this);
+        let Some(host_heap) = title_heap.host() else {
+            return;
+        };
+        let table0 = title_heap.start;
+        let table1 = title_heap.start + 32 * 32;
+
+        // Constant buffers: inline (<16KiB) and non-inline (16385B -> VIEWS table).
+        let mut cb_inline = [0u32; 64];
+        cb_inline[0] = 0xAAAA_0001;
+        let mut cb_large = vec![0u32; 16400 / 4];
+        cb_large[0] = 0xAAAA_0002;
+        crate::descriptor::record(table0, View::Constant(cb_inline.as_ptr() as u64, 256));
+        crate::descriptor::record(table0 + 32, View::Constant(cb_large.as_ptr() as u64, 16385));
+
+        // Shadow buffer backing (8 x 256B = 2048B)
+        let buf_backing = vec![0u32; (8 * 256 + 4096) / 4];
+        let mem_base = (buf_backing.as_ptr() as u64).next_multiple_of(4096);
+        for i in 0..8usize {
+            unsafe { (mem_base as *mut u32).wrapping_add(i * 64).write(0xBBBB_0000 + i as u32) };
+        }
+        let shadow = crate::shadow::find(mem_base, 8 * 256).expect("shadow");
+        let (srv_up, srv_up_ptr) = host.upload_buffer(8 * 256).expect("srv up");
+        unsafe { std::ptr::copy_nonoverlapping(mem_base as *const u8, srv_up_ptr, 8 * 256) };
+
+        let buf_res: [u32; 14] = [1, 0, 0, 0, 256, 0, 1, 1 | (1 << 16), 0, 1, 0, 1, 0, 0];
+        let make_buf_view = |i: usize| {
+            let mut d = [0u32; 16];
+            d[..10].copy_from_slice(&[39, 1, 5768, 0, 0, 0, 64, 0, 1, 0]);
+            let addr = mem_base + (i as u64) * 256;
+            d[10] = addr as u32;
+            d[11] = (addr >> 32) as u32;
+            View::Placed(false, buf_res, d)
+        };
+        for i in 0..4usize {
+            crate::descriptor::record(table0 + (2 + i as u64) * 32, make_buf_view(i));
+            crate::descriptor::record(table0 + (12 + i as u64) * 32, make_buf_view(4 + i));
+        }
+
+        // 4 x 64x64 R32_UINT textures (2 Placed + 2 View::Shader)
+        let tex_res_desc = [3u32, 0, 0, 0, 64, 0, 64, 0x1_0001, 41, 1, 0, 0, 0, 0];
+        let tex_bytes = crate::resource::placed_bytes(&tex_res_desc).expect("placed_bytes");
+        let tex_mem = unsafe {
+            VirtualAlloc(std::ptr::null(), tex_bytes as usize * 4, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        } as u64;
+        assert_ne!(tex_mem, 0);
+        for t in 0..4usize {
+            let slice = unsafe {
+                std::slice::from_raw_parts_mut(
+                    (tex_mem as *mut u32).add(t * (tex_bytes as usize / 4)),
+                    tex_bytes as usize / 4,
+                )
+            };
+            slice.fill(0xCAFE_2000 + t as u32);
+        }
+        let mut tex_copies = Vec::new();
+        let mut tex_ids = Vec::new();
+        let d10 = [41u32, 4, 5768, 0, 0, 1, 0, 0, 0, 0];
+        for t in 0..4usize {
+            let addr = tex_mem + (t as u64) * tex_bytes;
+            let res_id = crate::resource::texture_at(addr, &tex_res_desc).expect("texture_at");
+            tex_ids.push(res_id);
+            let copy = crate::resource::host_copy(res_id).expect("host_copy");
+            copy.ahead.store(2, Ordering::Release);
+            tex_copies.push(copy);
+            let h = table0 + (6 + t as u64) * 32;
+            if t < 2 {
+                let mut d = [0u32; 16];
+                d[..10].copy_from_slice(&d10);
+                d[10] = addr as u32;
+                d[11] = (addr >> 32) as u32;
+                crate::descriptor::record(h, View::Placed(false, tex_res_desc, d));
+            } else {
+                crate::descriptor::record(h, View::Shader(res_id as usize, Some(d10)));
+            }
+        }
+        // Group 1 (direct mirror_for_table_with on table1 = slots 32..36)
+        crate::descriptor::record(table1, make_buf_view(6));
+        crate::descriptor::record(table1 + 32, make_buf_view(7));
+        let mut dt0 = [0u32; 16];
+        dt0[..10].copy_from_slice(&d10);
+        dt0[10] = tex_mem as u32;
+        dt0[11] = (tex_mem >> 32) as u32;
+        crate::descriptor::record(table1 + 64, View::Placed(false, tex_res_desc, dt0));
+        let obj3 = crate::resource::texture_at(tex_mem + 3 * tex_bytes, &tex_res_desc).expect("t3");
+        crate::descriptor::record(table1 + 96, View::Shader(obj3 as usize, Some(d10)));
+
+        let ur = |kind, slot, off_dwords| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords: off_dwords,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 8,
+            user_data: 0,
+            slot,
+        };
+        let used = vec![
+            ur(ResourceType::Cbv, 0, 0),
+            ur(ResourceType::Cbv, 0, 8),
+            ur(ResourceType::Srv, 0, 16),
+            ur(ResourceType::Srv, 0, 24),
+            ur(ResourceType::Srv, 0, 32),
+            ur(ResourceType::Srv, 0, 40),
+            ur(ResourceType::Srv, 0, 48),
+            ur(ResourceType::Srv, 0, 56),
+            ur(ResourceType::Srv, 0, 64),
+            ur(ResourceType::Srv, 0, 72),
+            ur(ResourceType::Srv, 0, 96),
+            ur(ResourceType::Srv, 0, 104),
+            ur(ResourceType::Srv, 0, 112),
+            ur(ResourceType::Srv, 0, 120),
+            ur(ResourceType::Srv, 1, 0),
+            ur(ResourceType::Srv, 1, 8),
+            ur(ResourceType::Srv, 1, 16),
+            ur(ResourceType::Srv, 1, 24),
+        ];
+        let plan = crate::draw::TablePlan::new(&used, &[]);
+
+        let list = host.new_list().expect("new_list");
+        let mut state = crate::draw::State::default();
+        state.set_heaps(&[heap_this]);
+        state.set_table(true, 0, table0);
+        state.set_table(true, 1, table1);
+
+        // Call twice (second hits fresh_tables + view_with + MirrorCache), then rebuild once.
+        let made1 = state.tables(&list, &plan, true, &[]);
+        let made2 = state.tables(&list, &plan, true, &[]);
+        assert_eq!(&*made1, &*made2);
+        assert_eq!(made1.len(), 1);
+        state.tables_done();
+        let made3 = state.tables(&list, &plan, true, &[]);
+        assert_eq!(made3.len(), 1);
+        let dyn_first = made3[0].1 / 32;
+
+        const SHADER: &str = r#"
+#define RS "DescriptorTable(CBV(b0, numDescriptors=2), SRV(t0, numDescriptors=4), SRV(t0, numDescriptors=4, space=1), SRV(t0, numDescriptors=6, space=2)), DescriptorTable(SRV(t0, numDescriptors=2, space=3), SRV(t0, numDescriptors=2, space=4)), UAV(u0)"
+struct Cb { uint4 v; };
+ConstantBuffer<Cb> cb[2] : register(b0);
+ByteAddressBuffer bsrv0[4] : register(t0);
+Texture2D<uint> txs[4] : register(t0, space1);
+ByteAddressBuffer bsrv1[6] : register(t0, space2);
+ByteAddressBuffer dsrv[2] : register(t0, space3);
+Texture2D<uint> dtex[2] : register(t0, space4);
+RWByteAddressBuffer out_buf : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() {
+    out_buf.Store(0 * 4, cb[0].v.x);
+    out_buf.Store(1 * 4, cb[1].v.x);
+    for (uint i = 0; i < 4; i++) out_buf.Store((2 + i) * 4, bsrv0[i].Load(0));
+    for (uint j = 0; j < 4; j++) out_buf.Store((6 + j) * 4, txs[j].Load(int3(0, 0, 0)));
+    for (uint n = 0; n < 2; n++) out_buf.Store((10 + n) * 4, bsrv1[n].Load(0));
+    for (uint k = 0; k < 4; k++) out_buf.Store((12 + k) * 4, bsrv1[2 + k].Load(0));
+    for (uint a = 0; a < 2; a++) out_buf.Store((16 + a) * 4, dsrv[a].Load(0));
+    for (uint b = 0; b < 2; b++) out_buf.Store((18 + b) * 4, dtex[b].Load(int3(0, 0, 0)));
+}
+"#;
+        let code = crate::host::compile(SHADER, windows::core::s!("main"), windows::core::s!("cs_5_1")).expect("compile");
+        let (tex_up, tex_up_ptr) = host.upload_buffer(4 * 512).expect("tex up");
+        for t in 0..4usize {
+            unsafe { tex_up_ptr.add(t * 512).cast::<u32>().write(0xCAFE_2000 + t as u32) };
+        }
+        unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).unwrap();
+            let pso: ID3D12PipelineState = host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            }).unwrap();
+            let buf_desc = |flags, width| D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: width,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: flags,
+                ..Default::default()
+            };
+            let mut out_res: Option<ID3D12Resource> = None;
+            let mut rb_res: Option<ID3D12Resource> = None;
+            host.device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &buf_desc(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, 80),
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                None,
+                &mut out_res,
+            ).unwrap();
+            host.device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &buf_desc(D3D12_RESOURCE_FLAG_NONE, 80),
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut rb_res,
+            ).unwrap();
+            let (out_res, rb_res) = (out_res.unwrap(), rb_res.unwrap());
+            let mut heap_props = D3D12_HEAP_PROPERTIES::default();
+            shadow.buffer.GetHeapProperties(Some(&mut heap_props), None).unwrap();
+            if heap_props.Type == D3D12_HEAP_TYPE_UPLOAD {
+                let mut p = std::ptr::null_mut();
+                shadow.buffer.Map(0, None, Some(&mut p)).unwrap();
+                std::ptr::copy_nonoverlapping(mem_base as *const u8, p.cast::<u8>().add(shadow.offset(mem_base) as usize), 8 * 256);
+                shadow.buffer.Unmap(0, None);
+            } else {
+                list.list.ResourceBarrier(&[crate::host::transition(&shadow.buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                list.list.CopyBufferRegion(&shadow.buffer, shadow.offset(mem_base), &srv_up, 0, 8 * 256);
+                list.list.ResourceBarrier(&[crate::host::transition(&shadow.buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+            }
+            for (t, copy) in tex_copies.iter().enumerate() {
+                list.list.ResourceBarrier(&[crate::host::transition(&copy.texture, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(copy.texture.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(tex_up.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: (t * 512) as u64,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT_R32_UINT,
+                                Width: 1,
+                                Height: 1,
+                                Depth: 1,
+                                RowPitch: 256,
+                            },
+                        },
+                    },
+                };
+                list.list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+                list.list.ResourceBarrier(&[crate::host::transition(&copy.texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+            }
+            list.list.SetDescriptorHeaps(&[Some(host_heap.heap.clone())]);
+            list.list.SetComputeRootSignature(&root);
+            list.list.SetPipelineState(&pso);
+            list.list.SetComputeRootDescriptorTable(0, host_heap.gpu_handle(dyn_first));
+            list.list.SetComputeRootDescriptorTable(1, host_heap.gpu_handle(32));
+            list.list.SetComputeRootUnorderedAccessView(2, out_res.GetGPUVirtualAddress());
+            list.list.Dispatch(1, 1, 1);
+            list.list.ResourceBarrier(&[crate::host::transition(&out_res, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.list.CopyBufferRegion(&rb_res, 0, &out_res, 0, 80);
+            list.close();
+            host.execute(&[&list]);
+            host.device.GetDeviceRemovedReason().unwrap();
+
+            let mut p = std::ptr::null_mut();
+            rb_res.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 80 }), Some(&mut p)).unwrap();
+            let got = std::slice::from_raw_parts(p.cast::<u32>(), 20).to_vec();
+            rb_res.Unmap(0, None);
+            let exp = [
+                0xAAAA_0001, 0xAAAA_0002,
+                0xBBBB_0000, 0xBBBB_0001, 0xBBBB_0002, 0xBBBB_0003,
+                0xCAFE_2000, 0xCAFE_2001, 0xCAFE_2002, 0xCAFE_2003,
+                0, 0,
+                0xBBBB_0004, 0xBBBB_0005, 0xBBBB_0006, 0xBBBB_0007,
+                0xBBBB_0006, 0xBBBB_0007, 0xCAFE_2000, 0xCAFE_2003,
+            ];
+            assert_eq!(got.as_slice(), &exp, "State::tables GPU mismatch: got {got:08x?}");
+
+            // Part 2: >128-slot PendingCopies/Stage spill (>64 & >128), HostHeap dynamic rollover
+            // (> DYNAMIC = 262144), and cross-thread TLS MirrorCache invalidation + forget().
+            let table2 = title_heap.start + 64 * 32;
+            for i in 0..134u64 {
+                let buf_idx = match i {
+                    63 => 1,
+                    64 => 2,
+                    127 => 3,
+                    128 => 4,
+                    _ => 0,
+                };
+                crate::descriptor::record(table2 + i * 32, make_buf_view(buf_idx));
+            }
+            crate::descriptor::record(table2 + 134 * 32, View::Constant(cb_inline.as_ptr() as u64, 256));
+            crate::descriptor::record(table2 + 135 * 32, View::Constant(cb_large.as_ptr() as u64, 16385));
+            for t in 0..2usize {
+                let mut d = [0u32; 16];
+                d[..10].copy_from_slice(&d10);
+                let addr = tex_mem + (t as u64) * tex_bytes;
+                d[10] = addr as u32;
+                d[11] = (addr >> 32) as u32;
+                crate::descriptor::record(table2 + (136 + t as u64) * 32, View::Placed(false, tex_res_desc, d));
+            }
+            crate::descriptor::record(table2 + 138 * 32, View::Shader(tex_ids[2] as usize, Some(d10)));
+            crate::descriptor::record(table2 + 139 * 32, View::Shader(tex_ids[3] as usize, Some(d10)));
+
+            let big_used = vec![
+                ur(ResourceType::Srv, 0, 0),
+                ur(ResourceType::Srv, 0, 63 * 8),
+                ur(ResourceType::Srv, 0, 64 * 8),
+                ur(ResourceType::Srv, 0, 127 * 8),
+                ur(ResourceType::Srv, 0, 128 * 8),
+                ur(ResourceType::Cbv, 0, 134 * 8),
+                ur(ResourceType::Cbv, 0, 135 * 8),
+                ur(ResourceType::Srv, 0, 136 * 8),
+                ur(ResourceType::Srv, 0, 137 * 8),
+                ur(ResourceType::Srv, 0, 138 * 8),
+                ur(ResourceType::Srv, 0, 139 * 8),
+            ];
+            let big_plan = crate::draw::TablePlan::new(&big_used, &[]);
+            const BIG_SHADER: &str = r#"
+#define BRS "DescriptorTable(SRV(t0, numDescriptors=134), CBV(b0, numDescriptors=2, space=1), SRV(t0, numDescriptors=4, space=2)), UAV(u0)"
+ByteAddressBuffer b[134] : register(t0);
+struct Cb { uint4 v; };
+ConstantBuffer<Cb> cb[2] : register(b0, space1);
+Texture2D<uint> tex[4] : register(t0, space2);
+RWByteAddressBuffer big_out : register(u0);
+[RootSignature(BRS)]
+[numthreads(1, 1, 1)]
+void main() {
+    big_out.Store(0 * 4, b[0].Load(0));
+    big_out.Store(1 * 4, b[63].Load(0));
+    big_out.Store(2 * 4, b[64].Load(0));
+    big_out.Store(3 * 4, b[127].Load(0));
+    big_out.Store(4 * 4, b[128].Load(0));
+    big_out.Store(5 * 4, cb[0].v.x);
+    big_out.Store(6 * 4, cb[1].v.x);
+    big_out.Store(7 * 4, tex[0].Load(int3(0, 0, 0)));
+    big_out.Store(8 * 4, tex[1].Load(int3(0, 0, 0)));
+    big_out.Store(9 * 4, tex[2].Load(int3(0, 0, 0)));
+    big_out.Store(10 * 4, tex[3].Load(int3(0, 0, 0)));
+}
+"#;
+            let big_code = crate::host::compile(BIG_SHADER, windows::core::s!("main"), windows::core::s!("cs_5_1")).expect("big compile");
+            let big_root: ID3D12RootSignature = host.device.CreateRootSignature(0, &big_code).unwrap();
+            let big_pso: ID3D12PipelineState = host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&big_root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: big_code.as_ptr().cast(), BytecodeLength: big_code.len() },
+                ..Default::default()
+            }).unwrap();
+
+            let run_big = |dyn_first_slot: u32| -> Vec<u32> {
+                let l = host.new_list().expect("big list");
+                l.list.ResourceBarrier(&[crate::host::transition(&out_res, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                l.list.SetDescriptorHeaps(&[Some(host_heap.heap.clone())]);
+                l.list.SetComputeRootSignature(&big_root);
+                l.list.SetPipelineState(&big_pso);
+                l.list.SetComputeRootDescriptorTable(0, host_heap.gpu_handle(dyn_first_slot));
+                l.list.SetComputeRootUnorderedAccessView(1, out_res.GetGPUVirtualAddress());
+                l.list.Dispatch(1, 1, 1);
+                l.list.ResourceBarrier(&[crate::host::transition(&out_res, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                l.list.CopyBufferRegion(&rb_res, 0, &out_res, 0, 44);
+                l.close();
+                host.execute(&[&l]);
+                host.device.GetDeviceRemovedReason().unwrap();
+                let mut p2 = std::ptr::null_mut();
+                rb_res.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 44 }), Some(&mut p2)).unwrap();
+                let v = std::slice::from_raw_parts(p2.cast::<u32>(), 11).to_vec();
+                rb_res.Unmap(0, None);
+                v
+            };
+
+            let exp_warm = [
+                0xBBBB_0000, 0xBBBB_0001, 0xBBBB_0002, 0xBBBB_0003, 0xBBBB_0004,
+                0xAAAA_0001, 0xAAAA_0002,
+                0xCAFE_2000, 0xCAFE_2001, 0xCAFE_2002, 0xCAFE_2003,
+            ];
+            let list_warm = host.new_list().expect("list_warm");
+            let mut big_state = crate::draw::State::default();
+            big_state.set_heaps(&[heap_this]);
+            big_state.set_table(true, 0, table2);
+            let warm_made = big_state.tables(&list_warm, &big_plan, true, &[]);
+            assert_eq!(warm_made.len(), 1);
+            let warm_dyn = warm_made[0].1 / 32;
+            list_warm.close();
+            host.execute(&[&list_warm]);
+            let got_warm = run_big(warm_dyn);
+            assert_eq!(got_warm.as_slice(), &exp_warm, "warm >128-slot GPU mismatch: got {got_warm:08x?}");
+            big_state.tables_done();
+
+            // Force HostHeap dynamic cursor wrap-around (> DYNAMIC = 262_144 slots).
+            let mut ring_held: Vec<(u64, u32, u32)> = Vec::new();
+            for iter in 0..160u32 {
+                if iter == 80 {
+                    let half = ring_held.split_off(ring_held.len() / 2);
+                    host_heap.release_batch(&ring_held);
+                    ring_held = half;
+                }
+                let first = host_heap.dynamic(2048).expect("rollover dynamic(2048)");
+                ring_held.push((host_heap.id(), first, 2048));
+            }
+            host_heap.release_batch(&ring_held);
+
+            let list_post_roll = host.new_list().expect("list_post_roll");
+            let made_roll = big_state.tables(&list_post_roll, &big_plan, true, &[]);
+            assert_eq!(made_roll.len(), 1);
+            let roll_dyn = made_roll[0].1 / 32;
+            list_post_roll.close();
+            host.execute(&[&list_post_roll]);
+            let got_roll = run_big(roll_dyn);
+            assert_eq!(got_roll.as_slice(), &exp_warm, "post-roll GPU mismatch: got {got_roll:08x?}");
+            big_state.tables_done();
+
+            let mut cb_inline2 = [0u32; 64];
+            cb_inline2[0] = 0xAAAA_0099;
+            let mut cb_large2 = vec![0u32; 16400 / 4];
+            cb_large2[0] = 0xAAAA_0088;
+
+            let heap_raw = heap_this as usize;
+            let tex_id1 = tex_ids[1] as usize;
+            let tex_id2 = tex_ids[2] as usize;
+            // Worker thread mutates table2, forgets tex_id2, and builds its own tables,
+            // while main thread retains stale TLS MirrorCache entries from `warm_made`.
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    let heap_ptr = heap_raw as crate::object::This;
+                    crate::descriptor::record(table2, make_buf_view(7));
+                    crate::descriptor::record(table2 + 64 * 32, make_buf_view(5));
+                    crate::descriptor::record(table2 + 128 * 32, make_buf_view(6));
+                    crate::descriptor::record(table2 + 134 * 32, View::Constant(cb_inline2.as_ptr() as u64, 256));
+                    crate::descriptor::record(table2 + 135 * 32, View::Constant(cb_large2.as_ptr() as u64, 16385));
+                    let mut dt3 = [0u32; 16];
+                    dt3[..10].copy_from_slice(&d10);
+                    let addr3 = tex_mem + 3 * tex_bytes;
+                    dt3[10] = addr3 as u32;
+                    dt3[11] = (addr3 >> 32) as u32;
+                    crate::descriptor::record(table2 + 136 * 32, View::Placed(false, tex_res_desc, dt3));
+                    crate::descriptor::forget(tex_id2);
+                    crate::descriptor::record(table2 + 138 * 32, View::Shader(tex_id1, Some(d10)));
+
+                    let w_list = host.new_list().expect("w_list");
+                    let mut w_state = crate::draw::State::default();
+                    w_state.set_heaps(&[heap_ptr]);
+                    w_state.set_table(true, 0, table2);
+                    let _ = w_state.tables(&w_list, &big_plan, true, &[]);
+                    w_list.close();
+                    host.execute(&[&w_list]);
+                    w_state.tables_done();
+                });
+            });
+
+            // Main thread rebuilds on wrapped dynamic slots; must not serve stale TLS MirrorCache!
+            let list2 = host.new_list().expect("list2");
+            let made_big = big_state.tables(&list2, &big_plan, true, &[]);
+            assert_eq!(made_big.len(), 1);
+            let big_dyn_first = made_big[0].1 / 32;
+            list2.close();
+            host.execute(&[&list2]);
+            let got2 = run_big(big_dyn_first);
+            big_state.tables_done();
+            let exp2 = [
+                0xBBBB_0007, 0xBBBB_0001, 0xBBBB_0005, 0xBBBB_0003, 0xBBBB_0006,
+                0xAAAA_0099, 0xAAAA_0088,
+                0xCAFE_2003, 0xCAFE_2001, 0xCAFE_2001, 0xCAFE_2003,
+            ];
+            assert_eq!(got2.as_slice(), &exp2, "rolled/cross-thread/140-slot GPU mismatch: got {got2:08x?}");
+        }
+    }
 }
 
 #[cfg(test)]
