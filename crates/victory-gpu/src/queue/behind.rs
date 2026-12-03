@@ -586,6 +586,9 @@ impl Work for Job {
         };
         let lists: Vec<This> = recordings.iter().map(|r| r.back()).collect();
         let jobs = jobs_of(queue as This, &lists);
+        for r in recordings.iter() {
+            r.return_back();
+        }
         // Paired with `has_pending_sizes`: publish `SIZES_QUEUED` before marking
         // `THIN_SIZES_DONE` so a reader inspecting `THIN_SIZES_DONE` first never
         // misses a newly unfolded `SIZES` list.

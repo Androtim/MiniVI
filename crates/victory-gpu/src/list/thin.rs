@@ -467,6 +467,21 @@ impl Recording {
         held(&self.inner).back as This
     }
 
+    /// Returns the closed backing `List` shell to [`BACKS`] immediately after
+    /// `detach` / `detach_parts` has extracted its `HostList`, avoiding keeping
+    /// hundreds of idle backing `HostList`s pinned until the title resets the
+    /// front list frames later.
+    pub(crate) fn return_back(&self) {
+        let back = {
+            let mut inner = held(&self.inner);
+            if !inner.closed || inner.back == 0 {
+                return;
+            }
+            std::mem::replace(&mut inner.back, 0)
+        };
+        recycle_back(back);
+    }
+
     /// Waits until all chunks already handed over have been translated,
     /// unparking this recording first if `VICTORY_THIN_GATE` held it back.
     fn caught_up(&self) {
@@ -598,10 +613,48 @@ impl Recording {
     }
 }
 
+/// Maximum idle closed backing lists retained in [`BACKS`].
+const BACKS_CAP: usize = 512;
+
+/// Reclaims an overflow backing `List` shell (`refs == 0`, allocated via
+/// `Box::into_raw` in [`back_list`]), returning any warm `HostList`s to
+/// `list::IDLE` before dropping the `Box<List>`.
+///
+/// # Safety
+/// `back` must be a valid pointer previously returned by `Box::into_raw` on a
+/// `Box<List>` with unique ownership (never exposed to the title).
+unsafe fn reclaim_back(back: usize) {
+    // `back_list()` constructs `List` via `Box::into_raw` (leaving COM `refs == 0`),
+    // so `object::release_boxed` would underflow-bail and permanently leak the
+    // `Box<List>` + `HostList` + VRAM buffers.
+    let mut boxed = unsafe { Box::from_raw(back as *mut List) };
+    #[cfg(windows)]
+    {
+        if let Some(host) = boxed.host.take() {
+            super::return_idle_host(host);
+        }
+        for part in std::mem::take(&mut boxed.earlier) {
+            super::return_idle_host(part.host);
+        }
+    }
+    drop(boxed);
+}
+
+/// Returns a closed backing `List` shell to [`BACKS`], or reclaims it directly
+/// when [`BACKS`] is at [`BACKS_CAP`].
+fn recycle_back(back: usize) {
+    let mut backs = held(&BACKS);
+    if backs.len() < BACKS_CAP {
+        backs.push(back);
+        return;
+    }
+    drop(backs);
+    // SAFETY: `back` came from `back_list()` via `Box::into_raw` and is uniquely owned here.
+    unsafe { reclaim_back(back) };
+}
+
 impl Drop for Recording {
     fn drop(&mut self) {
-        /// Maximum idle closed backing lists retained in [`BACKS`].
-        const BACKS_CAP: usize = 256;
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
         if std::mem::take(&mut inner.pending) {
             PENDING.fetch_sub(1, Relaxed);
@@ -616,13 +669,8 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
-            let mut backs = held(&BACKS);
-            if backs.len() < BACKS_CAP {
-                backs.push(inner.back);
-            } else {
-                drop(backs);
-                crate::object::release_boxed::<List>(inner.back as This);
-            }
+            let back = std::mem::replace(&mut inner.back, 0);
+            recycle_back(back);
         }
     }
 }
@@ -1731,5 +1779,34 @@ mod tests {
         switched.maybe_sizes = maybe_size_query(std::ptr::null());
         switched.put(Plain::DISPATCH as u64, &[1, 1, 1]);
         assert!(!switched.recording.as_ref().unwrap().has_sizes());
+    }
+
+    #[test]
+    fn return_back_is_idempotent_and_reclaim_back_handles_refs_zero() {
+        let r = Recording::new(0);
+        let dummy = Box::into_raw(super::super::boxed(0, std::ptr::null(), true)) as usize;
+        {
+            let mut inner = held(&r.inner);
+            inner.back = dummy;
+            inner.closed = false;
+        }
+        // Open recording must not return its backing list yet.
+        r.return_back();
+        assert_eq!(held(&r.inner).back, dummy);
+
+        // Once closed, `return_back` detaches the backing pointer once and is idempotent.
+        held(&r.inner).closed = true;
+        r.return_back();
+        assert_eq!(held(&r.inner).back, 0);
+        r.return_back();
+        // Pull our synthetic `dummy` back out of `BACKS` and exercise direct
+        // `reclaim_back` on a `refs == 0` backing `Box<List>`.
+        let popped = {
+            let mut backs = held(&BACKS);
+            let pos = backs.iter().position(|&p| p == dummy).expect("dummy pushed to BACKS");
+            backs.remove(pos)
+        };
+        // SAFETY: `popped` is our uniquely owned synthetic `Box::into_raw` list.
+        unsafe { reclaim_back(popped) };
     }
 }
