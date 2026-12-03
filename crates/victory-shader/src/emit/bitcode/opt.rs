@@ -234,7 +234,11 @@ impl Module {
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
             for _ in 0..4 {
-                let mut changed = self.merge(passes);
+                let mut changed = false;
+                if passes & FOLD != 0 {
+                    changed |= self.promote_float_phis();
+                }
+                changed |= self.merge(passes);
                 if passes & FOLD != 0 {
                     changed |= self.prune();
                 }
@@ -691,6 +695,201 @@ impl Module {
                 }
             }
             _ => None,
+        }
+    }
+
+    /// Promotes `i32` PHI webs whose incoming values are `f32 -> i32` bitcasts,
+    /// `i32` constants/undefs, or other promoted PHIs — and whose users are solely
+    /// `i32 -> f32` bitcasts or other promoted PHIs — directly to `f32` PHIs.
+    fn promote_float_phis(&mut self) -> bool {
+        let f32_ty = self
+            .types
+            .iter()
+            .position(|t| matches!(t, TypeDef::Float))
+            .map(|i| Ty(i as u32));
+        let Some(f32_ty) = f32_ty else {
+            return false;
+        };
+        let reached = self.reached();
+        let n = self.insts.len();
+        let mut cand = vec![false; n];
+        let mut any_cand = false;
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &p in &blk.phis {
+                let idx = p as usize;
+                if self.int_bits(self.insts[idx].ty) == Some(32)
+                    && matches!(self.insts[idx].op, Op::Phi(ref edges) if !edges.is_empty())
+                {
+                    cand[idx] = true;
+                    any_cand = true;
+                }
+            }
+        }
+        if !any_cand {
+            return false;
+        }
+
+        let mut users: Vec<Vec<u32>> = vec![Vec::new(); n];
+        let mut term_used = vec![false; n];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &u in blk.phis.iter().chain(&blk.body) {
+                for_each_operand(&self.insts[u as usize].op, |v| {
+                    if let V::Inst(def) = v {
+                        users[def as usize].push(u);
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(c), _, _)) = blk.term {
+                term_used[c as usize] = true;
+            }
+        }
+
+        let is_i32_to_float_bitcast = |u: u32| -> bool {
+            self.insts[u as usize].ty == f32_ty
+                && matches!(self.insts[u as usize].op, Op::Cast(Cast::Bitcast, _))
+        };
+
+        // Greatest fixpoint: eliminate any candidate PHI whose users or incoming edges
+        // are not float bitcasts, 32-bit int/undef constants, or surviving candidates.
+        loop {
+            let mut eliminated = false;
+            for i in 0..n {
+                if !cand[i] {
+                    continue;
+                }
+                if term_used[i] {
+                    cand[i] = false;
+                    eliminated = true;
+                    continue;
+                }
+                let users_ok = users[i]
+                    .iter()
+                    .all(|&u| is_i32_to_float_bitcast(u) || cand[u as usize]);
+                if !users_ok {
+                    cand[i] = false;
+                    eliminated = true;
+                    continue;
+                }
+                let Op::Phi(ref edges) = self.insts[i].op else {
+                    cand[i] = false;
+                    eliminated = true;
+                    continue;
+                };
+                let edges_ok = edges.iter().all(|&(v, _)| {
+                    self.float_bitcast_src(f32_ty, v).is_some()
+                        || matches!(v, V::Inst(src) if cand[src as usize])
+                        || matches!(
+                            v,
+                            V::Const(c) if matches!(self.consts[c as usize].1, Const::Int(_) | Const::Undef)
+                        )
+                });
+                if !edges_ok {
+                    cand[i] = false;
+                    eliminated = true;
+                }
+            }
+            if !eliminated {
+                break;
+            }
+        }
+
+        // Only promote PHI webs connected to at least one actual float bitcast
+        // (avoids touching pure-int constant/unused PHI cycles).
+        let mut witnessed = vec![false; n];
+        for i in 0..n {
+            if !cand[i] {
+                continue;
+            }
+            let has_float_user = users[i].iter().any(|&u| is_i32_to_float_bitcast(u));
+            let has_float_in = matches!(
+                self.insts[i].op,
+                Op::Phi(ref edges) if edges.iter().any(|&(v, _)| self.float_bitcast_src(f32_ty, v).is_some())
+            );
+            if has_float_user || has_float_in {
+                witnessed[i] = true;
+            }
+        }
+        loop {
+            let mut grew = false;
+            for i in 0..n {
+                if !cand[i] {
+                    continue;
+                }
+                if let Op::Phi(ref edges) = self.insts[i].op {
+                    for &(v, _) in edges {
+                        if let V::Inst(src) = v {
+                            let s = src as usize;
+                            if cand[s] && (witnessed[i] ^ witnessed[s]) {
+                                witnessed[i] = true;
+                                witnessed[s] = true;
+                                grew = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+
+        let mut promoted = false;
+        for i in 0..n {
+            if cand[i] && witnessed[i] {
+                promoted = true;
+            } else {
+                cand[i] = false;
+            }
+        }
+        if !promoted {
+            return false;
+        }
+
+        for i in 0..n {
+            if !cand[i] {
+                continue;
+            }
+            self.insts[i].ty = f32_ty;
+            let Op::Phi(old_edges) = std::mem::replace(&mut self.insts[i].op, Op::Phi(Vec::new()))
+            else {
+                unreachable!();
+            };
+            let mut new_edges = Vec::with_capacity(old_edges.len());
+            for (v, b) in old_edges {
+                let mapped = if let Some(x) = self.float_bitcast_src(f32_ty, v) {
+                    x
+                } else if matches!(v, V::Inst(src) if cand[src as usize]) {
+                    v
+                } else if let V::Const(c) = v {
+                    match self.consts[c as usize].1 {
+                        Const::Int(bits) => self.f32(bits as u32),
+                        Const::Undef => self.undef(f32_ty),
+                        _ => unreachable!(),
+                    }
+                } else {
+                    unreachable!();
+                };
+                new_edges.push((mapped, b));
+            }
+            self.insts[i].op = Op::Phi(new_edges);
+        }
+        true
+    }
+
+    fn float_bitcast_src(&self, f32_ty: Ty, v: V) -> Option<V> {
+        let V::Inst(src) = v else { return None };
+        if let Op::Cast(Cast::Bitcast, x) = self.insts[src as usize].op
+            && self.type_of(x) == f32_ty
+        {
+            Some(x)
+        } else {
+            None
         }
     }
 
@@ -2224,5 +2423,136 @@ mod tests {
         }
         // The programs are of the wasteful kind: the passes find work.
         assert!(removed > 4000, "{removed} instructions removed");
+    }
+
+    #[test]
+    fn float_phis_promote_across_diamond_and_loop() {
+        let Kit {
+            mut m,
+            b: b0,
+            writes,
+            ..
+        } = kit();
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let fty = m.func_ty(i32t, vec![i32t, i32t]);
+        let load_input = m.function("dx.op.loadInput.i32", fty, Some(Attr::ReadNone), false);
+        let zero_i = m.int_const(i32t, 0);
+        let one_i = m.int_const(i32t, 1);
+        let three_i = m.int_const(i32t, 3);
+        let f1_5 = m.f32(1.5f32.to_bits());
+        let f2_0 = m.f32(2.0f32.to_bits());
+        let f3_5 = m.f32(3.5f32.to_bits());
+        let f4_0 = m.f32(4.0f32.to_bits());
+        let thresh = m.f32(12.0f32.to_bits());
+
+        let arm_t = m.new_block();
+        let arm_f = m.new_block();
+        let join = m.new_block();
+        let loop_hdr = m.new_block();
+        let exit = m.new_block();
+
+        let raw = m.call(b0, load_input, vec![zero_i, zero_i]);
+        let cond = m.cmp(b0, pred::NE, raw, zero_i);
+        m.terminate(b0, Term::CondBr(cond, arm_t, arm_f));
+
+        let ft = m.bin(arm_t, Bin::Add, f1_5, f2_0);
+        let bt = m.cast(arm_t, Cast::Bitcast, ft, i32t);
+        m.terminate(arm_t, Term::Br(join));
+
+        let ff = m.bin(arm_f, Bin::Add, f3_5, f4_0);
+        let bf = m.cast(arm_f, Cast::Bitcast, ff, i32t);
+        m.terminate(arm_f, Term::Br(join));
+
+        let d_phi = m.phi(join, i32t);
+        m.set_phi(d_phi, vec![(bt, arm_t), (bf, arm_f)]);
+        let d_f = m.cast(join, Cast::Bitcast, d_phi, f32t);
+        m.terminate(join, Term::Br(loop_hdr));
+
+        let l_phi = m.phi(loop_hdr, i32t);
+        let cnt = m.phi(loop_hdr, i32t);
+        let l_f = m.cast(loop_hdr, Cast::Bitcast, l_phi, f32t);
+        let l_next_f = m.bin(loop_hdr, Bin::Add, l_f, d_f);
+        let l_next_i = m.cast(loop_hdr, Cast::Bitcast, l_next_f, i32t);
+        let cnt_next = m.bin(loop_hdr, Bin::Add, cnt, one_i);
+        m.set_phi(l_phi, vec![(zero_i, join), (l_next_i, loop_hdr)]);
+        m.set_phi(cnt, vec![(zero_i, join), (cnt_next, loop_hdr)]);
+        let loop_cond = m.cmp(loop_hdr, pred::IULT, cnt_next, three_i);
+        m.terminate(loop_hdr, Term::CondBr(loop_cond, loop_hdr, exit));
+
+        let res_f = m.cast(exit, Cast::Bitcast, l_phi, f32t);
+        let gt = m.cmp(exit, 2, res_f, thresh); // OGT
+        let gt_i = m.cast(exit, Cast::ZExt, gt, i32t);
+        m.call(exit, writes, vec![zero_i, gt_i]);
+        m.terminate(exit, Term::Ret);
+
+        let before0 = run(&m, &[0]);
+        let before1 = run(&m, &[1]);
+        assert_ne!(before0, before1);
+
+        m.optimise(ALL);
+
+        assert_eq!(m.type_of(d_phi), f32t);
+        assert_eq!(m.type_of(l_phi), f32t);
+        let bitcasts: usize = m
+            .blocks
+            .iter()
+            .flat_map(|b| b.body.iter())
+            .filter(|&&i| matches!(m.insts[i as usize].op, Op::Cast(Cast::Bitcast, _)))
+            .count();
+        assert_eq!(bitcasts, 0, "all surrounding bitcasts should be eliminated");
+        assert_eq!(run(&m, &[0]), before0);
+        assert_eq!(run(&m, &[1]), before1);
+        m.write();
+    }
+
+    #[test]
+    fn mixed_int_and_float_phi_stays_i32() {
+        let Kit {
+            mut m,
+            b: b0,
+            writes,
+            ..
+        } = kit();
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let fty = m.func_ty(i32t, vec![i32t, i32t]);
+        let load_input = m.function("dx.op.loadInput.i32", fty, Some(Attr::ReadNone), false);
+        let zero_i = m.int_const(i32t, 0);
+        let k42 = m.int_const(i32t, 42);
+        let f1_5 = m.f32(1.5f32.to_bits());
+        let f2_0 = m.f32(2.0f32.to_bits());
+        let f1_0 = m.f32(1.0f32.to_bits());
+
+        let arm_t = m.new_block();
+        let arm_f = m.new_block();
+        let join = m.new_block();
+
+        let raw = m.call(b0, load_input, vec![zero_i, zero_i]);
+        let cond = m.cmp(b0, pred::NE, raw, zero_i);
+        m.terminate(b0, Term::CondBr(cond, arm_t, arm_f));
+
+        let ft = m.bin(arm_t, Bin::Add, f1_5, f2_0);
+        let bt = m.cast(arm_t, Cast::Bitcast, ft, i32t);
+        m.terminate(arm_t, Term::Br(join));
+
+        let iv = m.bin(arm_f, Bin::Add, raw, k42);
+        m.terminate(arm_f, Term::Br(join));
+
+        let m_phi = m.phi(join, i32t);
+        m.set_phi(m_phi, vec![(bt, arm_t), (iv, arm_f)]);
+        let m_f = m.cast(join, Cast::Bitcast, m_phi, f32t);
+        let gt = m.cmp(join, 2, m_f, f1_0); // OGT
+        let gt_i = m.cast(join, Cast::ZExt, gt, i32t);
+        m.call(join, writes, vec![zero_i, gt_i]);
+        m.terminate(join, Term::Ret);
+
+        let before0 = run(&m, &[0]);
+        let before1 = run(&m, &[1]);
+        m.optimise(ALL);
+
+        assert_eq!(m.type_of(m_phi), i32t);
+        assert_eq!(run(&m, &[0]), before0);
+        assert_eq!(run(&m, &[1]), before1);
     }
 }
