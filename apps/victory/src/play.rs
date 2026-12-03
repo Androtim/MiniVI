@@ -141,6 +141,8 @@ const KEPT: &[&str] = &[
     "VICTORY_LOG",
     "VICTORY_INPUT_RECORD",
     "VICTORY_INPUT_PLAY",
+    "VICTORY_NO_CONSOLE",
+    "VICTORY_RESTART_EXIT_CODE",
 ];
 
 const FG_TYPES: [&str; 3] = ["auto", "dlss", "fsr"];
@@ -1550,5 +1552,11 @@ mod tests {
     fn kept_preserves_input_script_env_vars() {
         assert!(KEPT.contains(&"VICTORY_INPUT_RECORD"));
         assert!(KEPT.contains(&"VICTORY_INPUT_PLAY"));
+    }
+
+    #[test]
+    fn kept_preserves_silent_restart_env_vars() {
+        assert!(KEPT.contains(&"VICTORY_NO_CONSOLE"));
+        assert!(KEPT.contains(&"VICTORY_RESTART_EXIT_CODE"));
     }
 }
