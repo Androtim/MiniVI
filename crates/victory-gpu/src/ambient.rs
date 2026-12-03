@@ -170,10 +170,25 @@ fn set() -> Set {
     *SET.get_or_init(|| parse(&std::env::var("VICTORY_AMBIENT").unwrap_or_default()))
 }
 
+/// Whether the title's own ray tracing is active (software BVH builder or
+/// DXR 1.1 hardware ray tracing).
+pub(crate) fn title_rt_active() -> bool {
+    crate::pipeline::builder_runs() || crate::hwrt::active()
+}
+
+fn standin_enabled(set: Set, specular_on: bool, builder_runs: bool, hwrt_active: bool) -> bool {
+    (set != Set::Off || specular_on) && !builder_runs && !hwrt_active
+}
+
 /// Whether a stand-in is on (for the diffuse light or for reflections):
 /// set, and the title's rays find nothing.
 pub(crate) fn on() -> bool {
-    (set() != Set::Off || specular().is_some()) && !crate::pipeline::builder_runs()
+    standin_enabled(
+        set(),
+        specular().is_some(),
+        crate::pipeline::builder_runs(),
+        crate::hwrt::active(),
+    )
 }
 
 /// `VICTORY_AMBIENT_SPECULAR=<share>[,<sky>]`: reflections whose rays found
@@ -282,9 +297,13 @@ fn alpha_from(set: &str) -> f32 {
         .unwrap_or(0.0)
 }
 
+fn alpha_enabled(set: Set, alpha: f32, builder_runs: bool, hwrt_active: bool) -> bool {
+    matches!(set, Set::Estimate(_)) && alpha > 0.0 && !builder_runs && !hwrt_active
+}
+
 /// Whether the alpha volume bound (`VICTORY_AMBIENT_ALPHA`) is enabled.
 pub(crate) fn alpha_on() -> bool {
-    alpha() > 0.0
+    alpha_enabled(set(), alpha(), crate::pipeline::builder_runs(), crate::hwrt::active())
 }
 
 /// How many times the estimate the title's own ambient result may keep
@@ -1090,6 +1109,9 @@ fn bound_asked() -> bool {
 /// ambient estimate settings, and whether screen points were gathered, or `None`
 /// when disabled or not yet kept.
 pub(crate) fn around() -> Option<(&'static ID3D12Resource, &'static ID3D12Resource, f32, f32, bool)> {
+    if title_rt_active() {
+        return None;
+    }
     let (level, constant) = match set() {
         Set::Off => return None,
         Set::Estimate(level) => (level, 0.0),
@@ -1218,6 +1240,9 @@ pub(crate) fn note_miss(note: MissNote) {
 /// image without a usable scene depth (default on; `VICTORY_AMBIENT_SPECULAR_BOUND=0` disables).
 pub(crate) fn without_depth(list: &HostList, image: D3D12_GPU_DESCRIPTOR_HANDLE, size: [u32; 2]) -> bool {
     use std::sync::atomic::Ordering;
+    if title_rt_active() {
+        return false;
+    }
     let Some(Specular { share, sky }) = specular() else {
         return false;
     };
@@ -1263,39 +1288,105 @@ pub(crate) fn without_depth(list: &HostList, image: D3D12_GPU_DESCRIPTOR_HANDLE,
     true
 }
 
+#[derive(Clone, Copy)]
+struct RolePolicy {
+    set: Set,
+    specular: Option<Specular>,
+    air: f32,
+    alpha: f32,
+    kept: bool,
+    gathered: bool,
+    builder_runs: bool,
+    hwrt_active: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum RoleDecision {
+    Run { level: f32, constant: f32 },
+    Skip { note_miss_not_ready: bool },
+}
+
+fn role_decision(role: Role, policy: RolePolicy) -> RoleDecision {
+    if !standin_enabled(
+        policy.set,
+        policy.specular.is_some(),
+        policy.builder_runs,
+        policy.hwrt_active,
+    ) {
+        return RoleDecision::Skip {
+            note_miss_not_ready: false,
+        };
+    }
+    // The share of the estimate, and the constant (for reflections: the
+    // share of the title's sky kept); the keep runs for either stand-in.
+    let (level, constant) = match (role, policy.set, policy.specular) {
+        (Role::Miss, _, Some(s)) => (s.share, s.sky),
+        (Role::Miss, _, None) => {
+            return RoleDecision::Skip {
+                note_miss_not_ready: false,
+            };
+        }
+        (Role::Radiance, Set::Off, Some(_)) => (0.0, 0.0),
+        (_, Set::Off, _) => {
+            return RoleDecision::Skip {
+                note_miss_not_ready: false,
+            };
+        }
+        (_, Set::Estimate(level), _) => (level, 0.0f32),
+        (_, Set::Constant(level), _) => (0.0, level),
+    };
+    let estimate = role == Role::Miss || constant == 0.0;
+    if role != Role::Radiance && estimate && !policy.kept {
+        return RoleDecision::Skip {
+            note_miss_not_ready: role == Role::Miss,
+        };
+    }
+    if role == Role::Air && (constant > 0.0 || policy.air == 0.0) {
+        return RoleDecision::Skip {
+            note_miss_not_ready: false,
+        };
+    }
+    if role == Role::Alpha && (constant > 0.0 || policy.alpha == 0.0 || !policy.gathered) {
+        return RoleDecision::Skip {
+            note_miss_not_ready: false,
+        };
+    }
+    RoleDecision::Run { level, constant }
+}
+
 /// After the title's program of that role, in `list` with the program's view
 /// heap set. Replaces the list's compute root signature and pipeline; false
 /// if it recorded nothing.
 pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     use std::sync::atomic::Ordering;
+    let builder_runs = crate::pipeline::builder_runs();
+    let hwrt_active = crate::hwrt::active();
+    let (level, constant) = match role_decision(
+        role,
+        RolePolicy {
+            set: set(),
+            specular: specular(),
+            air: air(),
+            alpha: alpha(),
+            kept: KEPT.load(Ordering::Relaxed),
+            gathered: GATHERED.load(Ordering::Relaxed),
+            builder_runs,
+            hwrt_active,
+        },
+    ) {
+        RoleDecision::Run { level, constant } => (level, constant),
+        RoleDecision::Skip {
+            note_miss_not_ready,
+        } => {
+            if note_miss_not_ready && pass().is_some() {
+                note_miss(MissNote::NotReady);
+            }
+            return false;
+        }
+    };
     let Some(pass) = pass() else {
         return false;
     };
-    // The share of the estimate, and the constant (for reflections: the
-    // share of the title's sky kept); the keep runs for either stand-in.
-    let (level, constant) = match (role, set(), specular()) {
-        (Role::Miss, _, Some(s)) => (s.share, s.sky),
-        (Role::Miss, _, None) => return false,
-        (Role::Radiance, Set::Off, Some(_)) => (0.0, 0.0),
-        (_, Set::Off, _) => return false,
-        (_, Set::Estimate(level), _) => (level, 0.0f32),
-        (_, Set::Constant(level), _) => (0.0, level),
-    };
-    let estimate = role == Role::Miss || constant == 0.0;
-    if role != Role::Radiance && estimate && !KEPT.load(Ordering::Relaxed) {
-        if role == Role::Miss {
-            note_miss(MissNote::NotReady);
-        }
-        return false;
-    }
-    if role == Role::Air && (constant > 0.0 || air() == 0.0) {
-        return false;
-    }
-    if role == Role::Alpha
-        && (constant > 0.0 || alpha() == 0.0 || !GATHERED.load(Ordering::Relaxed))
-    {
-        return false;
-    }
     static SAID: Mutex<u32> = Mutex::new(0);
     {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -1367,7 +1458,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     uav_barrier_for(l, &pass.points);
                     GATHERED.store(true, Ordering::Relaxed);
                 }
-                let raise = if crate::pipeline::builder_runs() {
+                let raise = if builder_runs {
                     &pass.raise
                 } else {
                     pass.raise_untraced_outliers.as_ref().unwrap_or(&pass.raise)
@@ -1468,6 +1559,91 @@ mod tests {
         assert_eq!(alpha_from("on"), 1.0);
         assert_eq!(alpha_from(" 1 "), 1.0);
         assert_eq!(alpha_from("0.75"), 0.75);
+    }
+
+    #[test]
+    fn standin_and_alpha_stay_disabled_when_rt_active() {
+        let base = RolePolicy {
+            set: Set::Estimate(0.8),
+            specular: Some(Specular { share: 0.6, sky: 0.25 }),
+            air: 1.0,
+            alpha: 1.0,
+            kept: true,
+            gathered: true,
+            builder_runs: false,
+            hwrt_active: false,
+        };
+
+        assert!(standin_enabled(base.set, true, false, false));
+        assert!(!standin_enabled(base.set, true, true, false));
+        assert!(!standin_enabled(base.set, true, false, true));
+        assert!(!standin_enabled(Set::Off, false, false, false));
+
+        assert!(alpha_enabled(base.set, 1.0, false, false));
+        assert!(!alpha_enabled(base.set, 1.0, true, false));
+        assert!(!alpha_enabled(base.set, 1.0, false, true));
+        assert!(!alpha_enabled(Set::Off, 1.0, false, false));
+        assert!(!alpha_enabled(Set::Constant(0.3), 1.0, false, false));
+        assert!(!alpha_enabled(base.set, 0.0, false, false));
+
+        for role in [Role::Resolve, Role::Radiance, Role::Air, Role::Alpha, Role::Miss] {
+            assert!(
+                matches!(role_decision(role, base), RoleDecision::Run { .. }),
+                "expected {role:?} active when both SW-RT and DXR 1.1 HW-RT are inactive"
+            );
+            assert_eq!(
+                role_decision(
+                    role,
+                    RolePolicy {
+                        builder_runs: true,
+                        ..base
+                    }
+                ),
+                RoleDecision::Skip {
+                    note_miss_not_ready: false
+                },
+                "expected {role:?} disabled when SW-RT builder runs"
+            );
+            assert_eq!(
+                role_decision(
+                    role,
+                    RolePolicy {
+                        hwrt_active: true,
+                        ..base
+                    }
+                ),
+                RoleDecision::Skip {
+                    note_miss_not_ready: false
+                },
+                "expected {role:?} disabled when VICTORY_HW_RT=1 (DXR 1.1) is active"
+            );
+        }
+
+        // Alpha additionally requires gathered points and an estimate (not constant) ambient mode.
+        assert_eq!(
+            role_decision(
+                Role::Alpha,
+                RolePolicy {
+                    gathered: false,
+                    ..base
+                }
+            ),
+            RoleDecision::Skip {
+                note_miss_not_ready: false
+            }
+        );
+        assert_eq!(
+            role_decision(
+                Role::Alpha,
+                RolePolicy {
+                    set: Set::Constant(0.3),
+                    ..base
+                }
+            ),
+            RoleDecision::Skip {
+                note_miss_not_ready: false
+            }
+        );
     }
 
     /// The keep and raise as they act on the light, frame after frame, for

@@ -281,7 +281,7 @@ pub(crate) fn light(
     const RENDER_TARGET: u32 = 0x4;
     const PIXEL_SHADER_RESOURCE: u32 = 0x80;
     let multiple = level();
-    if multiple == 0.0 || crate::pipeline::builder_runs() {
+    if multiple == 0.0 || crate::ambient::title_rt_active() {
         return false;
     }
     let Some((cells, points, share, constant, gathered)) = crate::ambient::around() else {

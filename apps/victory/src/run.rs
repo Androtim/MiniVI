@@ -488,8 +488,8 @@ pub fn run(
         {
             // Opt-in or RT-off automatic GI Preset 1 tuning (`VICTORY_RT_PRESET`; `off` disables).
             // SAFETY: the image stays mapped, and nothing of it has run yet.
-            if let Some(patched) = unsafe { victory_loader::rt_preset::apply_asked(image.base(), size, &original_hash) }
-                && let Some(preset) = victory_loader::rt_preset::asked()
+            if let Some((preset, patched)) =
+                unsafe { victory_loader::rt_preset::apply_asked(image.base(), size, &original_hash) }
             {
                 println!("rt preset: {} ({patched:?})", preset.name());
             }

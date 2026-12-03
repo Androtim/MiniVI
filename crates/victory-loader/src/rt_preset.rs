@@ -298,10 +298,10 @@ unsafe fn apply_at(
 /// # Safety
 /// Same as [`apply`].
 #[cfg(windows)]
-pub unsafe fn apply_asked(base: usize, size: usize, hash: &blake3::Hash) -> Option<Patched> {
+pub unsafe fn apply_asked(base: usize, size: usize, hash: &blake3::Hash) -> Option<(Preset, Patched)> {
     let preset = asked()?;
     // SAFETY: caller's contract.
-    Some(unsafe { apply(base, size, hash, preset) })
+    Some((preset, unsafe { apply(base, size, hash, preset) }))
 }
 
 #[cfg(test)]
