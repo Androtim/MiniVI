@@ -1545,9 +1545,14 @@ impl HwRtManager {
 
             let refit_match: Option<(Arc<HostAs>, Arc<HostAs>, i32, u64)> =
                 if pb.was_update_req && refit_on && pb.source_va != 0 {
+                    // Only refit against BLASes already submitted to the GPU (`self.shown`),
+                    // never unsubmitted recording-time entries in `self.as_map` from parallel
+                    // worker threads whose build command list may not have executed yet.
                     let src_entry = {
-                        let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
-                        map.get(&pb.source_va)
+                        let shown = self.shown.read().unwrap_or_else(|e| e.into_inner());
+                        shown
+                            .get(&pb.source_va)
+                            .map(|s| &s.entry)
                             .filter(|s| {
                                 s.kind == AsKind::Blas
                                     && s.allow_update
@@ -1676,10 +1681,10 @@ impl HwRtManager {
             & (D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32)
             != 0;
         if update && b.source_va != 0 && blas_refit_enabled() {
-            let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
-            if map
+            let shown = self.shown.read().unwrap_or_else(|e| e.into_inner());
+            if shown
                 .get(&b.source_va)
-                .is_some_and(|e| e.kind == AsKind::Blas && e.allow_update)
+                .is_some_and(|s| s.entry.kind == AsKind::Blas && s.entry.allow_update)
             {
                 return BlasJob::Refit;
             }
