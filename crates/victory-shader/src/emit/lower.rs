@@ -3904,6 +3904,11 @@ impl<'a> Lower<'a> {
             139,
             &[directory, at, iu, both, align],
         );
+        // The `SLOT_MEMORY` directory is populated by host copies prior to
+        // submission and never modified by shaders, so conditional fault stores
+        // to `SLOT_FAULTS` must not break CSE across consecutive lookups of the
+        // same page (adapted from GPL-3.0 `lobomfz/VIctory-xmem` PR #166).
+        self.s.m.mark_pure(entry);
         let (copy, start) = (self.s.m.extract(c, entry, 0), self.s.m.extract(c, entry, 1));
         let (number, start) = (self.as_int(copy), self.as_int(start));
         let mask = k(self, !MEMORY_READ_ONLY);
