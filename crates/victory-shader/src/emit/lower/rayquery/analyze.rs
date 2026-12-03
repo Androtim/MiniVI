@@ -632,7 +632,7 @@ fn analyze_bvh64_structure(
 
     // 5. Find leaf/instance-fetch block (`global_load_dwordx4` right after `bvh_inst`)
     //    to identify `v_inst48`, `cur_inst`, `cur_tri`.
-    let leaf_info = find_leaf_fetch_info(ir, bvh_site, header, &loop_blocks)?;
+    let leaf_info = find_leaf_fetch_info(ir, parts.st, bvh_site, header, &loop_blocks)?;
 
     // 6. Find instance block (`kind == 6`): extract `instance_mask` & `cull/opacity flags`.
     let inst_block_info = find_instance_block_info(ir, parts.st, &leaf_info, &loop_blocks)?;
@@ -931,6 +931,7 @@ fn analyze_bvh32_structure(
     // 5. Collect outer instance `dw0_vals`, scalar `cur_inst_vals`, and inner `cur_tri_vals`!
     let leaf_info = find_leaf_fetch_info_bvh32(
         ir,
+        parts.st,
         inner_bvh,
         inner_v_node,
         s_node_phi,
@@ -1034,10 +1035,150 @@ fn strip_plain_mov(ir: &IrIndex<'_>, st: &crate::structure::Structured, mut v: V
     v
 }
 
+/// Resolves a 32-bit constant only through modifier-free `v_mov_b32` / `s_mov_b32`
+/// copies (or scalar constant producers) that are either unguarded or match `allowed_cb`.
+fn plain_const_val_in_guard(
+    ir: &IrIndex<'_>,
+    st: &crate::structure::Structured,
+    mut v: Value,
+    allowed_cb: Option<(Option<crate::structure::Bool>, &HashSet<Site>)>,
+) -> Option<u32> {
+    for _ in 0..8 {
+        let &site = ir.def_inst.get(&v)?;
+        let g = st.guards[site.0][site.1];
+        let guard_ok = g.is_none()
+            || allowed_cb
+                .is_some_and(|(ag, sites)| sites.contains(&site) && g == ag);
+        if !guard_ok {
+            return None;
+        }
+        let inst = ir.inst(site);
+        match (inst.name(), &inst.fields) {
+            ("v_mov_b32", Fields::Valu(val)) if val.src.len() == 1 && is_plain_valu(val) => {
+                if let Some(c) = const_u32(&val.src[0]) {
+                    return Some(c);
+                }
+                let n = read_op(inst, &val.src[0])?;
+                if n == v {
+                    return None;
+                }
+                v = n;
+            }
+            ("s_mov_b32", Fields::Sop { src, .. }) if src.len() == 1 => {
+                if let Some(c) = const_u32(&src[0]) {
+                    return Some(c);
+                }
+                let n = read_op(inst, &src[0])?;
+                if n == v {
+                    return None;
+                }
+                v = n;
+            }
+            ("s_movk_i32", Fields::Sop { imm: Some(imm), .. }) => {
+                return Some((*imm as i16 as i32) as u32);
+            }
+            ("s_brev_b32", Fields::Sop { src, .. }) if src.len() == 1 => {
+                return const_u32(&src[0]).map(u32::reverse_bits);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Resolves a 32-bit constant only through unguarded, modifier-free `v_mov_b32` / `s_mov_b32`
+/// copies (or unguarded scalar constant producers).
+fn plain_const_val(ir: &IrIndex<'_>, st: &crate::structure::Structured, v: Value) -> Option<u32> {
+    plain_const_val_in_guard(ir, st, v, None)
+}
+
+/// Returns true iff `inst` at `site` unconditionally overwrites its full 32-bit destination
+/// VGPR(s) across all active lanes (no EXEC guard, no DPP, no partial-half/byte preserve,
+/// no cross-lane partial write, no RMW/M0-relative write, and no sub-32-bit/atomic memory op).
+fn unconditionally_overwrites_vgpr_32(
+    inst: &Inst,
+    st: &crate::structure::Structured,
+    site: Site,
+) -> bool {
+    if st.guards[site.0][site.1].is_some() {
+        return false;
+    }
+    let name = inst.name();
+    match &inst.fields {
+        Fields::Valu(val) => {
+            if val.dpp.is_some() || val.sdwa.is_some_and(|s| s.dst_unused == 2 || s.dst_sel > 6) {
+                return false;
+            }
+            if matches!(
+                name,
+                "v_swap_b32"
+                    | "v_writelane_b32"
+                    | "v_permlane16_b32"
+                    | "v_permlanex16_b32"
+                    | "v_movrels_b32"
+                    | "v_movreld_b32"
+                    | "v_movrelsd_b32"
+                    | "v_movrelsd_2_b32"
+                    | "v_swaprel_b32"
+                    | "v_fmac_f32"
+                    | "v_mac_f32"
+                    | "v_mac_legacy_f32"
+                    | "v_fmac_f16"
+                    | "v_mac_f16"
+                    | "v_pk_fmac_f16"
+                    | "v_dot2c_f32_f16"
+                    | "v_dot4c_i32_i8"
+            ) {
+                return false;
+            }
+            if name.ends_with("_f16")
+                || name.ends_with("_u16")
+                || name.ends_with("_i16")
+                || name.ends_with("_b16")
+                || name.contains("_f16_")
+                || name.starts_with("v_fma_mixlo_")
+                || name.starts_with("v_fma_mixhi_")
+                || name.starts_with("v_interp_p2")
+            {
+                return false;
+            }
+            true
+        }
+        Fields::Vintrp { .. } => !name.starts_with("v_interp_p2") && !name.ends_with("_f16"),
+        Fields::Flat { .. } => {
+            name.contains("_load_")
+                && (name.ends_with("_dword")
+                    || name.ends_with("_dwordx2")
+                    || name.ends_with("_dwordx3")
+                    || name.ends_with("_dwordx4"))
+        }
+        Fields::Buffer { tfe, .. } => {
+            !*tfe
+                && name.contains("_load_")
+                && !name.contains("atomic")
+                && !name.contains("d16")
+                && !name.contains("ubyte")
+                && !name.contains("sbyte")
+                && !name.contains("ushort")
+                && !name.contains("sshort")
+        }
+        Fields::Image { d16, tfe, lwe, .. } => {
+            !*d16
+                && !*tfe
+                && !*lwe
+                && !name.contains("atomic")
+                && !name.contains("store")
+        }
+        Fields::Ds { .. }
+        | Fields::Sop { .. }
+        | Fields::Sopp { .. }
+        | Fields::Smem { .. }
+        | Fields::Exp { .. } => false,
+    }
+}
+
 /// Returns true iff `phi` is a `Reg::V(_)` exit PHI whose value is never read
-/// explicitly, never preserved by a guarded VGPR write (`st.guards.is_some()`),
-/// never preserved by an SDWA `dst_unused == 2` (`UNUSED_PRESERVE`) write,
-/// and never swapped via `v_swap_b32` anywhere in the function.
+/// explicitly and whose uses are exclusively full-32-bit unconditional VGPR overwrites.
 fn is_dead_vgpr_exit_phi(
     ir: &IrIndex<'_>,
     st: &crate::structure::Structured,
@@ -1055,20 +1196,14 @@ fn is_dead_vgpr_exit_phi(
         if let Some(us) = ir.inst_uses.get(&v) {
             for &u in us {
                 let ui = ir.inst(u);
-                if ui.name() == "v_swap_b32" {
-                    return false;
-                }
-                if st.guards[u.0][u.1].is_some() {
-                    return false;
-                }
-                if matches!(&ui.fields, Fields::Valu(val) if val.sdwa.is_some_and(|s| s.dst_unused == 2)) {
-                    return false;
-                }
                 if ui
                     .reads
                     .iter()
                     .any(|&(reg, rv)| rv == v && is_explicit_read(ui, reg))
                 {
+                    return false;
+                }
+                if !unconditionally_overwrites_vgpr_32(ui, st, u) {
                     return false;
                 }
             }
@@ -1901,8 +2036,10 @@ struct LeafFetchInfo {
 
 /// Expands `root` forward through `v_mov_b32`, `s_mov_b32`, and PHIs inside `loop_blocks`
 /// (stopping before `header` PHIs so we don't wrap around the back-edge).
-fn expand_forward_in_loop(
+/// When `plain_st` is `Some(st)`, only unguarded, modifier-free copies are followed.
+fn expand_forward_in_loop_opt(
     ir: &IrIndex<'_>,
+    plain_st: Option<&crate::structure::Structured>,
     root: Value,
     header: usize,
     loop_blocks: &HashSet<usize>,
@@ -1915,10 +2052,14 @@ fn expand_forward_in_loop(
                 if !loop_blocks.contains(&u.0) {
                     continue;
                 }
+                if plain_st.is_some_and(|st| st.guards[u.0][u.1].is_some()) {
+                    continue;
+                }
                 let ui = ir.inst(u);
                 let is_mov = match (ui.name(), &ui.fields) {
                     ("v_mov_b32", Fields::Valu(val)) if val.src.len() == 1 => {
-                        read_op(ui, &val.src[0]) == Some(v)
+                        plain_st.is_none_or(|_| is_plain_valu(val))
+                            && read_op(ui, &val.src[0]) == Some(v)
                     }
                     ("s_mov_b32", Fields::Sop { src, .. }) if src.len() == 1 => {
                         read_op(ui, &src[0]) == Some(v)
@@ -1947,8 +2088,29 @@ fn expand_forward_in_loop(
     set
 }
 
+fn expand_forward_in_loop(
+    ir: &IrIndex<'_>,
+    root: Value,
+    header: usize,
+    loop_blocks: &HashSet<usize>,
+) -> HashSet<Value> {
+    expand_forward_in_loop_opt(ir, None, root, header, loop_blocks)
+}
+
+fn expand_plain_forward_in_loop(
+    ir: &IrIndex<'_>,
+    st: &crate::structure::Structured,
+    root: Value,
+    header: usize,
+    loop_blocks: &HashSet<usize>,
+) -> HashSet<Value> {
+    expand_forward_in_loop_opt(ir, Some(st), root, header, loop_blocks)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn find_leaf_fetch_info_bvh32(
     ir: &IrIndex<'_>,
+    st: &crate::structure::Structured,
     inner_bvh: Site,
     inner_v_node: Value,
     s_node_phi: Value,
@@ -1970,7 +2132,7 @@ fn find_leaf_fetch_info_bvh32(
                 && const_u32(soffset) == Some(0)
                 && let Some(d0) = inst.write(Reg::S(*code))
             {
-                dw0_vals.extend(expand_forward_in_loop(ir, d0, outer_header, outer_blocks));
+                dw0_vals.extend(expand_plain_forward_in_loop(ir, st, d0, outer_header, outer_blocks));
             }
         }
     }
@@ -1979,7 +2141,7 @@ fn find_leaf_fetch_info_bvh32(
     }
 
     // 2. Collect `cur_inst_vals` from scalar `s_node_phi`!
-    let cur_inst_vals = expand_forward_in_loop(ir, s_node_phi, outer_header, outer_blocks);
+    let cur_inst_vals = expand_plain_forward_in_loop(ir, st, s_node_phi, outer_header, outer_blocks);
 
     // 3. Inside `inner_blocks` (dominated by `inner_bvh.0`), find the `global_load_dword`
     //    fetching `[tri_node + 48]` and its companion `v_mov_b32 v_cur_tri, inner_v_node`!
@@ -2020,9 +2182,9 @@ fn find_leaf_fetch_info_bvh32(
         }
     }
     let cur_tri_val = cur_tri_val.ok_or("cannot find inner bvh32 cur_tri copy beside [tri+48] load")?;
-    let cur_tri_vals = expand_forward_in_loop(ir, cur_tri_val, outer_header, outer_blocks);
+    let cur_tri_vals = expand_plain_forward_in_loop(ir, st, cur_tri_val, outer_header, outer_blocks);
     let tri_dw12_vals = tri_dw12_val
-        .map(|v| expand_forward_in_loop(ir, v, outer_header, outer_blocks))
+        .map(|v| expand_plain_forward_in_loop(ir, st, v, outer_header, outer_blocks))
         .unwrap_or_default();
 
     Ok(LeafFetchInfo {
@@ -2036,6 +2198,7 @@ fn find_leaf_fetch_info_bvh32(
 
 fn find_leaf_fetch_info(
     ir: &IrIndex<'_>,
+    st: &crate::structure::Structured,
     bvh_site: Site,
     header: usize,
     loop_blocks: &HashSet<usize>,
@@ -2113,10 +2276,16 @@ fn find_leaf_fetch_info(
     }
     let cur_inst_val = cur_inst_val.ok_or("cannot find cur_inst cndmask in leaf fetch block")?;
     let cur_tri_val = cur_tri_val.ok_or("cannot find cur_tri cndmask in leaf fetch block")?;
-    let dw0_vals = expand_forward_in_loop(ir, inst_dwords[0], header, loop_blocks);
-    let cur_inst_vals = expand_forward_in_loop(ir, cur_inst_val, header, loop_blocks);
-    let cur_tri_vals = expand_forward_in_loop(ir, cur_tri_val, header, loop_blocks);
-    let mut cur_node_vals = expand_forward_in_loop(ir, ir.strip_mov(cur_node_val), header, loop_blocks);
+    let dw0_vals = expand_plain_forward_in_loop(ir, st, inst_dwords[0], header, loop_blocks);
+    let cur_inst_vals = expand_plain_forward_in_loop(ir, st, cur_inst_val, header, loop_blocks);
+    let cur_tri_vals = expand_plain_forward_in_loop(ir, st, cur_tri_val, header, loop_blocks);
+    let mut cur_node_vals = expand_plain_forward_in_loop(
+        ir,
+        st,
+        strip_plain_mov(ir, st, cur_node_val),
+        header,
+        loop_blocks,
+    );
     cur_node_vals.insert(cur_node_val);
 
     Ok(LeafFetchInfo {
@@ -2146,10 +2315,12 @@ struct InstanceBlockInfo {
 
 /// Recognizes a BVH64 `kind != 7` / `kind == 6` node-kind guard folded into an
 /// `InstanceInclusionMask` test via `v_cndmask_b32(0, mask_val, cmp_kind)`.
+#[allow(clippy::too_many_arguments)]
 fn kind_guarded_mask_operand(
     ir: &IrIndex<'_>,
     st: &crate::structure::Structured,
     cur_node_vals: &HashSet<Value>,
+    use_site: Site,
     inst: &crate::ir::Inst,
     other: &Operand,
     bit_off: u32,
@@ -2163,6 +2334,11 @@ fn kind_guarded_mask_operand(
     if !filter_blocks.contains(&cm_site.0) {
         return None;
     }
+    if st.guards[cm_site.0][cm_site.1].is_some()
+        && st.guards[cm_site.0][cm_site.1] != st.guards[use_site.0][use_site.1]
+    {
+        return None;
+    }
     let cm_inst = ir.inst(cm_site);
     if cm_inst.name() != "v_cndmask_b32" {
         return None;
@@ -2174,9 +2350,9 @@ fn kind_guarded_mask_operand(
         return None;
     }
     let c0 = const_u32(&cv.src[0])
-        .or_else(|| read_op(cm_inst, &cv.src[0]).and_then(|x| ir.const_val(x)));
+        .or_else(|| read_op(cm_inst, &cv.src[0]).and_then(|x| plain_const_val(ir, st, x)));
     let c1 = const_u32(&cv.src[1])
-        .or_else(|| read_op(cm_inst, &cv.src[1]).and_then(|x| ir.const_val(x)));
+        .or_else(|| read_op(cm_inst, &cv.src[1]).and_then(|x| plain_const_val(ir, st, x)));
     let (active_op, active_const, active_when_true) = if c0 == Some(0) {
         (&cv.src[1], c1, true)
     } else if c1 == Some(0) {
@@ -2210,12 +2386,12 @@ fn kind_guarded_mask_operand(
         return None;
     }
     let (cmp_const, kind_v) = if let Some(c) = const_u32(&cmp_v.src[0])
-        .or_else(|| read_op(cmp_inst, &cmp_v.src[0]).and_then(|x| ir.const_val(x)))
+        .or_else(|| read_op(cmp_inst, &cmp_v.src[0]).and_then(|x| plain_const_val(ir, st, x)))
     {
         (c, read_op(cmp_inst, &cmp_v.src[1])?)
     } else {
         let c = const_u32(&cmp_v.src[1])
-            .or_else(|| read_op(cmp_inst, &cmp_v.src[1]).and_then(|x| ir.const_val(x)))?;
+            .or_else(|| read_op(cmp_inst, &cmp_v.src[1]).and_then(|x| plain_const_val(ir, st, x)))?;
         (c, read_op(cmp_inst, &cmp_v.src[0])?)
     };
     let valid_pred = if active_when_true {
@@ -2304,6 +2480,7 @@ fn instance_mask_from_shifted_bits(
     let avail_u32 = (((1u32 << clamped_width) - 1) << (bit_off - 24)) & 0xff;
     let all_bits = u8::try_from(avail_u32).ok().filter(|&m| m != 0)?;
 
+    let root_guard = ir.def_inst.get(&root_write).and_then(|s| st.guards[s.0][s.1]);
     let mut copies = vec![root_write];
     let mut seen = HashSet::from([root_write]);
     let mut leaf_uses: Vec<(Site, Value)> = Vec::new();
@@ -2332,9 +2509,14 @@ fn instance_mask_from_shifted_bits(
                 {
                     continue;
                 }
-                if matches!(ui.name(), "s_mov_b32" | "v_mov_b32")
-                    && let Some(w) = primary_write(ui)
-                {
+                let is_plain_mov = match (ui.name(), &ui.fields) {
+                    ("s_mov_b32", Fields::Sop { src, .. }) if src.len() == 1 => true,
+                    ("v_mov_b32", Fields::Valu(val)) if val.src.len() == 1 => {
+                        is_plain_valu(val) && st.guards[u.0][u.1] == root_guard
+                    }
+                    _ => false,
+                };
+                if is_plain_mov && let Some(w) = primary_write(ui) {
                     if seen.insert(w) {
                         copies.push(w);
                     }
@@ -2360,7 +2542,9 @@ fn instance_mask_from_shifted_bits(
                 } else {
                     return None;
                 };
-                if let Some(k) = const_u32(other).or_else(|| read_op(ui, other).and_then(|x| ir.const_val(x))) {
+                if let Some(k) = const_u32(other)
+                    .or_else(|| read_op(ui, other).and_then(|x| plain_const_val(ir, st, x)))
+                {
                     let m = ((k << (bit_off - 24)) & avail_u32) as u8;
                     if m == 0 {
                         return None;
@@ -2377,6 +2561,7 @@ fn instance_mask_from_shifted_bits(
                         ir,
                         st,
                         cur_node_vals,
+                        u,
                         ui,
                         other,
                         bit_off,
@@ -2387,7 +2572,7 @@ fn instance_mask_from_shifted_bits(
                     )?
                 }
             }
-            ("v_and_b32", Fields::Valu(v)) if v.src.len() >= 2 => {
+            ("v_and_b32", Fields::Valu(v)) if v.src.len() >= 2 && is_plain_valu(v) => {
                 let other = if read_op(ui, &v.src[0]) == Some(v_used) {
                     &v.src[1]
                 } else if read_op(ui, &v.src[1]) == Some(v_used) {
@@ -2395,7 +2580,9 @@ fn instance_mask_from_shifted_bits(
                 } else {
                     return None;
                 };
-                if let Some(k) = const_u32(other).or_else(|| read_op(ui, other).and_then(|x| ir.const_val(x))) {
+                if let Some(k) = const_u32(other)
+                    .or_else(|| read_op(ui, other).and_then(|x| plain_const_val(ir, st, x)))
+                {
                     let m = ((k << (bit_off - 24)) & avail_u32) as u8;
                     if m == 0 {
                         return None;
@@ -2412,6 +2599,7 @@ fn instance_mask_from_shifted_bits(
                         ir,
                         st,
                         cur_node_vals,
+                        u,
                         ui,
                         other,
                         bit_off,
@@ -3026,10 +3214,10 @@ fn find_triangle_hit_info(
 
     // 7a. Find `v_rcp_f32 v_inv_d, denom` inside `loop_blocks` (expanding `bvh_res[0..4]`
     //     forward through non-header merge PHIs, since the box branch may clobber the same VGPRs!).
-    let num_vals = expand_forward_in_loop(ir, bvh_res[0], header, loop_blocks);
-    let denom_vals = expand_forward_in_loop(ir, bvh_res[1], header, loop_blocks);
-    let u_num_vals = expand_forward_in_loop(ir, bvh_res[2], header, loop_blocks);
-    let v_num_vals = expand_forward_in_loop(ir, bvh_res[3], header, loop_blocks);
+    let num_vals = expand_plain_forward_in_loop(ir, st, bvh_res[0], header, loop_blocks);
+    let denom_vals = expand_plain_forward_in_loop(ir, st, bvh_res[1], header, loop_blocks);
+    let u_num_vals = expand_plain_forward_in_loop(ir, st, bvh_res[2], header, loop_blocks);
+    let v_num_vals = expand_plain_forward_in_loop(ir, st, bvh_res[3], header, loop_blocks);
     let rcp_site = denom_vals
         .iter()
         .find_map(|dv| {
@@ -3082,12 +3270,12 @@ fn find_triangle_hit_info(
     flags_vals_roots.push(inst_info.flags_bfi_val);
 
     // 7b. Extract `tmin` and `tmax_in_tri` from comparisons against `v_t` in `tri_block`.
-    let tmax_stripped = ir.strip_mov(tmax_val);
+    let tmax_stripped = strip_plain_mov(ir, st, tmax_val);
     let is_tmax_val = |tv: Value| {
         if let Some(tp) = tmax_phi {
             ir.trace_to_header_phi(tv, header, loop_blocks) == Some(tp)
         } else {
-            tv == tmax_val || ir.strip_mov(tv) == tmax_stripped
+            tv == tmax_val || strip_plain_mov(ir, st, tv) == tmax_stripped
         }
     };
     let mut tmin = None;
@@ -3318,9 +3506,9 @@ fn find_triangle_hit_info(
                 {
                     let s0 = read_op(inst, &v.src[0]);
                     let s1 = read_op(inst, &v.src[1]);
-                    let pol = if s1.is_some_and(|x| x == v_t || ir.strip_mov(x) == v_t) {
+                    let pol = if s1.is_some_and(|x| x == v_t || strip_plain_mov(ir, st, x) == v_t) {
                         Some(true)
-                    } else if s0.is_some_and(|x| x == v_t || ir.strip_mov(x) == v_t) {
+                    } else if s0.is_some_and(|x| x == v_t || strip_plain_mov(ir, st, x) == v_t) {
                         Some(false)
                     } else {
                         None
@@ -3348,7 +3536,7 @@ fn find_triangle_hit_info(
                 _ => (Some(w), None),
             };
             let Some(a) = assigned else { continue };
-            let a_stripped = ir.strip_mov(a);
+            let a_stripped = strip_plain_mov(ir, st, a);
             let matched = if leaf.cur_tri_vals.contains(&a) || leaf.cur_tri_vals.contains(&a_stripped) {
                 hit_tri_phi = Some(phi_v);
                 true
@@ -3586,13 +3774,25 @@ fn find_triangle_hit_info(
         })
     };
 
+    let is_blocks_cb = matches!(cb_kind, CallbackKind::Blocks { .. });
+    let is_cb_or_merge_phi = |val: Value| -> bool {
+        is_blocks_cb
+            && ir
+                .def_phi
+                .get(&val)
+                .is_some_and(|&(b, _)| cb_block_set.contains(&b) || b == tri_merge_block)
+    };
     let cand_kind_of = |x: Value| -> Option<u8> {
-        let xs = ir.strip_mov(x);
+        let xs = strip_plain_mov(ir, st, x);
         if x == v_t || xs == v_t {
             Some(0)
-        } else if leaf.cur_tri_vals.contains(&x) || leaf.cur_tri_vals.contains(&xs) {
+        } else if (leaf.cur_tri_vals.contains(&x) && !is_cb_or_merge_phi(x))
+            || (leaf.cur_tri_vals.contains(&xs) && !is_cb_or_merge_phi(xs))
+        {
             Some(1)
-        } else if leaf.cur_inst_vals.contains(&x) || leaf.cur_inst_vals.contains(&xs) {
+        } else if (leaf.cur_inst_vals.contains(&x) && !is_cb_or_merge_phi(x))
+            || (leaf.cur_inst_vals.contains(&xs) && !is_cb_or_merge_phi(xs))
+        {
             Some(2)
         } else if cand_u.is_some_and(|u| x == u || xs == u) {
             Some(3)
@@ -3606,6 +3806,108 @@ fn find_triangle_hit_info(
     };
 
     let tmax_old = tmax_in_tri.or(tmax_phi).unwrap_or(v_t);
+    let traces_plain_old_val = |start: Value, matches_leaf: &dyn Fn(Value) -> bool| -> bool {
+        let mut visited = HashSet::new();
+        let mut work = vec![start];
+        let mut saw_root = false;
+        while let Some(v) = work.pop() {
+            let v = strip_plain_mov(ir, st, v);
+            if !visited.insert(v) {
+                continue;
+            }
+            if visited.len() > 64 {
+                return false;
+            }
+            if matches_leaf(v) {
+                saw_root = true;
+                continue;
+            }
+            if let Some(&(b, pi)) = ir.def_phi.get(&v)
+                && b != header
+                && loop_blocks.contains(&b)
+            {
+                let blk = &p.blocks[b];
+                let phi = &blk.phis[pi];
+                let mut pushed = false;
+                if cb_block_set.contains(&b) || (is_blocks_cb && b == tri_merge_block) {
+                    for &arg in &phi.args {
+                        if strip_plain_mov(ir, st, arg) != v {
+                            work.push(arg);
+                            pushed = true;
+                        }
+                    }
+                } else {
+                    for (&pred, &arg) in blk.preds.iter().zip(&phi.args) {
+                        if ir.rpo[pred] < ir.rpo[b] && strip_plain_mov(ir, st, arg) != v {
+                            work.push(arg);
+                            pushed = true;
+                        }
+                    }
+                }
+                if !pushed {
+                    return false;
+                }
+                continue;
+            }
+            return false;
+        }
+        saw_root
+    };
+    let is_old_val = |start: Value, phi_v: Value, k: u8| -> bool {
+        traces_plain_old_val(start, &|v| {
+            v == phi_v
+                || (k == 0
+                    && tmax_phi == Some(phi_v)
+                    && (v == tmax_old || v == strip_plain_mov(ir, st, tmax_old)))
+        })
+    };
+    let is_old_state_val = |start: Value| -> bool {
+        traces_plain_old_val(start, &|v| {
+            ir.def_phi
+                .get(&v)
+                .is_some_and(|&(b, _)| b == header && feeds_latch_state_check(ir, v, loop_blocks))
+        })
+    };
+    let cb_val_reaches = |start: Value, check_zero_state: bool| -> bool {
+        let mut visited = HashSet::new();
+        let mut work = vec![start];
+        while let Some(v) = work.pop() {
+            if !visited.insert(v) || visited.len() > 128 {
+                continue;
+            }
+            if st.masks.contains_key(&v) || st.highs.contains_key(&v) {
+                continue;
+            }
+            if !check_zero_state && (cand_kind_of(v).is_some() || cand_kind_of(ir.strip_mov(v)).is_some()) {
+                return true;
+            }
+            if check_zero_state
+                && (plain_const_val(ir, st, v) == Some(0) || ir.const_val(v) == Some(0))
+            {
+                return true;
+            }
+            if let Some(&(b, pi)) = ir.def_phi.get(&v) {
+                if cb_block_set.contains(&b) || (is_blocks_cb && b == tri_merge_block) {
+                    for &arg in &p.blocks[b].phis[pi].args {
+                        work.push(arg);
+                    }
+                }
+                continue;
+            }
+            if let Some(&site) = ir.def_inst.get(&v)
+                && cb_block_set.contains(&site.0)
+            {
+                let inst = ir.inst(site);
+                for &(r, rv) in &inst.reads {
+                    if is_explicit_read(inst, r) && !is_lane_mask_only_read(st, inst, r, rv) {
+                        work.push(rv);
+                    }
+                }
+            }
+        }
+        false
+    };
+
     let mut abort_on_commit = false;
     let mut committed_tri_old = None;
     let mut committed_inst_old = None;
@@ -3616,6 +3918,7 @@ fn find_triangle_hit_info(
     let mut merge_commit_decision: Option<CommitDecision> = None;
     let mut mask_commit_decision: Option<CommitDecision> = None;
     let mut guard_commit_decision: Option<CommitDecision> = None;
+    let mut validated_merge_phis: HashSet<Value> = HashSet::new();
 
     // Pattern A (`CallbackKind::Blocks`): branched commit/skip paths joining at `tri_merge_block` PHIs.
     if let CallbackKind::Blocks { merge_block, .. } = &cb_kind {
@@ -3632,7 +3935,8 @@ fn find_triangle_hit_info(
                 if matches!(phi.reg, Reg::S(c) if c == EXEC || c == EXEC + 1) {
                     continue;
                 }
-                let updated_hp = find_updated_header_phi(ir, phi.value, header, loop_blocks);
+                let updated_hp = find_updated_header_phi(ir, phi.value, header, loop_blocks)
+                    .filter(|_| val_has_explicit_read(ir, phi.value));
                 let is_state_phi = feeds_latch_state_check(ir, phi.value, loop_blocks);
                 if updated_hp.is_none() && !is_state_phi {
                     continue;
@@ -3649,16 +3953,12 @@ fn find_triangle_hit_info(
                 for &(arg_idx, pred_b) in &cb_preds {
                     let arg = phi.args[arg_idx];
                     if is_state_phi {
-                        if ir.const_val(arg) == Some(0) {
+                        if plain_const_val(ir, st, arg) == Some(0) {
                             is_abort_phi = true;
                             commits.push(pred_b);
                             continue;
                         }
-                        if ir.const_val(arg) == Some(3)
-                            || ir
-                                .trace_to_header_phi(arg, header, loop_blocks)
-                                .is_some_and(|hp| feeds_latch_state_check(ir, hp, loop_blocks))
-                        {
+                        if plain_const_val(ir, st, arg) == Some(3) || is_old_state_val(arg) {
                             is_abort_phi = true;
                             skips.push(pred_b);
                             continue;
@@ -3673,9 +3973,8 @@ fn find_triangle_hit_info(
                             phi_kind = Some(k);
                             commits.push(pred_b);
                         }
-                    } else if updated_hp.is_some()
-                        && (ir.trace_to_header_phi(arg, header, loop_blocks) == updated_hp
-                            || (tmax_phi == updated_hp && (arg == tmax_old || is_tmax_val(arg))))
+                    } else if let Some(hp) = updated_hp
+                        && is_old_val(arg, hp, if tmax_phi == Some(hp) { 0 } else { 1 })
                     {
                         old_repr.get_or_insert(arg);
                         skips.push(pred_b);
@@ -3732,6 +4031,7 @@ fn find_triangle_hit_info(
                     }
                 }
 
+                validated_merge_phis.insert(phi.value);
                 commits.sort_unstable();
                 match &agreed_commit_preds {
                     None => agreed_commit_preds = Some(commits),
@@ -3751,9 +4051,17 @@ fn find_triangle_hit_info(
         }
     }
 
+    let inline_entry_guard = match &cb_kind {
+        CallbackKind::Inline { block, start, .. } => {
+            st.guards[*block].get(*start).copied().flatten()
+        }
+        CallbackKind::Blocks { .. } => None,
+    };
+
     // Pattern B: `v_cndmask_b32` selecting candidate hit state vs old committed (or 0 vs 3 abort state).
     let mut selected_mask: Option<(Value, bool)> = None;
     let mut pattern_b_cndmasks: HashSet<(Value, u8)> = HashSet::new();
+    let mut pattern_b_state_cndmasks: HashSet<Value> = HashSet::new();
     for &site in cb_inst_sites.iter().rev() {
         let inst = ir.inst(site);
         if inst.name() != "v_cndmask_b32" {
@@ -3771,11 +4079,17 @@ fn find_triangle_hit_info(
         let Some(mask_val) = read_op(inst, &v.src[2]) else { continue };
 
         // Check `0 vs 3` state update feeding latch check (note: constant operands have `read_op == None`!).
-        let c0 = const_u32(&v.src[0]).or_else(|| s0.and_then(|x| ir.const_val(x)));
-        let c1 = const_u32(&v.src[1]).or_else(|| s1.and_then(|x| ir.const_val(x)));
+        let cb_guard = Some((st.guards[site.0][site.1], &cb_site_set));
+        let c0 =
+            const_u32(&v.src[0]).or_else(|| s0.and_then(|x| plain_const_val_in_guard(ir, st, x, cb_guard)));
+        let c1 =
+            const_u32(&v.src[1]).or_else(|| s1.and_then(|x| plain_const_val_in_guard(ir, st, x, cb_guard)));
         let z0_k3 = c0 == Some(0) && c1 == Some(3);
         let z3_k0 = c0 == Some(3) && c1 == Some(0);
         if (z0_k3 || z3_k0) && feeds_latch_state_check(ir, w, loop_blocks) {
+            if !is_plain_valu(v) || st.guards[site.0][site.1] != inline_entry_guard {
+                return Err("unsupported guarded or modified callback state cndmask".to_owned());
+            }
             let invert = z0_k3;
             if !cb_dominates_merge(site.0)
                 || !val_dominates_cb_commit(mask_val)
@@ -3785,11 +4099,14 @@ fn find_triangle_hit_info(
             }
             match selected_mask {
                 None => selected_mask = Some((mask_val, invert)),
-                Some((pm, pi)) if ir.strip_mov(pm) == ir.strip_mov(mask_val) && pi == invert => {}
+                Some((pm, pi))
+                    if strip_plain_mov(ir, st, pm) == strip_plain_mov(ir, st, mask_val)
+                        && pi == invert => {}
                 Some(_) => {
                     return Err("conflicting commit masks across callback cndmasks".to_owned());
                 }
             }
+            pattern_b_state_cndmasks.insert(w);
             abort_on_commit = true;
             continue;
         }
@@ -3799,6 +4116,11 @@ fn find_triangle_hit_info(
         let Some(s1) = s1 else { continue };
         let k0 = cand_kind_of(s0);
         let k1 = cand_kind_of(s1);
+        if (k0.is_some() || k1.is_some())
+            && (!is_plain_valu(v) || st.guards[site.0][site.1] != inline_entry_guard)
+        {
+            return Err("unsupported guarded or modified callback commit cndmask".to_owned());
+        }
         let (cand_k, old_v, invert) = match (k0, k1) {
             (None, Some(k)) => (k, s0, false),
             (Some(k), None) => (k, s1, true),
@@ -3808,11 +4130,9 @@ fn find_triangle_hit_info(
             .or_else(|| ir.trace_to_header_phi(old_v, header, loop_blocks));
         let Some(phi_v) = target_phi else { continue };
         let matches_old = if cand_k == 0 {
-            old_v == tmax_old || is_tmax_val(old_v)
+            tmax_phi == Some(phi_v) && is_old_val(old_v, phi_v, cand_k)
         } else {
-            tmax_phi != Some(phi_v)
-                && (ir.trace_to_header_phi(old_v, header, loop_blocks) == Some(phi_v)
-                    || find_updated_header_phi(ir, w, header, loop_blocks) == Some(phi_v))
+            tmax_phi != Some(phi_v) && is_old_val(old_v, phi_v, cand_k)
         };
         if !matches_old {
             continue;
@@ -3825,7 +4145,9 @@ fn find_triangle_hit_info(
         }
         match selected_mask {
             None => selected_mask = Some((mask_val, invert)),
-            Some((pm, pi)) if ir.strip_mov(pm) == ir.strip_mov(mask_val) && pi == invert => {}
+            Some((pm, pi))
+                if strip_plain_mov(ir, st, pm) == strip_plain_mov(ir, st, mask_val)
+                    && pi == invert => {}
             Some(_) => {
                 return Err("conflicting commit masks across callback hit attributes".to_owned());
             }
@@ -3862,12 +4184,6 @@ fn find_triangle_hit_info(
 
     // Pattern C: Direct `v_mov_b32` writes (inside dominating callback instructions
     // or at `tri_merge_block[merge_start..]`), tracking inner EXEC guards for `Inline`.
-    let inline_entry_guard = match &cb_kind {
-        CallbackKind::Inline { block, start, .. } => {
-            st.guards[*block].get(*start).copied().flatten()
-        }
-        CallbackKind::Blocks { .. } => None,
-    };
     let mut merge_mov_sites: Vec<Site> = Vec::new();
     for &s in &cb_inst_sites {
         if cb_dominates_merge(s.0) {
@@ -3936,7 +4252,7 @@ fn find_triangle_hit_info(
         let arg_of = |op: &Operand| -> Option<SimpleArg> {
             const_u32(op)
                 .map(SimpleArg::Const)
-                .or_else(|| read_op(inst, op).map(|x| SimpleArg::Val(ir.strip_mov(x))))
+                .or_else(|| read_op(inst, op).map(|x| SimpleArg::Val(strip_plain_mov(ir, st, x))))
         };
         let a = arg_of(&v.src[0])?;
         let b_arg = arg_of(&v.src[1])?;
@@ -3948,88 +4264,95 @@ fn find_triangle_hit_info(
         Some((is_eq, a, b_arg))
     };
 
-    let is_old_val = |start: Value, phi_v: Value, k: u8| -> bool {
-        let mut visited = HashSet::new();
-        let mut work = vec![start];
-        let mut saw_root = false;
-        while let Some(v) = work.pop() {
-            let v = strip_plain_mov(ir, st, v);
-            if !visited.insert(v) {
-                continue;
-            }
-            if visited.len() > 64 {
-                return false;
-            }
-            if v == phi_v
-                || (k == 0
-                    && tmax_phi == Some(phi_v)
-                    && (v == tmax_old || v == strip_plain_mov(ir, st, tmax_old)))
-            {
-                saw_root = true;
-                continue;
-            }
-            if let Some(&(b, pi)) = ir.def_phi.get(&v)
-                && b != header
-                && loop_blocks.contains(&b)
-            {
-                let blk = &p.blocks[b];
-                let phi = &blk.phis[pi];
-                let mut pushed = false;
-                if cb_block_set.contains(&b) {
-                    for &arg in &phi.args {
-                        if strip_plain_mov(ir, st, arg) != v {
-                            work.push(arg);
-                            pushed = true;
-                        }
-                    }
-                } else {
-                    for (&pred, &arg) in blk.preds.iter().zip(&phi.args) {
-                        if ir.rpo[pred] < ir.rpo[b] && strip_plain_mov(ir, st, arg) != v {
-                            work.push(arg);
-                            pushed = true;
-                        }
-                    }
-                }
-                if !pushed {
-                    return false;
-                }
-                continue;
-            }
-            return false;
-        }
-        saw_root
-    };
     let cndmask_kind_of = |arg: Value| -> Option<u8> {
         let s = strip_plain_mov(ir, st, arg);
         (0u8..=5).find(|&ck| {
             pattern_b_cndmasks.contains(&(arg, ck)) || pattern_b_cndmasks.contains(&(s, ck))
         })
     };
-    let is_guarded_cb_cand_mov = |arg: Value, k: u8| -> bool {
+    let guarded_cb_mov_kind_of = |arg: Value| -> Option<u8> {
         let base = strip_plain_mov(ir, st, arg);
-        let Some(&ds) = ir.def_inst.get(&base) else {
-            return false;
-        };
+        let &ds = ir.def_inst.get(&base)?;
         if !cb_site_set.contains(&ds) || st.guards[ds.0][ds.1].is_none() {
-            return false;
+            return None;
         }
         let d_inst = ir.inst(ds);
         let Fields::Valu(dv) = &d_inst.fields else {
-            return false;
+            return None;
         };
         if d_inst.name() != "v_mov_b32" || dv.src.len() != 1 || !is_plain_valu(dv) {
-            return false;
+            return None;
         }
-        read_op(d_inst, &dv.src[0]).is_some_and(|src| cand_kind_of(src) == Some(k))
-            && matches!(
-                &cb_kind,
-                CallbackKind::Blocks { .. }
-                    if matches!(
-                        blocks_site_decision(ds),
-                        Ok(SiteDecision::Commit(CommitDecision::GuardBool(_)))
-                    )
-            )
+        let k = read_op(d_inst, &dv.src[0]).and_then(cand_kind_of)?;
+        matches!(
+            &cb_kind,
+            CallbackKind::Blocks { .. }
+                if matches!(
+                    blocks_site_decision(ds),
+                    Ok(SiteDecision::Commit(CommitDecision::GuardBool(_)))
+                )
+        )
+        .then_some(k)
     };
+    let validate_tri_merge_phi =
+        |phi: &crate::ir::Phi, phi_v: Value| -> Result<Option<(u8, bool)>, String> {
+            let mut phi_kind: Option<u8> = None;
+            for &arg in &phi.args {
+                let arm_kind = cndmask_kind_of(arg)
+                    .or_else(|| guarded_cb_mov_kind_of(arg))
+                    .or_else(|| cand_kind_of(arg));
+                if let Some(k) = arm_kind {
+                    if let Some(prev) = phi_kind
+                        && prev != k
+                    {
+                        return Err(
+                            "conflicting candidate kinds across tri_merge_block PHI".to_owned(),
+                        );
+                    }
+                    phi_kind = Some(k);
+                }
+            }
+            if let Some(k) = phi_kind {
+                let mut cb_arm_raw_cand = false;
+                for (&pred, &arg) in p.blocks[tri_merge_block].preds.iter().zip(&phi.args) {
+                    if cb_block_set.contains(&pred) {
+                        if cndmask_kind_of(arg) == Some(k)
+                            || guarded_cb_mov_kind_of(arg) == Some(k)
+                        {
+                            // Validated Pattern B cndmask or Pattern C EXEC-guarded move.
+                        } else if cand_kind_of(arg) == Some(k) {
+                            cb_arm_raw_cand = true;
+                        } else if is_old_val(arg, phi_v, k) {
+                            // Callback skip arm preserving old committed value.
+                        } else {
+                            return Err(
+                                "unrecognized callback arm in tri_merge_block PHI".to_owned(),
+                            );
+                        }
+                    } else if cand_kind_of(arg) == Some(k) || is_old_val(arg, phi_v, k) {
+                        // Non-callback arm either stages candidate value or preserves old committed value.
+                    } else {
+                        return Err(
+                            "unrecognized non-callback arm in tri_merge_block PHI".to_owned(),
+                        );
+                    }
+                }
+                // Keep `from_merge_phi = false` if a callback arm passes an unconditional raw
+                // candidate copy without Pattern A `MergeEdges`, preserving ambiguity rejection.
+                return Ok(Some((
+                    k,
+                    !(cb_arm_raw_cand && merge_commit_decision.is_none()),
+                )));
+            }
+            for (&pred, &arg) in p.blocks[tri_merge_block].preds.iter().zip(&phi.args) {
+                if cb_block_set.contains(&pred) && cb_val_reaches(arg, false) {
+                    return Err(
+                        "unrecognized candidate flow through tri_merge_block PHI".to_owned(),
+                    );
+                }
+            }
+            Ok(None)
+        };
 
     for site in merge_mov_sites {
         let inst = ir.inst(site);
@@ -4041,6 +4364,17 @@ fn find_triangle_hit_info(
             continue;
         }
         let Some(w) = primary_write(inst) else { continue };
+        if !is_plain_valu(v) {
+            if read_op(inst, &v.src[0]).is_some_and(|sv| cb_val_reaches(sv, false))
+                && (find_updated_header_phi(ir, w, header, loop_blocks).is_some()
+                    || feeds_latch_state_check(ir, w, loop_blocks))
+            {
+                return Err(
+                    "non-plain v_mov_b32 on candidate attribute in callback".to_owned(),
+                );
+            }
+            continue;
+        }
 
         // Record guard when direct `v_mov_b32` originates inside inline callback (not merge tail),
         // or inside inline callback before `end`.
@@ -4102,7 +4436,7 @@ fn find_triangle_hit_info(
             }
             let merge_g = st.guards[site.0][site.1];
             let src_guard = read_op(inst, &v.src[0])
-                .map(|sv| ir.strip_mov(sv))
+                .map(|sv| strip_plain_mov(ir, st, sv))
                 .and_then(|sv| ir.def_inst.get(&sv).copied())
                 .filter(|s| cb_site_set.contains(s));
 
@@ -4199,65 +4533,24 @@ fn find_triangle_hit_info(
             continue;
         };
 
-        // Resolve kind from `tri_merge_block` PHI FIRST because `expand_forward_in_loop`
-        // pulls `tri_merge_block` PHIs into `leaf.cur_tri_vals` / `leaf.cur_inst_vals`
-        // when DXC stages `cur_tri` / `cur_inst` before `v_cmpx_ne_u32` and conditionally
-        // updates them via `v_cndmask_b32` in the callback.
-        // Never fall back to `cand_kind_of(src_v)` when `src_v` is a `tri_merge_block` PHI.
-        let src_root = ir.strip_mov(src_v);
-        let mut kind = None;
-        let mut from_merge_phi = false;
-        if let Some(&(pb, pi)) = ir.def_phi.get(&src_root)
+        // Resolve `CallbackKind::Blocks` `tri_merge_block` PHIs strictly via incoming arms,
+        // never falling back to `cand_kind_of(src_v)` and never treating `CallbackKind::Inline`
+        // pre-callback entry PHIs (`tri_merge_block == search_blk`) as merge PHIs.
+        let src_root = strip_plain_mov(ir, st, src_v);
+        let (kind, from_merge_phi) = if is_blocks_cb
+            && let Some(&(pb, pi)) = ir.def_phi.get(&src_root)
             && pb == tri_merge_block
         {
             let phi = &p.blocks[pb].phis[pi];
-            let mut phi_kind: Option<u8> = None;
-            for &arg in &phi.args {
-                let arm_kind = cndmask_kind_of(arg).or_else(|| cand_kind_of(arg));
-                if let Some(k) = arm_kind {
-                    if let Some(prev) = phi_kind
-                        && prev != k
-                    {
-                        return Err(
-                            "conflicting candidate kinds across tri_merge_block PHI".to_owned()
-                        );
-                    }
-                    phi_kind = Some(k);
-                }
-            }
-            if let Some(k) = phi_kind {
-                let mut cb_arm_raw_cand = false;
-                for (&pred, &arg) in p.blocks[pb].preds.iter().zip(&phi.args) {
-                    if cb_block_set.contains(&pred) {
-                        if cndmask_kind_of(arg) == Some(k) {
-                            // Validated Pattern B cndmask arm.
-                        } else if is_guarded_cb_cand_mov(arg, k) {
-                            // Validated Pattern C EXEC-guarded callback move (`GuardBool`).
-                        } else if cand_kind_of(strip_plain_mov(ir, st, arg)) == Some(k) {
-                            cb_arm_raw_cand = true;
-                        } else if is_old_val(arg, phi_v, k) {
-                            // Callback skip arm preserving old committed value.
-                        } else {
-                            return Err(
-                                "unrecognized callback arm in tri_merge_block PHI".to_owned()
-                            );
-                        }
-                    } else if cand_kind_of(arg) == Some(k) || is_old_val(arg, phi_v, k) {
-                        // Non-callback arm either stages candidate value or preserves old committed value.
-                    } else {
-                        return Err(
-                            "unrecognized non-callback arm in tri_merge_block PHI".to_owned()
-                        );
-                    }
-                }
-                kind = Some(k);
-                // Keep `from_merge_phi = false` if a callback arm passes an unconditional raw
-                // candidate copy without Pattern A `MergeEdges`, preserving ambiguity rejection.
-                from_merge_phi = !(cb_arm_raw_cand && merge_commit_decision.is_none());
+            let res = validate_tri_merge_phi(phi, phi_v)?;
+            validated_merge_phis.insert(phi.value);
+            match res {
+                Some((k, fmp)) => (Some(k), fmp),
+                None => (None, false),
             }
         } else {
-            kind = cand_kind_of(src_v);
-        }
+            (cand_kind_of(src_v), false)
+        };
         let Some(k) = kind else { continue };
         if (k == 0 && tmax_phi != Some(phi_v)) || (k != 0 && tmax_phi == Some(phi_v)) {
             continue;
@@ -4287,7 +4580,7 @@ fn find_triangle_hit_info(
                     // Do not override `Mask` or `MergeEdges` if this just forwards a `cndmask`/`phi` output!
                     let src_is_cndmask = ir
                         .def_inst
-                        .get(&ir.strip_mov(src_v))
+                        .get(&strip_plain_mov(ir, st, src_v))
                         .is_some_and(|s| ir.inst(*s).name() == "v_cndmask_b32" && cb_site_set.contains(s));
                     if !src_is_cndmask {
                         match &guard_commit_decision {
@@ -4307,6 +4600,39 @@ fn find_triangle_hit_info(
         }
     }
 
+    // Ensure no unvisited `tri_merge_block` PHI in `CallbackKind::Blocks` carries an unhandled
+    // candidate or abort-state flow out of the callback (e.g. forwarded by latch or dropped).
+    if is_blocks_cb {
+        for phi in &p.blocks[tri_merge_block].phis {
+            if matches!(phi.reg, Reg::S(c) if c == EXEC || c == EXEC + 1)
+                || validated_merge_phis.contains(&phi.value)
+            {
+                continue;
+            }
+            let updated_hp = find_updated_header_phi(ir, phi.value, header, loop_blocks)
+                .filter(|_| val_has_explicit_read(ir, phi.value));
+            let is_state = feeds_latch_state_check(ir, phi.value, loop_blocks);
+            if updated_hp.is_none() && !is_state {
+                continue;
+            }
+            if let Some(hp) = updated_hp {
+                let _ = validate_tri_merge_phi(phi, hp)?;
+            }
+            if is_state {
+                for (&pred, &arg) in p.blocks[tri_merge_block].preds.iter().zip(&phi.args) {
+                    if cb_block_set.contains(&pred)
+                        && !pattern_b_state_cndmasks.contains(&strip_plain_mov(ir, st, arg))
+                        && cb_val_reaches(arg, true)
+                    {
+                        return Err(
+                            "unrecognized abort state flow through tri_merge_block PHI".to_owned(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     // Combine patterns and verify ZERO unhandled commit flows exist before ever emitting `Never`.
     let commit_decision = match (merge_commit_decision, mask_commit_decision, guard_commit_decision) {
         (Some(d), None, None) | (None, Some(d), None) | (None, None, Some(d)) => d,
@@ -4315,22 +4641,24 @@ fn find_triangle_hit_info(
             let leaks_commit = cb_inst_sites.iter().any(|&s| {
                 let inst = ir.inst(s);
                 let Some(w) = primary_write(inst) else { return false };
-                let touches_cand = inst
-                    .reads
-                    .iter()
-                    .any(|&(r, rv)| is_explicit_read(inst, r) && cand_kind_of(rv).is_some())
-                    || (matches!(inst.name(), "v_mov_b32" | "v_cndmask_b32")
-                        && feeds_latch_state_check(ir, w, loop_blocks));
+                let touches_cand = inst.reads.iter().any(|&(r, rv)| {
+                    is_explicit_read(inst, r)
+                        && !is_lane_mask_only_read(st, inst, r, rv)
+                        && cb_val_reaches(rv, false)
+                }) || (matches!(inst.name(), "v_mov_b32" | "v_cndmask_b32")
+                    && feeds_latch_state_check(ir, w, loop_blocks));
                 touches_cand
-                    && (find_updated_header_phi(ir, w, header, loop_blocks).is_some()
+                    && (find_updated_header_phi(ir, w, header, loop_blocks)
+                        .is_some_and(|hp| val_has_explicit_read(ir, hp))
                         || feeds_latch_state_check(ir, w, loop_blocks))
             }) || matches!(&cb_kind, CallbackKind::Blocks { merge_block, .. } if p.blocks[*merge_block].phis.iter().any(|phi| {
                 p.blocks[*merge_block].preds.iter().enumerate().any(|(idx, &pr)| {
                     cb_block_set.contains(&pr)
-                        && (cand_kind_of(phi.args[idx]).is_some()
-                            || (ir.const_val(phi.args[idx]) == Some(0)
+                        && (cb_val_reaches(phi.args[idx], false)
+                            || (cb_val_reaches(phi.args[idx], true)
                                 && feeds_latch_state_check(ir, phi.value, loop_blocks)))
-                }) && (find_updated_header_phi(ir, phi.value, header, loop_blocks).is_some()
+                }) && (find_updated_header_phi(ir, phi.value, header, loop_blocks)
+                    .is_some_and(|_| val_has_explicit_read(ir, phi.value))
                     || feeds_latch_state_check(ir, phi.value, loop_blocks))
             }));
             if leaks_commit {
@@ -4474,7 +4802,7 @@ fn find_triangle_hit_info(
 
     let mut cand_flags_set: HashSet<Value> = HashSet::new();
     for root in flags_vals_roots {
-        cand_flags_set.extend(expand_forward_in_loop(ir, root, header, loop_blocks));
+        cand_flags_set.extend(expand_plain_forward_in_loop(ir, st, root, header, loop_blocks));
     }
 
     // Collect read-only in-loop PHIs/copies (e.g. Template B `inner_header` PHIs)
@@ -4769,6 +5097,32 @@ fn find_updated_header_phi(
         }
     }
     None
+}
+
+/// Returns true iff `start` (or a PHI chain fed by `start`) has at least one explicit instruction read.
+/// This filters out dead SSA PHIs kept alive solely by conservative `old_dst` implicit reads.
+fn val_has_explicit_read(ir: &IrIndex<'_>, start: Value) -> bool {
+    let mut seen = HashSet::new();
+    let mut work = vec![start];
+    while let Some(v) = work.pop() {
+        if !seen.insert(v) {
+            continue;
+        }
+        if let Some(uses) = ir.inst_uses.get(&v) {
+            for &u in uses {
+                let ui = ir.inst(u);
+                if ui.reads.iter().any(|&(r, rv)| rv == v && is_explicit_read(ui, r)) {
+                    return true;
+                }
+            }
+        }
+        if let Some(puses) = ir.phi_uses.get(&v) {
+            for &(pb, pi) in puses {
+                work.push(ir.p.blocks[pb].phis[pi].value);
+            }
+        }
+    }
+    false
 }
 
 /// Validates the structural invariants of a structured multi-block callback
@@ -5111,12 +5465,36 @@ pub(super) fn is_explicit_read(inst: &Inst, reg: Reg) -> bool {
         }
         _ => false,
     };
+    let op_reads_indexed = |op: &Operand| match (*op, reg) {
+        (Operand::Vector { reg: r, .. }, Reg::V(q)) => q >= r,
+        _ => false,
+    };
     let name = inst.name();
+    let src_indexed = matches!(
+        name,
+        "v_movrels_b32" | "v_movrelsd_b32" | "v_movrelsd_2_b32" | "v_swaprel_b32"
+    );
+    let dst_indexed = matches!(
+        name,
+        "v_movreld_b32" | "v_movrelsd_b32" | "v_movrelsd_2_b32" | "v_swaprel_b32"
+    );
     // Read-modify-write instructions read their dst as an operand too.
     let rmw = matches!(
         name,
-        "v_fmac_f32" | "v_mac_f32" | "v_fmac_f16" | "v_dot2c_f32_f16" | "v_dot4c_i32_i8"
-    ) || name.contains("atomic")
+        "v_fmac_f32"
+            | "v_mac_f32"
+            | "v_mac_legacy_f32"
+            | "v_fmac_f16"
+            | "v_mac_f16"
+            | "v_pk_fmac_f16"
+            | "v_dot2c_f32_f16"
+            | "v_dot4c_i32_i8"
+            | "v_writelane_b32"
+            | "v_permlane16_b32"
+            | "v_permlanex16_b32"
+            | "v_swap_b32"
+    ) || name.starts_with("v_interp_p2")
+        || name.contains("atomic")
         || name.contains("wrxchg")
         || name.contains("inc_rtn")
         || name.contains("dec_rtn")
@@ -5124,7 +5502,20 @@ pub(super) fn is_explicit_read(inst: &Inst, reg: Reg) -> bool {
         || name.contains("swaprel");
     match &inst.fields {
         Fields::Valu(v) => {
-            v.src.iter().any(op_reads) || (rmw && v.dst.as_ref().is_some_and(op_reads))
+            v.src.iter().enumerate().any(|(idx, op)| {
+                if idx == 0 && src_indexed {
+                    op_reads_indexed(op)
+                } else {
+                    op_reads(op)
+                }
+            }) || (rmw
+                && v.dst.as_ref().is_some_and(|op| {
+                    if dst_indexed {
+                        op_reads_indexed(op)
+                    } else {
+                        op_reads(op)
+                    }
+                }))
         }
         Fields::Sop { src, .. } => src.iter().any(op_reads),
         Fields::Smem { base, soffset, data, .. } => {
@@ -5153,7 +5544,9 @@ pub(super) fn is_explicit_read(inst: &Inst, reg: Reg) -> bool {
         Fields::Ds { addr, data, .. } => {
             addr.as_ref().is_some_and(op_reads) || data.iter().any(op_reads)
         }
-        Fields::Vintrp { src, .. } => op_reads(src),
+        Fields::Vintrp { dst, src, .. } => {
+            op_reads(src) || (name.starts_with("v_interp_p2") && op_reads(dst))
+        }
         Fields::Exp { src, .. } => src.iter().flatten().any(op_reads),
         Fields::Sopp { .. } => false,
     }
