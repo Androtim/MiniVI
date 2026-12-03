@@ -206,18 +206,67 @@ pub(crate) fn warmup_notice(seconds: u64) -> Vec<String> {
     ]
 }
 
-/// Starts `command_line` in a console window of its own, with that console's input and output.
+/// Parses `VICTORY_RESTART_EXIT_CODE`: a non-zero exit code (`1..=255`) that tells
+/// `restart(false)` to exit with that code instead of spawning PowerShell, so a parent
+/// launcher can silently relaunch the title itself.
+fn parse_restart_exit_code(raw: Option<&str>) -> Option<u32> {
+    raw?.trim().parse::<u32>().ok().filter(|code| (1..=255).contains(code))
+}
+
+fn restart_exit_code() -> Option<u32> {
+    parse_restart_exit_code(std::env::var("VICTORY_RESTART_EXIT_CODE").ok().as_deref())
+}
+
+/// Whether self-relaunch should stay headless: either `VICTORY_NO_CONSOLE=1` was set by a
+/// GUI launcher, or this process has no attached console window.
+fn headless_restart() -> bool {
+    if std::env::var_os("VICTORY_NO_CONSOLE").is_some_and(|v| v == "1") {
+        return true;
+    }
+    // SAFETY: plain Win32 query returning the console HWND (or null if none).
+    unsafe { windows_sys::Win32::System::Console::GetConsoleWindow().is_null() }
+}
+
+/// Builds the PowerShell command line used to relaunch the launcher after a short delay.
+/// In headless mode (`headless = true`), PowerShell runs hidden and omits the interactive
+/// `Read-Host` prompt that would otherwise hang invisibly without a console.
+fn restart_command_line(play: &str, args: &str, preload: bool, headless: bool) -> String {
+    let play = play.replace('\'', "''");
+    // The preload is asked by VICTORY_PRELOAD=1, which both launchers read (victory.exe's is
+    // `--preload`, the script's `-Preload`: the script's flag given to victory.exe was refused,
+    // and the window closed before it could be read, 2026-11-27). In console mode, a launcher
+    // that fails keeps its window until Enter.
+    let preload_prefix = if preload { "$env:VICTORY_PRELOAD='1'; " } else { "" };
+    if headless {
+        let command = format!("Start-Sleep 3; {preload_prefix}& '{play}' {args}");
+        format!(
+            "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -Command \"{}\"",
+            command.replace('"', "\\\"")
+        )
+    } else {
+        let command = format!(
+            "Start-Sleep 3; {preload_prefix}& '{play}' {args}; if ($LASTEXITCODE) {{ Read-Host 'The start failed (see above). Press Enter to close this window' }}"
+        );
+        format!("powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"{}\"", command.replace('"', "\\\""))
+    }
+}
+
+/// Starts `command_line` with no inherited handles: in a new console window when interactive,
+/// or without creating a console window (`CREATE_NO_WINDOW`) when `headless` is true.
 /// (`std::process::Command` always hands its child this process's standard handles: the restarted
 /// launcher then wrote into the old launcher's pipe and log, not its own window, and kept the old
 /// launcher waiting on that pipe.)
-fn new_console(command_line: &str) -> std::io::Result<()> {
+fn spawn_restart(command_line: &str, headless: bool) -> std::io::Result<()> {
     use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{CREATE_NEW_CONSOLE, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW};
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NEW_CONSOLE, CREATE_NO_WINDOW, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
+    };
     let mut line: Vec<u16> = command_line.encode_utf16().chain(Some(0)).collect();
     // SAFETY: plain structs, zero is their empty value.
     let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
     startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
     let mut process: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    let flags = if headless { CREATE_NO_WINDOW } else { CREATE_NEW_CONSOLE };
     // SAFETY: `line` is a writable, terminated UTF-16 string; no handles inherited; this
     // process's environment and folder.
     let made = unsafe {
@@ -227,7 +276,7 @@ fn new_console(command_line: &str) -> std::io::Result<()> {
             std::ptr::null(),
             std::ptr::null(),
             0,
-            CREATE_NEW_CONSOLE,
+            flags,
             std::ptr::null(),
             std::ptr::null(),
             &startup,
@@ -666,26 +715,26 @@ impl Menu {
         }
     }
 
-    /// Starts the launcher again in a new console, a few seconds on, and ends this run.
+    /// Starts the launcher again (or exits with `VICTORY_RESTART_EXIT_CODE` for a parent
+    /// launcher to relaunch silently), and ends this run.
     /// `preload`: the launcher makes every shader first (`VICTORY_PRELOAD=1`, for that start alone).
     fn restart(&mut self, preload: bool) {
+        if !preload && let Some(code) = restart_exit_code() {
+            tracing::info!(code, "settings menu: exiting for parent launcher restart");
+            // Ended via bounded `ExitProcess` teardown so the driver finishes saving its shader cache.
+            crate::ending::end_process(code, true);
+        }
         let Some(play) = std::env::var_os("VICTORY_MENU_PLAY") else {
             self.note = "SAVED. START THE LAUNCHER AGAIN YOURSELF".to_owned();
             return;
         };
-        let play = play.to_string_lossy().replace('\'', "''");
+        let play = play.to_string_lossy();
         let args = get("VICTORY_MENU_ARGS");
-        // The preload is asked by VICTORY_PRELOAD=1, which both launchers read (victory.exe's is
-        // `--preload`, the script's `-Preload`: the script's flag given to victory.exe was refused,
-        // and the window closed before it could be read, 2026-11-27). A launcher that fails keeps
-        // its window until Enter.
-        let command = format!(
-            "Start-Sleep 3; {}& '{play}' {args}; if ($LASTEXITCODE) {{ Read-Host 'The start failed (see above). Press Enter to close this window' }}",
-            if preload { "$env:VICTORY_PRELOAD='1'; " } else { "" }
-        );
-        match new_console(&format!("powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"{}\"", command.replace('"', "\\\""))) {
+        let headless = headless_restart();
+        let command_line = restart_command_line(&play, &args, preload, headless);
+        match spawn_restart(&command_line, headless) {
             Ok(()) => {
-                tracing::info!(command, preload, "settings menu: restarting");
+                tracing::info!(command = %command_line, preload, headless, "settings menu: restarting");
                 // Ended via bounded `ExitProcess` teardown so the driver finishes saving its shader cache.
                 crate::ending::end_process(0, true);
             }
@@ -1261,5 +1310,48 @@ mod tests {
                 "{line}"
             );
         }
+    }
+
+    #[test]
+    fn restart_exit_code_parses_valid_non_zero_codes_only() {
+        assert_eq!(parse_restart_exit_code(None), None);
+        assert_eq!(parse_restart_exit_code(Some("")), None);
+        assert_eq!(parse_restart_exit_code(Some("   ")), None);
+        assert_eq!(parse_restart_exit_code(Some("0")), None);
+        assert_eq!(parse_restart_exit_code(Some("256")), None);
+        assert_eq!(parse_restart_exit_code(Some("-1")), None);
+        assert_eq!(parse_restart_exit_code(Some("abc")), None);
+        assert_eq!(parse_restart_exit_code(Some("1")), Some(1));
+        assert_eq!(parse_restart_exit_code(Some("75")), Some(75));
+        assert_eq!(parse_restart_exit_code(Some(" 75 ")), Some(75));
+        assert_eq!(parse_restart_exit_code(Some("255")), Some(255));
+    }
+
+    #[test]
+    fn restart_command_line_differs_between_console_and_headless_modes() {
+        let play = r"C:\Games\Launcher's Dir\MiniVI.exe";
+        let args = r"play 'C:\Games\title.exe'";
+
+        let console = restart_command_line(play, args, false, false);
+        assert!(!console.contains("-WindowStyle Hidden"), "{console}");
+        assert!(console.contains("Read-Host 'The start failed (see above). Press Enter to close this window'"), "{console}");
+        assert!(console.contains(r"& 'C:\Games\Launcher''s Dir\MiniVI.exe' play 'C:\Games\title.exe'"), "{console}");
+        assert!(!console.contains("VICTORY_PRELOAD"), "{console}");
+
+        let console_preload = restart_command_line(play, args, true, false);
+        assert!(!console_preload.contains("-WindowStyle Hidden"), "{console_preload}");
+        assert!(console_preload.contains("$env:VICTORY_PRELOAD='1'; "), "{console_preload}");
+        assert!(console_preload.contains("Read-Host"), "{console_preload}");
+
+        let headless = restart_command_line(play, args, false, true);
+        assert!(headless.contains("-WindowStyle Hidden"), "{headless}");
+        assert!(!headless.contains("Read-Host"), "{headless}");
+        assert!(headless.contains(r"Start-Sleep 3; & 'C:\Games\Launcher''s Dir\MiniVI.exe' play 'C:\Games\title.exe'"), "{headless}");
+        assert!(!headless.contains("VICTORY_PRELOAD"), "{headless}");
+
+        let headless_preload = restart_command_line(play, args, true, true);
+        assert!(headless_preload.contains("-WindowStyle Hidden"), "{headless_preload}");
+        assert!(headless_preload.contains("$env:VICTORY_PRELOAD='1'; "), "{headless_preload}");
+        assert!(!headless_preload.contains("Read-Host"), "{headless_preload}");
     }
 }
