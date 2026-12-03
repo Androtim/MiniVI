@@ -4375,17 +4375,19 @@ impl State {
     }
 
     /// Leaves out `CS_RayMiss` for opaque and transparent surfaces unless
-    /// `VICTORY_RAYMISS_SKIP=0`, the RT structure builder runs, or
-    /// `VICTORY_AMBIENT_SPECULAR` handles reflection miss light: without built RT
-    /// structures almost every unresolved screen-space ray misses into
-    /// `CS_RayMiss` and receives bright sky light, producing frosted white/blue
-    /// grain on indoor floors at grazing angles. Water keeps `CS_RayMiss`.
+    /// `VICTORY_RAYMISS_SKIP=0`, the RT structure builder runs, DXR 1.1
+    /// hardware ray tracing is active, or `VICTORY_AMBIENT_SPECULAR` handles
+    /// reflection miss light: without built RT structures almost every
+    /// unresolved screen-space ray misses into `CS_RayMiss` and receives bright
+    /// sky light, producing frosted white/blue grain on indoor floors at
+    /// grazing angles. Water keeps `CS_RayMiss`.
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
         static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let skip_enabled = *SKIP.get_or_init(|| std::env::var_os("VICTORY_RAYMISS_SKIP").is_none_or(|v| v != "0"));
         sky_miss_should_skip(
             skip_enabled,
             crate::pipeline::builder_runs(),
+            crate::hwrt::active(),
             crate::ambient::specular_on(),
             p.stages.first().and_then(|s| s.shader.ambient),
             self.miss_layer(p),
@@ -4395,7 +4397,7 @@ impl State {
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
+        use crate::ambient::{AIR, ALPHA, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
@@ -4459,6 +4461,7 @@ impl State {
             Role::Resolve => LIGHT,
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
+            Role::Alpha => ALPHA,
             Role::Miss => MISS_LIGHT,
         };
         // Variants of the miss program bind the rays' image and the depth at
@@ -4618,7 +4621,7 @@ impl State {
                 }
                 plain
             }),
-            Role::Radiance | Role::Air => image,
+            Role::Radiance | Role::Air | Role::Alpha => image,
         };
         let without_depth = |of: &D3D12_RESOURCE_DESC, image: D3D12_GPU_DESCRIPTOR_HANDLE| {
             role == Role::Miss
@@ -4687,7 +4690,7 @@ impl State {
             }
             _ => (seen.Width, seen.Height) == (of.Width, of.Height),
         };
-        if of.Format.0 != format || !sizes || volume != (role == Role::Air) {
+        if of.Format.0 != format || !sizes || volume != matches!(role, Role::Air | Role::Alpha) {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
             if without_depth(&of, image) {
                 crate::ambient::note_miss(MissNote::Bound);
@@ -6089,13 +6092,18 @@ impl State {
             self.drew(Some(p));
         }
         // The stand-in for reflections after the program that gives rays
-        // that found nothing the sky (`crate::ambient`, `Role::Miss`): the
-        // execution held back is recorded first. (Not after one joined to
-        // the run before: the tables noted are another program's.)
-        if kind == DISPATCH
-            && !joined
-            && let Some(role @ crate::ambient::Role::Miss) = p.stages.first().and_then(|s| s.shader.ambient)
-            && crate::ambient::on()
+        // that found nothing the sky (`crate::ambient`, `Role::Miss`), and for
+        // the alpha/particle volume (`Role::Alpha`): the execution held back is
+        // recorded first. (Not after one joined to the run before: the tables
+        // noted are another program's.)
+        if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
+            && ambient_indirect_eligible(
+                kind == DISPATCH,
+                joined,
+                role,
+                crate::ambient::on(),
+                crate::ambient::alpha_on(),
+            )
         {
             unsettle_indirect(list);
             if self.ambient(list, p, role) {
@@ -6836,25 +6844,58 @@ mod record_hash_tests {
         use super::sky_miss_should_skip;
         use crate::ambient::{MISS_ALPHA, MISS_OPAQUE, Role};
         let water = 2u32;
-        assert!(sky_miss_should_skip(true, false, false, Some(Role::Miss), MISS_OPAQUE));
-        assert!(sky_miss_should_skip(true, false, false, Some(Role::Miss), MISS_ALPHA));
-        assert!(!sky_miss_should_skip(true, false, false, Some(Role::Miss), water));
-        assert!(!sky_miss_should_skip(true, true, false, Some(Role::Miss), MISS_OPAQUE));
-        assert!(!sky_miss_should_skip(true, false, true, Some(Role::Miss), MISS_OPAQUE));
-        assert!(!sky_miss_should_skip(false, false, false, Some(Role::Miss), MISS_OPAQUE));
-        assert!(!sky_miss_should_skip(true, false, false, Some(Role::Resolve), MISS_OPAQUE));
+        assert!(sky_miss_should_skip(true, false, false, false, Some(Role::Miss), MISS_OPAQUE));
+        assert!(sky_miss_should_skip(true, false, false, false, Some(Role::Miss), MISS_ALPHA));
+        assert!(!sky_miss_should_skip(true, false, false, false, Some(Role::Miss), water));
+        assert!(!sky_miss_should_skip(true, true, false, false, Some(Role::Miss), MISS_OPAQUE));
+        assert!(!sky_miss_should_skip(true, false, true, false, Some(Role::Miss), MISS_OPAQUE));
+        assert!(!sky_miss_should_skip(true, false, false, true, Some(Role::Miss), MISS_OPAQUE));
+        assert!(!sky_miss_should_skip(false, false, false, false, Some(Role::Miss), MISS_OPAQUE));
+        assert!(!sky_miss_should_skip(true, false, false, false, Some(Role::Resolve), MISS_OPAQUE));
     }
+
+    #[test]
+    fn ambient_indirect_eligibility_covers_miss_and_alpha() {
+        use super::ambient_indirect_eligible;
+        use crate::ambient::Role;
+        assert!(ambient_indirect_eligible(true, false, Role::Miss, true, false));
+        assert!(ambient_indirect_eligible(true, false, Role::Alpha, true, true));
+        assert!(!ambient_indirect_eligible(true, false, Role::Alpha, true, false));
+        assert!(!ambient_indirect_eligible(true, true, Role::Alpha, true, true));
+        assert!(!ambient_indirect_eligible(false, false, Role::Alpha, true, true));
+        assert!(!ambient_indirect_eligible(true, false, Role::Alpha, false, true));
+        assert!(!ambient_indirect_eligible(true, false, Role::Resolve, true, true));
+    }
+}
+
+fn ambient_indirect_eligible(
+    is_dispatch: bool,
+    joined: bool,
+    role: crate::ambient::Role,
+    ambient_on: bool,
+    alpha_on: bool,
+) -> bool {
+    is_dispatch
+        && !joined
+        && ambient_on
+        && match role {
+            crate::ambient::Role::Miss => true,
+            crate::ambient::Role::Alpha => alpha_on,
+            _ => false,
+        }
 }
 
 fn sky_miss_should_skip(
     skip_enabled: bool,
     builder_runs: bool,
+    hwrt_active: bool,
     specular_on: bool,
     role: Option<crate::ambient::Role>,
     layer: u32,
 ) -> bool {
     skip_enabled
         && !builder_runs
+        && !hwrt_active
         && !specular_on
         && role == Some(crate::ambient::Role::Miss)
         && matches!(layer, crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
