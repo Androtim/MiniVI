@@ -525,7 +525,7 @@ impl<'a> IrIndex<'a> {
         best
     }
 
-    /// Follows plain `v_mov_b32` / `s_mov_b32` copies backward (up to 16 hops).
+    /// Follows plain, modifier-free `v_mov_b32` / `s_mov_b32` copies backward (up to 16 hops).
     fn strip_mov(&self, mut v: Value) -> Value {
         for _ in 0..16 {
             let Some(&site) = self.def_inst.get(&v) else {
@@ -533,7 +533,7 @@ impl<'a> IrIndex<'a> {
             };
             let inst = self.inst(site);
             let next = match (inst.name(), &inst.fields) {
-                ("v_mov_b32", Fields::Valu(val)) if val.src.len() == 1 => {
+                ("v_mov_b32", Fields::Valu(val)) if val.src.len() == 1 && is_plain_valu(val) => {
                     read_op(inst, &val.src[0])
                 }
                 ("s_mov_b32", Fields::Sop { src, .. }) if src.len() == 1 => {
@@ -549,14 +549,16 @@ impl<'a> IrIndex<'a> {
         v
     }
 
-    /// Resolves a value to a constant `u32` if defined by a move or bit-reverse
+    /// Resolves a value to a constant `u32` if defined by a modifier-free move or bit-reverse
     /// of an inline constant or literal.
     fn const_val(&self, v: Value) -> Option<u32> {
         let v = self.strip_mov(v);
         let site = *self.def_inst.get(&v)?;
         let inst = self.inst(site);
         match (inst.name(), &inst.fields) {
-            ("v_mov_b32", Fields::Valu(val)) if val.src.len() == 1 => const_u32(&val.src[0]),
+            ("v_mov_b32", Fields::Valu(val)) if val.src.len() == 1 && is_plain_valu(val) => {
+                const_u32(&val.src[0])
+            }
             ("s_mov_b32", Fields::Sop { src, .. }) if src.len() == 1 => const_u32(&src[0]),
             ("s_movk_i32", Fields::Sop { imm: Some(imm), .. }) => Some((*imm as i16 as i32) as u32),
             ("s_brev_b32", Fields::Sop { src, .. }) if src.len() == 1 => {
@@ -601,7 +603,7 @@ impl<'a> IrIndex<'a> {
             }
             let inst = self.inst(site);
             match (inst.name(), &inst.fields) {
-                ("v_mov_b32", Fields::Valu(val)) if val.src.len() == 1 => {
+                ("v_mov_b32", Fields::Valu(val)) if val.src.len() == 1 && is_plain_valu(val) => {
                     if let Some(a) = read_op(inst, &val.src[0]) {
                         work.push(a);
                     }
@@ -611,7 +613,7 @@ impl<'a> IrIndex<'a> {
                         work.push(a);
                     }
                 }
-                ("v_cndmask_b32", Fields::Valu(val)) if val.src.len() >= 2 => {
+                ("v_cndmask_b32", Fields::Valu(val)) if val.src.len() >= 2 && is_plain_valu(val) => {
                     // Push src1 first so src0 (usually the carried PHI before TLAS reset) pops first.
                     if let Some(b) = read_op(inst, &val.src[1]) {
                         work.push(b);
@@ -658,6 +660,11 @@ impl<'a> IrIndex<'a> {
         }
         entry
     }
+}
+
+/// Returns true iff `v` has no source/destination modifiers (neg/abs/clamp/omod/sdwa/dpp).
+fn is_plain_valu(v: &crate::gfx10::Valu) -> bool {
+    v.neg == 0 && v.abs == 0 && !v.clamp && v.omod == 0 && v.sdwa.is_none() && v.dpp.is_none()
 }
 
 /// Decodes an integer constant from an instruction operand.
