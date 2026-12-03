@@ -56,6 +56,12 @@ impl<T> LeasePool<T> {
         self.free.push((bucket, piece));
         None
     }
+
+    /// Drains all idle pooled buffers under host memory pressure.
+    pub(super) fn drain_all(&mut self) -> Vec<T> {
+        self.free_bytes = 0;
+        self.free.drain(..).map(|(_, piece)| piece).collect()
+    }
 }
 
 /// Pool of fence-retired acceleration structure buffers reused to avoid

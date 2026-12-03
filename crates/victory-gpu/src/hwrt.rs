@@ -2846,6 +2846,22 @@ impl HwRtManager {
     }
 }
 
+/// Releases idle HW-RT spare pools (`leases`, `readbacks`, and under critical
+/// commit `as_pool`) off-thread when host RAM is pressured.
+pub(crate) fn trim_on_pressure(critical: bool) {
+    let Some(mgr) = manager() else {
+        return;
+    };
+    let mut dropped = mgr.leases.lock().unwrap_or_else(|e| e.into_inner()).drain_all();
+    dropped.extend(mgr.readbacks.lock().unwrap_or_else(|e| e.into_inner()).drain_all());
+    if critical {
+        dropped.extend(mgr.as_pool.lock().unwrap_or_else(|e| e.into_inner()).drain());
+    }
+    if !dropped.is_empty() {
+        crate::host::drop_aside(dropped);
+    }
+}
+
 fn manager() -> Option<&'static HwRtManager> {
     if !requested() {
         return None;

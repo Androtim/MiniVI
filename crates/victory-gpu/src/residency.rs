@@ -172,8 +172,21 @@ pub(crate) fn limited_host_ram() -> bool {
     *LIMITED.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
 }
 
-fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
-    if was {
+/// Hosts with `<= 18 GiB` total physical RAM (e.g. 16 GiB PCs) that need tighter
+/// pool caps and earlier memory-pressure trimming to avoid Windows paging stalls.
+pub(crate) fn tiny_host_ram() -> bool {
+    static TINY: OnceLock<bool> = OnceLock::new();
+    *TINY.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 18 * GIB))
+}
+
+fn next_pressure(was: bool, physical: u64, commit: u64, tiny: bool) -> bool {
+    if tiny {
+        if was {
+            physical < (11 * GIB) / 2 || commit < 8 * GIB
+        } else {
+            physical <= 4 * GIB || commit <= 6 * GIB
+        }
+    } else if was {
         physical < 5 * GIB || commit < 6 * GIB
     } else {
         physical <= 3 * GIB || commit <= 4 * GIB
@@ -186,7 +199,7 @@ pub(crate) fn refresh() {
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
     let was = pressured();
-    let pressure = next_pressure(was, physical, commit);
+    let pressure = next_pressure(was, physical, commit, tiny_host_ram());
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
@@ -320,12 +333,19 @@ mod tests {
 
     #[test]
     fn either_constraint_enters_pressure_and_both_must_recover() {
-        assert!(next_pressure(false, 12 * GIB, 4 * GIB));
-        assert!(next_pressure(false, 3 * GIB, 16 * GIB));
-        assert!(next_pressure(true, 4 * GIB, 7 * GIB));
-        assert!(next_pressure(true, 6 * GIB, 5 * GIB));
-        assert!(!next_pressure(true, 5 * GIB, 6 * GIB));
-        assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
+        assert!(next_pressure(false, 12 * GIB, 4 * GIB, false));
+        assert!(next_pressure(false, 3 * GIB, 16 * GIB, false));
+        assert!(next_pressure(true, 4 * GIB, 7 * GIB, false));
+        assert!(next_pressure(true, 6 * GIB, 5 * GIB, false));
+        assert!(!next_pressure(true, 5 * GIB, 6 * GIB, false));
+        assert!(!next_pressure(false, 4 * GIB, 5 * GIB, false));
+        // <= 18 GiB (16 GB) hosts trigger pressure earlier to stay ahead of paging stalls.
+        assert!(next_pressure(false, 4 * GIB, 10 * GIB, true));
+        assert!(next_pressure(false, 8 * GIB, 6 * GIB, true));
+        assert!(!next_pressure(false, 5 * GIB, 7 * GIB, true));
+        assert!(next_pressure(true, 5 * GIB, 9 * GIB, true));
+        assert!(next_pressure(true, 6 * GIB, 7 * GIB, true));
+        assert!(!next_pressure(true, 6 * GIB, 8 * GIB, true));
     }
 
     #[test]

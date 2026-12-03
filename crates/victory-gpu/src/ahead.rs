@@ -776,11 +776,11 @@ fn explicit_first() -> Option<usize> {
     *N.get_or_init(|| parse_explicit_first(std::env::var("VICTORY_BUFFERS_AHEAD").ok().as_deref()))
 }
 
-fn ahead_limits(budget: Option<u64>, explicit: Option<usize>) -> (usize, usize) {
+fn ahead_limits(budget: Option<u64>, explicit: Option<usize>, tiny_ram: bool) -> (usize, usize) {
     match explicit {
         Some(0) => (0, 0),
         Some(n) => (n.min(16384), n.min(KEPT)),
-        None if budget.is_some_and(|b| b < SMALL_VRAM_BUDGET) => (SMALL_FIRST, SMALL_KEPT),
+        None if tiny_ram || budget.is_some_and(|b| b < SMALL_VRAM_BUDGET) => (SMALL_FIRST, SMALL_KEPT),
         None => (4096, KEPT),
     }
 }
@@ -907,7 +907,11 @@ fn fill() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
     let began = std::time::Instant::now();
-    let (initial_want, steady_kept) = ahead_limits(host.video_memory().map(|v| v[0]), explicit_first());
+    let (initial_want, steady_kept) = ahead_limits(
+        host.video_memory().map(|v| v[0]),
+        explicit_first(),
+        crate::residency::tiny_host_ram(),
+    );
     if initial_want == 0 {
         return;
     }
@@ -1118,11 +1122,13 @@ mod tests {
 
     #[test]
     fn ahead_limits_and_card_trim_react_to_vram_budget() {
-        assert_eq!(ahead_limits(Some(7 << 30), None), (SMALL_FIRST, SMALL_KEPT));
-        assert_eq!(ahead_limits(Some(15 << 30), None), (4096, KEPT));
-        assert_eq!(ahead_limits(None, None), (4096, KEPT));
-        assert_eq!(ahead_limits(Some(7 << 30), Some(0)), (0, 0));
-        assert_eq!(ahead_limits(Some(7 << 30), Some(2048)), (2048, KEPT));
+        assert_eq!(ahead_limits(Some(7 << 30), None, false), (SMALL_FIRST, SMALL_KEPT));
+        assert_eq!(ahead_limits(Some(15 << 30), None, false), (4096, KEPT));
+        assert_eq!(ahead_limits(Some(15 << 30), None, true), (SMALL_FIRST, SMALL_KEPT));
+        assert_eq!(ahead_limits(None, None, false), (4096, KEPT));
+        assert_eq!(ahead_limits(None, None, true), (SMALL_FIRST, SMALL_KEPT));
+        assert_eq!(ahead_limits(Some(7 << 30), Some(0), true), (0, 0));
+        assert_eq!(ahead_limits(Some(7 << 30), Some(2048), true), (2048, KEPT));
         assert!(parse_explicit_first(Some("0")) == Some(0));
 
         let b8 = 6800u64 << 20;
