@@ -90,12 +90,19 @@ pub(super) fn trigger_sweep() {
     }
 }
 
+fn small_vram_pressured(video: Option<[u64; 4]>) -> bool {
+    video.is_some_and(|[budget, used, ..]| {
+        budget > 0 && (budget >> 20) <= 7_500 && u128::from(used) * 100 >= u128::from(budget) * 82
+    })
+}
+
 fn sweep_once() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
-    if crate::residency::pressured() {
-        let critical = crate::residency::critical_commit();
+    let pressured = crate::residency::pressured();
+    let critical = crate::residency::critical_commit();
+    if pressured {
         trim_spare_chunks_with(critical);
         send::trim_under_pressure(critical);
         crate::shadow::trim_snapshot_pool(critical);
@@ -111,10 +118,11 @@ fn sweep_once() {
         }
         h.video_memory()
     });
+    crate::ahead::trim_buffer_pools(pressured || small_vram_pressured(video), critical);
     crate::pool::room(video);
     crate::pipeline::trim_library();
     crate::drivercache::trim();
-    crate::pipeline::trim_shader_bytecode(crate::residency::pressured(), crate::residency::critical_commit());
+    crate::pipeline::trim_shader_bytecode(pressured, critical);
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
@@ -152,7 +160,7 @@ pub(super) fn landed_lag() -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_bury_lag, parse_landed_lag, parse_sweep_async};
+    use super::{parse_bury_lag, parse_landed_lag, parse_sweep_async, small_vram_pressured};
 
     #[test]
     fn sweep_async_defaults_off_and_honors_one_override() {
@@ -173,5 +181,15 @@ mod tests {
         assert_eq!(parse_landed_lag(Some("12"), 16), 12);
         assert_eq!(parse_landed_lag(Some("24"), 16), 16);
         assert_eq!(parse_landed_lag(None, 4), 4);
+    }
+
+    #[test]
+    fn small_vram_pressure_triggers_at_82_percent_for_8gb_gpus() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        assert!(!small_vram_pressured(None));
+        assert!(!small_vram_pressured(Some([6000 * MIB, 4900 * MIB, 0, 0])));
+        assert!(small_vram_pressured(Some([6000 * MIB, 4920 * MIB, 0, 0])));
+        assert!(!small_vram_pressured(Some([16 * GIB, 16 * GIB * 90 / 100, 0, 0])));
     }
 }
