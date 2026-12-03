@@ -1750,6 +1750,36 @@ pub(crate) fn title_fills(this: This) -> bool {
     !this.is_null() && fills(&resource(this).desc)
 }
 
+/// The console `(format, srv_dimension)` when a title shader resource view was
+/// created with a null description (`View::Shader(resource, None)`).
+#[cfg(windows)]
+pub(crate) fn default_view_kind(this: This) -> Option<(u32, u32)> {
+    const TEXTURE_1D: u32 = 2;
+    const TEXTURE_2D: u32 = 3;
+    const SRV_TEXTURE1D: u32 = 2;
+    const SRV_TEXTURE1D_ARRAY: u32 = 3;
+    const SRV_TEXTURE2D: u32 = 4;
+    const SRV_TEXTURE2D_ARRAY: u32 = 5;
+    const SRV_TEXTURE2DMS: u32 = 6;
+    const SRV_TEXTURE2DMS_ARRAY: u32 = 7;
+    const SRV_TEXTURE3D: u32 = 8;
+    if this.is_null() {
+        return None;
+    }
+    let desc = resource(this).desc;
+    let array = desc.depth_or_array_size > 1;
+    let dim = match desc.dimension {
+        TEXTURE_1D => if array { SRV_TEXTURE1D_ARRAY } else { SRV_TEXTURE1D },
+        TEXTURE_2D if desc.sample_count > 1 => {
+            if array { SRV_TEXTURE2DMS_ARRAY } else { SRV_TEXTURE2DMS }
+        }
+        TEXTURE_2D => if array { SRV_TEXTURE2D_ARRAY } else { SRV_TEXTURE2D },
+        TEXTURE_3D => SRV_TEXTURE3D,
+        _ => return None,
+    };
+    Some((desc.format, dim))
+}
+
 /// Whether a texture described by `desc` should get its host copy eagerly
 /// when a view is written into a view heap instead of waiting for first
 /// command-list use: unordered-access textures without render-target or depth
