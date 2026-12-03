@@ -124,6 +124,10 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_SLOT_EVICT", "1"),
     ("VICTORY_ALLOCATOR_TRIM", "1"),
     ("VICTORY_BUDGET_PACK", "1"),
+    // Loose sub-cell windows and stream bounding (`SandBar-developer/VIctory-SandBar` e414204/9de6e35, GPL-3.0)
+    ("VICTORY_WINDOW_KB", "256"),
+    ("VICTORY_WINDOW_TAILS", "1"),
+    ("VICTORY_STREAM_BOUND", "1"),
 ];
 
 /// Path settings a start keeps from its surroundings; every other
@@ -1524,5 +1528,13 @@ mod tests {
     fn kept_preserves_input_script_env_vars() {
         assert!(KEPT.contains(&"VICTORY_INPUT_RECORD"));
         assert!(KEPT.contains(&"VICTORY_INPUT_PLAY"));
+    }
+
+    #[test]
+    fn settings_enable_stream_bound_subcell_windows() {
+        let (s, _) = settings(&options(), &[], Some(Path::new("x")));
+        assert_eq!(s.get("VICTORY_WINDOW_KB").map(String::as_str), Some("256"));
+        assert_eq!(s.get("VICTORY_WINDOW_TAILS").map(String::as_str), Some("1"));
+        assert_eq!(s.get("VICTORY_STREAM_BOUND").map(String::as_str), Some("1"));
     }
 }

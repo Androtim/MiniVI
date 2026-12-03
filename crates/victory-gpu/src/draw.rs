@@ -1309,7 +1309,11 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
             .and_then(|v| v.parse::<u64>().ok())
             .map_or(u64::MAX, |mb| mb << 20)
     });
-    let shadow = crate::shadow::find(address, 1)?;
+    let shadow = if srv {
+        crate::shadow::find_stream(address)?
+    } else {
+        crate::shadow::find(address, 1)?
+    };
     let len = shadow
         .left(address)
         .min(if srv { limit } else { 1 << 16 });
@@ -1912,6 +1916,7 @@ impl State {
         slot: u8,
         dword: u32,
         memory: Option<&crate::memory::Ready>,
+        root_srv: bool,
     ) -> u32 {
         use victory_shader::emit::{USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS};
         if kind == USER_MEMORY_BASE {
@@ -1930,14 +1935,21 @@ impl State {
         }
         if kind == USER_VIEW_BIAS {
             // The view begins on 16 bytes of the copy the address finds
-            // (`root_uav`, `root_srv_table`).
-            // shortcut: found again here, not taken from the list's slot.
+            // (`root_uav`, `root_srv_table`): match SRVs to `find_stream` so
+            // biased stream views do not allocate a second 4 MiB loose window.
             return match self.roots_ref(compute).get(usize::from(slot)) {
-                Some(&Root::View(address)) => crate::shadow::find(address, 1).map_or(0, |s| {
-                    // SAFETY: a live buffer.
-                    let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-                    ((s.gpu(address) - base) & 15) as u32
-                }),
+                Some(&Root::View(address)) => {
+                    let shadow = if root_srv {
+                        crate::shadow::find_stream(address)
+                    } else {
+                        crate::shadow::find(address, 1)
+                    };
+                    shadow.map_or(0, |s| {
+                        // SAFETY: a live buffer.
+                        let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+                        ((s.gpu(address) - base) & 15) as u32
+                    })
+                }
                 _ => 0,
             };
         }
@@ -2432,8 +2444,15 @@ impl State {
                 };
                 for u in &t.host.user_data {
                     if let RootType::Other(kind) = u.root {
-                        values[u.index as usize] =
-                            self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
+                        let root_srv = stage.root_srvs.iter().any(|&(s, _)| s == u.slot);
+                        values[u.index as usize] = self.host_word(
+                            compute,
+                            kind,
+                            u.slot,
+                            u.dword,
+                            memory.as_ref(),
+                            root_srv,
+                        );
                         continue;
                     }
                     let fresh = made
@@ -2535,6 +2554,7 @@ impl State {
                             slot,
                             0,
                             None,
+                            srv,
                         ));
                     }
                     if srv {
@@ -2730,7 +2750,7 @@ impl State {
         let (index, shadow) = match self.root_srv_slots.get(&key) {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
-                let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
+                let shadow = address.and_then(|a| crate::shadow::find_stream(a).map(|s| (a, s)));
                 let Some(index) = self.alloc_dynamic(key.0, host, 1) else {
                     return false;
                 };
@@ -4764,7 +4784,10 @@ impl State {
             let _ = write!(text, " | {}:", stage.shader.hash);
             for u in &t.host.user_data {
                 let v = match u.root {
-                    RootType::Other(kind) => self.host_word(compute, kind, u.slot, u.dword, None),
+                    RootType::Other(kind) => {
+                        let root_srv = stage.root_srvs.iter().any(|&(s, _)| s == u.slot);
+                        self.host_word(compute, kind, u.slot, u.dword, None, root_srv)
+                    }
                     _ => self.user_value(compute, u.slot, u.root, u.dword),
                 };
                 let _ = write!(text, " u{}={v:#x}", u.index);
@@ -4774,9 +4797,14 @@ impl State {
                 }
             }
             for &(slot, _) in stage.root_cbvs.iter().chain(&stage.root_srvs).chain(&stage.root_uavs) {
+                let is_srv = stage.root_srvs.iter().any(|&(s, _)| s == slot);
                 if let Some(Root::View(address)) = self.roots_ref(compute).get(usize::from(slot)) {
-                    let host = crate::shadow::find(*address, 1)
-                        .map(|s| (s.gpu(*address), s.left(*address)));
+                    let host = if is_srv {
+                        crate::shadow::find_stream(*address)
+                    } else {
+                        crate::shadow::find(*address, 1)
+                    }
+                    .map(|s| (s.gpu(*address), s.left(*address)));
                     let _ = write!(text, " root{slot}={address:#x} host {host:#x?}");
                 }
             }

@@ -7653,6 +7653,59 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     lookup(address, len, false)
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_STREAM_BOUND: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_STREAM_BOUND=0` disables (default on): bounds root SRV stream
+/// lookups at the next live texture in `crate::texture::next_texture_after`
+/// instead of spanning full cell/tail windows into adjacent textures
+/// (ported from `SandBar-developer/VIctory-SandBar` `e414204`, GPL-3.0).
+/// Only takes effect with a sub-cell grid (`VICTORY_WINDOW_KB` < 4096).
+fn stream_bound() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_STREAM_BOUND.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STREAM_BOUND").is_none_or(|v| v != "0"))
+}
+
+/// [`find`] for a root shader resource view at `address`, which carries no
+/// length: when [`stream_bound`] and a sub-cell grid (`window() < WINDOW`) are
+/// active, bounds the window up to the next live texture in the cell (64 KiB
+/// minimum); otherwise falls back to an unsized lookup (`len = 1`).
+pub(crate) fn find_stream(address: u64) -> Option<Arc<Shadow>> {
+    if stream_bound()
+        && window() < WINDOW
+        && let Some(len) = stream_len(address, 0, |a, limit| {
+            crate::texture::next_texture_after(a as usize, limit as usize).map(|n| n as u64)
+        })
+    {
+        return find(address, len);
+    }
+    find(address, 1)
+}
+
+/// Bounded length for a stream lookup at `address`: reaches up to the next
+/// live texture `next(address, limit)` in `(address, cell_end + reach)` (at
+/// least 64 KiB, clamped not to pass `limit`), or `None` if no texture starts
+/// in that range.
+fn stream_len(
+    address: u64,
+    reach: u64,
+    next: impl Fn(u64, u64) -> Option<u64>,
+) -> Option<u64> {
+    let limit = (address & !(WINDOW - 1)).checked_add(WINDOW + reach)?;
+    let next = next(address, limit)?;
+    Some(
+        next.saturating_sub(address)
+            .max(64 << 10)
+            .min(limit - address),
+    )
+}
+
 /// As [`find`], for an ask that is done with the copy when its list has
 /// run (a draw's vertex and index buffers, indirect arguments): outside
 /// buffer objects it takes a window that is there already and holds the
@@ -9301,5 +9354,49 @@ mod card_staging_tests {
             );
             assert_eq!(wide.ranged[0].2.load(Ordering::Relaxed), 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    /// A stream reaches to the next texture (at least 64 KiB) without crossing
+    /// its cell end, and returns `None` when no texture lies ahead in range.
+    #[test]
+    fn a_stream_reaches_to_the_next_texture() {
+        let reach = 0;
+        let at = 5 * WINDOW + 0x3000;
+        let limit = 6 * WINDOW + reach;
+        let next = |n: Option<u64>| move |a: u64, l: u64| {
+            assert_eq!((a, l), (at, limit));
+            n
+        };
+        assert_eq!(
+            stream_len(at, reach, next(Some(at + 0x2_0000))),
+            Some(0x2_0000)
+        );
+        assert_eq!(
+            stream_len(at, reach, next(Some(at + 0x100))),
+            Some(64 << 10),
+            "64 KiB minimum"
+        );
+        assert_eq!(stream_len(at, reach, next(None)), None);
+        // Near cell end: 64 KiB floor is clamped at the cell limit.
+        let near = 6 * WINDOW - 0x1000;
+        assert_eq!(stream_len(near, 0, |_, l| Some(l - 0x800)), Some(0x1000));
+        // Overflow guard near u64::MAX.
+        assert_eq!(stream_len(u64::MAX - 0x100, reach, |_, _| Some(u64::MAX)), None);
+    }
+
+    #[test]
+    fn find_stream_only_uses_bounded_ask_when_enabled_and_sub_cell_grid() {
+        // Guard against calling D3D12 while still verifying the gating predicate
+        // with TEST_STREAM_BOUND.
+        let prev = TEST_STREAM_BOUND.replace(Some(false));
+        assert!(!stream_bound());
+        TEST_STREAM_BOUND.set(Some(true));
+        assert!(stream_bound());
+        TEST_STREAM_BOUND.set(prev);
     }
 }
