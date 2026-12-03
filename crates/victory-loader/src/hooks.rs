@@ -9,7 +9,7 @@ use crate::frame_rate::Patched;
 
 /// First 16 hex digits of the BLAKE3 of the supported retail title build.
 #[cfg(any(windows, test))]
-const SUPPORTED_RETAIL_BUILD: &str = "b99f876b74d4a77f";
+pub(crate) const SUPPORTED_RETAIL_BUILD: &str = "b99f876b74d4a77f";
 
 /// Environment variable that turns the watchdog hook on.
 #[allow(dead_code)]

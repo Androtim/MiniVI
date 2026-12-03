@@ -100,6 +100,8 @@ mod fetchmem;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
+mod rootcache;
+#[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]
 mod sampler;

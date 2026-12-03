@@ -52,12 +52,7 @@ fn upload(device: &ID3D12Device, bytes: u64) -> Option<CpuStaging> {
             .ok()?;
         buffer.as_ref()?.Map(0, None, Some(&mut data)).ok()?;
     }
-    Some(CpuStaging {
-        buffer: buffer?,
-        base: 0,
-        _piece: None,
-        data: data.cast(),
-    })
+    Some(CpuStaging::new(buffer?, 0, None, data.cast(), 0))
 }
 
 /// A 2D layout of `w` x `h` texels, `mips` levels and `slices` array slices:
@@ -113,13 +108,15 @@ fn staging(device: &ID3D12Device, title: &[u8], layout: &Layout, cpu: bool) -> S
             Some(&mut total),
         )
     };
-    let side = std::sync::OnceLock::new();
-    if cpu {
-        let made = upload(device, total).expect("an upload buffer");
-        let _ = side.set(made);
-    }
+    let side = if cpu {
+        Some(Arc::new(upload(device, total).expect("an upload buffer")))
+    } else {
+        None
+    };
     Staging {
-        cpu: side,
+        cpu: Mutex::new(side),
+        pending_uploads: std::sync::atomic::AtomicU32::new(0),
+        resource: 0,
         #[cfg(feature = "diagnostics")]
         size: total,
         footprints,
@@ -164,7 +161,7 @@ fn expected(s: &Staging, title: &[u8]) -> Vec<u8> {
 }
 
 fn held(s: &Staging) -> Vec<u8> {
-    let cpu = s.cpu.get().expect("a staging buffer");
+    let cpu = s.current_cpu().expect("a staging buffer");
     // SAFETY: the mapping holds `bytes` bytes, written by the refresh on this thread.
     unsafe { std::slice::from_raw_parts(cpu.data as *const u8, s.bytes as usize).to_vec() }
 }
@@ -196,7 +193,7 @@ fn warp_a_full_ring_after_the_staging_buffer_went_detiles_on_the_cpu() {
 
     // 2. The same texture, staged anew with the card's detile on: no staging buffer.
     let again = Arc::new(staging(&device, &title, &layout, false));
-    assert!(again.cpu.get().is_none());
+    assert!(!again.has_cpu());
     again.refresh();
     assert!(
         again.last.lock().unwrap().hash.is_some(),
@@ -218,7 +215,7 @@ fn warp_a_full_ring_after_the_staging_buffer_went_detiles_on_the_cpu() {
     );
     assert!(matches!(routed, Route::Cpu), "the CPU's way");
     assert_eq!((raw.used(), out.used()), (raw_used, out_used), "no slice half taken");
-    assert!(again.cpu.get().is_some(), "a staging buffer made for it");
+    assert!(again.has_cpu(), "a staging buffer made for it");
     assert!(again.dirty.load(Relaxed), "to be uploaded");
     assert!(
         again.last.lock().unwrap().hash.is_none(),
@@ -237,7 +234,7 @@ fn warp_a_full_ring_after_the_staging_buffer_went_detiles_on_the_cpu() {
     let bare = staging(&device, &title, &layout, false);
     let routed = route(&bare, || Err(Why::OutFull), || None);
     assert!(matches!(routed, Route::Nothing));
-    assert!(bare.cpu.get().is_none());
+    assert!(!bare.has_cpu());
 
     // 7. The card's ring full with the raw one free: refused the same way, the raw slice
     // given back.
@@ -293,4 +290,320 @@ fn warp_every_part_of_a_staging_layout_fits_its_slices() {
             assert_eq!(own.tiled_end, packed.tiled_end + shift);
         }
     }
+}
+
+#[test]
+fn cpu_staging_is_held_until_last_upload_guard_drops_and_reacquired_lazily() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(device) = warp() else {
+        eprintln!("no software adapter: skipped");
+        return;
+    };
+    let l = layout(256, 256, 4, 1, false, Swizzle::SW_64KB_S);
+    let title = vec![0x3Cu8; l.size as usize];
+    let staging = Arc::new(staging(&device, &title, &l, true));
+    let bytes = staging.bytes;
+
+    let (g1, m1) = staging.acquire_upload(|| upload(&device, bytes)).expect("guard 1");
+    let (g2, m2) = staging.acquire_upload(|| upload(&device, bytes)).expect("guard 2");
+    assert!(!m1 && !m2);
+    assert!(staging.has_cpu());
+
+    // Dropping the first guard while another upload is still in flight keeps CpuStaging alive.
+    staging.uploaded.store(true, Relaxed);
+    staging.dirty.store(false, Relaxed);
+    drop(g1);
+    assert!(staging.has_cpu());
+
+    // Dropping the last guard once uploaded && !dirty releases CpuStaging immediately.
+    drop(g2);
+    assert!(!staging.has_cpu());
+
+    // If title bytes become dirty again, CpuStaging is re-acquired lazily and released once done.
+    staging.dirty.store(true, Relaxed);
+    let (g3, m3) = staging.acquire_upload(|| upload(&device, bytes)).expect("guard 3");
+    assert!(m3);
+    assert!(staging.has_cpu());
+    staging.dirty.store(false, Relaxed);
+    drop(g3);
+    assert!(!staging.has_cpu());
+}
+
+fn cpu_bytes(cpu: &CpuStaging, len: u64) -> Vec<u8> {
+    // SAFETY: `cpu.data` points to a mapped upload buffer of at least `len` bytes.
+    unsafe { std::slice::from_raw_parts(cpu.data as *const u8, len as usize).to_vec() }
+}
+
+/// Regression for `[P0]`: concurrent `acquire_upload` + `PreludeUpload::finish_refresh`
+/// or concurrent `refresh` callers must never skip detiling or emit an un-detiled
+/// all-zero `CpuStaging` even if the creator thread never called `forget()` and
+/// `last.hash` already matched the new title bytes.
+#[test]
+fn p0_concurrent_acquire_and_prelude_refresh_never_emit_zero_cpu_staging() {
+    use std::sync::Barrier;
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    let Some(device) = warp() else {
+        eprintln!("no software adapter: skipped");
+        return;
+    };
+    let l = layout(256, 256, 4, 1, true, Swizzle::SW_64KB_S);
+    let title: Vec<u8> = (0..l.size)
+        .map(|i| ((i.wrapping_mul(0x9e37_79b9) >> 24) as u8) | 1)
+        .collect();
+    let reference = staging(&device, &title, &l, true);
+    let want = expected(&reference, &title);
+    assert!(want.iter().any(|&b| b != 0));
+    drop(reference);
+
+    // Part A: `Step::Texture` updated `last.hash` while `cpu == None`, then a
+    // concurrent `upload_from` acquired a fresh zeroed `CpuStaging` (`newly_made = true`)
+    // without calling `forget()`. `prepare_prelude_upload` gets `newly_made = false`
+    // and must still refresh and populate the buffer before claiming the upload.
+    {
+        let st = Arc::new(staging(&device, &title, &l, false));
+        st.uploaded.store(true, Release);
+        st.dirty.store(false, Release);
+        st.refresh();
+        assert!(!st.has_cpu());
+        assert_eq!(st.last.lock().unwrap().hash, Some(digest(&title)));
+        assert!(st.dirty.load(Acquire));
+
+        let (bake_guard, newly_made) = st
+            .acquire_upload(|| upload(&device, st.bytes))
+            .expect("bake guard");
+        assert!(newly_made);
+        assert!(!bake_guard.cpu().is_populated());
+
+        let (prelude_guard, first_upload) = st
+            .prepare_prelude_upload(|| unreachable!("cpu already installed by concurrent acquire"))
+            .expect("prelude upload should be claimed");
+        assert!(!first_upload);
+        assert!(prelude_guard.cpu().is_populated());
+        assert_eq!(cpu_bytes(prelude_guard.cpu(), st.bytes), want);
+        drop(prelude_guard);
+        drop(bake_guard);
+        assert!(!st.has_cpu());
+    }
+
+    // Part B: Concurrent `acquire_upload` + `refresh` + `prepare_prelude_upload` +
+    // `release_cpu_if_idle` stress test with pre-seeded matching `last.hash`.
+    for round in 0..32usize {
+        let st = Arc::new(staging(&device, &title, &l, false));
+        let bytes = st.bytes;
+        st.uploaded.store(true, Release);
+        st.dirty.store(true, Release);
+        st.last.lock().unwrap().hash = Some(digest(&title));
+
+        let barrier = Arc::new(Barrier::new(4));
+        std::thread::scope(|s| {
+            let h1 = {
+                let (st, barrier, dev, want) = (&st, &barrier, &device, &want);
+                s.spawn(move || {
+                    barrier.wait();
+                    let (g, _) = st.acquire_upload(|| upload(dev, bytes)).expect("guard A");
+                    // Intentionally omit `st.forget()` to simulate preemption before out-of-lock forget.
+                    st.refresh();
+                    assert!(g.cpu().is_populated(), "round {round}: thread A cpu not populated");
+                    assert_eq!(cpu_bytes(g.cpu(), bytes), *want, "round {round}: thread A saw zeros");
+                })
+            };
+            let h2 = {
+                let (st, barrier, dev, want) = (&st, &barrier, &device, &want);
+                s.spawn(move || {
+                    barrier.wait();
+                    let (g, _) = st.acquire_upload(|| upload(dev, bytes)).expect("guard B");
+                    st.refresh();
+                    assert!(g.cpu().is_populated(), "round {round}: thread B cpu not populated");
+                    assert_eq!(cpu_bytes(g.cpu(), bytes), *want, "round {round}: thread B saw zeros");
+                })
+            };
+            let h3 = {
+                let (st, barrier, dev, want) = (&st, &barrier, &device, &want);
+                s.spawn(move || {
+                    barrier.wait();
+                    if let Some((g, first)) = st.prepare_prelude_upload(|| upload(dev, bytes)) {
+                        assert!(!first);
+                        assert!(g.cpu().is_populated(), "round {round}: prelude cpu not populated");
+                        assert_eq!(cpu_bytes(g.cpu(), bytes), *want, "round {round}: prelude saw zeros");
+                    }
+                })
+            };
+            let h4 = {
+                let (st, barrier) = (&st, &barrier);
+                s.spawn(move || {
+                    barrier.wait();
+                    for _ in 0..16 {
+                        st.release_cpu_if_idle();
+                        std::thread::yield_now();
+                    }
+                })
+            };
+            h1.join().unwrap();
+            h2.join().unwrap();
+            h3.join().unwrap();
+            h4.join().unwrap();
+        });
+    }
+}
+
+/// Regression for `[P0]` (`Staging::ensure_cpu` lock gap): a concurrent
+/// `release_cpu_if_idle` must never drop the freshly installed `CpuStaging`
+/// before `dirty` is visible and `last` is reset.
+#[test]
+fn p0_ensure_cpu_is_never_dropped_by_concurrent_release_cpu_if_idle() {
+    use std::sync::Barrier;
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    let Some(device) = warp() else {
+        eprintln!("no software adapter: skipped");
+        return;
+    };
+    let l = layout(256, 256, 4, 1, true, Swizzle::SW_64KB_S);
+    let title: Vec<u8> = (0..l.size)
+        .map(|i| ((i.wrapping_mul(0x9e37_79b9) >> 24) as u8) | 1)
+        .collect();
+    let reference = staging(&device, &title, &l, true);
+    let want = expected(&reference, &title);
+    drop(reference);
+
+    for round in 0..64usize {
+        let st = Arc::new(staging(&device, &title, &l, false));
+        let bytes = st.bytes;
+        st.uploaded.store(true, Release);
+        st.dirty.store(false, Release);
+        st.last.lock().unwrap().hash = Some(digest(&title));
+
+        let barrier = Arc::new(Barrier::new(2));
+        let stop = Arc::new(AtomicBool::new(false));
+        std::thread::scope(|s| {
+            let releaser = {
+                let (st, barrier, stop) = (&st, &barrier, &stop);
+                s.spawn(move || {
+                    barrier.wait();
+                    while !stop.load(Acquire) {
+                        st.release_cpu_if_idle();
+                    }
+                })
+            };
+            barrier.wait();
+            assert!(st.ensure_cpu(|| upload(&device, bytes)));
+            assert!(st.has_cpu(), "round {round}: cpu dropped immediately after ensure_cpu");
+            assert!(st.dirty.load(Acquire), "round {round}: dirty must be set");
+            assert!(
+                st.last.lock().unwrap().hash.is_none(),
+                "round {round}: last.hash must be cleared before release"
+            );
+            stop.store(true, Release);
+            releaser.join().unwrap();
+        });
+        st.refresh();
+        assert_eq!(held(&st), want, "round {round}: ensure_cpu buffer not detiled");
+    }
+}
+
+/// Regression for `[P1]`: re-acquiring a zeroed `CpuStaging` for an already-uploaded
+/// texture must abort the upload without clearing `dirty` when partial reads yield
+/// all zeros or `refresh_unlocked` fails, and succeed once pages become readable.
+#[test]
+fn p1_reacquired_zero_staging_aborts_when_unpopulated_and_recovers_later() {
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+
+    struct ReservedMemory(*mut u8);
+    impl Drop for ReservedMemory {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: owned `MEM_RESERVE` allocation.
+                unsafe { VirtualFree(self.0.cast(), 0, MEM_RELEASE) };
+            }
+        }
+    }
+
+    let Some(device) = warp() else {
+        eprintln!("no software adapter: skipped");
+        return;
+    };
+    let l = layout(256, 256, 4, 1, true, Swizzle::SW_64KB_S);
+    let size = l.size as usize;
+    assert!(size > 4096);
+    // SAFETY: reserving a private region with only the first 4 KiB page committed (zeroed).
+    let base = unsafe { VirtualAlloc(std::ptr::null(), size, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>() };
+    assert!(!base.is_null());
+    let _mem = ReservedMemory(base);
+    // SAFETY: first 4 KiB lies inside the reserved `size` bytes.
+    assert!(!unsafe { VirtualAlloc(base.cast(), 4096, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+
+    // SAFETY: `base` spans `size` bytes for the lifetime of `_mem`.
+    let title_view = unsafe { std::slice::from_raw_parts(base, size) };
+    let st = Arc::new(staging(&device, title_view, &l, false));
+    let bytes = st.bytes;
+
+    // Texture was previously uploaded (`uploaded = true`), its CpuStaging was released,
+    // and now a dirty condition (`on_demand` waiting retry / judgement change) triggers re-upload.
+    st.uploaded.store(true, Release);
+    st.dirty.store(true, Release);
+
+    // 1. `refresh_unlocked` on an already-uploaded texture must NOT call `fill()` when
+    //    `read_into` fails on missing pages, leaving `cpu` unpopulated.
+    {
+        let (g, newly_made) = st.acquire_upload(|| upload(&device, bytes)).expect("guard");
+        assert!(newly_made);
+        {
+            let mut last = st.last.lock().unwrap();
+            assert_eq!(st.refresh_unlocked(&mut last, size), 0);
+        }
+        assert!(!g.cpu().is_populated());
+        assert!(cpu_bytes(g.cpu(), bytes).iter().all(|&b| b == 0));
+        drop(g);
+        // `dirty` is still true so buffer stays retained or re-acquirable without loss.
+        assert!(st.dirty.load(Acquire));
+    }
+
+    // 2. Partial read that sees only zeros hits the all-zero early return without calling
+    //    `detile`: both `prepare_prelude_upload` and `prepare_direct_upload` must abort
+    //    the upload without clearing `dirty`, preserving valid VRAM contents.
+    assert!(st.prepare_prelude_upload(|| upload(&device, bytes)).is_none());
+    assert!(st.dirty.load(Acquire), "prelude abort must keep dirty=true");
+    assert!(st.uploaded.load(Acquire));
+
+    assert!(matches!(
+        st.prepare_direct_upload(|| upload(&device, bytes)),
+        DirectUpload::Unpopulated
+    ));
+    assert!(st.dirty.load(Acquire), "direct abort must keep dirty=true");
+
+    // 3. Once the remaining pages are committed and populated with non-zero texels,
+    //    the next attempt must NOT be blocked by `last.hash` or `last.partial` throttle.
+    // SAFETY: committing the entire reserved `size` bytes.
+    assert!(!unsafe { VirtualAlloc(base.cast(), size, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+    // SAFETY: full `size` bytes are now committed and writable exclusively here.
+    let title_mut = unsafe { std::slice::from_raw_parts_mut(base, size) };
+    for (i, b) in title_mut.iter_mut().enumerate() {
+        *b = ((i.wrapping_mul(0x9e37_79b9) >> 24) as u8) | 1;
+    }
+    let want = expected(&st, title_mut);
+    assert!(want.iter().any(|&b| b != 0));
+
+    let (g_prelude, first_upload) = st
+        .prepare_prelude_upload(|| upload(&device, bytes))
+        .expect("prelude upload succeeds once pages are readable");
+    assert!(!first_upload);
+    assert!(g_prelude.cpu().is_populated());
+    assert_eq!(cpu_bytes(g_prelude.cpu(), bytes), want);
+    assert!(!st.dirty.load(Acquire));
+    drop(g_prelude);
+    assert!(!st.has_cpu(), "post-upload idle buffer is released");
+
+    // Also verify direct upload path recovers after releasing and becoming dirty again.
+    st.dirty.store(true, Release);
+    let g_direct = match st.prepare_direct_upload(|| upload(&device, bytes)) {
+        DirectUpload::Ready(g) => g,
+        _ => panic!("direct upload should succeed once pages are readable"),
+    };
+    assert!(g_direct.cpu().is_populated());
+    assert_eq!(cpu_bytes(g_direct.cpu(), bytes), want);
+    st.dirty.store(false, Release);
+    drop(g_direct);
+    assert!(!st.has_cpu());
 }

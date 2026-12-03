@@ -63,6 +63,8 @@ enum Then {
 pub(crate) struct Job {
     staging: Arc<Staging>,
     copy: Arc<HostTexture>,
+    upload: super::UploadGuard,
+    recorded: std::sync::atomic::AtomicBool,
     asked: std::time::Instant,
     /// What to do when it has run.
     then: Mutex<Then>,
@@ -201,6 +203,10 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         drop(reservation);
         return turned_down();
     };
+    let Some((upload, _newly_made)) = staging.acquire_upload_for_texture(&copy.texture) else {
+        drop(reservation);
+        return turned_down();
+    };
     if super::no_wait() && super::fill_unlocked() {
         staging.expected.store(
             if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there },
@@ -210,6 +216,8 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     let job = Arc::new(Job {
         staging,
         copy,
+        upload,
+        recorded: std::sync::atomic::AtomicBool::new(false),
         asked: std::time::Instant::now(),
         then: Mutex::new(Then::Pending(Vec::new())),
     });
@@ -379,6 +387,8 @@ impl Worker {
         }
         for job in jobs {
             job.staging.refresh();
+            let do_record = !job.staging.uploaded.load(Acquire) || job.upload.cpu().is_populated();
+            job.recorded.store(do_record, Release);
         }
         // SAFETY: this worker's allocator and list, whose last submission has
         // run; the jobs hold what the list names until after the wait.
@@ -386,7 +396,9 @@ impl Worker {
             self.allocator.Reset()?;
             self.list.Reset(&self.allocator, None)?;
             for job in jobs {
-                job.record(&self.list);
+                if job.recorded.load(Acquire) {
+                    job.record(&self.list);
+                }
             }
             self.list.Close()?;
             crate::host::before_send(&self.queue);
@@ -407,9 +419,7 @@ impl Job {
     /// `list` is an open copy list, and the job lives until it has run.
     unsafe fn record(&self, list: &ID3D12GraphicsCommandList) {
         let (s, texture) = (&self.staging, &self.copy.texture);
-        let Some(cpu) = s.cpu.get() else {
-            return;
-        };
+        let cpu = self.upload.cpu();
         for (i, footprint) in s.footprints.iter().enumerate() {
             let to = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: a borrowed pointer the location never releases.
@@ -433,18 +443,28 @@ impl Job {
 
 /// The jobs' copies have run (`ok == true`), or failed before completing (`ok == false`).
 fn finish(jobs: Vec<Arc<Job>>, ok: bool) {
+    let mut flipped = false;
     if ok {
         for job in &jobs {
-            job.staging.uploaded.store(true, Relaxed);
-            job.staging.dirty.store(false, Relaxed);
-            job.staging.note_held();
-            job.copy.ahead.store(DONE, Release);
-            if crate::descriptor::host::show_uploaded() {
-                job.copy.uploaded_in.store(0, std::sync::atomic::Ordering::Release);
+            if job.recorded.load(Acquire) {
+                job.staging.uploaded.store(true, Release);
+                job.staging.dirty.store(false, Release);
+                job.staging.note_held();
+                job.copy.ahead.store(DONE, Release);
+                if crate::descriptor::host::show_uploaded() {
+                    job.copy.uploaded_in.store(0, std::sync::atomic::Ordering::Release);
+                }
+                flipped = true;
+            } else {
+                job.copy.ahead.store(LISTED, Release);
             }
             BYTES.fetch_sub(job.staging.read as u64, Relaxed);
         }
         for job in &jobs {
+            if !job.recorded.load(Acquire) {
+                *job.then.lock().unwrap_or_else(|e| e.into_inner()) = Then::Failed;
+                continue;
+            }
             let us = job.asked.elapsed().as_micros() as u64;
             let n = STATS[0].fetch_add(1, Relaxed) + 1;
             let bytes = STATS[1].fetch_add(job.staging.read as u64, Relaxed) + job.staging.read as u64;
@@ -489,7 +509,7 @@ fn finish(jobs: Vec<Arc<Job>>, ok: bool) {
         IN_FLIGHT.store(way.len(), Release);
         LANDED.notify_all();
     }
-    if ok {
+    if flipped {
         crate::descriptor::host::flip_now();
     }
 }

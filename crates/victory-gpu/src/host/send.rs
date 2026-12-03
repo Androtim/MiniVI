@@ -22,7 +22,7 @@
 use super::*;
 use crate::shadow::Shadow;
 
-pub(super) fn own() -> bool {
+pub(crate) fn own() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_OWN").is_none_or(|v| v != "0"))
 }
@@ -370,7 +370,6 @@ fn pack_copy_tasks(moves: &[(usize, usize, usize)]) -> (Vec<(usize, usize, usize
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, std::sync::Arc<Vec<(usize, usize)>>)]) -> Option<Own> {
     const INLINE_WORDS: usize = 2048;
     let began = std::time::Instant::now();
-    pass(host)?;
     // Runs of whole words of the copy: only those are pairs. (A byte beside
     // them in a word may be the card's.)
     let is_short = |&(a, b): &(usize, usize)| short(a, b - a);
@@ -408,6 +407,9 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, std::sync::Arc
     }
     if at == 0 {
         return None;
+    }
+    if total_words > 0 {
+        pass(host)?;
     }
     let memory = memory(host, at)?;
     let mut moves: Vec<(usize, usize, usize)> = if total_moves > 0 { Vec::with_capacity(total_moves) } else { Vec::new() };
@@ -523,7 +525,7 @@ impl Own {
             }
             let has_dest = looked(shadow) || !copy.runs.is_empty();
             let has_pairs = copy.pairs.1 > 0;
-            let hashed = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some())
+            let hashed = shadow.card_has_before()
                 && (!copy.runs.is_empty() || has_pairs);
             let raw = shadow.buffer.as_raw();
             if let Some(entry) = by_buf.iter_mut().find(|e| e.0 == raw) {
