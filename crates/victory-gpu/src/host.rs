@@ -9540,8 +9540,17 @@ impl HostList {
         write: bool,
     ) -> bool {
         const UNORDERED_ACCESS: u32 = 0x8;
-        // Asked for every texture a draw reads: most have no twin.
-        let Some(twin) = crate::resource::twin(resource) else {
+        // Asked for every texture a draw reads: most have no twin. Wait to
+        // allocate a depth twin until unordered access actually uses it so
+        // depth textures that only use DSV/SRV paths never double their VRAM.
+        if !colour && write {
+            crate::resource::mark_depth_written(resource);
+        }
+        let Some(twin) = (if colour {
+            crate::resource::twin(resource)
+        } else {
+            crate::resource::existing_twin(resource)
+        }) else {
             return false;
         };
         let Some(depth) = crate::resource::host_copy(resource) else {

@@ -433,15 +433,31 @@ fn settings_with_vram(
     if low_vram {
         let is_4k = !series_s && res == "4k";
         if is_4k {
-            set("VICTORY_TEXTURE_ROOM_PERCENT", "84");
+            // `host::planned_budget()` already reserves 640 MiB off DXGI's budget,
+            // so 84% collapsed below 4K render-target+scene demand and deadlocked uploads.
+            // Pair a reachable 90% (86% FG) room line with earlier eviction and smaller card caps.
+            set("VICTORY_TEXTURE_ROOM_PERCENT", if framegen { "86" } else { "90" });
+            set("VICTORY_CARD_BUFFERS_MIN_KB", "512");
         }
         set(
             "VICTORY_SLOT_EVICT_PERCENT",
-            if is_4k { "82" } else if framegen { "84" } else { "86" },
+            if is_4k {
+                if framegen { "84" } else { "86" }
+            } else if framegen {
+                "84"
+            } else {
+                "86"
+            },
         );
         set(
             "VICTORY_SLOT_EVICT_LOW_PERCENT",
-            if is_4k { "74" } else if framegen { "78" } else { "80" },
+            if is_4k {
+                if framegen { "76" } else { "80" }
+            } else if framegen {
+                "78"
+            } else {
+                "80"
+            },
         );
         if !series_s {
             // Burst catch-up on 8 GB Series X (1440p) overshoots the tighter budget
@@ -449,8 +465,8 @@ fn settings_with_vram(
             set("VICTORY_TEXTURE_CATCHUP", "0");
             set("VICTORY_TEXTURE_STAGE_MS", "16");
         }
-        set("VICTORY_CARD_BUFFERS_MB", if is_4k { "384" } else if rt_on { "512" } else { "1024" });
-        set("VICTORY_CARD_WINDOWS_MB", if is_4k { "128" } else { "256" });
+        set("VICTORY_CARD_BUFFERS_MB", if is_4k { "320" } else if rt_on { "512" } else { "1024" });
+        set("VICTORY_CARD_WINDOWS_MB", if is_4k { "64" } else { "256" });
         set("VICTORY_CARD_ROOM_FOR_TARGETS_MB", if is_4k { "2048" } else { "512" });
         set("VICTORY_DSTORAGE_STAGING_MB", "64");
         if rt_on {
@@ -1423,16 +1439,26 @@ mod tests {
         o.res = "4k".to_owned();
         let (low_s, _) = settings_with_vram(&o, &[], Some(Path::new("x")), Some(7949));
         let get_low = |k: &str| low_s.get(k).map(String::as_str);
-        assert_eq!(get_low("VICTORY_CARD_BUFFERS_MB"), Some("384"));
-        assert_eq!(get_low("VICTORY_CARD_WINDOWS_MB"), Some("128"));
+        assert_eq!(get_low("VICTORY_CARD_BUFFERS_MB"), Some("320"));
+        assert_eq!(get_low("VICTORY_CARD_WINDOWS_MB"), Some("64"));
+        assert_eq!(get_low("VICTORY_CARD_BUFFERS_MIN_KB"), Some("512"));
         assert_eq!(get_low("VICTORY_CARD_ROOM_FOR_TARGETS_MB"), Some("2048"));
-        assert_eq!(get_low("VICTORY_TEXTURE_ROOM_PERCENT"), Some("84"));
-        assert_eq!(get_low("VICTORY_SLOT_EVICT_PERCENT"), Some("82"));
-        assert_eq!(get_low("VICTORY_SLOT_EVICT_LOW_PERCENT"), Some("74"));
+        assert_eq!(get_low("VICTORY_TEXTURE_ROOM_PERCENT"), Some("90"));
+        assert_eq!(get_low("VICTORY_SLOT_EVICT_PERCENT"), Some("86"));
+        assert_eq!(get_low("VICTORY_SLOT_EVICT_LOW_PERCENT"), Some("80"));
+
+        let mut low_fg = o.clone();
+        low_fg.framegen = Some(2);
+        let (low_fg_s, _) = settings_with_vram(&low_fg, &[], Some(Path::new("x")), Some(7949));
+        let get_fg = |k: &str| low_fg_s.get(k).map(String::as_str);
+        assert_eq!(get_fg("VICTORY_TEXTURE_ROOM_PERCENT"), Some("86"));
+        assert_eq!(get_fg("VICTORY_SLOT_EVICT_PERCENT"), Some("84"));
+        assert_eq!(get_fg("VICTORY_SLOT_EVICT_LOW_PERCENT"), Some("76"));
 
         let (high_s, _) = settings_with_vram(&o, &[], Some(Path::new("x")), Some(16384));
         let get_high = |k: &str| high_s.get(k).map(String::as_str);
         assert_eq!(get_high("VICTORY_CARD_BUFFERS_MB"), None);
+        assert_eq!(get_high("VICTORY_CARD_BUFFERS_MIN_KB"), Some("64"));
         assert_eq!(get_high("VICTORY_CARD_ROOM_FOR_TARGETS_MB"), None);
         assert_eq!(get_high("VICTORY_TEXTURE_ROOM_PERCENT"), None);
         assert_eq!(get_high("VICTORY_SLOT_EVICT_PERCENT"), None);

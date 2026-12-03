@@ -114,16 +114,24 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
 
 fn spares(memory: Option<[u64; 4]>, keep: bool, pressure: bool) -> usize {
     const MIN_HEADROOM: u64 = 512 << 20;
+    const SMALL_BUDGET_CEILING: u64 = 7500 << 20;
+    const SMALL_MIN_HEADROOM: u64 = 1024 << 20;
     if pressure {
         return 0;
     }
     match memory {
         Some([budget, used, ..]) => {
             let headroom = budget.saturating_sub(used);
-            if u128::from(used) * 100 >= u128::from(budget) * 90 || headroom < MIN_HEADROOM {
+            if budget <= SMALL_BUDGET_CEILING {
+                if u128::from(used) * 100 >= u128::from(budget) * 80 || headroom < SMALL_MIN_HEADROOM {
+                    0
+                } else {
+                    usize::from(keep)
+                }
+            } else if u128::from(used) * 100 >= u128::from(budget) * 90 || headroom < MIN_HEADROOM {
                 0
             } else if keep && u128::from(used) * 100 < u128::from(budget) * 85 {
-                // Scale spare pool blocks dynamically with live DXGI headroom so 8 GiB cards
+                // Scale spare pool blocks dynamically with live DXGI headroom so smaller cards
                 // keep tight headroom while 16-24+ GiB cards retain full warm block buffers.
                 ((headroom / 4) / BLOCK).clamp(SPARE as u64, SPARE_KEPT as u64) as usize
             } else {
@@ -488,6 +496,46 @@ impl<B: Clone> Pool<B> {
         self.take_ripe_with(len, align, now, ripe, SPARES.load(Ordering::Relaxed), make)
     }
 
+    /// Identifies sparse partially-occupied blocks to quarantine from normal
+    /// allocations so they drain cleanly to empty for `reclaim()`. Always leaves
+    /// at least one non-empty block un-quarantined.
+    fn draining_mask(&self, grow: Grow) -> (Vec<bool>, bool) {
+        let n = self.blocks.len();
+        let mut mask = vec![false; n];
+        let mut non_empty = 0usize;
+        let mut free_in_use = 0u64;
+        let min_room = if grow == Grow::Yes {
+            self.block_size.saturating_sub(self.block_size / 3)
+        } else {
+            self.block_size.saturating_sub((self.block_size * 45) / 100)
+        };
+        let mut candidates = Vec::new();
+        for (i, block) in self.blocks.iter().enumerate() {
+            let Some(block) = block else { continue };
+            if block.free.whole(self.block_size) {
+                continue;
+            }
+            non_empty += 1;
+            free_in_use = free_in_use.saturating_add(block.room);
+            if block.room > min_room {
+                candidates.push((block.room, i));
+            }
+        }
+        if non_empty < 4 || free_in_use < self.block_size.saturating_mul(3) || candidates.is_empty() {
+            return (mask, false);
+        }
+        // Sparsest first (largest `room`), capping so at least one non-empty
+        // block stays available to receive packing allocations.
+        candidates.sort_unstable_by(|a, b| b.cmp(a));
+        let limit = non_empty - 1;
+        let mut any = false;
+        for (_, i) in candidates.into_iter().take(limit) {
+            mask[i] = true;
+            any = true;
+        }
+        (mask, any)
+    }
+
     fn take_ripe_with(
         &mut self,
         len: u64,
@@ -501,17 +549,26 @@ impl<B: Clone> Pool<B> {
             return None;
         }
         self.reclaim(now, spare_limit, false);
-        // Known to fit no block there is ([`Pool::no_fit`]).
-        let known = self.no_fit.is_some_and(|(l, a)| len >= l && align >= a);
+        let (draining, any_draining) = self.draining_mask(ripe.grow);
+        // `self.no_fit` only records misses observed with no quarantined draining blocks
+        // (or after `Grow::Must` checked them too), so `known` never masks a draining fit.
+        let known = (!any_draining || ripe.grow != Grow::Must)
+            && self.no_fit.is_some_and(|(l, a)| len >= l && align >= a);
         let mut found = None;
         if known {
             // Not looked for.
         } else if ripe.best_fit {
-            found = self.cut_best_ripe(len, align, ripe);
+            found = self.cut_best_ripe(len, align, ripe, &draining);
         } else if ripe.fullest {
-            let fits = |b: &&Block<B>| ripe.is(b) && b.room >= len && !b.no_fit.is_some_and(|(l, a)| len >= l && align >= a);
-            let mut order: Vec<(u64, usize)> =
-                self.blocks.iter().enumerate().filter_map(|(i, b)| b.as_ref().filter(fits).map(|b| (b.room, i))).collect();
+            let fits = |(i, b): (usize, &Option<Block<B>>)| {
+                let b = b.as_ref()?;
+                (!draining[i]
+                    && ripe.is(b)
+                    && b.room >= len
+                    && !b.no_fit.is_some_and(|(l, a)| len >= l && align >= a))
+                .then_some((b.room, i))
+            };
+            let mut order: Vec<(u64, usize)> = self.blocks.iter().enumerate().filter_map(fits).collect();
             order.sort_unstable();
             for (_, i) in order {
                 let Some(block) = self.blocks[i].as_mut() else { continue };
@@ -523,13 +580,36 @@ impl<B: Clone> Pool<B> {
             }
         } else {
             for (i, block) in self.blocks.iter_mut().enumerate() {
-                if let Some(block) = block
+                if !draining[i]
+                    && let Some(block) = block
                     && ripe.is(block)
                     && let Some(start) = block.free.take(len, align)
                 {
                     found = Some((i, start));
                     break;
                 }
+            }
+        }
+        // Required (`Grow::Must`) allocations fall back to quarantined draining blocks
+        // (fullest first, preserving the most-empty block longest) before creating a new heap.
+        if found.is_none() && any_draining && ripe.grow == Grow::Must {
+            let mut fallback: Vec<(u64, usize)> = self
+                .blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| {
+                    let b = b.as_ref().filter(|b| draining[i] && ripe.is(b) && b.room >= len)?;
+                    Some((b.room, i))
+                })
+                .collect();
+            fallback.sort_unstable();
+            for (_, i) in fallback {
+                let Some(block) = self.blocks[i].as_mut() else { continue };
+                if let Some(start) = block.free.take(len, align) {
+                    found = Some((i, start));
+                    break;
+                }
+                block.no_fit = Some(smaller(block.no_fit, len, align));
             }
         }
         if found.is_none() && !known && ripe.ahead > 0 {
@@ -544,7 +624,7 @@ impl<B: Clone> Pool<B> {
         let (i, start) = match found {
             Some(found) => found,
             None => {
-                if !known {
+                if !known && (!any_draining || ripe.grow == Grow::Must) {
                     self.no_fit = Some(smaller(self.no_fit, len, align));
                 }
                 // No block without room on the card for a texture that can
@@ -582,10 +662,13 @@ impl<B: Clone> Pool<B> {
         Some((Piece { block: i, start, len }, block.memory.clone(), again))
     }
 
-    fn cut_best_ripe(&mut self, len: u64, align: u64, ripe: Ripe) -> Option<(usize, u64)> {
+    fn cut_best_ripe(&mut self, len: u64, align: u64, ripe: Ripe, draining: &[bool]) -> Option<(usize, u64)> {
         let mut best = None;
         let mut ceiling = self.block_size;
         'blocks: for (i, block) in self.blocks.iter().enumerate() {
+            if draining.get(i).copied().unwrap_or(false) {
+                continue;
+            }
             let Some(block) = block else { continue };
             if !ripe.is(block) || block.room < len || block.no_fit.is_some_and(|(l, a)| len >= l && align >= a) {
                 continue;
@@ -954,15 +1037,28 @@ pub(crate) fn block_used_bytes(raws: &[usize]) -> std::collections::HashMap<usiz
         .collect()
 }
 
-/// Returns `(held_bytes, free_bytes)` across all live card texture pool blocks.
-pub(crate) fn block_waste() -> (u64, u64) {
+/// Returns `(held_bytes, free_bytes, sparse_non_empty_blocks)` across all live card
+/// texture pool blocks, where `sparse_non_empty_blocks` counts partially-occupied
+/// blocks under half full (`room > BLOCK / 2`).
+pub(crate) fn block_waste_info() -> (u64, u64, usize) {
     let pool = lock(&TEXTURES);
     let mut held = 0u64;
     let mut free = 0u64;
+    let mut sparse = 0usize;
     for block in pool.blocks.iter().flatten() {
         held = held.saturating_add(BLOCK);
         free = free.saturating_add(block.room);
+        if !block.free.whole(BLOCK) && block.room > BLOCK / 2 {
+            sparse += 1;
+        }
     }
+    (held, free, sparse)
+}
+
+/// Returns `(held_bytes, free_bytes)` across all live card texture pool blocks.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn block_waste() -> (u64, u64) {
+    let (held, free, _) = block_waste_info();
     (held, free)
 }
 
@@ -1394,8 +1490,13 @@ mod tests {
     #[test]
     fn empty_blocks_stay_while_the_card_has_room() {
         const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
         assert_eq!(spares(Some([8 * GIB, (8 * GIB) - (256 << 20), 0, 0]), true, false), 0);
         assert_eq!(spares(Some([8 * GIB, (8 * GIB) * 80 / 100, 0, 0]), true, false), 6);
+        // DXGI budgets on 8 GiB cards report <= 7500 MiB: hold at most 1 spare when headroom >= 1 GiB and <80%.
+        assert_eq!(spares(Some([6073 * MIB, 4000 * MIB, 0, 0]), true, false), 1);
+        assert_eq!(spares(Some([6073 * MIB, 4860 * MIB, 0, 0]), true, false), 0);
+        assert_eq!(spares(Some([6073 * MIB, 5200 * MIB, 0, 0]), true, false), 0);
         assert_eq!(spares(Some([16 * GIB, 8 * GIB, 0, 0]), true, false), 32);
         assert_eq!(spares(Some([32 * GIB, 8 * GIB, 0, 0]), true, false), SPARE_KEPT);
         assert_eq!(spares(Some([16 * GIB, (16 * GIB * 85).div_ceil(100), 0, 0]), true, false), SPARE);
@@ -1405,6 +1506,61 @@ mod tests {
         assert_eq!(spares(Some([16 * GIB, 2 * GIB, 0, 0]), true, true), 0);
         assert_eq!(spares(None, true, false), SPARE);
         assert_eq!(spares(None, true, true), 0);
+    }
+
+    #[test]
+    fn sparse_draining_blocks_are_quarantined_for_grow_no_and_reused_for_grow_must() {
+        let mut pool: Pool<u32> = Pool::new(0);
+        let creates = std::cell::Cell::new(0);
+        let make = || {
+            creates.set(creates.get() + 1);
+            Some(creates.get())
+        };
+        let unit = BLOCK / 8; // 8 MiB
+        // Build 6 blocks so remaining free space in sparse blocks stays >= 3 * BLOCK (200 MiB):
+        // - blocks 0..=3: 1/8, 1/8, 2/8, 3/8 full -> draining (<45% full)
+        // - blocks 4..=5: 5/8 full -> non-draining dense blocks
+        let mut pieces = Vec::new();
+        for b in 0..6 {
+            let need_units = match b {
+                0 | 1 => 1,
+                2 => 2,
+                3 => 3,
+                _ => 5,
+            };
+            let mut block_pieces = Vec::new();
+            for _ in 0..8 {
+                block_pieces.push(pool.take(unit, 65536, 0, make).unwrap().0);
+            }
+            for p in block_pieces.iter().skip(need_units) {
+                pool.give(*p, 0);
+            }
+            pieces.extend_from_slice(&block_pieces[..need_units]);
+        }
+        pool.reclaim(REST, 0, true);
+        assert_eq!(creates.get(), 6);
+        assert_eq!(pool.blocks(), 6);
+
+        // `Grow::No` (`existing_only`) packs into dense blocks 4..=5 and never dirties draining blocks 0..=3.
+        let no_grow = Ripe { grow: Grow::No, fullest: true, ..Ripe::ALL };
+        for _ in 0..6 {
+            let (p, ..) = pool.take_ripe(unit, 65536, REST, no_grow, make).unwrap();
+            assert!(p.block >= 4, "must pack dense blocks before draining block {}", p.block);
+        }
+        // Dense blocks 4..=5 are now 100% full; `Grow::No` declines instead of polluting sparse blocks 0..=3.
+        assert!(pool.take_ripe(unit, 65536, REST, no_grow, make).is_none());
+        assert_eq!(creates.get(), 6);
+
+        // `Grow::Must` reuses draining block 3 (fullest draining block) without calling `make()`.
+        let must = Ripe { grow: Grow::Must, fullest: true, ..Ripe::ALL };
+        let (emergency, ..) = pool.take_ripe(unit, 65536, REST, must, make).unwrap();
+        assert_eq!(emergency.block, 3);
+        assert_eq!(creates.get(), 6);
+
+        // Emptying block 0 lets `reclaim` hand the 64 MiB block back.
+        pool.give(pieces[0], REST);
+        pool.reclaim(2 * REST, 0, true);
+        assert_eq!((pool.blocks(), pool.given), (5, 1));
     }
 
     #[test]
@@ -1478,7 +1634,7 @@ mod tests {
         for p in taken.drain(1..).chain([p, q]) {
             pool.give(p, 20);
         }
-        pool.rested(20 + REST);
+        pool.reclaim(20 + REST, SPARE, false);
         assert_eq!(pool.blocks(), blocks.min(SPARE));
         // Too big for a block, and a block that cannot be made.
         assert!(pool.take(BLOCK, 65536, 30, make).is_none());
