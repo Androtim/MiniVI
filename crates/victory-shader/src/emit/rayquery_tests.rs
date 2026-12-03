@@ -536,6 +536,7 @@ enum MaskMode {
     DynamicReg,
     ShiftedKindNe7(u32),
     ShiftedNonKindGuard,
+    ShiftedUnrelatedAnd7Guard,
 }
 
 #[derive(Clone, Copy)]
@@ -557,6 +558,7 @@ enum BvhVariant {
     BlocksExecMaskedCommit,
     BlocksStagedCndmaskCommit,
     BlocksAmbiguousRawAndCndmaskCommit,
+    BlocksBogusTriMergeCallbackArm,
     BlocksWaterfallInCallback {
         restore_merge_exec: bool,
     },
@@ -669,6 +671,13 @@ fn bvh64_variant_program(variant: BvhVariant) -> Vec<u32> {
         }
         BvhVariant::Mask(MaskMode::ShiftedNonKindGuard) => {
             w.push(vopc(0xC5, c_int(0), 0)); // arbitrary non-kind comparison `0 != v0`
+            w.push(vop2(0x16, 28, c_int(30), 24)); // v28 = v24 >> 30
+            w.extend(vop3(0x101, 44, c_int(0), c_int(1), 106)); // v_cndmask_b32 v44, 0, 1, vcc_lo
+            w.push(vop2(0x1B, 28, vgpr(28), 44)); // v_and_b32 v28, v28, v44
+        }
+        BvhVariant::Mask(MaskMode::ShiftedUnrelatedAnd7Guard) => {
+            w.push(vop2(0x1B, 43, c_int(7), 0)); // v43 = v0 & 7 (unrelated VGPR, not cur_node v13)
+            w.push(vopc(0xC5, c_int(7), 43)); // v_cmp_ne_u32 vcc_lo, 7, v43
             w.push(vop2(0x16, 28, c_int(30), 24)); // v28 = v24 >> 30
             w.extend(vop3(0x101, 44, c_int(0), c_int(1), 106)); // v_cndmask_b32 v44, 0, 1, vcc_lo
             w.push(vop2(0x1B, 28, vgpr(28), 44)); // v_and_b32 v28, v28, v44
@@ -879,6 +888,29 @@ fn bvh64_variant_program(variant: BvhVariant) -> Vec<u32> {
             patch_branch_rel(&mut w, br_merge, 0x08, merge_word);
             w.push(sop1(0x03, 126, 18));
             w.push(vop1(0x01, 3, vgpr(3)));
+            w.push(vop1(0x01, 33, vgpr(41)));
+        }
+        BvhVariant::BlocksBogusTriMergeCallbackArm => {
+            let br_skip_hit = w.len();
+            w.push(0); // s_cbranch_vccz -> B_latch
+            br_to_latch = Some(br_skip_hit);
+            w.push(vop1(0x01, 41, vgpr(36))); // staged cur_tri in search_blk
+            w.push(vop1(0x01, 43, vgpr(28))); // staged v_t in search_blk
+            w.extend(vop3(0x371, 34, vgpr(24), c_int(1), c_int(0)));
+            w.push(sop1(0x03, 18, 126)); // s_mov_b32 s18, exec_lo
+            w.push(vopc(0xD5, c_int(1), 34)); // v_cmpx_ne_u32 exec_lo, 1, v34
+            let br_merge = w.len();
+            w.push(0); // s_cbranch_execz -> B_merge
+            // B_cb_entry: valid Pattern B commit for tmax, but bogus unvalidated cndmask for cur_tri!
+            w.push(vopc(0xC5, c_int(0), 36));
+            w.push(vop2(0x01, 43, vgpr(3), 28)); // valid Pattern B for tmax
+            w.push(vop1(0x01, 40, c_int(7))); // bogus constant 7
+            w.push(vop2(0x01, 41, vgpr(33), 40)); // bogus v_cndmask_b32(old_tri, 7, vcc_lo)
+            // B_merge:
+            let merge_word = w.len();
+            patch_branch_rel(&mut w, br_merge, 0x08, merge_word);
+            w.push(sop1(0x03, 126, 18));
+            w.push(vop1(0x01, 3, vgpr(43)));
             w.push(vop1(0x01, 33, vgpr(41)));
         }
         BvhVariant::BlocksWaterfallInCallback { restore_merge_exec } => {
@@ -1314,6 +1346,22 @@ fn pattern_c_blocks_exec_mask_opaque_only_and_ambiguous_tri_merge_validate_with_
         "expected tri_merge_block reach rejection, got {:?}",
         plan_wf_bad.counts().why
     );
+
+    // 8. Negative: bogus callback arm in a `tri_merge_block` PHI must bail cleanly instead of
+    //    inheriting `cand_kind` from the staged non-callback arm.
+    let w_bogus_arm = bvh64_variant_program(BvhVariant::BlocksBogusTriMergeCallbackArm);
+    let n_bogus_arm = NativeProgram { vgprs: 48, ..native(&w_bogus_arm) };
+    let plan_bogus_arm = analyze_native(&n_bogus_arm);
+    assert_eq!(plan_bogus_arm.lifted, [0, 0]);
+    assert!(
+        plan_bogus_arm
+            .counts()
+            .why
+            .as_deref()
+            .is_some_and(|w| w.contains("unrecognized callback arm in tri_merge_block PHI")),
+        "expected bogus tri_merge_block PHI callback arm rejection, got {:?}",
+        plan_bogus_arm.counts().why
+    );
 }
 
 #[test]
@@ -1464,20 +1512,23 @@ fn instance_inclusion_mask_preserves_multi_bit_and_dynamic_masks() {
         assert_dxil_valid(&dxil);
     }
 
-    // Negative: `v_cndmask_b32(0, 1, non_kind_cmp)` must NOT be accepted as an instance mask!
-    let bad_mask_words = bvh64_variant_program(BvhVariant::Mask(MaskMode::ShiftedNonKindGuard));
-    let bad_mask_n = NativeProgram { vgprs: 48, ..native(&bad_mask_words) };
-    let bad_mask_plan = analyze_native(&bad_mask_n);
-    assert_eq!(bad_mask_plan.lifted, [0, 0]);
-    assert!(
-        bad_mask_plan
-            .counts()
-            .why
-            .as_deref()
-            .is_some_and(|w| w.contains("cannot determine instance mask")),
-        "expected instance mask rejection, got {:?}",
-        bad_mask_plan.counts().why
-    );
+    // Negative: `v_cndmask_b32(0, 1, non_kind_cmp)` and unrelated `(v0 & 7) != 7` guards must NOT
+    // be accepted as an instance mask!
+    for bad_mode in [MaskMode::ShiftedNonKindGuard, MaskMode::ShiftedUnrelatedAnd7Guard] {
+        let bad_mask_words = bvh64_variant_program(BvhVariant::Mask(bad_mode));
+        let bad_mask_n = NativeProgram { vgprs: 48, ..native(&bad_mask_words) };
+        let bad_mask_plan = analyze_native(&bad_mask_n);
+        assert_eq!(bad_mask_plan.lifted, [0, 0]);
+        assert!(
+            bad_mask_plan
+                .counts()
+                .why
+                .as_deref()
+                .is_some_and(|w| w.contains("cannot determine instance mask")),
+            "expected instance mask rejection, got {:?}",
+            bad_mask_plan.counts().why
+        );
+    }
 
     let dyn_words = bvh64_variant_program(BvhVariant::Mask(MaskMode::DynamicReg));
     let dyn_n = NativeProgram { vgprs: 48, ..native(&dyn_words) };
@@ -1681,9 +1732,16 @@ fn bvh32_multi_exit_latch_selects_post_traversal_or_bails_on_conflict() {
     let st_bad = structure::structure(&p_bad).expect("structure");
     assert!(select_bvh32_exit_latch(&p_bad, &st_bad, exit_b, &[1, 2], &outer_blocks).is_err());
 
-    // Case C: Scratch VGPR `v7` whose `exit` PHI only feeds an implicit old-dst overwrite
-    // (`v_mov_b32 v7, 0` in `exit`) must be ignored; an explicit read of `v7` must still bail!
-    let make_case_c = |explicit_read: bool| -> Vec<u32> {
+    // Case C: Scratch VGPR `v7` whose `exit` PHI only feeds an unguarded implicit old-dst overwrite
+    // (`v_mov_b32 v7, 0` in `exit`) must be ignored; an explicit read or guarded `v_mov_b32` of `v7`
+    // (which preserves old lanes when masked off) must still bail!
+    #[derive(Clone, Copy)]
+    enum CaseCMode {
+        ImplicitOverwrite,
+        ExplicitRead,
+        GuardedOverwrite,
+    }
+    let make_case_c = |mode: CaseCMode| -> Vec<u32> {
         let mut cw = Vec::new();
         cw.push(vop1(0x01, 3, c_int(0)));
         cw.push(vop1(0x01, 7, c_int(1))); // v7_init
@@ -1699,15 +1757,27 @@ fn bvh32_multi_exit_latch_selects_post_traversal_or_bails_on_conflict() {
         let ex = cw.len();
         patch_branch_rel(&mut cw, br_e, 0x05, ex);
         cw.push(vop1(0x01, 5, vgpr(3)));
-        if explicit_read {
-            cw.push(vop1(0x01, 8, vgpr(7))); // explicit read of v7!
-        } else {
-            cw.push(vop1(0x01, 7, c_int(0))); // implicit old-dst overwrite only!
+        match mode {
+            CaseCMode::ImplicitOverwrite => {
+                cw.push(vop1(0x01, 7, c_int(0))); // unguarded implicit old-dst overwrite only!
+            }
+            CaseCMode::ExplicitRead => {
+                cw.push(vop1(0x01, 8, vgpr(7))); // explicit read of v7!
+            }
+            CaseCMode::GuardedOverwrite => {
+                cw.push(vopc(0xC5, c_int(0), 3)); // v_cmp_ne_u32 vcc_lo, 0, v3
+                cw.push(sop1(0x3C, 19, 106)); // s_and_saveexec_b32 s19, vcc_lo
+                cw.push(vop1(0x01, 7, c_int(0))); // guarded v_mov_b32 v7, 0 (preserves masked-off lanes!)
+                cw.push(sop1(0x03, 126, 19)); // s_mov_b32 exec_lo, s19
+            }
         }
         cw.push(0xBF81_0000);
         cw
     };
-    let c_ok_bytes: Vec<u8> = make_case_c(false).iter().flat_map(|x| x.to_le_bytes()).collect();
+    let c_ok_bytes: Vec<u8> = make_case_c(CaseCMode::ImplicitOverwrite)
+        .iter()
+        .flat_map(|x| x.to_le_bytes())
+        .collect();
     let p_c_ok = ir::build(&c_ok_bytes, false, 16).expect("ir::build case C ok");
     let st_c_ok = structure::structure(&p_c_ok).expect("structure case C ok");
     let ex_c = p_c_ok.blocks.len() - 1;
@@ -1717,12 +1787,26 @@ fn bvh32_multi_exit_latch_selects_post_traversal_or_bails_on_conflict() {
         "implicit old-dst scratch exit PHI should be ignored"
     );
 
-    let c_bad_bytes: Vec<u8> = make_case_c(true).iter().flat_map(|x| x.to_le_bytes()).collect();
+    let c_bad_bytes: Vec<u8> = make_case_c(CaseCMode::ExplicitRead)
+        .iter()
+        .flat_map(|x| x.to_le_bytes())
+        .collect();
     let p_c_bad = ir::build(&c_bad_bytes, false, 16).expect("ir::build case C bad");
     let st_c_bad = structure::structure(&p_c_bad).expect("structure case C bad");
     assert!(
         select_bvh32_exit_latch(&p_c_bad, &st_c_bad, ex_c, &[1, 2], &outer_c).is_err(),
         "explicit read of disagreeing v7 exit PHI must still bail"
+    );
+
+    let c_guarded_bytes: Vec<u8> = make_case_c(CaseCMode::GuardedOverwrite)
+        .iter()
+        .flat_map(|x| x.to_le_bytes())
+        .collect();
+    let p_c_guarded = ir::build(&c_guarded_bytes, false, 16).expect("ir::build case C guarded");
+    let st_c_guarded = structure::structure(&p_c_guarded).expect("structure case C guarded");
+    assert!(
+        select_bvh32_exit_latch(&p_c_guarded, &st_c_guarded, ex_c, &[1, 2], &outer_c).is_err(),
+        "guarded v_mov_b32 on disagreeing v7 exit PHI must bail"
     );
 
     // Case D: Structurally equivalent duplicate rejoin PHIs across a 1-pred `s_nop` bridge pass;
@@ -1802,6 +1886,80 @@ fn bvh32_multi_exit_latch_selects_post_traversal_or_bails_on_conflict() {
     assert!(
         select_bvh32_exit_latch(&p_d_bad, &st_d_bad, ex_d_bad, &preds_d_bad, &outer_d_bad).is_err(),
         "mismatched arm in duplicate rejoin PHI must still bail"
+    );
+
+    // Case E: Disagreeing `Reg::Scc` or `Reg::S(VCC)` exit PHI must bail even when only
+    // consumed implicitly (e.g. `s_cselect_b32` reading `Reg::Scc` or `s_cbranch_vccz` reading `Reg::S(VCC)`).
+    let mut e_scc = vec![vop1(0x01, 3, c_int(0)), s_mov_b32(20, 128)];
+    let e_b1 = e_scc.len();
+    e_scc.push(sopc(0x08, 20, 128 + 5)); // s_cmp_ge_u32 s20, 5
+    let e_br = e_scc.len();
+    e_scc.push(0); // s_cbranch_scc1 -> exit
+    e_scc.push(sop2(0x00, 20, 20, 128 + 1));
+    e_scc.push(sopc(0x0A, 20, 128 + 2)); // s_cmp_lt_u32 s20, 2 (different scc SSA val on fallthrough!)
+    emit_branch_rel(&mut e_scc, 0x05, e_b1);
+    let e_ex = e_scc.len();
+    patch_branch_rel(&mut e_scc, e_br, 0x05, e_ex);
+    e_scc.push(vop1(0x01, 5, vgpr(3)));
+    e_scc.push(sop2(0x0A, 21, 129, 128)); // s_cselect_b32 s21, 1, 0 (reads Reg::Scc implicitly!)
+    e_scc.push(0xBF81_0000);
+    let e_scc_bytes: Vec<u8> = e_scc.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let p_e_scc = ir::build(&e_scc_bytes, false, 16).expect("ir::build case E scc");
+    let st_e_scc = structure::structure(&p_e_scc).expect("structure case E scc");
+    let ex_e_scc = p_e_scc.blocks.len() - 1;
+    assert!(
+        p_e_scc.blocks[ex_e_scc]
+            .phis
+            .iter()
+            .any(|ph| ph.reg == ir::Reg::Scc),
+        "expected Reg::Scc exit PHI in Case E"
+    );
+    assert!(
+        select_bvh32_exit_latch(&p_e_scc, &st_e_scc, ex_e_scc, &[1, 2], &outer_c).is_err(),
+        "disagreeing Reg::Scc exit PHI must bail"
+    );
+
+    let mut e_vcc = vec![
+        vop1(0x01, 3, c_int(0)),
+        vop1(0x01, 4, c_int(1)),
+        s_mov_b32(20, 128),
+        vopc(0xC5, c_int(0), 3), // v_cmp_ne_u32 vcc_lo, 0, v3
+    ];
+    let v_b1 = e_vcc.len();
+    e_vcc.push(sopc(0x08, 20, 128 + 5));
+    let v_br = e_vcc.len();
+    e_vcc.push(0); // s_cbranch_scc1 -> exit
+    e_vcc.push(vopc(0xC5, c_int(0), 4)); // v_cmp_ne_u32 vcc_lo, 0, v4 (disagreeing VCC in B2!)
+    e_vcc.push(sop2(0x00, 20, 20, 128 + 1));
+    e_vcc.push(sopc(0x0A, 20, 128 + 2));
+    emit_branch_rel(&mut e_vcc, 0x05, v_b1);
+    let v_ex = e_vcc.len();
+    patch_branch_rel(&mut e_vcc, v_br, 0x05, v_ex);
+    e_vcc.push(vop1(0x01, 5, vgpr(3)));
+    let v_br_done = e_vcc.len();
+    e_vcc.push(0); // s_cbranch_vccz -> done (reads Reg::S(VCC) implicitly!)
+    e_vcc.push(vop1(0x01, 8, c_int(1)));
+    let v_done = e_vcc.len();
+    patch_branch_rel(&mut e_vcc, v_br_done, 0x06, v_done);
+    e_vcc.push(0xBF81_0000);
+    let e_vcc_bytes: Vec<u8> = e_vcc.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let p_e_vcc = ir::build(&e_vcc_bytes, false, 16).expect("ir::build case E vcc");
+    let st_e_vcc = structure::structure(&p_e_vcc).expect("structure case E vcc");
+    let ex_e_vcc = p_e_vcc
+        .blocks
+        .iter()
+        .position(|b| b.preds.contains(&1) && b.preds.contains(&2))
+        .expect("Case E vcc exit block");
+    assert!(
+        p_e_vcc.blocks[ex_e_vcc]
+            .phis
+            .iter()
+            .any(|ph| ph.reg == ir::Reg::S(ir::VCC)),
+        "expected Reg::S(VCC) exit PHI in Case E"
+    );
+    assert!(
+        select_bvh32_exit_latch(&p_e_vcc, &st_e_vcc, ex_e_vcc, &[1, 2], &outer_c).is_err(),
+        "disagreeing Reg::S(VCC) exit PHI must bail"
     );
 }
 

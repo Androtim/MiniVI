@@ -635,7 +635,7 @@ fn analyze_bvh64_structure(
     let leaf_info = find_leaf_fetch_info(ir, bvh_site, header, &loop_blocks)?;
 
     // 6. Find instance block (`kind == 6`): extract `instance_mask` & `cull/opacity flags`.
-    let inst_block_info = find_instance_block_info(ir, &leaf_info, &loop_blocks)?;
+    let inst_block_info = find_instance_block_info(ir, parts.st, &leaf_info, &loop_blocks)?;
 
     // 7. Find triangle-hit block (`v_rcp_f32` of `bvh_res[1]`): extract `tmin`,
     //    `accept_first_hit`, committed hit PHIs, and optional non-opaque `Callback`.
@@ -940,7 +940,8 @@ fn analyze_bvh32_structure(
     )?;
 
     // 6. Extract scalar instance mask (in `outer_blocks \ inner_blocks`) & `v_bfi_b32 ..., 60, ...` flags!
-    let inst_block_info = find_instance_block_info_bvh32(ir, &leaf_info, &outer_blocks, &inner_blocks)?;
+    let inst_block_info =
+        find_instance_block_info_bvh32(ir, parts.st, &leaf_info, &outer_blocks, &inner_blocks)?;
 
     // 7. Find triangle-hit block & optional non-opaque callback inside `inner_blocks`
     //    (tracing PHIs all the way back to `outer_header`!).
@@ -1002,6 +1003,89 @@ fn analyze_bvh32_structure(
 /// Deterministically validates multi-exit predecessors of `exit` from `outer_blocks`
 /// and chooses the representative latch block whose exit state (`q.latch -> q.exit`)
 /// is wired into DXIL.
+/// Returns true iff `v` has no source/destination modifiers (neg/abs/clamp/omod/sdwa/dpp).
+fn is_plain_valu(v: &crate::gfx10::Valu) -> bool {
+    v.neg == 0 && v.abs == 0 && !v.clamp && v.omod == 0 && v.sdwa.is_none() && v.dpp.is_none()
+}
+
+/// Strips only unguarded, modifier-free `v_mov_b32` / `s_mov_b32` copies.
+fn strip_plain_mov(ir: &IrIndex<'_>, st: &crate::structure::Structured, mut v: Value) -> Value {
+    for _ in 0..8 {
+        let Some(&site) = ir.def_inst.get(&v) else {
+            break;
+        };
+        if st.guards[site.0][site.1].is_some() {
+            break;
+        }
+        let inst = ir.inst(site);
+        let next = match (inst.name(), &inst.fields) {
+            ("v_mov_b32", Fields::Valu(val)) if val.src.len() == 1 && is_plain_valu(val) => {
+                read_op(inst, &val.src[0])
+            }
+            ("s_mov_b32", Fields::Sop { src, .. }) if src.len() == 1 => read_op(inst, &src[0]),
+            _ => None,
+        };
+        let Some(n) = next else { break };
+        if n == v {
+            break;
+        }
+        v = n;
+    }
+    v
+}
+
+/// Returns true iff `phi` is a `Reg::V(_)` exit PHI whose value is never read
+/// explicitly, never preserved by a guarded VGPR write (`st.guards.is_some()`),
+/// never preserved by an SDWA `dst_unused == 2` (`UNUSED_PRESERVE`) write,
+/// and never swapped via `v_swap_b32` anywhere in the function.
+fn is_dead_vgpr_exit_phi(
+    ir: &IrIndex<'_>,
+    st: &crate::structure::Structured,
+    phi: &crate::ir::Phi,
+) -> bool {
+    if !matches!(phi.reg, Reg::V(_)) {
+        return false;
+    }
+    let mut seen = HashSet::new();
+    let mut work = vec![phi.value];
+    while let Some(v) = work.pop() {
+        if !seen.insert(v) {
+            continue;
+        }
+        if let Some(us) = ir.inst_uses.get(&v) {
+            for &u in us {
+                let ui = ir.inst(u);
+                if ui.name() == "v_swap_b32" {
+                    return false;
+                }
+                if st.guards[u.0][u.1].is_some() {
+                    return false;
+                }
+                if matches!(&ui.fields, Fields::Valu(val) if val.sdwa.is_some_and(|s| s.dst_unused == 2)) {
+                    return false;
+                }
+                if ui
+                    .reads
+                    .iter()
+                    .any(|&(reg, rv)| rv == v && is_explicit_read(ui, reg))
+                {
+                    return false;
+                }
+            }
+        }
+        if let Some(ps) = ir.phi_uses.get(&v) {
+            for &(pb, pi) in ps {
+                let next_phi = &ir.p.blocks[pb].phis[pi];
+                if !matches!(next_phi.reg, Reg::V(_)) {
+                    return false;
+                }
+                work.push(next_phi.value);
+            }
+        }
+    }
+    true
+}
+
 /// Returns true if `pb` is a forward merge block (not a loop header) inside `outer_blocks`.
 fn is_forward_merge_in_loop(ir: &IrIndex<'_>, pb: usize, outer_blocks: &HashSet<usize>) -> bool {
     outer_blocks.contains(&pb)
@@ -1016,14 +1100,16 @@ fn is_forward_merge_in_loop(ir: &IrIndex<'_>, pb: usize, outer_blocks: &HashSet<
 /// acyclic jump-only pass-through blocks inside `outer_blocks` that do not define `val`.
 fn canonicalize_rejoin_edge(
     ir: &IrIndex<'_>,
+    st: &crate::structure::Structured,
     outer_blocks: &HashSet<usize>,
     pred: usize,
     arg: Value,
 ) -> (usize, Value) {
-    let val = ir.strip_mov(arg);
+    let val = strip_plain_mov(ir, st, arg);
     let mut cur = pred;
     for _ in 0..8 {
         if !outer_blocks.contains(&cur)
+            || ir.def_block.get(&arg) == Some(&cur)
             || ir.def_block.get(&val) == Some(&cur)
             || !matches!(ir.p.blocks[cur].exit, crate::ir::Exit::Jump(_))
         {
@@ -1049,13 +1135,14 @@ fn canonicalize_rejoin_edge(
 /// distinct so swapped conditional-branch arms can never alias.
 fn rejoin_vals_equivalent(
     ir: &IrIndex<'_>,
+    st: &crate::structure::Structured,
     outer_blocks: &HashSet<usize>,
     a: Value,
     b: Value,
     depth: usize,
 ) -> bool {
-    let a = ir.strip_mov(a);
-    let b = ir.strip_mov(b);
+    let a = strip_plain_mov(ir, st, a);
+    let b = strip_plain_mov(ir, st, b);
     if a == b {
         return true;
     }
@@ -1080,12 +1167,12 @@ fn rejoin_vals_equivalent(
     let mut canon1: Vec<(usize, Value)> = preds1
         .iter()
         .zip(args1)
-        .map(|(&pr, &av)| canonicalize_rejoin_edge(ir, outer_blocks, pr, av))
+        .map(|(&pr, &av)| canonicalize_rejoin_edge(ir, st, outer_blocks, pr, av))
         .collect();
     let mut canon2: Vec<(usize, Value)> = preds2
         .iter()
         .zip(args2)
-        .map(|(&pr, &av)| canonicalize_rejoin_edge(ir, outer_blocks, pr, av))
+        .map(|(&pr, &av)| canonicalize_rejoin_edge(ir, st, outer_blocks, pr, av))
         .collect();
     canon1.sort_unstable_by_key(|&(pr, _)| pr);
     canon2.sort_unstable_by_key(|&(pr, _)| pr);
@@ -1095,7 +1182,7 @@ fn rejoin_vals_equivalent(
     canon1
         .iter()
         .zip(&canon2)
-        .all(|(&(p1, v1), &(p2, v2))| p1 == p2 && rejoin_vals_equivalent(ir, outer_blocks, v1, v2, depth + 1))
+        .all(|(&(p1, v1), &(p2, v2))| p1 == p2 && rejoin_vals_equivalent(ir, st, outer_blocks, v1, v2, depth + 1))
 }
 
 pub(in crate::emit) fn select_bvh32_exit_latch(
@@ -1118,16 +1205,14 @@ pub(in crate::emit) fn select_bvh32_exit_latch(
         return Err("inconsistent back-edge polarity across bvh32 loop exits".to_owned());
     }
 
-    // Check every live non-EXEC PHI at `exit` (ignoring PHIs whose only uses are
-    // dead EXEC restores or implicit old-dst VGPR overwrites) so picking one exit
-    // predecessor never drops traversal results in favor of an incompatible early-exit path.
-    let empty_skipped = HashSet::new();
-    let phi_has_real_live_use = |v: Value| -> bool {
-        if !(ir.inst_uses.contains_key(&v) || ir.phi_uses.contains_key(&v)) {
+    // Check every live non-EXEC PHI at `exit` (ignoring only dead VGPR PHIs whose
+    // sole uses are unguarded, non-preserving implicit old-dst VGPR overwrites) so
+    // picking one exit predecessor never drops live SGPR/SCC/VGPR traversal state.
+    let phi_has_real_live_use = |phi: &crate::ir::Phi| -> bool {
+        if !(ir.inst_uses.contains_key(&phi.value) || ir.phi_uses.contains_key(&phi.value)) {
             return false;
         }
-        !is_only_exec_or_dead_outside(ir, v, &empty_skipped)
-            && !is_only_implicit_old_dst_outside(ir, v, &empty_skipped, &empty_skipped)
+        !is_dead_vgpr_exit_phi(ir, st, phi)
     };
 
     let mut header_opt = None;
@@ -1135,7 +1220,7 @@ pub(in crate::emit) fn select_bvh32_exit_latch(
         if matches!(phi.reg, Reg::S(c) if c == EXEC || c == EXEC + 1) {
             continue;
         }
-        if !phi_has_real_live_use(phi.value) {
+        if !phi_has_real_live_use(phi) {
             continue;
         }
         for &p in &cands {
@@ -1164,7 +1249,7 @@ pub(in crate::emit) fn select_bvh32_exit_latch(
                 if matches!(phi.reg, Reg::S(c) if c == EXEC || c == EXEC + 1) {
                     continue;
                 }
-                if !phi_has_real_live_use(phi.value) {
+                if !phi_has_real_live_use(phi) {
                     continue;
                 }
                 if let Some(idx) = ir.p.blocks[exit].preds.iter().position(|&q| q == p)
@@ -1193,7 +1278,7 @@ pub(in crate::emit) fn select_bvh32_exit_latch(
         if matches!(phi.reg, Reg::S(c) if c == EXEC || c == EXEC + 1) {
             continue;
         }
-        if !phi_has_real_live_use(phi.value) {
+        if !phi_has_real_live_use(phi) {
             continue;
         }
         let chosen_arg = ir.strip_mov(phi.args[chosen_idx]);
@@ -1214,7 +1299,7 @@ pub(in crate::emit) fn select_bvh32_exit_latch(
             if chosen_entry == Some(other_arg) && !is_loop_def(other_arg) {
                 continue;
             }
-            if rejoin_vals_equivalent(ir, outer_blocks, chosen_arg, other_arg, 0) {
+            if rejoin_vals_equivalent(ir, st, outer_blocks, chosen_arg, other_arg, 0) {
                 continue;
             }
             return Err(format!(
@@ -1810,6 +1895,8 @@ struct LeafFetchInfo {
     cur_tri_vals: HashSet<Value>,
     /// Triangle dword 12 (`tri_dw12`, loaded via `global_load_dword [tri+48]`), if separate from `dw0_vals`.
     tri_dw12_vals: HashSet<Value>,
+    /// `cur_node` values (`cur_node` and forward copies/PHIs inside `loop_blocks`).
+    cur_node_vals: HashSet<Value>,
 }
 
 /// Expands `root` forward through `v_mov_b32`, `s_mov_b32`, and PHIs inside `loop_blocks`
@@ -1940,6 +2027,7 @@ fn find_leaf_fetch_info_bvh32(
 
     Ok(LeafFetchInfo {
         dw0_vals,
+        cur_node_vals: cur_inst_vals.clone(),
         cur_inst_vals,
         cur_tri_vals,
         tri_dw12_vals,
@@ -2028,12 +2116,15 @@ fn find_leaf_fetch_info(
     let dw0_vals = expand_forward_in_loop(ir, inst_dwords[0], header, loop_blocks);
     let cur_inst_vals = expand_forward_in_loop(ir, cur_inst_val, header, loop_blocks);
     let cur_tri_vals = expand_forward_in_loop(ir, cur_tri_val, header, loop_blocks);
+    let mut cur_node_vals = expand_forward_in_loop(ir, ir.strip_mov(cur_node_val), header, loop_blocks);
+    cur_node_vals.insert(cur_node_val);
 
     Ok(LeafFetchInfo {
         tri_dw12_vals: dw0_vals.clone(),
         dw0_vals,
         cur_inst_vals,
         cur_tri_vals,
+        cur_node_vals,
     })
 }
 
@@ -2057,6 +2148,8 @@ struct InstanceBlockInfo {
 /// `InstanceInclusionMask` test via `v_cndmask_b32(0, mask_val, cmp_kind)`.
 fn kind_guarded_mask_operand(
     ir: &IrIndex<'_>,
+    st: &crate::structure::Structured,
+    cur_node_vals: &HashSet<Value>,
     inst: &crate::ir::Inst,
     other: &Operand,
     bit_off: u32,
@@ -2065,7 +2158,7 @@ fn kind_guarded_mask_operand(
     filter_blocks: &HashSet<usize>,
     loop_blocks: &HashSet<usize>,
 ) -> Option<InstanceMask> {
-    let other_v = ir.strip_mov(read_op(inst, other)?);
+    let other_v = strip_plain_mov(ir, st, read_op(inst, other)?);
     let &cm_site = ir.def_inst.get(&other_v)?;
     if !filter_blocks.contains(&cm_site.0) {
         return None;
@@ -2077,7 +2170,7 @@ fn kind_guarded_mask_operand(
     let Fields::Valu(cv) = &cm_inst.fields else {
         return None;
     };
-    if cv.src.len() < 3 {
+    if cv.src.len() < 3 || !is_plain_valu(cv) {
         return None;
     }
     let c0 = const_u32(&cv.src[0])
@@ -2092,17 +2185,23 @@ fn kind_guarded_mask_operand(
         return None;
     };
 
-    // Soundness guard: `cond_val` must purely test the 3-bit BVH node kind (`kind != 7` or `kind == 6`).
-    let cond_val = ir.strip_mov(read_op(cm_inst, &cv.src[2])?);
+    // Soundness guard: `cond_val` must purely test the 3-bit BVH node kind of `cur_node`
+    // (`kind != 7` or `kind == 6`) with no extra EXEC guards or SDWA/DPP modifiers.
+    let cond_val = strip_plain_mov(ir, st, read_op(cm_inst, &cv.src[2])?);
     let &cmp_site = ir.def_inst.get(&cond_val)?;
     if !loop_blocks.contains(&cmp_site.0) {
+        return None;
+    }
+    if st.guards[cmp_site.0][cmp_site.1].is_some()
+        && st.guards[cmp_site.0][cmp_site.1] != st.guards[cm_site.0][cm_site.1]
+    {
         return None;
     }
     let cmp_inst = ir.inst(cmp_site);
     let Fields::Valu(cmp_v) = &cmp_inst.fields else {
         return None;
     };
-    if cmp_v.src.len() < 2 {
+    if cmp_v.src.len() < 2 || !is_plain_valu(cmp_v) {
         return None;
     }
     let is_ne = matches!(cmp_inst.name(), "v_cmp_ne_u32" | "v_cmp_ne_i32");
@@ -2127,25 +2226,44 @@ fn kind_guarded_mask_operand(
     if !valid_pred {
         return None;
     }
-    let kind_v = ir.strip_mov(kind_v);
+    let kind_v = strip_plain_mov(ir, st, kind_v);
     let &kind_site = ir.def_inst.get(&kind_v)?;
-    if !loop_blocks.contains(&kind_site.0) {
+    if !loop_blocks.contains(&kind_site.0) || st.guards[kind_site.0][kind_site.1].is_some() {
         return None;
     }
     let kind_inst = ir.inst(kind_site);
-    let is_kind_extract = match (kind_inst.name(), &kind_inst.fields) {
-        ("v_and_b32", Fields::Valu(kv)) if kv.src.len() >= 2 => {
-            const_u32(&kv.src[0]) == Some(7) || const_u32(&kv.src[1]) == Some(7)
+    let node_src = match (kind_inst.name(), &kind_inst.fields) {
+        ("v_and_b32", Fields::Valu(kv)) if kv.src.len() >= 2 && is_plain_valu(kv) => {
+            if const_u32(&kv.src[0]) == Some(7) {
+                read_op(kind_inst, &kv.src[1])
+            } else if const_u32(&kv.src[1]) == Some(7) {
+                read_op(kind_inst, &kv.src[0])
+            } else {
+                None
+            }
         }
         ("s_and_b32", Fields::Sop { src, .. }) if src.len() >= 2 => {
-            const_u32(&src[0]) == Some(7) || const_u32(&src[1]) == Some(7)
+            if const_u32(&src[0]) == Some(7) {
+                read_op(kind_inst, &src[1])
+            } else if const_u32(&src[1]) == Some(7) {
+                read_op(kind_inst, &src[0])
+            } else {
+                None
+            }
         }
-        ("v_bfe_u32", Fields::Valu(kv)) if kv.src.len() >= 3 => {
-            const_u32(&kv.src[1]) == Some(0) && const_u32(&kv.src[2]) == Some(3)
+        ("v_bfe_u32", Fields::Valu(kv))
+            if kv.src.len() >= 3
+                && is_plain_valu(kv)
+                && const_u32(&kv.src[1]) == Some(0)
+                && const_u32(&kv.src[2]) == Some(3) =>
+        {
+            read_op(kind_inst, &kv.src[0])
         }
-        _ => false,
-    };
-    if !is_kind_extract {
+        _ => None,
+    }?;
+    if !cur_node_vals.contains(&node_src)
+        && !cur_node_vals.contains(&strip_plain_mov(ir, st, node_src))
+    {
         return None;
     }
 
@@ -2171,6 +2289,8 @@ fn kind_guarded_mask_operand(
 /// following `mov` copies and requiring every leaf use in `filter_blocks` to agree.
 fn instance_mask_from_shifted_bits(
     ir: &IrIndex<'_>,
+    st: &crate::structure::Structured,
+    cur_node_vals: &HashSet<Value>,
     root_write: Value,
     bit_off: u32,
     bit_width: u32,
@@ -2255,6 +2375,8 @@ fn instance_mask_from_shifted_bits(
                 } else {
                     kind_guarded_mask_operand(
                         ir,
+                        st,
+                        cur_node_vals,
                         ui,
                         other,
                         bit_off,
@@ -2288,6 +2410,8 @@ fn instance_mask_from_shifted_bits(
                 } else {
                     kind_guarded_mask_operand(
                         ir,
+                        st,
+                        cur_node_vals,
                         ui,
                         other,
                         bit_off,
@@ -2357,6 +2481,7 @@ fn instance_mask_from_shifted_bits(
 
 fn find_instance_block_info(
     ir: &IrIndex<'_>,
+    st: &crate::structure::Structured,
     leaf: &LeafFetchInfo,
     loop_blocks: &HashSet<usize>,
 ) -> Result<InstanceBlockInfo, String> {
@@ -2384,6 +2509,8 @@ fn find_instance_block_info(
                         && let Some(w) = primary_write(inst)
                         && let Some(resolved) = instance_mask_from_shifted_bits(
                             ir,
+                            st,
+                            &leaf.cur_node_vals,
                             w,
                             shift,
                             32 - shift,
@@ -2407,6 +2534,8 @@ fn find_instance_block_info(
                             && let Some(w) = primary_write(inst)
                             && let Some(resolved) = instance_mask_from_shifted_bits(
                                 ir,
+                                st,
+                                &leaf.cur_node_vals,
                                 w,
                                 off,
                                 width,
@@ -2499,6 +2628,7 @@ fn find_instance_block_info(
 /// plus shared `v_bfi_b32(..., 60, ...)` cull & opacity extraction.
 fn find_instance_block_info_bvh32(
     ir: &IrIndex<'_>,
+    st: &crate::structure::Structured,
     leaf: &LeafFetchInfo,
     outer_blocks: &HashSet<usize>,
     inner_blocks: &HashSet<usize>,
@@ -2583,6 +2713,8 @@ fn find_instance_block_info_bvh32(
                     if let Some(w) = primary_write(inst)
                         && let Some(resolved) = instance_mask_from_shifted_bits(
                             ir,
+                            st,
+                            &leaf.cur_node_vals,
                             w,
                             shift,
                             32 - shift,
@@ -2603,6 +2735,8 @@ fn find_instance_block_info_bvh32(
                             && let Some(w) = primary_write(inst)
                             && let Some(resolved) = instance_mask_from_shifted_bits(
                                 ir,
+                                st,
+                                &leaf.cur_node_vals,
                                 w,
                                 off,
                                 width,
@@ -3619,6 +3753,7 @@ fn find_triangle_hit_info(
 
     // Pattern B: `v_cndmask_b32` selecting candidate hit state vs old committed (or 0 vs 3 abort state).
     let mut selected_mask: Option<(Value, bool)> = None;
+    let mut pattern_b_cndmasks: HashSet<(Value, u8)> = HashSet::new();
     for &site in cb_inst_sites.iter().rev() {
         let inst = ir.inst(site);
         if inst.name() != "v_cndmask_b32" {
@@ -3695,6 +3830,7 @@ fn find_triangle_hit_info(
                 return Err("conflicting commit masks across callback hit attributes".to_owned());
             }
         }
+        pattern_b_cndmasks.insert((w, cand_k));
         match cand_k {
             0 => {}
             1 => {
@@ -3810,6 +3946,89 @@ fn find_triangle_hit_info(
             _ => return None,
         };
         Some((is_eq, a, b_arg))
+    };
+
+    let is_old_val = |start: Value, phi_v: Value, k: u8| -> bool {
+        let mut visited = HashSet::new();
+        let mut work = vec![start];
+        let mut saw_root = false;
+        while let Some(v) = work.pop() {
+            let v = strip_plain_mov(ir, st, v);
+            if !visited.insert(v) {
+                continue;
+            }
+            if visited.len() > 64 {
+                return false;
+            }
+            if v == phi_v
+                || (k == 0
+                    && tmax_phi == Some(phi_v)
+                    && (v == tmax_old || v == strip_plain_mov(ir, st, tmax_old)))
+            {
+                saw_root = true;
+                continue;
+            }
+            if let Some(&(b, pi)) = ir.def_phi.get(&v)
+                && b != header
+                && loop_blocks.contains(&b)
+            {
+                let blk = &p.blocks[b];
+                let phi = &blk.phis[pi];
+                let mut pushed = false;
+                if cb_block_set.contains(&b) {
+                    for &arg in &phi.args {
+                        if strip_plain_mov(ir, st, arg) != v {
+                            work.push(arg);
+                            pushed = true;
+                        }
+                    }
+                } else {
+                    for (&pred, &arg) in blk.preds.iter().zip(&phi.args) {
+                        if ir.rpo[pred] < ir.rpo[b] && strip_plain_mov(ir, st, arg) != v {
+                            work.push(arg);
+                            pushed = true;
+                        }
+                    }
+                }
+                if !pushed {
+                    return false;
+                }
+                continue;
+            }
+            return false;
+        }
+        saw_root
+    };
+    let cndmask_kind_of = |arg: Value| -> Option<u8> {
+        let s = strip_plain_mov(ir, st, arg);
+        (0u8..=5).find(|&ck| {
+            pattern_b_cndmasks.contains(&(arg, ck)) || pattern_b_cndmasks.contains(&(s, ck))
+        })
+    };
+    let is_guarded_cb_cand_mov = |arg: Value, k: u8| -> bool {
+        let base = strip_plain_mov(ir, st, arg);
+        let Some(&ds) = ir.def_inst.get(&base) else {
+            return false;
+        };
+        if !cb_site_set.contains(&ds) || st.guards[ds.0][ds.1].is_none() {
+            return false;
+        }
+        let d_inst = ir.inst(ds);
+        let Fields::Valu(dv) = &d_inst.fields else {
+            return false;
+        };
+        if d_inst.name() != "v_mov_b32" || dv.src.len() != 1 || !is_plain_valu(dv) {
+            return false;
+        }
+        read_op(d_inst, &dv.src[0]).is_some_and(|src| cand_kind_of(src) == Some(k))
+            && matches!(
+                &cb_kind,
+                CallbackKind::Blocks { .. }
+                    if matches!(
+                        blocks_site_decision(ds),
+                        Ok(SiteDecision::Commit(CommitDecision::GuardBool(_)))
+                    )
+            )
     };
 
     for site in merge_mov_sites {
@@ -3984,43 +4203,59 @@ fn find_triangle_hit_info(
         // pulls `tri_merge_block` PHIs into `leaf.cur_tri_vals` / `leaf.cur_inst_vals`
         // when DXC stages `cur_tri` / `cur_inst` before `v_cmpx_ne_u32` and conditionally
         // updates them via `v_cndmask_b32` in the callback.
+        // Never fall back to `cand_kind_of(src_v)` when `src_v` is a `tri_merge_block` PHI.
+        let src_root = ir.strip_mov(src_v);
         let mut kind = None;
         let mut from_merge_phi = false;
-        if let Some(&(pb, pi)) = ir.def_phi.get(&src_v)
+        if let Some(&(pb, pi)) = ir.def_phi.get(&src_root)
             && pb == tri_merge_block
         {
             let phi = &p.blocks[pb].phis[pi];
-            let mut phi_kind = None;
-            let mut all_raw_cand = !phi.args.is_empty();
+            let mut phi_kind: Option<u8> = None;
             for &arg in &phi.args {
-                let raw = ir.strip_mov(arg);
-                let is_cb_cndmask = ir
-                    .def_inst
-                    .get(&raw)
-                    .is_some_and(|s| ir.inst(*s).name() == "v_cndmask_b32" && cb_site_set.contains(s));
-                if let Some(k) = cand_kind_of(arg) {
+                let arm_kind = cndmask_kind_of(arg).or_else(|| cand_kind_of(arg));
+                if let Some(k) = arm_kind {
                     if let Some(prev) = phi_kind
                         && prev != k
                     {
-                        phi_kind = None;
-                        break;
+                        return Err(
+                            "conflicting candidate kinds across tri_merge_block PHI".to_owned()
+                        );
                     }
                     phi_kind = Some(k);
-                    if is_cb_cndmask {
-                        all_raw_cand = false;
-                    }
-                } else {
-                    all_raw_cand = false;
                 }
             }
             if let Some(k) = phi_kind {
+                let mut cb_arm_raw_cand = false;
+                for (&pred, &arg) in p.blocks[pb].preds.iter().zip(&phi.args) {
+                    if cb_block_set.contains(&pred) {
+                        if cndmask_kind_of(arg) == Some(k) {
+                            // Validated Pattern B cndmask arm.
+                        } else if is_guarded_cb_cand_mov(arg, k) {
+                            // Validated Pattern C EXEC-guarded callback move (`GuardBool`).
+                        } else if cand_kind_of(strip_plain_mov(ir, st, arg)) == Some(k) {
+                            cb_arm_raw_cand = true;
+                        } else if is_old_val(arg, phi_v, k) {
+                            // Callback skip arm preserving old committed value.
+                        } else {
+                            return Err(
+                                "unrecognized callback arm in tri_merge_block PHI".to_owned()
+                            );
+                        }
+                    } else if cand_kind_of(arg) == Some(k) || is_old_val(arg, phi_v, k) {
+                        // Non-callback arm either stages candidate value or preserves old committed value.
+                    } else {
+                        return Err(
+                            "unrecognized non-callback arm in tri_merge_block PHI".to_owned()
+                        );
+                    }
+                }
                 kind = Some(k);
-                // Keep `from_merge_phi = false` if every incoming arm is an unconditional
-                // raw candidate copy, preserving ambiguity rejection when mixed with `v_cndmask`.
-                from_merge_phi = !all_raw_cand;
+                // Keep `from_merge_phi = false` if a callback arm passes an unconditional raw
+                // candidate copy without Pattern A `MergeEdges`, preserving ambiguity rejection.
+                from_merge_phi = !(cb_arm_raw_cand && merge_commit_decision.is_none());
             }
-        }
-        if kind.is_none() {
+        } else {
             kind = cand_kind_of(src_v);
         }
         let Some(k) = kind else { continue };
