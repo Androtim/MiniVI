@@ -411,6 +411,7 @@ fn mask9(code: u32, half: Half, x: &Spare, side: &mut Side) -> Result<u32, Why> 
         128 => Ok(code),
         129..=192 | 255 if upper(half) => Ok(128),
         129..=192 | 255 => Ok(code),
+        193..=208 if upper(half) => Ok(193),
         193..=208 => Ok(code),
         _ => Err("a float or special constant as a lane mask"),
     }
@@ -452,6 +453,7 @@ fn valu_copy(inst: &Instruction, name: &str, half: Half, x: &Spare, t: &mut Twin
                             return Err("an SDWA v_cmpx with a scalar destination");
                         }
                         t.exec = true;
+                        side.writes.push(mask_console(EXEC_LO, half));
                     } else if inst.encoding == Encoding::Vopc {
                         if ext >> 15 & 1 == 1 {
                             let d = (ext >> 8 & 0x7F) as u8;
@@ -490,6 +492,7 @@ fn valu_copy(inst: &Instruction, name: &str, half: Half, x: &Spare, t: &mut Twin
                 Encoding::Vopc if src0 != 0xF9 => {
                     if name.starts_with("v_cmpx") {
                         t.exec = true;
+                        side.writes.push(mask_console(EXEC_LO, half));
                     } else {
                         side.writes.push(mask_console(VCC_LO, half));
                     }
@@ -519,6 +522,7 @@ fn valu_copy(inst: &Instruction, name: &str, half: Half, x: &Spare, t: &mut Twin
                         return Err("a VOP3 v_cmpx with another destination");
                     }
                     t.exec = true;
+                    side.writes.push(mask_console(EXEC_LO, half));
                     w[0] = w[0] & !0xFF | u32::from(mask(d, half, x));
                 } else {
                     if d == EXEC_LO {
@@ -1109,6 +1113,9 @@ impl Fold<'_> {
                 };
                 let reg = twin(u32::from(reg), Half::B, &x)? as u8;
                 let s = src(v.src.first().ok_or("an operand")?)?;
+                // Hardware `v_writelane_b32` ignores EXEC, whereas lowering guards VGPR writes by EXEC.
+                self.out.sop1("s_mov_b32", EXEC_LO, int(-1));
+                self.dirty = true;
                 match v.src.get(1) {
                     Some(&Operand::Const(c @ 128..=192)) => {
                         let k = i32::from(c - 128) & 63;
@@ -1578,6 +1585,9 @@ pub fn fold(native: &NativeProgram) -> Result<(NativeProgram, Folded), (usize, W
     for (i, inst) in list.iter().enumerate() {
         if leaders.contains(&inst.offset) {
             f.flush();
+            // Predecessor edges may reach this leader with stale EXEC_LO or unsettled E.
+            f.dirty = true;
+            f.e_written = true;
         }
         at.insert(inst.offset, f.out.words.len());
         let name = inst.name().ok_or((inst.offset, "an unknown opcode"))?;
@@ -1708,4 +1718,289 @@ pub fn fold(native: &NativeProgram) -> Result<(NativeProgram, Folded), (usize, W
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
     Ok((folded, Folded { console_vgprs: n, host_threads: host }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cs_program(words: &[u32], vgprs: u16, threads: [u32; 3]) -> NativeProgram {
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 1 << 15,
+                threads,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    fn vopc(name: &str, src0: Src, vsrc1: u8) -> u32 {
+        let s0 = match src0 {
+            Src::Code(c) => u32::from(c),
+            Src::Lit(_) => 255,
+        };
+        0b0111_110 << 25 | opcode(Encoding::Vopc, name) << 17 | u32::from(vsrc1) << 9 | s0
+    }
+
+    fn patch_branch(words: &mut [u32], branch_at: usize, target_at: usize) {
+        let delta = i16::try_from(target_at as isize - (branch_at as isize + 1)).expect("short branch");
+        words[branch_at] = (words[branch_at] & 0xFFFF_0000) | u32::from(delta as u16);
+    }
+
+    fn decode_folded(folded: &NativeProgram) -> Vec<Instruction> {
+        let code = folded.patched_code();
+        gfx10::decode(&code).expect("folded code must decode")
+    }
+
+    #[test]
+    fn writelane_enables_all_lanes_and_marks_exec_dirty() {
+        let mut a = Asm::default();
+        // v_mov_b32 v1, 1 (flushes leaving EXEC_LO = E.hi == 0 when group <= 32)
+        a.vop1("v_mov_b32", 1, int(1));
+        // v_writelane_b32 v1, 2, 0 (const lane)
+        a.vop3("v_writelane_b32", 1, 0, &[int(2), int(0)]);
+        // v_writelane_b32 v1, 3, s0 (scalar lane)
+        a.vop3("v_writelane_b32", 1, 0, &[int(3), sgpr(0)]);
+        let loop_br = a.words.len();
+        a.sopp("s_cbranch_execnz", 0);
+        let done = a.words.len();
+        a.sopp("s_endpgm", 0);
+        patch_branch(&mut a.words, loop_br, done);
+
+        let native = cs_program(&a.words, 4, [32, 1, 1]);
+        let (folded, _) = fold(&native).expect("fold must succeed");
+        let insts = decode_folded(&folded);
+
+        let writelane_indices: Vec<usize> = insts
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i.name() == Some("v_writelane_b32"))
+            .map(|(idx, _)| idx)
+            .collect();
+        assert_eq!(writelane_indices.len(), 3, "1 const + 2 scalar-lane writes");
+
+        // Constant-lane v_writelane_b32 must be preceded immediately by `s_mov_b32 exec_lo, -1`.
+        let prev = &insts[writelane_indices[0] - 1];
+        assert_eq!(prev.name(), Some("s_mov_b32"));
+        assert!(prev.text(false).contains("exec_lo, -1"), "got {}", prev.text(false));
+
+        // Scalar-lane v_writelane_b32 must restore EXEC_LO to -1 before its readlane/writelane sequence.
+        let scalar_slice = &insts[writelane_indices[0] + 1..writelane_indices[1]];
+        assert!(
+            scalar_slice
+                .iter()
+                .any(|i| i.name() == Some("s_mov_b32") && i.text(false).contains("exec_lo, -1")),
+            "missing exec_lo = -1 before scalar-lane v_writelane_b32"
+        );
+
+        // `dirty = true` after v_writelane_b32 forces `s_or_b32 exec_lo, e, e+1` before `s_cbranch_execnz`.
+        let cbranch_idx = insts
+            .iter()
+            .rposition(|i| i.name() == Some("s_cbranch_execnz"))
+            .expect("cbranch_execnz");
+        assert_eq!(insts[cbranch_idx - 1].name(), Some("s_or_b32"));
+        assert!(insts[cbranch_idx - 1].text(false).contains("exec_lo"));
+
+        // Structure pass must leave every v_writelane_b32 unguarded (`guard == None`).
+        let ir = crate::spill::build(&folded).expect("IR build");
+        let st = crate::structure::structure(&ir).expect("structure");
+        for (b, block) in ir.blocks.iter().enumerate() {
+            for (i, inst) in block.insts.iter().enumerate() {
+                if inst.name() == "v_writelane_b32" {
+                    assert_eq!(st.guards[b][i], None, "v_writelane_b32 must not be masked by EXEC");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn leaders_reset_dirty_and_e_written_across_branches() {
+        // Case A: taken `s_cbranch_vccz` leaves EXEC_LO = VCC_LO | VCC_HI and jumps past an
+        // intervening block that clears linear `dirty`, into a leader with `s_cbranch_execz`.
+        let mut a = Asm::default();
+        a.words.push(vopc("v_cmp_eq_u32", int(0), 0));
+        let br_vcc = a.words.len();
+        a.sopp("s_cbranch_vccz", 0);
+        a.sopp("s_endpgm", 0);
+        // Linear intermediate block with !scc_live scalar move (clears linear dirty).
+        a.sop1("s_mov_b32", 0, int(1));
+        a.sopp("s_endpgm", 0);
+        // Target leader: `s_cbranch_execz` must re-settle EXEC_LO = E.lo | E.hi.
+        let target = a.words.len();
+        let br_exec = a.words.len();
+        a.sopp("s_cbranch_execz", 0);
+        a.vop1("v_mov_b32", 1, int(2));
+        let done = a.words.len();
+        a.sopp("s_endpgm", 0);
+        patch_branch(&mut a.words, br_vcc, target);
+        patch_branch(&mut a.words, br_exec, done);
+
+        let (folded_a, _) = fold(&cs_program(&a.words, 4, [64, 1, 1])).expect("fold A");
+        let insts_a = decode_folded(&folded_a);
+        let target_exec_br = insts_a
+            .iter()
+            .rposition(|i| i.name() == Some("s_cbranch_execz"))
+            .expect("target s_cbranch_execz");
+        // Must have settled EXEC_LO before `s_cbranch_execz`: `s_or_b32 exec_lo` + `s_and_b32` x2.
+        assert!(
+            insts_a[..target_exec_br]
+                .iter()
+                .rev()
+                .take(4)
+                .any(|i| i.name() == Some("s_or_b32") && i.text(false).contains("exec_lo")),
+            "leader after intervening block must settle EXEC_LO before s_cbranch_execz"
+        );
+        let ir_a = crate::spill::build(&folded_a).expect("IR A");
+        crate::structure::structure(&ir_a).expect("structure A");
+
+        // Case B: backward loop header at offset 0 (group == 64 so initial dirty == false)
+        // reached from `s_cbranch_vccz` must settle EXEC_LO before `s_cbranch_execz`.
+        let mut b = Asm::default();
+        let loop_exit = b.words.len();
+        b.sopp("s_cbranch_execz", 0);
+        b.words.push(vopc("v_cmp_eq_u32", int(0), 0));
+        let back_vcc = b.words.len();
+        b.sopp("s_cbranch_vccz", 0);
+        let end_b = b.words.len();
+        b.sopp("s_endpgm", 0);
+        patch_branch(&mut b.words, loop_exit, end_b);
+        patch_branch(&mut b.words, back_vcc, 0);
+
+        let (folded_b, _) = fold(&cs_program(&b.words, 4, [64, 1, 1])).expect("fold B");
+        let insts_b = decode_folded(&folded_b);
+        let hdr_exec_br = insts_b
+            .iter()
+            .position(|i| i.name() == Some("s_cbranch_execz"))
+            .expect("header s_cbranch_execz");
+        assert!(
+            insts_b[..hdr_exec_br]
+                .iter()
+                .any(|i| i.name() == Some("s_or_b32") && i.text(false).contains("exec_lo")),
+            "loop header at offset 0 must settle EXEC_LO before s_cbranch_execz"
+        );
+
+        // Case C: `s_and_saveexec_b64` with live SCC across `s_cbranch_scc0` -> target leader
+        // after an intervening block that settles `dirty = false; e_written = false`.
+        let mut c = Asm::default();
+        c.sopc("s_cmp_eq_u32", sgpr(0), int(0));
+        c.sop1("s_and_saveexec_b64", 2, sgpr(VCC_LO));
+        let br_scc = c.words.len();
+        c.sopp("s_cbranch_scc0", 0);
+        c.sopp("s_endpgm", 0);
+        // Intermediate block clears linear dirty & e_written.
+        c.sop1("s_mov_b32", 4, int(1));
+        c.sopp("s_endpgm", 0);
+        // Target leader: `s_mov_b32` with !live_in must re-anchor E (`s_or_b32` + two `s_and_b32`).
+        let target_c = c.words.len();
+        c.sop1("s_mov_b32", 4, int(2));
+        c.sopp("s_endpgm", 0);
+        patch_branch(&mut c.words, br_scc, target_c);
+
+        let (folded_c, _) = fold(&cs_program(&c.words, 4, [64, 1, 1])).expect("fold C");
+        let insts_c = decode_folded(&folded_c);
+        let tail_start = insts_c
+            .iter()
+            .rposition(|i| i.name() == Some("s_endpgm") && i.offset < insts_c.last().unwrap().offset)
+            .expect("intermediate endpgm");
+        let target_block = &insts_c[tail_start + 1..];
+        assert!(
+            target_block
+                .iter()
+                .any(|i| i.name() == Some("s_or_b32") && i.text(false).contains("exec_lo")),
+            "target leader must re-settle EXEC_LO"
+        );
+        assert_eq!(
+            target_block.iter().filter(|i| i.name() == Some("s_and_b32")).count(),
+            2,
+            "target leader must re-bind both dwords of E under settled EXEC_LO"
+        );
+        let ir_c = crate::spill::build(&folded_c).expect("IR C");
+        crate::structure::structure(&ir_c).expect("structure C");
+    }
+
+    #[test]
+    fn mask9_sign_extends_negative_inline_constants() {
+        let mut a = Asm::default();
+        // v_cndmask_b32 v0, v1, v2, -2 (VOP3: negative inline constant 194 sign-extends to -1 in upper half)
+        a.vop3("v_cndmask_b32", 0, 0, &[vgpr(1), vgpr(2), int(-2)]);
+        a.sopp("s_endpgm", 0);
+
+        let (folded, _) = fold(&cs_program(&a.words, 4, [64, 1, 1])).expect("fold");
+        let insts = decode_folded(&folded);
+        let cnd: Vec<_> = insts
+            .iter()
+            .filter(|i| i.name() == Some("v_cndmask_b32"))
+            .collect();
+        assert_eq!(cnd.len(), 2);
+        let Fields::Valu(lower) = cnd[0].fields(false) else {
+            panic!("expected valu");
+        };
+        let Fields::Valu(upper) = cnd[1].fields(false) else {
+            panic!("expected valu");
+        };
+        assert_eq!(lower.src.get(2), Some(&Operand::Const(194)));
+        assert_eq!(upper.src.get(2), Some(&Operand::Const(193)));
+    }
+
+    #[test]
+    fn v_cmpx_writes_exec_preventing_war_in_joins_and_ordered() {
+        // Case A: `v_mov_b32 v0, exec_lo` followed by VOPC `v_cmpx_eq_u32 exec, 0, v1`.
+        // `joins()` must flush `v_mov_b32` before `v_cmpx` so `lower_copies` of `v_cmpx`
+        // does not overwrite `x.e` before `v_mov_b32`'s upper copy reads `x.e`.
+        let mut a = Asm::default();
+        a.vop1("v_mov_b32", 0, sgpr(EXEC_LO));
+        a.words.push(vopc("v_cmpx_eq_u32", int(0), 1));
+        a.sopp("s_endpgm", 0);
+
+        let (folded_a, _) = fold(&cs_program(&a.words, 4, [64, 1, 1])).expect("fold joins WAR");
+        let insts_a = decode_folded(&folded_a);
+        let movs: Vec<usize> = insts_a
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i.name() == Some("v_mov_b32") && !i.text(false).contains("v4, v0"))
+            .map(|(idx, _)| idx)
+            .collect();
+        let cmpxs: Vec<usize> = insts_a
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i.name() == Some("v_cmpx_eq_u32"))
+            .map(|(idx, _)| idx)
+            .collect();
+        assert!(movs.len() >= 2 && cmpxs.len() == 2);
+        let last_mov = *movs.last().unwrap();
+        let first_cmpx = cmpxs[0];
+        assert!(
+            last_mov < first_cmpx,
+            "v_mov_b32 copies must flush before v_cmpx_eq_u32 starts"
+        );
+
+        // Case B: VOPC `v_cmpx_eq_u32 exec, exec_lo, v1` reads `EXEC_LO` in upper half (`x.e`)
+        // and writes `EXEC` in lower half (`s_mov_b32 e, exec_lo`), requiring `upper_first`.
+        let mut b = Asm::default();
+        b.words.push(vopc("v_cmpx_eq_u32", sgpr(EXEC_LO), 1));
+        b.sopp("s_endpgm", 0);
+
+        let (folded_b, _) = fold(&cs_program(&b.words, 4, [64, 1, 1])).expect("fold ordered WAR");
+        let bases = vgpr_bases(&folded_b.code);
+        let insts_b = decode_folded(&folded_b);
+        let cmpx_b: Vec<_> = insts_b
+            .iter()
+            .filter(|i| i.name() == Some("v_cmpx_eq_u32"))
+            .collect();
+        assert_eq!(cmpx_b.len(), 2);
+        // The upper copy (carrying a VGPR base) must come before the lower copy.
+        assert!(
+            bases.iter().any(|&(off, _)| off == cmpx_b[0].offset),
+            "upper copy of self-reading v_cmpx must run first"
+        );
+        assert!(
+            !bases.iter().any(|&(off, _)| off == cmpx_b[1].offset),
+            "lower copy must run second"
+        );
+    }
 }

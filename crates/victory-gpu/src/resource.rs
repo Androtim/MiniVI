@@ -3114,13 +3114,25 @@ fn block_wasteful(budget: u64, held: u64, free: u64) -> bool {
     free >= block_waste_floor(budget) && free.saturating_mul(2) > held
 }
 
+/// Clamped idle cutoff used across all phases of `slot_evict`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn slot_evict_cutoff_ms(budget: u64, used: u64, high: u64, idle_ms: u64) -> u64 {
+    idle_ms.min(slot_evict_idle_ms(budget, used, high))
+}
+
+/// Byte budget for `VICTORY_PARK_COMPACT_WASTE` compaction, bounded by `cap`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn waste_evict_need(cap: u64, free_blocks: u64, block_bytes: u64) -> u64 {
+    (free_blocks / 2).max(block_bytes).min(cap)
+}
+
 #[cfg(windows)]
 fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     let (Some((high, low, cap)), Some([budget, used, ..])) = (slot_evict_settings(), video) else {
         return;
     };
-    let evict_idle_ms = idle_ms.min(slot_evict_idle_ms(budget, used, high));
+    let evict_idle_ms = slot_evict_cutoff_ms(budget, used, high, idle_ms);
     static RING: std::sync::Mutex<std::collections::VecDeque<(u64, u64)>> =
         std::sync::Mutex::new(std::collections::VecDeque::new());
     let now_ms = crate::host::now_ms();
@@ -3148,7 +3160,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
         let (held_blocks, free_blocks) = crate::pool::block_waste();
         if block_wasteful(budget, held_blocks, free_blocks) {
             waste_only = true;
-            need = cap.min(free_blocks / 2).max(crate::pool::BLOCK_BYTES);
+            need = waste_evict_need(cap, free_blocks, crate::pool::BLOCK_BYTES);
         }
     }
     if need == 0 {
@@ -3162,6 +3174,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
     // `crate::descriptor::*` / `crate::pool::*` call (`HostHeap::mirror` holds
     // `HostHeap::made` when calling `create_at_address -> textures()`, so holding
     // `textures()` across descriptor calls causes an AB-BA deadlock).
+    let is_idle = |stamp: u64| stamp != 0 && crate::host::long_ago(stamp, evict_idle_ms, frames);
     let written = crate::texture::host_written_snapshot();
     let mut copies = Vec::new();
     let mut raws = crate::host::ByCopy::default();
@@ -3172,8 +3185,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
             // SAFETY: as in `let_go_idle`.
             let r = unsafe { &*(at as *const Resource) };
             let stamp = r.host.used.load(Relaxed);
-            if stamp == 0
-                || !crate::host::long_ago(stamp, evict_idle_ms, frames)
+            if !is_idle(stamp)
                 || !fills(&r.desc)
                 || written.contains(&at)
             {
@@ -3243,7 +3255,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
                 let gone = {
                     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
                     let idle = made.as_ref().is_some_and(|(host, _)| {
-                        crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, frames)
+                        is_idle(r.host.used.load(Relaxed))
                             && std::sync::Arc::strong_count(host) == 1
                     });
                     if idle {
@@ -6502,5 +6514,29 @@ float4 lit() : SV_Target { return 1.0; }
         // <= 8 GB card (budget ~6.7 GiB): 1 GiB waste floor, >50% free.
         assert!(super::block_wasteful(6654 * MB, 2048 * MB, 1280 * MB));
         assert!(!super::block_wasteful(6654 * MB, 2048 * MB, 900 * MB));
+    }
+
+    #[test]
+    fn slot_evict_waste_compaction_uses_clamped_cutoff_and_respects_cap() {
+        const MB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let budget = 16 * GIB;
+        let healthy_used = 8 * GIB;
+        // Healthy VRAM keeps `let_go_idle` at 600s and `slot_plan` inactive, while
+        // `slot_evict` clamps its single shared Phase 1/3 cutoff to <= 60s.
+        assert_eq!(super::slot_plan(false, budget, healthy_used, 92, 88, 256 * MB), (false, 0));
+        assert_eq!(super::slot_evict_cutoff_ms(budget, healthy_used, 92, 600_000), 60_000);
+        // Under pressure, `slot_evict_cutoff_ms` scales down to 5s..60s cleanly.
+        let pressure_budget = 10_000 * MB;
+        assert_eq!(super::slot_evict_cutoff_ms(pressure_budget, 9_400 * MB, 92, 600_000), 32_500);
+        assert_eq!(super::slot_evict_cutoff_ms(pressure_budget, 9_600 * MB, 92, 600_000), 5_000);
+        assert_eq!(super::slot_evict_cutoff_ms(budget, healthy_used, 92, 15_000), 15_000);
+        // `VICTORY_PARK_COMPACT_WASTE` target stays bounded by `VICTORY_SLOT_EVICT_MB` even
+        // when `cap` (e.g. 32 MiB) is smaller than one 64 MiB pool block.
+        let block = 64 * MB;
+        assert_eq!(super::waste_evict_need(256 * MB, 4 * GIB, block), 256 * MB);
+        assert_eq!(super::waste_evict_need(256 * MB, 100 * MB, block), block);
+        assert_eq!(super::waste_evict_need(32 * MB, 4 * GIB, block), 32 * MB);
+        assert_eq!(super::waste_evict_need(32 * MB, 100 * MB, block), 32 * MB);
     }
 }
