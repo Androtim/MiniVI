@@ -1749,6 +1749,7 @@ mod tests {
 
     #[test]
     fn abandoned_upload_ops_reclaim_arena_slots() {
+        let _turn = crate::window::test_turn();
         let mut block = Upload::new(64 << 10).expect("upload block");
         let addr = block.start() as usize;
         let words = [UPLOAD | (1u64 << 16), Box::into_raw(Box::new(block)) as u64];

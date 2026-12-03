@@ -364,6 +364,103 @@ pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
 
+/// Dead ray-tracing compute passes that only feed unused RT outputs/BVHs when
+/// ray tracing is completely off (`upsidedownstack/VIctory-Performance`
+/// `487fc68`, GPL-3.0).
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeadRt {
+    /// `CS_RaytracingResolve` (`VICTORY_RT_SKIP_RESOLVE`, default on unless `0`).
+    Resolve,
+    /// BVH-feeding / BVH-only compute passes (`CSComputeSkinning`,
+    /// `CSGenerateHairVB`, `CS_ScreenProbes_TraceRays*`, `CS_RaytraceVBuffer*`
+    /// without `Voxels`/`Fallback`; `VICTORY_RT_SKIP_DEAD`, default on unless `0`).
+    Feeds,
+}
+
+#[cfg(windows)]
+fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+#[cfg(windows)]
+fn dead_rt_of_bytes(container: &[u8]) -> Option<DeadRt> {
+    if bytes_contain(container, b"CS_RaytracingResolve") {
+        return Some(DeadRt::Resolve);
+    }
+    if bytes_contain(container, b"CSComputeSkinning") || bytes_contain(container, b"CSGenerateHairVB") {
+        return Some(DeadRt::Feeds);
+    }
+    if (bytes_contain(container, b"CS_ScreenProbes_TraceRays") || bytes_contain(container, b"CS_RaytraceVBuffer"))
+        && !bytes_contain(container, b"Voxels")
+        && !bytes_contain(container, b"Fallback")
+    {
+        return Some(DeadRt::Feeds);
+    }
+    None
+}
+
+#[cfg(windows)]
+fn dead_rt_of(shaders: &[Arc<Shader>]) -> Option<DeadRt> {
+    let [shader] = shaders else { return None };
+    if shader.stage != "compute" {
+        return None;
+    }
+    dead_rt_of_bytes(&shader.container)
+}
+
+#[cfg(windows)]
+fn dead_rt_skip_policy(
+    kind: DeadRt,
+    hwrt: bool,
+    bvh_builder: bool,
+    rays: bool,
+    skip_resolve: Option<&str>,
+    skip_dead: Option<&str>,
+) -> bool {
+    if hwrt || bvh_builder || rays {
+        return false;
+    }
+    match kind {
+        DeadRt::Resolve => skip_resolve.is_none_or(|v| v.trim() != "0"),
+        DeadRt::Feeds => skip_dead.is_none_or(|v| v.trim() != "0"),
+    }
+}
+
+#[cfg(windows)]
+fn dead_rt_skip_enabled(kind: DeadRt) -> bool {
+    static POLICY: OnceLock<(bool, bool)> = OnceLock::new();
+    let &(resolve, dead) = POLICY.get_or_init(|| {
+        let hwrt = crate::hwrt::requested();
+        let bvh_builder = std::env::var_os("VICTORY_BVH_BUILDER")
+            .is_some_and(|v| v.to_str().is_some_and(|s| s.trim() == "1"));
+        let rays = std::env::var_os("VICTORY_RAYS")
+            .is_some_and(|v| v.to_str().is_some_and(|s| s.trim() == "1"));
+        let skip_resolve = std::env::var("VICTORY_RT_SKIP_RESOLVE").ok();
+        let skip_dead = std::env::var("VICTORY_RT_SKIP_DEAD").ok();
+        let resolve = dead_rt_skip_policy(DeadRt::Resolve, hwrt, bvh_builder, rays, skip_resolve.as_deref(), skip_dead.as_deref());
+        let dead = dead_rt_skip_policy(DeadRt::Feeds, hwrt, bvh_builder, rays, skip_resolve.as_deref(), skip_dead.as_deref());
+        tracing::info!(
+            skip_resolve = resolve,
+            skip_dead = dead,
+            rt_active = hwrt || bvh_builder || rays,
+            "RT-off dead compute skip policy"
+        );
+        (resolve, dead)
+    });
+    match kind {
+        DeadRt::Resolve => resolve,
+        DeadRt::Feeds => dead,
+    }
+}
+
+/// Whether `this` is a dead ray-tracing compute pipeline that should be left
+/// out because ray tracing is completely off (`DeadRt`).
+#[cfg(windows)]
+pub(crate) fn dead_rt_left_out(this: This) -> bool {
+    !this.is_null() && pipeline(this).dead_rt.is_some_and(dead_rt_skip_enabled)
+}
+
 /// Whether `this` is a compute pipeline that may dispatch a `[1, 1, 1]`
 /// BVH compacted-size query (`memory::asks_size`), used during thin recording.
 #[cfg(windows)]
@@ -500,6 +597,9 @@ struct Pipeline {
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
+    /// Dead RT-only compute pass (`DeadRt`) when ray tracing is off.
+    #[cfg(windows)]
+    dead_rt: Option<DeadRt>,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -677,6 +777,8 @@ fn hand_out(
     #[cfg(windows)]
     let builder = of_builder(&shaders);
     #[cfg(windows)]
+    let dead_rt = dead_rt_of(&shaders);
+    #[cfg(windows)]
     if builder {
         // Another stage: the group is looked at again at its next dispatch.
         let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
@@ -690,6 +792,8 @@ fn hand_out(
         host,
         #[cfg(windows)]
         builder,
+        #[cfg(windows)]
+        dead_rt,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
@@ -1122,5 +1226,64 @@ mod tests {
         let hr = create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p);
         assert_eq!(hr, S_OK);
         assert_eq!(shaders(p), [("vertex", vs.to_vec())]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dead_rt_identifies_rt_only_shaders_and_preserves_voxels_and_fallbacks() {
+        assert_eq!(dead_rt_of_bytes(b"xx_CS_RaytracingResolve_yy"), Some(DeadRt::Resolve));
+        assert_eq!(dead_rt_of_bytes(b"CSComputeSkinning_0"), Some(DeadRt::Feeds));
+        assert_eq!(dead_rt_of_bytes(b"CSGenerateHairVB"), Some(DeadRt::Feeds));
+        assert_eq!(dead_rt_of_bytes(b"CS_ScreenProbes_TraceRays"), Some(DeadRt::Feeds));
+        assert_eq!(dead_rt_of_bytes(b"CS_ScreenProbes_TraceRays_BVH"), Some(DeadRt::Feeds));
+        assert_eq!(dead_rt_of_bytes(b"CS_RaytraceVBuffer"), Some(DeadRt::Feeds));
+
+        // Voxel and fallback variants must stay alive when RT is off.
+        assert_eq!(dead_rt_of_bytes(b"CS_ScreenProbes_TraceRays_Voxels"), None);
+        assert_eq!(dead_rt_of_bytes(b"CS_ScreenProbes_TraceRays_Fallback"), None);
+        assert_eq!(dead_rt_of_bytes(b"CS_RaytraceVBuffer_Voxels"), None);
+        assert_eq!(dead_rt_of_bytes(b"CS_RaytraceVBuffer_Fallback"), None);
+        assert_eq!(dead_rt_of_bytes(b"CS_ScreenProbes_TemporalResolve"), None);
+
+        let ps_bytes = b"CS_RaytracingResolve";
+        let ps = copy("pixel", &Bytecode { code: ps_bytes.as_ptr(), size: ps_bytes.len() }).unwrap();
+        assert_eq!(dead_rt_of(&[ps]), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dead_rt_skip_policy_defaults_on_and_stays_disabled_when_rt_active() {
+        assert!(dead_rt_skip_policy(DeadRt::Resolve, false, false, false, None, None));
+        assert!(dead_rt_skip_policy(DeadRt::Feeds, false, false, false, None, None));
+
+        // Individual kill switches work independently.
+        assert!(!dead_rt_skip_policy(DeadRt::Resolve, false, false, false, Some("0"), None));
+        assert!(dead_rt_skip_policy(DeadRt::Feeds, false, false, false, Some("0"), None));
+        assert!(dead_rt_skip_policy(DeadRt::Resolve, false, false, false, None, Some(" 0 ")));
+        assert!(!dead_rt_skip_policy(DeadRt::Feeds, false, false, false, None, Some(" 0 ")));
+
+        // Any active RT mode keeps all DeadRt passes running.
+        for (hwrt, builder, rays) in [(true, false, false), (false, true, false), (false, false, true)] {
+            assert!(!dead_rt_skip_policy(DeadRt::Resolve, hwrt, builder, rays, Some("1"), Some("1")));
+            assert!(!dead_rt_skip_policy(DeadRt::Feeds, hwrt, builder, rays, Some("1"), Some("1")));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn create_compute_populates_dead_rt_on_pipeline() {
+        for (bytes, expected) in [
+            (b"CS_RaytracingResolve_pdb".as_slice(), Some(DeadRt::Resolve)),
+            (b"CSComputeSkinning_pdb".as_slice(), Some(DeadRt::Feeds)),
+            (b"CS_ScreenProbes_TraceRays_Voxels".as_slice(), None),
+        ] {
+            let desc = ComputeHead {
+                root: std::ptr::null(),
+                stage: Bytecode { code: bytes.as_ptr(), size: bytes.len() },
+            };
+            let mut p = std::ptr::null();
+            assert_eq!(create_compute(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p), S_OK);
+            assert_eq!(pipeline(p).dead_rt, expected);
+        }
     }
 }

@@ -567,6 +567,9 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
         preset = asked.preset,
         "Streamline loaded (manual hooking, no downloads)"
     );
+    if dlss || framegen {
+        preload_cuda();
+    }
     let _ = PLAN.set(Plan { asked: asked.clone(), dlss, framegen });
     Ok(Available { dlss, framegen, fsr_framegen: false })
 }
@@ -849,6 +852,68 @@ pub fn upscaling() -> bool {
     PLAN.get().is_some_and(|p| p.dlss)
 }
 
+/// Whether CUDA was already initialized before the title ran ([`preload_cuda`]).
+static CUDA_PRELOADED: AtomicBool = AtomicBool::new(false);
+
+fn should_fence_device_made(preloaded: bool) -> bool {
+    !preloaded
+}
+
+fn preload_cuda_with(enabled: bool, init_cuda: impl FnOnce() -> (bool, Option<i32>)) -> bool {
+    if !enabled {
+        return false;
+    }
+    let started = std::time::Instant::now();
+    let fence = crate::window::fence_title();
+    let (loaded, code) = init_cuda();
+    drop(fence);
+    let ok = code == Some(0);
+    tracing::info!(
+        loaded,
+        cu_init = ?code,
+        millis = started.elapsed().as_millis() as u64,
+        "CUDA started before the title, its room above the title's window (VICTORY_CUDA_PRELOAD=0: at DLSS's start instead)"
+    );
+    ok
+}
+
+/// Initializes CUDA (`cuInit(0)`) while Streamline loads and before the title
+/// starts, holding `[4 GiB, 2^37)` for those few milliseconds so CUDA's large
+/// virtual reservations land above `2^37`. Only runs when DLSS or DLSS Frame
+/// Generation is supported on the active adapter (AMD/Intel GPUs skip this
+/// completely, and missing `nvcuda.dll` or failed `cuInit` falls back cleanly
+/// to fencing during `slSetD3DDevice`).
+/// `VICTORY_CUDA_PRELOAD=0`: disabled (fence at DLSS's start instead).
+///
+/// Ported from `SandBar-developer/VIctory-SandBar` (`0fd6d57`, GPL-3.0).
+fn preload_cuda() {
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
+    let ok = preload_cuda_with(crate::toggled!("VICTORY_CUDA_PRELOAD"), || {
+        let name = wide(Path::new("nvcuda.dll"));
+        // SAFETY: NUL-terminated System32-only load; kept loaded for the process lifetime.
+        let module = unsafe {
+            LoadLibraryExW(
+                name.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        if module.is_null() {
+            return (false, None);
+        }
+        // SAFETY: loaded module handle and NUL-terminated export name.
+        let code = unsafe { GetProcAddress(module, c"cuInit".as_ptr().cast()) }.map(|f| {
+            // SAFETY: `CUresult CUDAAPI cuInit(unsigned int Flags)`, flags = 0.
+            let cu_init: unsafe extern "system" fn(u32) -> i32 = unsafe { std::mem::transmute(f) };
+            unsafe { cu_init(0) }
+        });
+        (true, code)
+    });
+    CUDA_PRELOADED.store(ok, Relaxed);
+}
+
 /// The host device is made: Streamline is given it (`slSetD3DDevice`), the
 /// feature functions are fetched, and, for frame generation, the direct
 /// queue is made through Streamline's device proxy. The native queue to use
@@ -856,8 +921,25 @@ pub fn upscaling() -> bool {
 pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     let plan = PLAN.get()?;
     let sl = SL.get()?;
+    // DLSS starts here, and with it CUDA, which would otherwise reserve 52 GB
+    // inside [4 GiB, 2^37): hold the window unless CUDA already initialized
+    // before the title started (`preload_cuda`).
+    let free_before = crate::window::title_free();
+    let fence = should_fence_device_made(CUDA_PRELOADED.load(Relaxed))
+        .then(crate::window::fence_title)
+        .flatten();
+    let held = fence.is_some();
     // SAFETY: the native device.
     let code = unsafe { (sl.set_d3d_device)(device.as_raw()) };
+    drop(fence);
+    let free_after = crate::window::title_free();
+    tracing::info!(
+        before_mb = free_before >> 20,
+        after_mb = free_after >> 20,
+        taken_mb = free_before.saturating_sub(free_after) >> 20,
+        held,
+        "the title's window around DLSS's start (slSetD3DDevice)"
+    );
     if code != 0 {
         tracing::warn!(
             "Streamline: slSetD3DDevice failed: {} ({code}); DLSS and frame generation stay off",
@@ -2412,6 +2494,41 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.contains("VICTORY_DLSS_PRESET=unknown"));
+    }
+
+    #[test]
+    fn cuda_preload_holds_window_on_init_and_falls_back_cleanly_when_absent() {
+        let _turn = crate::window::test_turn();
+        // Disabled (`VICTORY_CUDA_PRELOAD=0`): never fences or calls cuInit.
+        let mut called = false;
+        assert!(!preload_cuda_with(false, || {
+            called = true;
+            (true, Some(0))
+        }));
+        assert!(!called);
+
+        // Absent `nvcuda.dll` (e.g. non-NVIDIA host): fences cleanly, releases
+        // everything back, returns false so `device_made` keeps its fallback fence.
+        let before = crate::window::title_free();
+        assert!(!preload_cuda_with(true, || (false, None)));
+        assert!(crate::window::title_free() >= before.saturating_sub(64 << 20));
+        assert!(should_fence_device_made(false));
+
+        // Failed `cuInit` (e.g. CUDA_ERROR_NO_DEVICE = 100): clean fallback.
+        assert!(!preload_cuda_with(true, || (true, Some(100))));
+        assert!(crate::window::title_free() >= before.saturating_sub(64 << 20));
+        assert!(should_fence_device_made(false));
+
+        // Successful `cuInit(0)`: window is held during init, released after,
+        // and `device_made` skips holding the window while the title runs.
+        let mut during = usize::MAX;
+        assert!(preload_cuda_with(true, || {
+            during = crate::window::title_free();
+            (true, Some(0))
+        }));
+        assert!(during < before / 50, "expected window fenced during cuInit: during={during} before={before}");
+        assert!(crate::window::title_free() >= before.saturating_sub(64 << 20));
+        assert!(!should_fence_device_made(true));
     }
 
     #[test]
