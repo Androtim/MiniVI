@@ -1891,7 +1891,7 @@ impl Host {
         }
         for op in &ops {
             if let To::Copy(to, dst) = &op.to {
-                to.gpu_writes(&own.list, *dst as u64, op.len as u64);
+                to.gpu_writes_always(&own.list, *dst as u64, op.len as u64);
                 copied.push((to.clone(), *dst, *dst + op.len));
             }
         }

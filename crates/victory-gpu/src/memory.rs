@@ -203,6 +203,10 @@ const FAULT_YOUNG: u64 = 128;
 /// A page given back and wanted again within so many frames was still read
 /// (a submission lands up to two frames late).
 const FAULT_SOON: u64 = 4;
+/// Prompt eviction/re-fault round-trips after which a hot fault page is
+/// pinned ahead of cold fault pages (`lobomfz/VIctory-xmem` PR #255
+/// `SETTLED = 4`, GPL-3.0).
+const FAULT_SETTLED: u8 = 4;
 
 /// Maximum recycled fault-mapped arena pages for `vram_budget` and optional
 /// `VICTORY_BVH_FAULTS_ALL` override (clamped to `MOST`).
@@ -331,6 +335,172 @@ struct Packed {
     header: u64,
 }
 
+/// Tracks transient fault-mapped pages, eviction round-trips, and hot-page pinning.
+#[derive(Default)]
+struct FaultQueues {
+    /// Unpinned FIFO eviction queues (reader = 0, builder = 1): `(page, serial)`.
+    order: [VecDeque<(u64, u64)>; 2],
+    /// Hot pages that reached [`FAULT_SETTLED`] prompt round-trips; only evicted
+    /// when `order[kind]` has no eligible cold victim.
+    pinned_order: [VecDeque<(u64, u64)>; 2],
+    /// Live fault pages per kind across both unpinned and pinned queues.
+    held: [usize; 2],
+    /// Live pinned fault pages per kind.
+    pinned_held: [usize; 2],
+    /// Live pages currently routed to `pinned_order` (prevents double counting).
+    pinned_pages: std::collections::HashSet<u64>,
+    /// Pages evicted for others: `(evict_frame, counted_again_this_cycle)`.
+    given: HashMap<u64, (u64, bool)>,
+    /// Persistent prompt eviction/re-fault round-trip strikes: `(strikes, last_frame)`.
+    strikes: HashMap<u64, (u8, u64)>,
+}
+
+impl FaultQueues {
+    fn total_held(&self) -> usize {
+        self.held[0] + self.held[1]
+    }
+
+    fn total_pinned(&self) -> usize {
+        self.pinned_held[0] + self.pinned_held[1]
+    }
+
+    fn is_hot(&self, page: u64) -> bool {
+        self.strikes.get(&page).is_some_and(|&(s, _)| s >= FAULT_SETTLED)
+    }
+
+    /// Records a shader fault on `page` at `frame`; returns `true` once per
+    /// eviction cycle if it returned within [`FAULT_SOON`] frames.
+    fn note_fault(&mut self, page: u64, frame: u64) -> bool {
+        if let Some(given) = self.given.get_mut(&page)
+            && !given.1
+            && frame.wrapping_sub(given.0) <= FAULT_SOON
+        {
+            given.1 = true;
+            let entry = self.strikes.entry(page).or_insert((0, frame));
+            entry.0 = entry.0.saturating_add(1);
+            entry.1 = frame;
+            return true;
+        }
+        if let Some(entry) = self.strikes.get_mut(&page) {
+            entry.1 = frame;
+        }
+        false
+    }
+
+    /// Registers a newly fault-mapped page and returns whether it was pinned.
+    fn admit(&mut self, page: u64, serial: u64, kind: usize, frame: u64) -> bool {
+        self.given.remove(&page);
+        let pinned = self.is_hot(page);
+        if pinned {
+            self.pinned_order[kind].push_back((page, serial));
+            if self.pinned_pages.insert(page) {
+                self.pinned_held[kind] += 1;
+            }
+        } else {
+            self.order[kind].push_back((page, serial));
+        }
+        self.held[kind] += 1;
+        if let Some(entry) = self.strikes.get_mut(&page) {
+            entry.1 = frame;
+        }
+        pinned
+    }
+
+    /// Removes a live fault page (`fault == 1 | 2`) from active fault counts.
+    fn remove_live(&mut self, page: u64, fault: u8) {
+        if fault == 0 {
+            return;
+        }
+        let kind = usize::from(fault) - 1;
+        self.held[kind] = self.held[kind].saturating_sub(1);
+        if self.pinned_pages.remove(&page) {
+            self.pinned_held[kind] = self.pinned_held[kind].saturating_sub(1);
+        }
+    }
+
+    /// Clears eviction/strike history when title memory is adopted or released.
+    fn clear_history(&mut self, page: u64) {
+        self.given.remove(&page);
+        self.strikes.remove(&page);
+    }
+
+    fn mark_evicted(&mut self, page: u64, frame: u64) {
+        self.given.insert(page, (frame, false));
+        if let Some(entry) = self.strikes.get_mut(&page) {
+            entry.1 = frame;
+        }
+    }
+
+    fn pop_eligible(
+        queue: &mut VecDeque<(u64, u64)>,
+        frame: u64,
+        is_live_fault: &impl Fn(u64, u64) -> Option<u64>,
+    ) -> Option<u64> {
+        while let Some(&(page, serial)) = queue.front() {
+            let Some(born) = is_live_fault(page, serial) else {
+                queue.pop_front();
+                continue;
+            };
+            if frame.wrapping_sub(born) < FAULT_YOUNG {
+                return None;
+            }
+            queue.pop_front();
+            return Some(page);
+        }
+        None
+    }
+
+    /// Chooses an eviction victim: cold unpinned pages always go before hot
+    /// pinned pages, falling back to `pinned_order` only when no eligible
+    /// cold page exists so the pool cannot livelock under saturation.
+    fn evict_victim(
+        &mut self,
+        limit: usize,
+        frame: u64,
+        is_live_fault: impl Fn(u64, u64) -> Option<u64>,
+    ) -> Option<u64> {
+        let kind = goes_first(self.held, limit);
+        Self::pop_eligible(&mut self.order[kind], frame, &is_live_fault)
+            .or_else(|| Self::pop_eligible(&mut self.pinned_order[kind], frame, &is_live_fault))
+    }
+
+    fn oldest_age(&mut self, frame: u64, is_live_fault: impl Fn(u64, u64) -> Option<u64>) -> u64 {
+        let mut age = 0;
+        for kind in 0..2 {
+            for queue in [&mut self.order[kind], &mut self.pinned_order[kind]] {
+                while let Some(&(page, serial)) = queue.front() {
+                    match is_live_fault(page, serial) {
+                        Some(born) => {
+                            age = age.max(frame.wrapping_sub(born));
+                            break;
+                        }
+                        None => {
+                            queue.pop_front();
+                        }
+                    }
+                }
+            }
+        }
+        age
+    }
+
+    fn gc(&mut self, now_frame: u64, pages: &HashMap<u64, Held>) {
+        self.given.retain(|_, given| now_frame.wrapping_sub(given.0) < 2 * FAULT_YOUNG);
+        self.strikes
+            .retain(|p, &mut (_, last)| pages.contains_key(p) || now_frame.wrapping_sub(last) < 2 * FAULT_YOUNG);
+        for kind in 0..2 {
+            let unpinned_held = self.held[kind].saturating_sub(self.pinned_held[kind]);
+            if self.order[kind].len() > 2 * unpinned_held + 4096 {
+                self.order[kind].retain(|&(p, serial)| pages.get(&p).is_some_and(|h| h.serial == serial && h.fault != 0));
+            }
+            if self.pinned_order[kind].len() > 2 * self.pinned_held[kind] + 4096 {
+                self.pinned_order[kind]
+                    .retain(|&(p, serial)| pages.get(&p).is_some_and(|h| h.serial == serial && h.fault != 0));
+            }
+        }
+    }
+}
+
 struct Memory {
     /// The CPU's entries (number, offset), and the copy shaders read.
     directory: (*mut u32, Arc<Shadow>),
@@ -377,14 +547,8 @@ struct Memory {
     faulted: usize,
     /// Holdings so far ([`Held::serial`]).
     holdings: u64,
-    /// The arena pages held from faults (the walking programs', the
-    /// builder's) with their serials, in the order they came; how many of
-    /// them are still so.
-    fault_order: [VecDeque<(u64, u64)>; 2],
-    fault_held: [usize; 2],
-    /// Pages given back for others: the frame, and whether a shader was seen
-    /// to want the page again within [`FAULT_SOON`] frames.
-    given: HashMap<u64, (u64, bool)>,
+    /// Fault-mapped arena pages, eviction order, and 4-round-trip hot-page pinning.
+    pinning: FaultQueues,
     /// A bit per page above 4 GiB a shader found empty, in all and since the
     /// last report; how many are set.
     wanted: [Vec<u64>; 2],
@@ -524,9 +688,7 @@ impl Memory {
             open: Default::default(),
             faulted: 0,
             holdings: 0,
-            fault_order: Default::default(),
-            fault_held: [0; 2],
-            given: HashMap::new(),
+            pinning: FaultQueues::default(),
             wanted: [vec![0; MEMORY_PAGES as usize / 64], vec![0; MEMORY_PAGES as usize / 64]],
             wanted_pages: [0; 2],
             room: None,
@@ -654,6 +816,7 @@ impl Memory {
                 close(self.entry(page), n, start - shadow.span().0);
                 self.mark_directory_dirty();
             }
+            self.pinning.clear_history(page);
             return true;
         }
         // Small title buffers in it: what the builder stores in them comes
@@ -665,6 +828,7 @@ impl Memory {
                 self.windows += 1;
                 fill(self.entry(page), n, 0);
                 self.mark_directory_dirty();
+                self.pinning.clear_history(page);
                 return true;
             }
             return false;
@@ -685,14 +849,16 @@ impl Memory {
         let Some(fp) = self.pop_free() else {
             return false;
         };
+        if fault.is_none() {
+            self.pinning.clear_history(page);
+        }
         self.hold(page, fp);
         if let Some(builds) = fault
             && let Some(held) = self.pages.get_mut(&page)
         {
             let kind = usize::from(builds);
             held.fault = kind as u8 + 1;
-            self.fault_order[kind].push_back((page, held.serial));
-            self.fault_held[kind] += 1;
+            self.pinning.admit(page, held.serial, kind, self.frame);
         }
         true
     }
@@ -701,13 +867,14 @@ impl Memory {
     /// was held from a fault it is not given back any more (it may hold what
     /// is on the card alone, as any page a list names).
     fn adopt(&mut self, page: u64) {
-        if self.fault_held == [0, 0] {
+        self.pinning.clear_history(page);
+        if self.pinning.total_held() == 0 {
             return;
         }
         if let Some(held) = self.pages.get_mut(&page)
             && held.fault != 0
         {
-            self.fault_held[usize::from(held.fault) - 1] -= 1;
+            self.pinning.remove_live(page, held.fault);
             held.fault = 0;
             self.stats.adopted += 1;
         }
@@ -727,47 +894,34 @@ impl Memory {
 
     /// Room for one more page from a fault: under [`fault_pages`], while the
     /// card has room for the arena it may come to take; else the place of
-    /// the oldest such page.
+    /// the oldest eligible cold (or fallback pinned) page.
     fn fault_room(&mut self) -> bool {
-        (self.fault_held[0] + self.fault_held[1] < fault_pages() && self.card_room()) || self.give_back()
+        (self.pinning.total_held() < fault_pages() && self.card_room()) || self.give_back()
     }
 
-    /// Gives back the oldest page held from a fault, unless it is younger
-    /// than [`FAULT_YOUNG`] frames. Whether it is still read is not known (a
-    /// present page leaves no note): if it is, its note comes back with the
-    /// next frame and [`Memory::take_faults`] makes it again, first.
+    /// Gives back the oldest eligible fault page, unless it is younger than
+    /// [`FAULT_YOUNG`] frames. Cold pages are evicted before hot pinned pages.
     fn give_back(&mut self) -> bool {
-        let kind = goes_first(self.fault_held, fault_pages());
-        while let Some(&(page, serial)) = self.fault_order[kind].front() {
-            let Some(born) = self
-                .pages
+        let pages = &self.pages;
+        let Some(page) = self.pinning.evict_victim(fault_pages(), self.frame, |page, serial| {
+            pages
                 .get(&page)
                 .filter(|h| h.serial == serial && h.fault != 0)
                 .map(|h| h.born)
-            else {
-                // Named by a list since, or gone.
-                self.fault_order[kind].pop_front();
-                continue;
-            };
-            if self.frame.wrapping_sub(born) < FAULT_YOUNG {
-                return false;
-            }
-            self.fault_order[kind].pop_front();
-            self.let_go(page);
-            self.given.insert(page, (self.frame, false));
-            self.stats.given += 1;
-            return true;
-        }
-        false
+        }) else {
+            return false;
+        };
+        self.let_go(page);
+        self.pinning.mark_evicted(page, self.frame);
+        self.stats.given += 1;
+        true
     }
 
     /// `page`, held from a fault, is given up: its place is free and shaders
     /// find it empty again.
     fn let_go(&mut self, page: u64) {
         let Some(held) = self.pages.remove(&page) else { return };
-        if held.fault != 0 {
-            self.fault_held[usize::from(held.fault) - 1] -= 1;
-        }
+        self.pinning.remove_live(page, held.fault);
         self.free.push(FreePage {
             slot: held.slot,
             gpu_offset: held.gpu_offset,
@@ -856,21 +1010,13 @@ impl Memory {
 
     /// The age in frames of the oldest page held from a fault.
     fn oldest(&mut self) -> u64 {
-        let mut age = 0;
-        for kind in 0..2 {
-            while let Some(&(page, serial)) = self.fault_order[kind].front() {
-                match self.pages.get(&page) {
-                    Some(h) if h.serial == serial && h.fault != 0 => {
-                        age = age.max(self.frame.wrapping_sub(h.born));
-                        break;
-                    }
-                    _ => {
-                        self.fault_order[kind].pop_front();
-                    }
-                }
-            }
-        }
-        age
+        let pages = &self.pages;
+        self.pinning.oldest_age(self.frame, |page, serial| {
+            pages
+                .get(&page)
+                .filter(|h| h.serial == serial && h.fault != 0)
+                .map(|h| h.born)
+        })
     }
 
     /// Another arena's pages.
@@ -994,7 +1140,7 @@ impl Memory {
 
     fn remove_packed(&mut self, address: u64, keep_through: Option<u64>) {
         let dir = self.directory.0;
-        let mut cleared = false;
+        let mut cleared_pages = Vec::new();
         let removed = release_packed_pages(
             &mut self.packed,
             &mut self.pages,
@@ -1002,12 +1148,15 @@ impl Memory {
             address,
             keep_through,
             |page| {
-                cleared = true;
+                cleared_pages.push(page);
                 // SAFETY: an entry of the directory, under the mutex.
                 unsafe { directory_entry(dir, page).write_volatile(0) };
             },
         );
-        if cleared {
+        if !cleared_pages.is_empty() {
+            for page in cleared_pages {
+                self.pinning.clear_history(page);
+            }
             self.mark_directory_dirty();
         }
         if removed {
@@ -1038,6 +1187,7 @@ impl Memory {
                 && !crate::texture::committed((page * PAGE) as *const u8, PAGE as usize);
             if dead {
                 self.let_go(page);
+                self.pinning.clear_history(page);
                 self.stats.dead += 1;
             }
             if fault.is_some() && !dead {
@@ -1342,11 +1492,7 @@ impl Memory {
             for i in 0..2 {
                 self.wanted_pages[i] += u64::from(mark(&mut self.wanted[i], page));
             }
-            if let Some(given) = self.given.get_mut(&page)
-                && !given.1
-                && frame.wrapping_sub(given.0) <= FAULT_SOON
-            {
-                given.1 = true;
+            if self.pinning.note_fault(page, frame) {
                 again += 1;
             }
         }
@@ -1361,10 +1507,10 @@ impl Memory {
             .filter(|_| say)
             .map(|&(p, _)| format!("{:#x}", p * PAGE))
             .collect();
-        // Those given back and wanted again first: they are read.
-        if !self.given.is_empty() {
-            let given = &self.given;
-            pages.sort_by_cached_key(|p| !given.contains_key(&p.0));
+        // Hot pinned pages and recently evicted pages go first: they are actively read.
+        if !self.pinning.given.is_empty() || !self.pinning.strikes.is_empty() {
+            let pinning = &self.pinning;
+            pages.sort_by_cached_key(|p| !(pinning.given.contains_key(&p.0) || pinning.is_hot(p.0)));
         }
         let (mut made, gave) = (0, self.stats.given);
         // Why the others got none: the frame's limit; no room (the limit of
@@ -1378,15 +1524,16 @@ impl Memory {
                 continue;
             }
             if page < 0x1_0000 || page >= u64::from(MEMORY_PAGES) - 1 || self.refused.contains(&page) {
+                self.pinning.clear_history(page);
                 left[2] += 1;
             } else if made >= FAULTS {
                 left[0] += 1;
             } else if self.map_for(page, Some(builds)) {
                 made += 1;
                 self.faulted += 1;
-                self.given.remove(&page);
                 self.bring(page, page + 1);
             } else if self.refused.contains(&page) {
+                self.pinning.clear_history(page);
                 left[2] += 1;
             } else if std::mem::take(&mut self.turned) {
                 left[1] += 1;
@@ -1416,7 +1563,8 @@ impl Memory {
                 no_place = left[3],
                 below_4_gib = low,
                 by_the_builder = builders,
-                from_faults = self.fault_held[0] + self.fault_held[1],
+                from_faults = self.pinning.total_held(),
+                pinned_faults = self.pinning.total_pinned(),
                 given_back,
                 wanted_again = again,
                 oldest,
@@ -1515,20 +1663,14 @@ impl Memory {
         self.wanted_pages[1] = 0;
         // (What is not asked about any more.)
         let now_frame = self.frame;
-        self.given.retain(|_, given| now_frame.wrapping_sub(given.0) < 2 * FAULT_YOUNG);
-        for kind in 0..2 {
-            if self.fault_order[kind].len() > 2 * self.fault_held[kind] + 4096 {
-                let pages = &self.pages;
-                self.fault_order[kind].retain(|&(p, serial)| pages.get(&p).is_some_and(|h| h.serial == serial && h.fault != 0));
-            }
-        }
+        self.pinning.gc(now_frame, &self.pages);
         let s = std::mem::take(&mut self.stats);
         tracing::info!(
             "title memory by address: {} pages ({} MB) in {} arenas ({} pools), {} view slots in all; per frame {:.0} dispatches that read, {:.0} that build, \
              {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
              {:.1} packed structures ({} there), {:.2} ms; {} windows; since the last line {} KB of packed structures came and {} of them went, \
              and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}; \
-             from faults {} pages held ({} MB of at most {}: the walking programs' {}, the builder's {}), the oldest {} frames old; \
+             from faults {} pages held ({} MB of at most {}: the walking programs' {}, the builder's {}, {} pinned), the oldest {} frames old; \
              since the last line {} made, {} given back for others ({} of them wanted again within {} frames), \
              {} gone with the title's memory, {} named by a list since; per frame {:.1} not the title's ({:.1} of them below 4 GiB), \
              {:.1} over the frame's limit, {:.1} without room, {:.1} left by the builder; \
@@ -1556,11 +1698,12 @@ impl Memory {
             s.came[2],
             s.came[3],
             self.faulted,
-            self.fault_held[0] + self.fault_held[1],
-            ((self.fault_held[0] + self.fault_held[1]) as u64 * PAGE) >> 20,
+            self.pinning.total_held(),
+            (self.pinning.total_held() as u64 * PAGE) >> 20,
             (fault_pages() as u64 * PAGE) >> 20,
-            self.fault_held[0],
-            self.fault_held[1],
+            self.pinning.held[0],
+            self.pinning.held[1],
+            self.pinning.total_pinned(),
             oldest,
             s.made,
             s.given,
@@ -2556,5 +2699,152 @@ void main() {
         assert!(!asks_size_shape(&[0x1234_0000, 0x20, 1], Some([1, 1, 1])));
         assert!(!asks_size_shape(&[0x1234_0000, 0x5, 0], Some([1, 1, 1])));
         assert!(!asks_size_shape(&[0x1234_0000, 0x5, 4], Some([1, 1, 1])));
+    }
+
+    fn make_test_held(shadow: &Arc<Shadow>, serial: u64, born: u64, fault: u8) -> Held {
+        Held {
+            at: 0,
+            slot: 0,
+            gpu_offset: 0,
+            chunk: None,
+            shadow: shadow.clone(),
+            taken: 0,
+            looked: born,
+            born,
+            serial,
+            fault,
+            owners: 0,
+            theirs: false,
+        }
+    }
+
+    #[test]
+    fn hot_fault_page_pins_after_four_round_trips_and_evicts_cold_pages_first() {
+        let mut backing = vec![0u8; 64];
+        let dummy = Shadow::unbacked(0x10_0000 * PAGE, backing.as_mut_ptr(), PAGE, false);
+        let mut fq = FaultQueues::default();
+        let mut pages = HashMap::new();
+        let mut frame = 10u64;
+        let mut serial = 1u64;
+
+        let hot = 0x2_0001u64;
+        let cold1 = 0x2_0002u64;
+        let cold2 = 0x2_0003u64;
+
+        pages.insert(hot, make_test_held(&dummy, serial, frame, 1));
+        assert!(!fq.admit(hot, serial, 0, frame));
+
+        // Simulate 4 eviction -> prompt re-fault round trips within FAULT_SOON.
+        for strike in 1..=FAULT_SETTLED {
+            frame += FAULT_YOUNG;
+            let victim = fq
+                .evict_victim(8, frame, |p, s| {
+                    pages.get(&p).filter(|h| h.serial == s && h.fault != 0).map(|h| h.born)
+                })
+                .expect("victim available");
+            assert_eq!(victim, hot, "strike {strike}: unpinned hot page is evicted FIFO");
+            let removed = pages.remove(&victim).unwrap();
+            fq.remove_live(victim, removed.fault);
+            fq.mark_evicted(victim, frame);
+
+            frame += 2;
+            assert!(fq.note_fault(hot, frame));
+            // Duplicate fault within the same cycle does not double-count strikes.
+            assert!(!fq.note_fault(hot, frame));
+            serial += 1;
+            pages.insert(hot, make_test_held(&dummy, serial, frame, 1));
+            let pinned = fq.admit(hot, serial, 0, frame);
+            assert_eq!(pinned, strike == FAULT_SETTLED, "pins only once strike reaches FAULT_SETTLED");
+        }
+        assert!(fq.is_hot(hot));
+        assert_eq!(fq.total_pinned(), 1);
+        assert_eq!(fq.total_held(), 1);
+
+        // Admit newer cold pages, advance past FAULT_YOUNG, and verify cold pages are evicted first.
+        for cold in [cold1, cold2] {
+            frame += 1;
+            serial += 1;
+            pages.insert(cold, make_test_held(&dummy, serial, frame, 1));
+            assert!(!fq.admit(cold, serial, 0, frame));
+        }
+        frame += FAULT_YOUNG + 10;
+        for expected in [cold1, cold2] {
+            let victim = fq
+                .evict_victim(8, frame, |p, s| {
+                    pages.get(&p).filter(|h| h.serial == s && h.fault != 0).map(|h| h.born)
+                })
+                .expect("cold victim available");
+            assert_eq!(victim, expected, "pinned hot page must stay resident while cold pages exist");
+            let removed = pages.remove(&victim).unwrap();
+            fq.remove_live(victim, removed.fault);
+            fq.mark_evicted(victim, frame);
+        }
+        assert!(pages.contains_key(&hot));
+        assert_eq!(fq.total_pinned(), 1);
+        assert_eq!(fq.total_held(), 1);
+
+        // Fallback when only eligible pinned pages remain prevents pool starvation.
+        let fallback = fq
+            .evict_victim(8, frame, |p, s| {
+                pages.get(&p).filter(|h| h.serial == s && h.fault != 0).map(|h| h.born)
+            })
+            .expect("pinned fallback prevents deadlock");
+        assert_eq!(fallback, hot);
+        let removed = pages.remove(&fallback).unwrap();
+        fq.remove_live(fallback, removed.fault);
+        assert_eq!(fq.total_pinned(), 0);
+        assert_eq!(fq.total_held(), 0);
+    }
+
+    #[test]
+    fn pinning_respects_fault_young_and_clears_history_on_adopt_unmap_or_gc() {
+        let mut backing = vec![0u8; 64];
+        let dummy = Shadow::unbacked(0x10_0000 * PAGE, backing.as_mut_ptr(), PAGE, false);
+        let mut fq = FaultQueues::default();
+        let mut pages = HashMap::new();
+        let page = 0x3_0001u64;
+        let mut frame = 100u64;
+        let mut serial = 1u64;
+
+        for _ in 0..FAULT_SETTLED {
+            pages.insert(page, make_test_held(&dummy, serial, frame, 1));
+            fq.admit(page, serial, 0, frame);
+            frame += FAULT_YOUNG;
+            let victim = fq
+                .evict_victim(8, frame, |p, s| {
+                    pages.get(&p).filter(|h| h.serial == s && h.fault != 0).map(|h| h.born)
+                })
+                .unwrap();
+            pages.remove(&victim);
+            fq.remove_live(victim, 1);
+            fq.mark_evicted(victim, frame);
+            frame += 1;
+            assert!(fq.note_fault(page, frame));
+            serial += 1;
+        }
+        pages.insert(page, make_test_held(&dummy, serial, frame, 1));
+        assert!(fq.admit(page, serial, 0, frame));
+
+        // Pinned fallback must still wait out FAULT_YOUNG so in-flight GPU work finishes safely.
+        assert_eq!(
+            fq.evict_victim(8, frame + FAULT_YOUNG - 1, |p, s| {
+                pages.get(&p).filter(|h| h.serial == s && h.fault != 0).map(|h| h.born)
+            }),
+            None
+        );
+
+        // Permanent unmap / adopt clears strike history so recycled addresses start fresh.
+        let removed = pages.remove(&page).unwrap();
+        fq.remove_live(page, removed.fault);
+        fq.clear_history(page);
+        assert!(!fq.is_hot(page));
+
+        // Stale unmapped strikes are also reclaimed once past 2 * FAULT_YOUNG in gc().
+        fq.mark_evicted(page, frame);
+        assert!(fq.note_fault(page, frame + 1));
+        assert!(fq.strikes.contains_key(&page));
+        fq.gc(frame + 1 + 2 * FAULT_YOUNG, &pages);
+        assert!(!fq.strikes.contains_key(&page));
+        assert!(!fq.given.contains_key(&page));
     }
 }

@@ -5208,6 +5208,7 @@ impl RelayBack {
         let Some(found) = self.found else {
             return;
         };
+        let gpu_changed: Vec<bool> = found.iter().map(|pieces| !pieces.is_empty()).collect();
         let merging = std::time::Instant::now();
         let mut written: Vec<u64> = Vec::new();
         if land::on() {
@@ -5240,9 +5241,9 @@ impl RelayBack {
             }
         }
         land::spent(land::stat::BACK, merging);
-        for ((shadow, from, to), written) in self.work.iter().zip(written) {
+        for (((shadow, from, to), written), changed) in self.work.iter().zip(written).zip(gpu_changed) {
             COPY_BACK[1].fetch_add(written, Ordering::Relaxed);
-            shadow.note_quiet_compared_address(*from, *to, written as usize);
+            shadow.note_quiet_compared_address(*from, *to, usize::from(changed));
             #[cfg(feature = "diagnostics")]
             crate::copystat::compared(*from, to - from, written as usize);
         }
@@ -5379,6 +5380,7 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+mod check_cut;
 pub(crate) mod heap_order;
 pub(crate) mod indirects;
 mod keep;
@@ -5688,6 +5690,55 @@ fn hand_back(back: &[Declared]) {
             crate::copystat::compared(from, to - from, written);
         }
         shadow.copy_back_done(declared);
+    }
+}
+
+/// Selects differing pieces of `plan` from `differs` to fetch once each,
+/// recording per-range whether any piece changed on the GPU.
+fn gather_card_back_pieces(
+    plan: &CardPlan,
+    differs: &[u32],
+    seen: &mut std::collections::HashSet<(usize, usize, usize)>,
+) -> (Vec<(usize, usize, usize, u64)>, u64, Vec<bool>) {
+    let mut pieces: Vec<(usize, usize, usize, u64)> = Vec::new();
+    let mut total = 0u64;
+    let mut changed = vec![false; plan.ranges.len()];
+    plan.picked_found(differs);
+    plan.lazy_found(differs);
+    for (i, r) in plan.ranges.iter().enumerate().filter(|(_, r)| !r.picked) {
+        if !r.compared {
+            changed[i] = true;
+        }
+        for p in 0..r.span.pieces {
+            if r.compared && !torn::flagged(differs[(r.at + p) as usize]) {
+                continue;
+            }
+            changed[i] = true;
+            let (lo, hi) = r.shadow.card_piece(&r.span, p);
+            if lo < hi && seen.insert((std::sync::Arc::as_ptr(&r.shadow) as usize, lo, hi)) {
+                pieces.push((i, lo, hi, total));
+                total += (hi - lo) as u64;
+            }
+        }
+        crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
+    }
+    (pieces, total, changed)
+}
+
+/// Records copyback byte totals and updates `Quiet` using GPU-side change flags
+/// rather than `written` so concurrent CPU equality or unmapped pages cannot
+/// falsely advance a quiet streak.
+fn finish_card_back_ranges(ranges: &[CardRange], written: &[usize], changed: &[bool]) {
+    for ((r, &written), &range_changed) in ranges.iter().zip(written).zip(changed) {
+        COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+        if r.compared && !r.picked {
+            r.shadow
+                .note_quiet_compared(r.span.from as usize, r.span.to as usize, usize::from(range_changed));
+        }
+        let (from, to) = r.declared;
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::compared(from, to - from, written);
+        let _ = (from, to);
     }
 }
 
@@ -7198,25 +7249,7 @@ impl Host {
         // SAFETY: the mapping of the results, which the compare (it has
         // run) wrote.
         let differs = unsafe { std::slice::from_raw_parts(work.differs.1 as *const u32, (work.differs.2 / 4) as usize) };
-        // The pieces to fetch: the range, the offsets in its copy, and
-        // where the bytes come down.
-        let mut pieces: Vec<(usize, usize, usize, u64)> = Vec::new();
-        let mut total = 0u64;
-        plan.picked_found(differs);
-        plan.lazy_found(differs);
-        for (i, r) in plan.ranges.iter().enumerate().filter(|(_, r)| !r.picked) {
-            for p in 0..r.span.pieces {
-                if r.compared && !torn::flagged(differs[(r.at + p) as usize]) {
-                    continue;
-                }
-                let (lo, hi) = r.shadow.card_piece(&r.span, p);
-                if lo < hi && seen.insert((std::sync::Arc::as_ptr(&r.shadow) as usize, lo, hi)) {
-                    pieces.push((i, lo, hi, total));
-                    total += (hi - lo) as u64;
-                }
-            }
-            crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
-        }
+        let (pieces, total, changed) = gather_card_back_pieces(plan, differs, seen);
         let mut written = vec![0usize; plan.ranges.len()];
         if !pieces.is_empty() {
             let now = now_ms();
@@ -7323,16 +7356,7 @@ impl Host {
                 }
             }
         }
-        for (r, written) in plan.ranges.iter().zip(written) {
-            COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
-            if r.compared {
-                r.shadow.note_quiet_compared(r.span.from as usize, r.span.to as usize, written);
-            }
-            let (from, to) = r.declared;
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::compared(from, to - from, written);
-            let _ = (from, to);
-        }
+        finish_card_back_ranges(&plan.ranges, &written, &changed);
     }
 
     /// Runs closed lists and waits for them, and with [`late`] for
@@ -7711,7 +7735,8 @@ impl Host {
             SEND_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         let card = h.take.take().and_then(|take| self.card_record(take, None, h.flown));
-        if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
+        let card_check = card.as_ref().and_then(|c| c.check.clone());
+        if let Some(check) = card_check.clone() {
             h.lists.push(Some(check));
         }
         if let Some(card) = card {
@@ -7756,7 +7781,8 @@ impl Host {
             h.firsts.iter_mut().for_each(|first| *first += 1);
         }
         let mut barriers = PooledPreludes::default();
-        let cuts: Vec<usize> = h.parts.iter().filter(|&&n| n > 0).filter_map(|&n| h.firsts.get(n).copied()).collect();
+        let mut cuts: Vec<usize> = h.parts.iter().filter(|&&n| n > 0).filter_map(|&n| h.firsts.get(n).copied()).collect();
+        check_cut::push_card_check_cut(&mut cuts, &h.lists, card_check.as_ref());
         let (prepared, inside_len) = self.prepare_part_barriers(h.lists, &cuts, &mut barriers);
         // SAFETY: closed lists; fence value was assigned monotonically under `self.submitted`.
         let signalled = unsafe {
@@ -8260,7 +8286,8 @@ impl Host {
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
             let mut barriers = PooledPreludes::default();
-            let cuts: Vec<usize> = parts.iter().filter(|&&n| n > 0).filter_map(|&n| firsts.get(n).copied()).collect();
+            let mut cuts: Vec<usize> = parts.iter().filter(|&&n| n > 0).filter_map(|&n| firsts.get(n).copied()).collect();
+            check_cut::push_card_check_cut(&mut cuts, &lists, card.as_ref().and_then(|c| c.check.as_ref()));
             let (prepared, inside_len) = self.prepare_part_barriers(lists, &cuts, &mut barriers);
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
@@ -8312,10 +8339,10 @@ impl Host {
                 .map(|(&a, &b)| &lists[a..b])
                 .collect()
         } else {
-            vec![&lists[..]]
+            check_cut::split_groups_before_check(&lists, card.as_ref().and_then(|c| c.check.as_ref()))
         };
         #[cfg(not(feature = "diagnostics"))]
-        let groups = [&lists[..]];
+        let groups = check_cut::split_groups_before_check(&lists, card.as_ref().and_then(|c| c.check.as_ref()));
         submitting(2, runs.len());
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
@@ -14161,4 +14188,7 @@ mod list_upload_pool_tests;
 
 #[cfg(test)]
 mod held_tests;
+
+#[cfg(test)]
+mod quiet_tests;
 
