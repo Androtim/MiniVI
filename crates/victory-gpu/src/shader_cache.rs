@@ -39,6 +39,47 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
+const TRANSLATOR_ENV_KEYS: &[&str] = &[
+    "VICTORY_WAVE_WIDE",
+    "VICTORY_WAVE_DEEP_SKIPS",
+    "VICTORY_WAVE_OWN_BITS",
+    "VICTORY_WAVE_LOCAL",
+    "VICTORY_F16_NEAREST",
+    "VICTORY_FILTER_3D",
+    "VICTORY_HELPER_OWN",
+    "VICTORY_FIRSTLANE_OWN",
+    "VICTORY_FIRST_HALF",
+    "VICTORY_STRICT_JOINS",
+    "VICTORY_MESH_OUTPUT_STRICT",
+    "VICTORY_BVH_FENCES",
+    "VICTORY_BVH_BOUNDS",
+    "VICTORY_BVH_BUILDER",
+    "VICTORY_BVH_MISS",
+    "VICTORY_BVH_NO_HIT",
+    "VICTORY_SHADOW_RAYS_LIT",
+    "VICTORY_MEMORY_NEAR",
+    "VICTORY_THREAD_TICKET",
+    "VICTORY_LDS_LOOP_ATOMICS",
+    "VICTORY_LDS_BOUNDS",
+    "VICTORY_HDR_CLAMP",
+    "VICTORY_CODE_TABLE_PRIVATE",
+    // Exact rewrites in `victory_shader::emit::cost` and legacy-mul mode.
+    "VICTORY_MINMAX_NONZERO",
+    "VICTORY_MED3_CLAMP",
+    "VICTORY_LEGACY_MUL",
+];
+
+fn append_translator_env(bytes: &mut Vec<u8>, get_env: impl Fn(&str) -> Option<std::ffi::OsString>) {
+    for &name in TRANSLATOR_ENV_KEYS {
+        bytes.extend_from_slice(name.as_bytes());
+        bytes.push(b'=');
+        if let Some(value) = get_env(name) {
+            bytes.extend_from_slice(value.as_encoded_bytes());
+        }
+        bytes.push(0);
+    }
+}
+
 /// What identifies a translation beside its container: the translator
 /// (the BLAKE3 of its sources, `build.rs`), the settings it runs with, and
 /// what it was told of the host. Not our executable: a rebuild of anything
@@ -81,42 +122,10 @@ fn build() -> [u8; 32] {
         // without them here a run with `VICTORY_WAVE_WIDE=0` was
         // served the translations an earlier run of the same
         // executable had cached with the switch unset.
-        for name in [
-            "VICTORY_WAVE_WIDE",
-            "VICTORY_WAVE_DEEP_SKIPS",
-            "VICTORY_WAVE_OWN_BITS",
-            "VICTORY_WAVE_LOCAL",
-            "VICTORY_F16_NEAREST",
-            "VICTORY_FILTER_3D",
-            "VICTORY_HELPER_OWN",
-            "VICTORY_FIRSTLANE_OWN",
-            "VICTORY_FIRST_HALF",
-            "VICTORY_STRICT_JOINS",
-            "VICTORY_MESH_OUTPUT_STRICT",
-            "VICTORY_BVH_FENCES",
-            "VICTORY_BVH_BOUNDS",
-            "VICTORY_BVH_BUILDER",
-            "VICTORY_BVH_MISS",
-            "VICTORY_BVH_NO_HIT",
-            "VICTORY_SHADOW_RAYS_LIT",
-            "VICTORY_MEMORY_NEAR",
-            "VICTORY_THREAD_TICKET",
-            "VICTORY_LDS_LOOP_ATOMICS",
-            "VICTORY_LDS_BOUNDS",
-            "VICTORY_HDR_CLAMP",
-            "VICTORY_CODE_TABLE_PRIVATE",
-            // Exact rewrites in `victory_shader::emit::cost`.
-            "VICTORY_MINMAX_NONZERO",
-            "VICTORY_MED3_CLAMP",
-        ] {
-            bytes.extend_from_slice(name.as_bytes());
-            bytes.push(b'=');
+        append_translator_env(&mut bytes, |name| {
             let raw = std::env::var_os(name);
-            if let Some(value) = normalize_env_value(name, raw.as_deref(), hw_rt) {
-                bytes.extend_from_slice(value.as_encoded_bytes());
-            }
-            bytes.push(0);
-        }
+            normalize_env_value(name, raw.as_deref(), hw_rt).map(std::ffi::OsStr::to_os_string)
+        });
         // So is whether pixel programs keep the console's early depth test
         // (`VICTORY_EARLY_DEPTH=1`): only while it is on, so that the
         // translations cached without it are still served without it.
@@ -597,5 +606,26 @@ mod tests {
             normalize_env_value("VICTORY_WAVE_WIDE", Some(OsStr::new("1")), true),
             Some(OsStr::new("1"))
         );
+    }
+
+    #[test]
+    fn legacy_mul_env_changes_shader_cache_key() {
+        assert!(TRANSLATOR_ENV_KEYS.contains(&"VICTORY_LEGACY_MUL"));
+        let key_for = |val: Option<&str>| {
+            let mut bytes = Vec::new();
+            append_translator_env(&mut bytes, |name| {
+                (name == "VICTORY_LEGACY_MUL")
+                    .then_some(val)
+                    .flatten()
+                    .map(std::ffi::OsString::from)
+            });
+            bytes
+        };
+        let unset = key_for(None);
+        let zero = key_for(Some("0"));
+        let exact = key_for(Some("exact"));
+        assert_ne!(unset, zero);
+        assert_ne!(unset, exact);
+        assert_ne!(zero, exact);
     }
 }
