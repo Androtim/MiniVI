@@ -395,6 +395,7 @@ mod tests {
 
     #[test]
     fn blocks_lie_below_40_bits_and_are_used_again_zeroed() {
+        let _turn = crate::window::test_turn();
         let mut a = Upload::new(100).unwrap();
         let mut b = Upload::new(BLOCK + 1).unwrap();
         let (pa, pb) = (a.start(), b.start());
@@ -417,6 +418,7 @@ mod tests {
 
     #[test]
     fn the_pool_is_reserved_in_the_window_and_handed_out_once() {
+        let _turn = crate::window::test_turn();
         reserve_space();
         const SENTINEL_START: usize = (1usize << 37) - (64 << 10);
         assert!(
