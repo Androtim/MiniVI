@@ -113,19 +113,73 @@ impl<T> AsPool<T> {
     }
 }
 
-/// Share of DXGI local VRAM budget allocated to cached host BLASes (percent).
-pub(super) const BLAS_BUDGET_SHARE: u64 = 10;
-pub(super) const BLAS_BUDGET_MOST: u64 = 1536 << 20;
-pub(super) const BLAS_BUDGET_LEAST: u64 = 256 << 20;
+const GIB: u64 = 1 << 30;
+/// Default BLAS cache budgets by effective adapter VRAM tier when
+/// `VICTORY_HW_RT_BLAS_BUDGET_MB` is unset.
+pub(super) const BLAS_BUDGET_DEFAULT_LOW: u64 = 512 << 20;
+pub(super) const BLAS_BUDGET_DEFAULT_MID: u64 = 768 << 20;
+pub(super) const BLAS_BUDGET_DEFAULT_HIGH: u64 = 1024 << 20;
+pub(super) const BLAS_BUDGET_DEFAULT_ULTRA: u64 = 2048 << 20;
 pub(super) const BLAS_EVICT_DOWN_TO: u64 = 90;
 pub(super) const BLAS_KEEP_FRAMES: u64 = 120;
 pub(super) const BLAS_EVICT_PER_FRAME: usize = 512;
 pub(super) const FEEDBACK_LOST_FRAMES: u64 = 600;
 pub(super) const BUDGET_LOOK_FRAMES: u64 = 300;
 
-/// Computes the target BLAS cache budget from DXGI local budget bytes.
-pub(super) fn blas_budget(local: u64) -> u64 {
-    (local / 100 * BLAS_BUDGET_SHARE).clamp(BLAS_BUDGET_LEAST, BLAS_BUDGET_MOST)
+/// Parses `VICTORY_HW_RT_BLAS_BUDGET_MB`:
+/// - `None` (unset, empty, or invalid) selects the automatic VRAM-tier default.
+/// - `Some(0)` explicitly disables BLAS eviction.
+/// - `Some(bytes)` overrides the budget with `mb << 20` bytes (saturating).
+pub(super) fn parse_blas_budget_override(raw: Option<&str>) -> Option<u64> {
+    let s = raw?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    s.parse::<u64>().ok().map(|mb| mb.saturating_mul(1 << 20))
+}
+
+/// Computes the default BLAS cache budget from adapter dedicated VRAM and
+/// DXGI local budget bytes when `VICTORY_HW_RT_BLAS_BUDGET_MB` is unset:
+/// - `<= 8 GiB` (or unknown): `512 MiB`
+/// - `9-12 GiB`: `768 MiB`
+/// - `13-16 GiB`: `1024 MiB`
+/// - `> 16 GiB`: `2048 MiB`
+pub(super) fn blas_budget_for_vram(
+    dedicated_bytes: Option<u64>,
+    local_budget_bytes: Option<u64>,
+) -> u64 {
+    let effective = match (
+        dedicated_bytes.filter(|&b| b > 0),
+        local_budget_bytes.filter(|&b| b > 0),
+    ) {
+        (Some(d), Some(l)) => Some(d.min(l)),
+        (Some(d), None) => Some(d),
+        (None, Some(l)) => Some(l),
+        (None, None) => None,
+    };
+    match effective {
+        None => BLAS_BUDGET_DEFAULT_LOW,
+        Some(v) if v <= 8 * GIB => BLAS_BUDGET_DEFAULT_LOW,
+        Some(v) if v <= 12 * GIB => BLAS_BUDGET_DEFAULT_MID,
+        Some(v) if v <= 16 * GIB => BLAS_BUDGET_DEFAULT_HIGH,
+        Some(_) => BLAS_BUDGET_DEFAULT_ULTRA,
+    }
+}
+
+/// Resolves the active BLAS cache budget in bytes.
+///
+/// - `override_bytes == Some(0)` disables BLAS eviction (explicit opt-out).
+/// - `override_bytes == Some(n)` uses the explicit byte budget.
+/// - `override_bytes == None` derives a safe budget from adapter/local VRAM.
+pub(super) fn resolve_blas_budget(
+    override_bytes: Option<u64>,
+    dedicated_bytes: Option<u64>,
+    local_budget_bytes: Option<u64>,
+) -> u64 {
+    match override_bytes {
+        Some(bytes) => bytes,
+        None => blas_budget_for_vram(dedicated_bytes, local_budget_bytes),
+    }
 }
 
 /// Lifetime BLAS memory accounting (active vs fence-retired bytes).
@@ -921,10 +975,61 @@ mod tests {
     }
 
     #[test]
-    fn the_budget_is_a_tenth_of_the_cards_capped_at_1_5_gb() {
-        assert_eq!(blas_budget(0), 256 << 20);
-        assert_eq!(blas_budget(10_000 << 20), 1000 << 20);
-        assert_eq!(blas_budget(22_000 << 20), 1536 << 20);
+    fn default_blas_budget_scales_by_vram_tier() {
+        // Unknown or zero VRAM falls back to the conservative 512 MiB tier.
+        assert_eq!(blas_budget_for_vram(None, None), 512 << 20);
+        assert_eq!(blas_budget_for_vram(Some(0), Some(0)), 512 << 20);
+
+        // <= 8 GiB tier (e.g. 6 GiB / 8 GiB card with ~6.7 GiB DXGI budget).
+        assert_eq!(blas_budget_for_vram(Some(6 * GIB), None), 512 << 20);
+        assert_eq!(blas_budget_for_vram(Some(8 * GIB), Some(6742 << 20)), 512 << 20);
+        assert_eq!(blas_budget_for_vram(None, Some(6742 << 20)), 512 << 20);
+
+        // 9-12 GiB tier (e.g. 10 GiB / 12 GiB card).
+        assert_eq!(blas_budget_for_vram(Some(10 * GIB), Some(9200 << 20)), 768 << 20);
+        assert_eq!(blas_budget_for_vram(Some(12 * GIB), Some(10_700 << 20)), 768 << 20);
+        assert_eq!(blas_budget_for_vram(None, Some(10_700 << 20)), 768 << 20);
+
+        // 13-16 GiB tier (e.g. 16 GiB card).
+        assert_eq!(blas_budget_for_vram(Some(16 * GIB), Some(14_800 << 20)), 1024 << 20);
+        assert_eq!(blas_budget_for_vram(None, Some(14_800 << 20)), 1024 << 20);
+
+        // > 16 GiB tier (e.g. 24 GiB card).
+        assert_eq!(blas_budget_for_vram(Some(24 * GIB), Some(22_500 << 20)), 2048 << 20);
+        assert_eq!(blas_budget_for_vram(None, Some(22_500 << 20)), 2048 << 20);
+
+        // A lower local DXGI budget (e.g. simulated VRAM cap or pressure) tightens the tier.
+        assert_eq!(blas_budget_for_vram(Some(24 * GIB), Some(7000 << 20)), 512 << 20);
+    }
+
+    #[test]
+    fn blas_budget_override_supports_opt_out_and_custom_mb() {
+        assert_eq!(parse_blas_budget_override(None), None);
+        assert_eq!(parse_blas_budget_override(Some("")), None);
+        assert_eq!(parse_blas_budget_override(Some("   ")), None);
+        assert_eq!(parse_blas_budget_override(Some("invalid")), None);
+        assert_eq!(parse_blas_budget_override(Some("-128")), None);
+
+        // Explicit 0 disables BLAS eviction (opt-out) regardless of VRAM tier.
+        let opt_out = parse_blas_budget_override(Some("0"));
+        assert_eq!(opt_out, Some(0));
+        assert_eq!(resolve_blas_budget(opt_out, Some(8 * GIB), Some(6742 << 20)), 0);
+        assert_eq!(resolve_blas_budget(opt_out, Some(24 * GIB), Some(22_500 << 20)), 0);
+
+        // Explicit positive MB overrides the VRAM-tier default.
+        let custom = parse_blas_budget_override(Some(" 384 "));
+        assert_eq!(custom, Some(384 << 20));
+        assert_eq!(resolve_blas_budget(custom, Some(24 * GIB), Some(22_500 << 20)), 384 << 20);
+
+        let large = parse_blas_budget_override(Some("4096"));
+        assert_eq!(large, Some(4096 << 20));
+        assert_eq!(resolve_blas_budget(large, Some(8 * GIB), Some(6742 << 20)), 4096 << 20);
+
+        // Unset override falls back to VRAM-tier default.
+        assert_eq!(resolve_blas_budget(None, Some(8 * GIB), Some(6742 << 20)), 512 << 20);
+        assert_eq!(resolve_blas_budget(None, Some(12 * GIB), Some(10_700 << 20)), 768 << 20);
+        assert_eq!(resolve_blas_budget(None, Some(16 * GIB), Some(14_800 << 20)), 1024 << 20);
+        assert_eq!(resolve_blas_budget(None, Some(24 * GIB), Some(22_500 << 20)), 2048 << 20);
     }
 
     #[test]
