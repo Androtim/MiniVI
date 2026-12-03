@@ -29,15 +29,53 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// blocks made ahead, [`ahead`]: of more than one).
 const BLOCK: u64 = 64 << 20;
 pub(crate) const BLOCK_BYTES: u64 = BLOCK;
+const TINY_STAGING_BLOCK: u64 = 16 << 20;
+const LIMITED_STAGING_BLOCK: u64 = 32 << 20;
 /// Blocks with nothing in them that are kept.
 const SPARE: usize = 2;
 /// The same while the card has room ([`room`]): 4 GiB of them.
 const SPARE_KEPT: usize = 64;
-/// The same of blocks of staging buffers, which are the PC's memory: run
-/// crash-1 held 5.2 GB of them.
+/// Maximum empty blocks kept by the staging buffer pool.
 const STAGING_KEPT: usize = 8;
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
+static STAGING_SPARES: AtomicUsize = AtomicUsize::new(1);
+
+fn staging_block_bytes_for(tiny: bool, limited: bool) -> u64 {
+    if tiny {
+        TINY_STAGING_BLOCK
+    } else if limited {
+        LIMITED_STAGING_BLOCK
+    } else {
+        BLOCK
+    }
+}
+
+pub(crate) fn staging_block_bytes() -> u64 {
+    staging_block_bytes_for(
+        crate::residency::tiny_host_ram(),
+        crate::residency::limited_host_ram(),
+    )
+}
+
+fn staging_spares_for(
+    staging_room: usize,
+    vram_spares: usize,
+    pressure: bool,
+    critical: bool,
+    tiny: bool,
+    limited: bool,
+) -> usize {
+    if critical {
+        0
+    } else if pressure || tiny {
+        1.min(staging_room)
+    } else if limited {
+        2.min(staging_room)
+    } else {
+        vram_spares.min(STAGING_KEPT).min(staging_room)
+    }
+}
 
 /// Sets how many empty blocks stay, by the card's memory (budget and use):
 /// `0` when pressured or at `>= 90%` of budget, [`SPARE_KEPT`] below 85%
@@ -46,6 +84,17 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
     let limit = spares(memory, crate::host::keep_freed() && !pressure, pressure);
     SPARES.store(limit, Ordering::Relaxed);
+    let staging_block = staging_block_bytes();
+    let staging_room = (crate::residency::staging_headroom(memory) / staging_block) as usize;
+    let staging_limit = staging_spares_for(
+        staging_room,
+        limit,
+        pressure,
+        crate::residency::critical_commit(),
+        crate::residency::tiny_host_ram(),
+        crate::residency::limited_host_ram(),
+    );
+    STAGING_SPARES.store(staging_limit, Ordering::Relaxed);
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
@@ -53,14 +102,6 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         pool.reclaim(tick, limit, true);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
-        let staging_room = (crate::residency::staging_headroom(memory) / BLOCK) as usize;
-        let staging_limit = if crate::residency::critical_commit() {
-            0
-        } else if pressure {
-            1.min(staging_room)
-        } else {
-            limit.min(staging_room)
-        };
         pool.reclaim(tick, staging_limit, true);
     }
     if stats_on() {
@@ -302,9 +343,13 @@ impl Ripe {
 
     /// Whether a piece of `len` bytes is cut from a block at all.
     fn pooled(self, len: u64) -> bool {
+        self.pooled_in(len, BLOCK)
+    }
+
+    fn pooled_in(self, len: u64, block_size: u64) -> bool {
         // With blocks made ahead, what would be an allocation of its own (and
         // new when the card first reads it) lies in one of those too.
-        len != 0 && len <= if self.ahead > 0 { BLOCK } else { BLOCK / 2 }
+        len != 0 && len <= if self.ahead > 0 { block_size } else { block_size / 2 }
     }
 
     fn is<B>(self, block: &Block<B>) -> bool {
@@ -393,6 +438,8 @@ struct Pool<B> {
     blocks: Vec<Option<Block<B>>>,
     /// Pieces given back, and when each may be used again.
     resting: VecDeque<(u64, Piece)>,
+    /// Fixed byte capacity of each block in this pool.
+    block_size: u64,
     /// The empty blocks it was last told to keep, and the most it keeps.
     spare: usize,
     most: usize,
@@ -406,7 +453,20 @@ struct Pool<B> {
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0, no_fit: None, given: 0 }
+        Self::with_block(most, BLOCK)
+    }
+
+    const fn with_block(most: usize, block_size: u64) -> Pool<B> {
+        Pool {
+            blocks: Vec::new(),
+            resting: VecDeque::new(),
+            block_size,
+            spare: 0,
+            most,
+            retry_growth_at: 0,
+            no_fit: None,
+            given: 0,
+        }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -423,12 +483,24 @@ impl<B: Clone> Pool<B> {
         align: u64,
         now: u64,
         ripe: Ripe,
+        make: impl FnMut() -> Option<B>,
+    ) -> Option<(Piece, B, bool)> {
+        self.take_ripe_with(len, align, now, ripe, SPARES.load(Ordering::Relaxed), make)
+    }
+
+    fn take_ripe_with(
+        &mut self,
+        len: u64,
+        align: u64,
+        now: u64,
+        ripe: Ripe,
+        spare_limit: usize,
         mut make: impl FnMut() -> Option<B>,
     ) -> Option<(Piece, B, bool)> {
-        if !ripe.pooled(len) {
+        if !ripe.pooled_in(len, self.block_size) {
             return None;
         }
-        self.rested(now);
+        self.reclaim(now, spare_limit, false);
         // Known to fit no block there is ([`Pool::no_fit`]).
         let known = self.no_fit.is_some_and(|(l, a)| len >= l && align >= a);
         let mut found = None;
@@ -495,7 +567,7 @@ impl<B: Clone> Pool<B> {
                     tracing::info!("textures cut from blocks made while lists ran that still run: {n}");
                 }
             }
-            let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count();
+            let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(self.block_size)).count();
             // (None ahead without room on the card: [`gate`].)
             if empty < ripe.ahead
                 && ripe.grow == Grow::Yes
@@ -512,7 +584,7 @@ impl<B: Clone> Pool<B> {
 
     fn cut_best_ripe(&mut self, len: u64, align: u64, ripe: Ripe) -> Option<(usize, u64)> {
         let mut best = None;
-        let mut ceiling = BLOCK;
+        let mut ceiling = self.block_size;
         'blocks: for (i, block) in self.blocks.iter().enumerate() {
             let Some(block) = block else { continue };
             if !ripe.is(block) || block.room < len || block.no_fit.is_some_and(|(l, a)| len >= l && align >= a) {
@@ -561,8 +633,8 @@ impl<B: Clone> Pool<B> {
         };
         self.blocks[i] = Some(Block {
             memory,
-            free: Ranges::new(BLOCK),
-            room: BLOCK,
+            free: Ranges::new(self.block_size),
+            room: self.block_size,
             no_fit: None,
             used_to: 0,
             made,
@@ -576,6 +648,7 @@ impl<B: Clone> Pool<B> {
         self.resting.push_back((now + REST, piece));
     }
 
+    #[cfg(test)]
     /// Makes the pieces that rested long enough free, and lets go of empty
     /// blocks past [`SPARE`].
     fn rested(&mut self, now: u64) {
@@ -592,7 +665,7 @@ impl<B: Clone> Pool<B> {
                 block.free.give(piece.start, piece.len);
                 block.room += piece.len;
                 block.no_fit = None;
-                any |= block.free.whole(BLOCK);
+                any |= block.free.whole(self.block_size);
             }
             self.no_fit = None;
         }
@@ -602,7 +675,7 @@ impl<B: Clone> Pool<B> {
         if sweep || any || most < previous {
             let mut spare = 0;
             for block in &mut self.blocks {
-                if block.as_ref().is_some_and(|b| b.free.whole(BLOCK)) {
+                if block.as_ref().is_some_and(|b| b.free.whole(self.block_size)) {
                     spare += 1;
                     if spare > most {
                         *block = None;
@@ -622,7 +695,7 @@ impl<B: Clone> Pool<B> {
         let mut c = Census::default();
         for block in self.blocks.iter().flatten() {
             c.blocks += 1;
-            c.empty += u64::from(block.free.whole(BLOCK));
+            c.empty += u64::from(block.free.whole(self.block_size));
             let mut free = 0;
             for &len in block.free.0.values() {
                 free += len;
@@ -634,7 +707,7 @@ impl<B: Clone> Pool<B> {
             }
             c.free += free;
             // (Pieces that rest count as taken: they are not free yet.)
-            c.full[((BLOCK - free) * 4 / BLOCK).min(3) as usize] += 1;
+            c.full[((self.block_size - free) * 4 / self.block_size).min(3) as usize] += 1;
         }
         c.resting = self.resting.iter().map(|(_, piece)| piece.len).sum();
         c
@@ -664,7 +737,8 @@ struct Upload(ID3D12Resource, *mut u8);
 unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
-static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
+static STAGING: std::sync::LazyLock<Mutex<Pool<Upload>>> =
+    std::sync::LazyLock::new(|| Mutex::new(Pool::with_block(STAGING_KEPT, staging_block_bytes())));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -682,7 +756,10 @@ pub(crate) fn texture_room() -> u64 {
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 2] {
-    [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]
+    [
+        lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20),
+        (lock(&STAGING).blocks() as u64 * staging_block_bytes()) >> 20,
+    ]
 }
 
 /// Whether the texture blocks are counted in the log every five seconds
@@ -799,18 +876,21 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     }
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
-    let (piece, memory, again) = lock(&STAGING).take(bytes, 512, now(), || {
-        // Only gate speculative bindless prefetch on staging-pool growth
-        // headroom; table-bound textures and decoration bakes are sampled
-        // immediately and would otherwise read uninitialized/reused VRAM.
-        let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
-        if speculative && !crate::residency::allow_staging_growth(false) {
-            return None;
-        }
-        let (buffer, data) = host.upload_buffer(BLOCK)?;
-        crate::host::name(&buffer, || "staging of textures (a block)".into());
-        Some(Upload(buffer, data))
-    })?;
+    let block_bytes = staging_block_bytes();
+    let ripe = Ripe { fullest: true, ..Ripe::ALL };
+    let (piece, memory, again) =
+        lock(&STAGING).take_ripe_with(bytes, 512, now(), ripe, STAGING_SPARES.load(Ordering::Relaxed), || {
+            // Only gate speculative bindless prefetch on staging-pool growth
+            // headroom; table-bound textures and decoration bakes are sampled
+            // immediately and would otherwise read uninitialized/reused VRAM.
+            let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
+            if speculative && !crate::residency::allow_staging_growth(false) {
+                return None;
+            }
+            let (buffer, data) = host.upload_buffer(block_bytes)?;
+            crate::host::name(&buffer, || "staging of textures (a block)".into());
+            Some(Upload(buffer, data))
+        })?;
     let owned = StagingPiece(piece);
     // SAFETY: the piece lies in the block's mapping.
     let data = unsafe { memory.1.add(piece.start as usize) };
@@ -1661,5 +1741,67 @@ mod tests {
         let ripe = Ripe { grow: Grow::No, best_fit: true, ..Ripe::ALL };
         assert!(pool.take_ripe(8192, 4096, 0, ripe, make).is_none());
         assert_eq!(creates.get(), 1);
+    }
+
+    #[test]
+    fn staging_block_sizing_and_spare_policy_scale_for_host_ram() {
+        assert_eq!(staging_block_bytes_for(true, true), 16 << 20);
+        assert_eq!(staging_block_bytes_for(true, false), 16 << 20);
+        assert_eq!(staging_block_bytes_for(false, true), 32 << 20);
+        assert_eq!(staging_block_bytes_for(false, false), 64 << 20);
+
+        assert_eq!(staging_spares_for(10, 64, false, true, false, false), 0);
+        assert_eq!(staging_spares_for(10, 64, true, false, false, false), 1);
+        assert_eq!(staging_spares_for(0, 64, true, false, false, false), 0);
+        assert_eq!(staging_spares_for(10, 64, false, false, true, true), 1);
+        assert_eq!(staging_spares_for(10, 64, false, false, false, true), 2);
+        assert_eq!(staging_spares_for(10, 64, false, false, false, false), STAGING_KEPT);
+        assert_eq!(staging_spares_for(3, 64, false, false, false, false), 3);
+    }
+
+    #[test]
+    fn custom_block_staging_pool_packs_fullest_and_caps_idle_spares() {
+        let block = 16 << 20;
+        let mut pool: Pool<u32> = Pool::with_block(STAGING_KEPT, block);
+        let creates = std::cell::Cell::new(0);
+        let make = || {
+            creates.set(creates.get() + 1);
+            Some(creates.get())
+        };
+        let ripe = Ripe { fullest: true, ..Ripe::ALL };
+        // Requests larger than half a 16 MiB staging block are unpooled.
+        assert!(pool.take_ripe_with(8 * 1024 * 1024 + 512, 512, 0, ripe, 1, make).is_none());
+        assert_eq!(creates.get(), 0);
+
+        // Allocate across 3 blocks, return 2 blocks completely after REST, and verify spare cap = 1.
+        let (a, ..) = pool.take_ripe_with(6 << 20, 512, 0, ripe, 1, make).unwrap();
+        let (b, ..) = pool.take_ripe_with(6 << 20, 512, 0, ripe, 1, make).unwrap();
+        let (c, ..) = pool.take_ripe_with(6 << 20, 512, 0, ripe, 1, make).unwrap();
+        let (d, ..) = pool.take_ripe_with(6 << 20, 512, 0, ripe, 1, make).unwrap();
+        assert_eq!(creates.get(), 2);
+        assert_eq!((a.block, b.block, c.block, d.block), (0, 0, 1, 1));
+
+        // Return both pieces of block 1 and the second piece of block 0 (`[6..16)` contiguous),
+        // then verify `fullest` packs both the 4 MiB and 6 MiB allocations into block 0 first.
+        pool.give(b, 10);
+        pool.give(c, 10);
+        pool.give(d, 10);
+        let (reused, ..) = pool.take_ripe_with(4 << 20, 512, 10 + REST, ripe, 1, make).unwrap();
+        assert_eq!(reused.block, 0);
+        // Block 1 became completely empty and stays as the 1 permitted spare.
+        assert_eq!(pool.blocks(), 2);
+
+        // Adding a 3rd block then emptying both block 1 and block 2 drops down to 1 spare.
+        let (e, ..) = pool.take_ripe_with(6 << 20, 512, 10 + REST, ripe, 1, make).unwrap();
+        assert_eq!(e.block, 0);
+        let (f, ..) = pool.take_ripe_with(6 << 20, 512, 10 + REST, ripe, 1, make).unwrap();
+        let (g, ..) = pool.take_ripe_with(6 << 20, 512, 10 + REST, ripe, 1, make).unwrap();
+        let (h, ..) = pool.take_ripe_with(6 << 20, 512, 10 + REST, ripe, 1, make).unwrap();
+        assert_eq!((f.block, g.block, h.block), (1, 1, 2));
+        pool.give(f, 100);
+        pool.give(g, 100);
+        pool.give(h, 100);
+        pool.reclaim(100 + REST, 1, false);
+        assert_eq!(pool.blocks(), 2); // block 0 (full) + 1 spare
     }
 }

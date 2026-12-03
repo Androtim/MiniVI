@@ -209,11 +209,282 @@ pub(crate) struct Shadow {
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
 /// shaders see.
+struct CardStaging {
+    buffer: ID3D12Resource,
+    data: *mut u8,
+}
+
+// SAFETY: D3D12 resource is free-threaded and `data` is its persistent mapping.
+unsafe impl Send for CardStaging {}
+// SAFETY: as above.
+unsafe impl Sync for CardStaging {}
+
+/// CPU-only virtual mirror for a carded copy, reserved up front and committed in
+/// `PAGE` (64 KiB) chunks on first touch. A D3D12 `CardStaging` upload resource
+/// is allocated lazily only if an `own.is_none()` or diagnostic path ever requires it.
+struct CardMirror {
+    base: *mut u8,
+    size: u64,
+    /// Per `PAGE`: `0` = reserved only, `1` = committing, `2` = committed.
+    pages: Box<[AtomicU8]>,
+    #[cfg(test)]
+    fail_commit_from_page: std::sync::atomic::AtomicUsize,
+    staging_lock: Mutex<()>,
+    staging: std::sync::OnceLock<CardStaging>,
+}
+
+// SAFETY: `base` is an owned anonymous allocation valid until `CardMirror::drop`.
+unsafe impl Send for CardMirror {}
+// SAFETY: interior mutability on page states and `staging` is synchronized atomically/via `staging_lock`.
+unsafe impl Sync for CardMirror {}
+
+impl Drop for CardMirror {
+    fn drop(&mut self) {
+        let _ = self.staging.take();
+        if !self.base.is_null() {
+            // SAFETY: `self.base` was returned by `VirtualAlloc(..., MEM_RESERVE, ...)` and has one owner.
+            unsafe {
+                windows_sys::Win32::System::Memory::VirtualFree(
+                    self.base.cast(),
+                    0,
+                    windows_sys::Win32::System::Memory::MEM_RELEASE,
+                );
+            }
+            self.base = std::ptr::null_mut();
+        }
+    }
+}
+
+impl CardMirror {
+    fn reserve(size: u64) -> Option<Self> {
+        use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let alloc_size = size.max(1) as usize;
+        // SAFETY: plain anonymous virtual reservation.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), alloc_size, MEM_RESERVE, PAGE_READWRITE) }.cast::<u8>();
+        if base.is_null() {
+            tracing::warn!(size, "no virtual reservation for card CPU mirror");
+            return None;
+        }
+        let count = (size as usize).div_ceil(PAGE).max(1);
+        let pages = (0..count).map(|_| AtomicU8::new(0)).collect();
+        Some(Self {
+            base,
+            size,
+            pages,
+            #[cfg(test)]
+            fail_commit_from_page: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            staging_lock: Mutex::new(()),
+            staging: std::sync::OnceLock::new(),
+        })
+    }
+
+    fn ensure_committed(&self, from: usize, to: usize) -> bool {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
+        let end = to.min(self.size as usize);
+        if from >= end {
+            return true;
+        }
+        let first = from / PAGE;
+        let last = (end - 1) / PAGE;
+        for page in first..=last {
+            if self.pages[page].load(Ordering::Acquire) == 2 {
+                continue;
+            }
+            loop {
+                match self.pages[page].compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => {
+                        let off = page * PAGE;
+                        let bytes = ((page + 1) * PAGE).min(self.size as usize) - off;
+                        #[cfg(test)]
+                        let inject_oom = page >= self.fail_commit_from_page.load(Ordering::Acquire);
+                        #[cfg(not(test))]
+                        let inject_oom = false;
+                        // SAFETY: `[self.base + off .. +bytes)` lies inside our `MEM_RESERVE` allocation.
+                        let ok = !inject_oom
+                            && unsafe {
+                                !VirtualAlloc(self.base.add(off).cast(), bytes, MEM_COMMIT, PAGE_READWRITE).is_null()
+                            };
+                        self.pages[page].store(if ok { 2 } else { 0 }, Ordering::Release);
+                        if !ok {
+                            tracing::warn!(size = self.size, page, "no commit for card CPU mirror page");
+                            return false;
+                        }
+                        break;
+                    }
+                    Err(2) => break,
+                    Err(1) => std::hint::spin_loop(),
+                    Err(_) => {}
+                }
+            }
+        }
+        true
+    }
+
+    fn range_committed(&self, from: usize, to: usize) -> bool {
+        let end = to.min(self.size as usize);
+        if from >= end {
+            return true;
+        }
+        let first = from / PAGE;
+        let last = (end - 1) / PAGE;
+        (first..=last).all(|p| self.pages[p].load(Ordering::Acquire) == 2)
+    }
+
+    fn range_uncommitted(&self, from: usize, to: usize) -> bool {
+        let end = to.min(self.size as usize);
+        if from >= end {
+            return true;
+        }
+        let first = from / PAGE;
+        let last = (end - 1) / PAGE;
+        (first..=last).all(|p| self.pages[p].load(Ordering::Acquire) == 0)
+    }
+
+    #[cfg(test)]
+    fn committed_pages(&self) -> usize {
+        self.pages.iter().filter(|p| p.load(Ordering::Acquire) == 2).count()
+    }
+
+    /// Copies committed bytes of `[from, end)` from `base` into `out` (length `end - from`),
+    /// zero-filling any pages not yet committed.
+    unsafe fn copy_out(&self, from: usize, out: &mut [u8]) {
+        let mut at = from;
+        let end = (from + out.len()).min(self.size as usize);
+        while at < end {
+            let page = at / PAGE;
+            let next = ((page + 1) * PAGE).min(end);
+            let n = next - at;
+            let dst = &mut out[at - from..at - from + n];
+            if self.pages[page].load(Ordering::Acquire) == 2 {
+                // SAFETY: `page` is committed and `[at, next)` lies in `self.base`.
+                unsafe { std::ptr::copy_nonoverlapping(self.base.add(at), dst.as_mut_ptr(), n) };
+            } else {
+                dst.fill(0);
+            }
+            at = next;
+        }
+    }
+
+    unsafe fn sync_range_to(&self, dst: *mut u8, from: usize, end: usize) {
+        let mut at = from;
+        while at < end {
+            let page = at / PAGE;
+            let next = ((page + 1) * PAGE).min(end);
+            let n = next - at;
+            if self.pages[page].load(Ordering::Acquire) == 2 {
+                // SAFETY: `page` is committed and both buffers span `self.size`.
+                unsafe { std::ptr::copy_nonoverlapping(self.base.add(at), dst.add(at), n) };
+            } else {
+                // SAFETY: `dst` spans `self.size` bytes.
+                unsafe { std::ptr::write_bytes(dst.add(at), 0, n) };
+            }
+            at = next;
+        }
+    }
+
+    fn ensure_staging(&self, host: &crate::host::Host, ranges: &[(usize, usize)]) -> Option<&ID3D12Resource> {
+        let _guard = self.staging_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = self.staging.get() {
+            for &(a, b) in ranges {
+                let end = b.min(self.size as usize);
+                if a < end {
+                    // SAFETY: `existing.data` covers `self.size` bytes.
+                    unsafe { self.sync_range_to(existing.data, a, end) };
+                }
+            }
+            return Some(&existing.buffer);
+        }
+        let (buffer, data) = host.shared_buffer_staging(self.size)?;
+        crate::host::name(&buffer, || "lazy card staging fallback".into());
+        for (page, state) in self.pages.iter().enumerate() {
+            if state.load(Ordering::Acquire) == 2 {
+                let off = page * PAGE;
+                let bytes = ((page + 1) * PAGE).min(self.size as usize) - off;
+                // SAFETY: both `self.base + off` (committed) and `data + off` span `bytes`.
+                unsafe { std::ptr::copy_nonoverlapping(self.base.add(off), data.add(off), bytes) };
+            }
+        }
+        let _ = self.staging.set(CardStaging { buffer, data });
+        self.staging.get().map(|s| &s.buffer)
+    }
+}
+
+enum CardCpu {
+    Virtual(CardMirror),
+    Resource(ID3D12Resource),
+}
+
+impl CardCpu {
+    fn ensure_committed(&self, from: usize, to: usize) -> bool {
+        match self {
+            CardCpu::Virtual(m) => m.ensure_committed(from, to),
+            CardCpu::Resource(_) => true,
+        }
+    }
+
+    fn range_committed(&self, from: usize, to: usize) -> bool {
+        match self {
+            CardCpu::Virtual(m) => m.range_committed(from, to),
+            CardCpu::Resource(_) => true,
+        }
+    }
+
+    fn range_uncommitted(&self, from: usize, to: usize) -> bool {
+        match self {
+            CardCpu::Virtual(m) => m.range_uncommitted(from, to),
+            CardCpu::Resource(_) => false,
+        }
+    }
+
+    fn staging(&self, host: &crate::host::Host, ranges: &[(usize, usize)]) -> Option<&ID3D12Resource> {
+        match self {
+            CardCpu::Virtual(m) => m.ensure_staging(host, ranges),
+            CardCpu::Resource(res) => Some(res),
+        }
+    }
+}
+
+fn lazy_card_staging_allowed(send_own: bool, upcheck: bool, raw: Option<&str>) -> bool {
+    send_own && !upcheck && raw.is_none_or(|v| v.trim() != "0")
+}
+
+fn lazy_card_staging() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        lazy_card_staging_allowed(
+            crate::host::send_own(),
+            crate::host::upcheck::on(),
+            std::env::var("VICTORY_CARD_LAZY_STAGING").ok().as_deref(),
+        )
+    })
+}
+
+fn allocate_card_cpu(
+    host: &crate::host::Host,
+    size: u64,
+    label: impl FnOnce() -> String,
+) -> Option<(CardCpu, *mut u8)> {
+    if lazy_card_staging() {
+        let mirror = CardMirror::reserve(size)?;
+        let data = mirror.base;
+        Some((CardCpu::Virtual(mirror), data))
+    } else {
+        let (staging, data) = host.shared_buffer_staging(size)?;
+        crate::host::name(&staging, label);
+        Some((CardCpu::Resource(staging), data))
+    }
+}
+
+fn bytes_all_zero(bytes: &[u8]) -> bool {
+    let mut chunks = bytes.chunks_exact(8);
+    chunks.all(|c| c == [0; 8]) && chunks.remainder().iter().all(|&b| b == 0)
+}
+
 struct Card {
-    /// The CPU's side, in the PC's memory: what `data` maps. Title memory
-    /// is copied into it as into any copy, and what changed in it goes to
-    /// the card's side before the next submission.
-    staging: ID3D12Resource,
+    /// The CPU's side, in the PC's memory: what `data` maps (plain virtual mirror
+    /// under `send::own()`, or an eager D3D12 resource when `VICTORY_SEND_OWN=0` /
+    /// `VICTORY_UPCOPY_CHECK=1`).
+    staging: CardCpu,
     /// The card side's bytes as they were when the submission's shaders
     /// started, as a hash of each 64 KiB piece in the card's memory too, with
     /// its cached GPU virtual address: a slice of a buffer shared with other
@@ -245,6 +516,30 @@ struct Card {
     /// Byte offset of this copy inside `Shadow::buffer` (0 for standalone
     /// buffers, multiple of 64 MiB for chunks of a reserved BVH arena pool).
     offset: u64,
+}
+
+impl Card {
+    fn new(
+        staging: CardCpu,
+        size: u64,
+        vram_counted: bool,
+        by_address_vram: bool,
+        offset: u64,
+    ) -> Self {
+        Self {
+            staging,
+            before: std::sync::OnceLock::new(),
+            before_lock: Mutex::new(()),
+            dirty: Mutex::default(),
+            sent: Mutex::default(),
+            touched: Default::default(),
+            me: std::sync::OnceLock::new(),
+            size,
+            vram_counted,
+            by_address_vram,
+            offset,
+        }
+    }
 }
 
 /// Whether the host copies of big title buffers are in the card's own
@@ -975,7 +1270,15 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
             done += hi - lo;
             // SAFETY: inside the mapping; nothing is in the air and the
             // submission lock is held.
-            let held = unsafe { std::slice::from_raw_parts(shadow.data.add(lo - start).cast_const(), hi - lo) };
+            let held_buf;
+            let held = if let Some(card) = &shadow.card
+                && !card.staging.range_committed(lo - start, hi - start)
+            {
+                held_buf = shadow.card_held(lo - start, hi - lo);
+                held_buf.as_slice()
+            } else {
+                unsafe { std::slice::from_raw_parts(shadow.data.add(lo - start).cast_const(), hi - lo) }
+            };
             if held == title {
                 continue;
             }
@@ -5409,9 +5712,12 @@ impl Shadow {
                 runs.clear();
                 let title = &mut title_buf[..n];
                 let at = lo - self.start as usize;
+                let carded = self.card.is_some();
+                if let Some(card) = &self.card && !card.staging.ensure_committed(at, at + n) {
+                    return Err(());
+                }
                 // SAFETY: the caller's.
                 let held_slice = unsafe { std::slice::from_raw_parts_mut(held.add(at), n) };
-                let carded = self.card.is_some();
                 if parts == u16::MAX {
                     if !crate::host::read_into(lo as *const u8, title) {
                         return Ok(false);
@@ -5724,9 +6030,18 @@ impl Shadow {
         while at < to {
             let n = SAMPLE.min(to - at);
             if crate::host::read_into(at as *const u8, &mut title[..n]) {
+                let off = at - start;
+                let held_buf;
                 // SAFETY: `[from, to)` lies inside the buffer (`update`),
                 // so these bytes are inside the copy's mapping.
-                let copy = unsafe { std::slice::from_raw_parts(self.data.add(at - start).cast_const(), n) };
+                let copy = if let Some(card) = &self.card
+                    && !card.staging.range_committed(off, off + n)
+                {
+                    held_buf = self.card_held(off, n);
+                    held_buf.as_slice()
+                } else {
+                    unsafe { std::slice::from_raw_parts(self.data.add(off).cast_const(), n) }
+                };
                 let mut map = DIFFERING.lock().unwrap_or_else(|e| e.into_inner());
                 let map = map.get_or_insert_with(Default::default);
                 if copy == &title[..n] {
@@ -5847,8 +6162,8 @@ impl Shadow {
                 runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
             }
         }
-        let bytes = if runs.is_empty() {
-            0
+        let (bytes, missed) = if runs.is_empty() {
+            (0, Vec::new())
         } else {
             let runs = if again_at.is_empty() {
                 runs
@@ -5859,9 +6174,17 @@ impl Shadow {
             self.take_all(runs)
         };
         for i in stamp {
+            if !missed.is_empty() {
+                let p_lo = ((base + i) * PAGE).max(start);
+                let p_hi = ((base + i + 1) * PAGE).min(end);
+                let idx = missed.partition_point(|&(_, m_hi)| m_hi <= p_lo);
+                if missed.get(idx).is_some_and(|&(m_lo, _)| m_lo < p_hi) {
+                    continue;
+                }
+            }
             self.mark_copied(i, now);
         }
-        if crate::watch::light() {
+        if missed.is_empty() && crate::watch::light() {
             // All of the range is in the copy as of this asking.
             let prev1_len = self.ranged[1].1.load(Ordering::Relaxed).saturating_sub(self.ranged[1].0.load(Ordering::Relaxed));
             let update_longest = to - from >= prev1_len;
@@ -5884,15 +6207,23 @@ impl Shadow {
     /// [`Shadow::take`] of `runs` (from, to, known), on several threads if
     /// they are long: the big heap's copy has some 4 MB of them in each of
     /// 14 refreshes a frame, on one thread while the others had nothing.
-    fn take_all(&self, runs: Vec<(usize, usize, bool)>) -> usize {
+    /// Returns `(copied_bytes, missed_ranges)` where `missed_ranges` records
+    /// `[a, b)` intervals that failed `ensure_committed`.
+    fn take_all(&self, runs: Vec<(usize, usize, bool)>) -> (usize, Vec<(usize, usize)>) {
         const LONG: usize = 256 << 10;
         const PART: usize = 128 << 10;
-        let bytes = runs.iter().map(|r| r.1 - r.0).sum();
+        let bytes: usize = runs.iter().map(|r| r.1 - r.0).sum();
         if bytes < LONG || !crate::watch::light() {
+            let mut copied = 0usize;
+            let mut missed = Vec::new();
             for (from, to, known) in runs {
-                self.take(from, to, known);
+                let got = self.take(from, to, known);
+                copied += got;
+                if got < to - from {
+                    missed.push((from + got, to));
+                }
             }
-            return bytes;
+            return (copied, missed);
         }
         let mut parts = Vec::with_capacity(bytes / PART + runs.len());
         for (from, to, known) in runs {
@@ -5900,15 +6231,24 @@ impl Shadow {
             while at < to {
                 // Whole pages to a part.
                 let next = ((at / PAGE) * PAGE + PART).min(to);
-                parts.push((at, next, known));
+                parts.push((at, next, known, std::sync::atomic::AtomicUsize::new(0)));
                 at = next;
             }
         }
         crate::land::each_wide_sub(parts.len(), &|i| {
-            let (from, to, known) = parts[i];
-            self.take(from, to, known);
+            let (from, to, known, ref got) = parts[i];
+            got.store(self.take(from, to, known), Ordering::Relaxed);
         });
-        bytes
+        let mut copied = 0usize;
+        let mut missed = Vec::new();
+        for (from, to, _, got) in parts {
+            let got = got.into_inner();
+            copied += got;
+            if got < to - from {
+                missed.push((from + got, to));
+            }
+        }
+        (copied, missed)
     }
 
     /// What shaders wrote in `[from, to)` (offsets) was put into title memory.
@@ -5958,10 +6298,15 @@ impl Shadow {
         }
         let mut dirty_runs: Vec<(usize, usize)> = Vec::new();
         let (mut echo_same, mut echo_diff) = (0u64, 0u64);
+        let mut copied_to = from;
         TITLE.with_borrow_mut(|title| {
-            for (from, to, noted) in runs {
+            'runs: for (from, to, noted) in runs {
                 if !noted {
-                    self.copy(from, to);
+                    let got = self.copy(from, to);
+                    copied_to = from + got;
+                    if got < to - from {
+                        break 'runs;
+                    }
                     continue;
                 }
                 title.resize(to - from, 0);
@@ -5970,6 +6315,11 @@ impl Shadow {
                 let mut at = from;
                 while at < to {
                     let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
+                    if let Some(card) = &self.card
+                        && !card.staging.ensure_committed(at - start, next - start)
+                    {
+                        break 'runs;
+                    }
                     let title = &title[at - from..next - from];
                     // SAFETY: inside the mapping of the copy's CPU side, which
                     // nothing else reads or writes there: no shader's range
@@ -5987,6 +6337,7 @@ impl Shadow {
                         }
                     }
                     at = next;
+                    copied_to = at;
                 }
             }
         });
@@ -6000,7 +6351,7 @@ impl Shadow {
             self.changed_runs(dirty_runs.iter().copied());
             self.card_changed_runs(dirty_runs.into_iter());
         }
-        to - from
+        copied_to - from
     }
 
     /// Copies title memory `[from, to)` (inside the buffer) into the copy;
@@ -6022,6 +6373,7 @@ impl Shadow {
         let upcheck = crate::host::upcheck::on();
         let (mut send_total, mut send_unchanged, mut send_bytes, mut send_runs) = (0u64, 0u64, 0u64, 0u64);
         let mut all_runs: Vec<(usize, usize)> = Vec::new();
+        let mut copied_to = from;
         TITLE.with_borrow_mut(|title| {
             title.resize(TAKE_CHUNK.min(to - from), 0);
             let mut at = from;
@@ -6030,44 +6382,67 @@ impl Shadow {
                 let title = &mut title[..n];
                 // (Pages that are not there read as zeros.)
                 crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
-                // SAFETY: inside the mapping of the copy's CPU side, which
-                // nothing else reads or writes there (the card copies from
-                // it): no shader's range holds it, and the parts of a
-                // refresh lie apart.
-                let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
-                let was = upcheck.then(|| held.to_vec());
+                let off = at - start;
                 if whole {
+                    if !card.staging.ensure_committed(off, off + n) {
+                        break;
+                    }
+                    // SAFETY: inside the mapping of the copy's CPU side, which
+                    // nothing else reads or writes there (the card copies from
+                    // it): no shader's range holds it, and the parts of a
+                    // refresh lie apart.
+                    let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(off), n) };
+                    let was = upcheck.then(|| held.to_vec());
                     held.copy_from_slice(title);
                     send_bytes += n as u64;
                     send_runs += 1;
+                    if let Some(was) = was {
+                        crate::host::upcheck::note(self.id, off, &was, held);
+                    }
+                } else if !card.staging.range_committed(off, off + n)
+                    && card.staging.range_uncommitted(off, off + n)
+                    && bytes_all_zero(title)
+                {
+                    send_unchanged += n as u64;
                 } else {
+                    if !card.staging.ensure_committed(off, off + n) {
+                        break;
+                    }
+                    // SAFETY: inside the mapping of the copy's CPU side, which
+                    // nothing else reads or writes there (the card copies from
+                    // it): no shader's range holds it, and the parts of a
+                    // refresh lie apart.
+                    let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(off), n) };
+                    let was = upcheck.then(|| held.to_vec());
                     let runs = word_runs(at, title, held);
                     if runs.is_empty() {
                         send_unchanged += n as u64;
                     } else {
                         send_runs += runs.len() as u64;
-                        let base = at - start;
                         for (a, len) in runs {
                             held[a..a + len].copy_from_slice(&title[a..a + len]);
                             send_bytes += len as u64;
-                            let (c0, c1) = (base + a, base + a + len);
+                            let (c0, c1) = (off + a, off + a + len);
                             match all_runs.last_mut() {
                                 Some(last) if c0 <= last.1 => last.1 = last.1.max(c1),
                                 _ => all_runs.push((c0, c1)),
                             }
                         }
                     }
-                }
-                if let Some(was) = was {
-                    crate::host::upcheck::note(self.id, at - start, &was, held);
+                    if let Some(was) = was {
+                        crate::host::upcheck::note(self.id, off, &was, held);
+                    }
                 }
                 send_total += n as u64;
                 at += n;
+                copied_to = at;
             }
         });
         if whole {
-            self.changed(from - start, to - start);
-            self.card_changed(from - start, to - start);
+            if copied_to > from {
+                self.changed(from - start, copied_to - start);
+                self.card_changed(from - start, copied_to - start);
+            }
         } else if !all_runs.is_empty() {
             self.changed_runs(all_runs.iter().copied());
             self.card_changed_runs(all_runs.into_iter());
@@ -6084,7 +6459,7 @@ impl Shadow {
         if send_runs != 0 {
             SEND[3].fetch_add(send_runs, Ordering::Relaxed);
         }
-        to - from
+        copied_to - from
     }
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
@@ -6101,6 +6476,12 @@ impl Shadow {
             if mode != 0 {
                 return self.copy_filtered(from, to, mode == 2);
             }
+        }
+        if from < to
+            && let Some(card) = &self.card
+            && !card.staging.ensure_committed(from - start, to - start)
+        {
+            return 0;
         }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
@@ -6228,6 +6609,11 @@ impl Shadow {
 
     /// Offsets `[from, to)` go up again whole, as the CPU's side has them.
     pub(crate) fn resend(&self, from: usize, to: usize) {
+        if let Some(card) = &self.card
+            && !card.staging.ensure_committed(from, to)
+        {
+            return;
+        }
         self.card_changed(from, to);
     }
 
@@ -6319,7 +6705,10 @@ impl Shadow {
         let _merging = self
             .merging
             .write_mask(range_stripe_mask(self.start as usize + from, self.start as usize + to));
-        if self.card.is_some() {
+        if let Some(card) = &self.card {
+            if !card.staging.ensure_committed(from, to) {
+                return;
+            }
             // SAFETY: inside the mapping of the CPU's side, in a range no
             // refresh writes; the lock keeps the landing out.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.add(from), bytes.len()) };
@@ -6339,12 +6728,25 @@ impl Shadow {
     /// at offsets `[at, at + len)` (cut to the copy).
     pub(crate) fn card_held(&self, at: usize, len: usize) -> Vec<u8> {
         let to = (at + len).min(self.len as usize);
-        if self.card.is_none() || at >= to {
+        let Some(card) = &self.card else {
+            return Vec::new();
+        };
+        if at >= to {
             return Vec::new();
         }
-        // SAFETY: inside the mapping; the caller holds the submission lock,
-        // under which it is written but for what is being landed.
-        unsafe { std::slice::from_raw_parts(self.data.add(at).cast_const(), to - at) }.to_vec()
+        match &card.staging {
+            CardCpu::Virtual(mirror) => {
+                let mut out = vec![0u8; to - at];
+                // SAFETY: `to <= self.len <= mirror.size`; reads committed pages and zero-fills uncommitted ones.
+                unsafe { mirror.copy_out(at, &mut out) };
+                out
+            }
+            CardCpu::Resource(_) => {
+                // SAFETY: inside the mapping; the caller holds the submission lock,
+                // under which it is written but for what is being landed.
+                unsafe { std::slice::from_raw_parts(self.data.add(at).cast_const(), to - at) }.to_vec()
+            }
+        }
     }
 
     /// Diagnostics: the offsets whose bytes have not gone to the card's side
@@ -6353,12 +6755,25 @@ impl Shadow {
         self.card.as_ref().map_or_else(Vec::new, |c| c.dirty.lock().unwrap_or_else(|e| e.into_inner()).clone())
     }
 
-    /// Of a copy in the card's memory: the CPU's side (PC memory), the
-    /// card side's bytes from before if made yet, and their size.
-    pub(crate) fn card_sides(&self) -> Option<(&ID3D12Resource, Option<&ID3D12Resource>, u64)> {
+    /// Of a copy in the card's memory: `Some(before)` (the card side's piece-hash
+    /// resource if created yet) without allocating a D3D12 staging resource.
+    pub(crate) fn card_before_buffer(&self) -> Option<Option<&ID3D12Resource>> {
         let card = self.card.as_ref()?;
-        let before = card.before.get().map(|b| &b.buffer);
-        Some((&card.staging, before, card.size))
+        Some(card.before.get().map(|b| &b.buffer))
+    }
+
+    /// Whether this copy is carded and already has its `before` piece-hash resource.
+    #[inline]
+    pub(crate) fn card_has_before(&self) -> bool {
+        self.card.as_ref().is_some_and(|c| c.before.get().is_some())
+    }
+
+    /// Lazily resolves (or allocates and syncs from the virtual mirror) a D3D12
+    /// `ID3D12Resource` CPU-side staging buffer for `ranges` when an `own.is_none()`
+    /// fallback or diagnostic path requires GPU-readable staging.
+    pub(crate) fn card_staging(&self, host: &crate::host::Host, ranges: &[(usize, usize)]) -> Option<&ID3D12Resource> {
+        let card = self.card.as_ref()?;
+        card.staging.staging(host, ranges)
     }
 
     /// Byte offset inside `self.buffer` where this copy's card memory starts
@@ -6508,7 +6923,10 @@ impl Shadow {
     /// Returns the bytes written to title memory.
     pub(crate) fn card_merge(&self, at: usize, gpu: &[u8], title: &mut Vec<u8>) -> usize {
         let start = self.start as usize;
-        if self.card.is_none() || at + gpu.len() > self.len as usize {
+        let Some(card) = &self.card else {
+            return 0;
+        };
+        if at + gpu.len() > self.len as usize || !card.staging.ensure_committed(at, at + gpu.len()) {
             return 0;
         }
         // SAFETY: inside the mapping (checked above); only the submitting
@@ -6573,7 +6991,7 @@ impl Shadow {
         let Some(card) = &self.card else {
             return 0;
         };
-        if at + gpu.len() > self.len as usize {
+        if at + gpu.len() > self.len as usize || !card.staging.ensure_committed(at, at + gpu.len()) {
             return 0;
         }
         let _side = self.before.lock().unwrap_or_else(|e| e.into_inner());
@@ -6624,7 +7042,7 @@ impl Shadow {
         let mut shadow = Shadow::new(none(), data, 0, start, len);
         if card {
             shadow.card = Some(Card {
-                staging: none(),
+                staging: CardCpu::Resource(none()),
                 before: std::sync::OnceLock::new(),
                 before_lock: Mutex::new(()),
                 dirty: Mutex::default(),
@@ -6707,7 +7125,7 @@ impl Shadow {
         };
         let mut put = 0;
         for &(lo, hi, now) in pieces {
-            if lo >= hi || hi > self.len as usize {
+            if lo >= hi || hi > self.len as usize || !card.staging.ensure_committed(lo, hi) {
                 continue;
             }
             let near: Vec<(usize, usize)> = skip.iter().copied().filter(|&(a, b)| a < hi && b > lo).collect();
@@ -6788,7 +7206,6 @@ impl Shadow {
 #[cfg(test)]
 mod land_tests {
     use super::{Card, PIECE, Shadow};
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     /// A copy in the card's memory of title memory at `title` (its card side
@@ -6798,19 +7215,13 @@ mod land_tests {
         // SAFETY: the mapping, `len` bytes.
         unsafe { std::ptr::write_bytes(data, 0, len) };
         let mut shadow = Shadow::new(buffer.clone(), data, 0, title as u64, len as u64);
-        shadow.card = Some(Card {
-            staging: buffer,
-            before: std::sync::OnceLock::new(),
-            before_lock: Mutex::new(()),
-            dirty: Mutex::default(),
-            sent: Mutex::default(),
-                touched: Default::default(),
-                me: std::sync::OnceLock::new(),
-            size: len as u64,
-            vram_counted: false,
-            by_address_vram: false,
-            offset: 0,
-        });
+        shadow.card = Some(Card::new(
+            super::CardCpu::Resource(buffer),
+            len as u64,
+            false,
+            false,
+            0,
+        ));
         Some(shadow)
     }
 
@@ -7359,41 +7770,28 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // memory, and the CPU-side staging buffer skips per-buffer `mapped()`.
         let on_card = card_for(size);
         let host = host()?;
-        let Some((buffer, data)) = (if on_card.is_some() {
-            host.shared_buffer_staging(size)
-        } else {
-            host.shared_buffer(size)
-        }) else {
-            if on_card.is_some() {
-                CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
-            }
-            return None;
-        };
-        crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
-        let (buffer, card) = match on_card {
+        let (buffer, data, card) = match on_card {
             Some(on_card) => {
+                let Some((staging, data)) = allocate_card_cpu(host, size, || {
+                    format!("title buffer {:#x}+{len:#x}, the CPU's side", key.0)
+                }) else {
+                    CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+                    return None;
+                };
                 crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
                 tracing::info!(
                     start = format_args!("{:#x}", key.0),
                     len,
                     "a buffer's host copy is in the card's memory"
                 );
-                let card = Card {
-                    staging: buffer,
-                    before: std::sync::OnceLock::new(),
-                    before_lock: Mutex::new(()),
-                    dirty: Mutex::default(),
-                    sent: Mutex::default(),
-                touched: Default::default(),
-                me: std::sync::OnceLock::new(),
-                    size,
-                    vram_counted: true,
-                    by_address_vram: false,
-                    offset: 0,
-                };
-                (on_card, Some(card))
+                let card = Card::new(staging, size, true, false, 0);
+                (on_card, data, Some(card))
             }
-            None => (buffer, None),
+            None => {
+                let (buffer, data) = host.shared_buffer(size)?;
+                crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
+                (buffer, data, None)
+            }
         };
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -7638,7 +8036,9 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // At most so much on the card's own memory (scaled by VRAM unless
     // `VICTORY_MEMORY_CARD_MB` says otherwise), and while it has room; past
     // that the side shaders see is in the PC's memory.
-    let (staging, data) = host.shared_buffer_staging(len)?;
+    let (staging, data) = allocate_card_cpu(host, len, || {
+        format!("title memory {start:#x}+{len:#x} by address, the CPU's side")
+    })?;
     let reserved = by_address_budget(host, len);
     let on_card = if reserved {
         let buf = host.uav_buffer(len);
@@ -7654,7 +8054,6 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         Some(buffer) => buffer,
         None => host.shared_buffer(len)?.0,
     };
-    crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address"));
     // Count only actual VRAM-backed allocations in `WINDOW_CARD_BYTES` so RAM
     // fallbacks never poison VRAM window budgeting.
@@ -7666,19 +8065,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.changes_only.store(true, Ordering::Relaxed);
-    shadow.card = Some(Card {
-        staging,
-        before: std::sync::OnceLock::new(),
-        before_lock: Mutex::new(()),
-        dirty: Mutex::default(),
-        sent: Mutex::default(),
-        touched: Default::default(),
-        me: std::sync::OnceLock::new(),
-        size: len,
-        vram_counted: has_vram,
-        by_address_vram: has_vram,
-        offset: 0,
-    });
+    shadow.card = Some(Card::new(staging, len, has_vram, has_vram, 0));
     let shadow = Arc::new(shadow);
     carded(&shadow);
     Some(shadow)
@@ -7701,7 +8088,9 @@ pub(crate) fn by_address_in(
     if !by_address_budget(host, len) {
         return None;
     }
-    let Some((staging, data)) = host.shared_buffer_staging(len) else {
+    let Some((staging, data)) = allocate_card_cpu(host, len, || {
+        format!("title memory {start:#x}+{len:#x} in arena pool, the CPU's side")
+    }) else {
         BY_ADDRESS_USED.fetch_sub(len, Ordering::Relaxed);
         return None;
     };
@@ -7710,25 +8099,12 @@ pub(crate) fn by_address_in(
         return None;
     };
     WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
-    crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} in arena pool, the CPU's side"));
     // SAFETY: live reserved buffer, in-bounds offset.
     let gpu = unsafe { reserved.GetGPUVirtualAddress() } + offset;
     let mut shadow = Shadow::new(reserved, data, gpu, start, len);
     shadow.window = true;
     shadow.changes_only.store(true, Ordering::Relaxed);
-    shadow.card = Some(Card {
-        staging,
-        before: std::sync::OnceLock::new(),
-        before_lock: Mutex::new(()),
-        dirty: Mutex::default(),
-        sent: Mutex::default(),
-        touched: Default::default(),
-        me: std::sync::OnceLock::new(),
-        size: len,
-        vram_counted: true,
-        by_address_vram: true,
-        offset,
-    });
+    shadow.card = Some(Card::new(staging, len, true, true, offset));
     let shadow = Arc::new(shadow);
     carded(&shadow);
     Some((shadow, heap))
@@ -7809,36 +8185,23 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     // buffer there, and the CPU-side staging buffer skips per-buffer `mapped()`.
     let on_card = window_card_for(len);
     let host = host()?;
-    let Some((buffer, data)) = (if on_card.is_some() {
-        host.shared_buffer_staging(len)
-    } else {
-        host.shared_buffer(len)
-    }) else {
-        if on_card.is_some() {
-            WINDOW_CARD_BYTES.fetch_sub(len, Ordering::Relaxed);
-        }
-        return None;
-    };
-    crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
-    let (buffer, card) = match on_card {
+    let (buffer, data, card) = match on_card {
         Some(on_card) => {
-            crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
-            let card = Card {
-                staging: buffer,
-                before: std::sync::OnceLock::new(),
-                before_lock: Mutex::new(()),
-                dirty: Mutex::default(),
-                sent: Mutex::default(),
-                touched: Default::default(),
-                me: std::sync::OnceLock::new(),
-                size: len,
-                vram_counted: true,
-                by_address_vram: false,
-                offset: 0,
+            let Some((staging, data)) = allocate_card_cpu(host, len, || {
+                format!("title memory {start:#x}+{len:#x}, the CPU's side")
+            }) else {
+                WINDOW_CARD_BYTES.fetch_sub(len, Ordering::Relaxed);
+                return None;
             };
-            (on_card, Some(card))
+            crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
+            let card = Card::new(staging, len, true, false, 0);
+            (on_card, data, Some(card))
         }
-        None => (buffer, None),
+        None => {
+            let (buffer, data) = host.shared_buffer(len)?;
+            crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
+            (buffer, data, None)
+        }
     };
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -8768,5 +9131,175 @@ mod copy_filter_tests {
             assert_ne!(block_hash(&mutated), h_short, "missed short-block flip at byte {pos}");
         }
         assert_ne!(block_hash(&[0u8; 16]), block_hash(&[0u8; 24]));
+    }
+}
+
+#[cfg(test)]
+mod card_staging_tests {
+    use super::*;
+
+    #[test]
+    fn lazy_card_staging_policy_respects_send_own_upcheck_and_override() {
+        assert!(lazy_card_staging_allowed(true, false, None));
+        assert!(lazy_card_staging_allowed(true, false, Some("1")));
+        assert!(!lazy_card_staging_allowed(true, false, Some("0")));
+        assert!(!lazy_card_staging_allowed(true, false, Some(" 0 ")));
+        assert!(!lazy_card_staging_allowed(false, false, None));
+        assert!(!lazy_card_staging_allowed(false, false, Some("1")));
+        assert!(!lazy_card_staging_allowed(true, true, None));
+    }
+
+    #[test]
+    fn card_mirror_commits_only_touched_pages_and_syncs_cleanly() {
+        let len = (PAGE * 4) as u64;
+        let mirror = CardMirror::reserve(len).expect("virtual reserve");
+        assert_eq!(mirror.committed_pages(), 0);
+        assert!(mirror.range_uncommitted(0, PAGE * 4));
+
+        // Commit only page 1 (overlapping [PAGE - 4, PAGE + 8]) and page 3.
+        assert!(mirror.ensure_committed(PAGE + 4, PAGE + 12));
+        assert_eq!(mirror.committed_pages(), 1);
+        assert!(mirror.range_uncommitted(0, PAGE));
+        assert!(mirror.range_committed(PAGE, PAGE * 2));
+        assert!(mirror.range_uncommitted(PAGE * 2, PAGE * 4));
+
+        // SAFETY: page 1 is committed above.
+        unsafe {
+            std::slice::from_raw_parts_mut(mirror.base.add(PAGE), 8)
+                .copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44]);
+        }
+
+        // Uncommitted pages read as zero in `copy_out` and `sync_range_to`.
+        let mut out = vec![0xFFu8; 16];
+        // SAFETY: `mirror` spans 4 * PAGE bytes.
+        unsafe { mirror.copy_out(PAGE - 8, &mut out) };
+        assert_eq!(&out[0..8], &[0u8; 8]);
+        assert_eq!(&out[8..16], &[0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44]);
+
+        let mut synced = vec![0xEEu8; PAGE * 4];
+        // SAFETY: `synced` covers `len` bytes.
+        unsafe { mirror.sync_range_to(synced.as_mut_ptr(), PAGE - 4, PAGE + 12) };
+        assert_eq!(&synced[PAGE - 4..PAGE], &[0u8; 4]);
+        assert_eq!(&synced[PAGE..PAGE + 8], &[0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44]);
+        assert_eq!(&synced[PAGE + 8..PAGE + 12], &[0u8; 4]);
+    }
+
+    fn unbacked_virtual_shadow(start: u64, len: u64) -> Arc<Shadow> {
+        // SAFETY: dummy handle never called in CPU-only mirror tests.
+        let none = || unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
+        let mirror = CardMirror::reserve(len).expect("virtual reserve");
+        let data = mirror.base;
+        let mut shadow = Shadow::new(none(), data, 0, start, len);
+        shadow.card = Some(Card {
+            staging: CardCpu::Virtual(mirror),
+            before: std::sync::OnceLock::new(),
+            before_lock: Mutex::new(()),
+            dirty: Mutex::default(),
+            sent: Mutex::default(),
+            touched: Default::default(),
+            me: std::sync::OnceLock::new(),
+            size: len.next_multiple_of(PIECE as u64),
+            vram_counted: false,
+            by_address_vram: false,
+            offset: 0,
+        });
+        let shadow = Arc::new(shadow);
+        std::mem::forget(shadow.clone());
+        shadow
+    }
+
+    /// Regression for `[P2]` #1: `card_held(at, len)` takes a length, not an end offset.
+    #[test]
+    fn card_held_returns_exact_len_past_start() {
+        let len = (PAGE * 4) as u64;
+        let shadow = unbacked_virtual_shadow(0x2000_0000, len);
+        let CardCpu::Virtual(mirror) = &shadow.card.as_ref().unwrap().staging else {
+            unreachable!();
+        };
+        assert!(mirror.ensure_committed(PAGE, PAGE * 2));
+        // SAFETY: page 1 is committed above.
+        unsafe { std::ptr::write_bytes(mirror.base.add(PAGE), 0x5Au8, PAGE) };
+
+        let page1 = shadow.card_held(PAGE, PAGE);
+        assert_eq!(page1.len(), PAGE);
+        assert!(page1.iter().all(|&b| b == 0x5A));
+
+        let page2 = shadow.card_held(PAGE * 2, PAGE);
+        assert_eq!(page2.len(), PAGE);
+        assert!(page2.iter().all(|&b| b == 0));
+    }
+
+    /// Regression for `[P2]` #2: `Shadow::copy_stale` must not mark `copied` epochs
+    /// or update `ranged` for pages whose `CardMirror::ensure_committed` failed.
+    #[test]
+    fn copy_stale_skips_mark_copied_and_ranged_when_ensure_committed_fails() {
+        let mut backing_raw = vec![0x3Cu8; 5 * PAGE];
+        let align_off = backing_raw.as_ptr().align_offset(PAGE);
+        let backing = &mut backing_raw[align_off..align_off + 4 * PAGE];
+        let base_addr = backing.as_ptr() as usize;
+
+        // Path A: chunked `Shadow::take` (`changes_only == true`) fails midway at page 2.
+        let shadow = unbacked_virtual_shadow(base_addr as u64, (4 * PAGE) as u64);
+        shadow.changes_only.store(true, Ordering::Relaxed);
+        let CardCpu::Virtual(mirror) = &shadow.card.as_ref().unwrap().staging else {
+            unreachable!();
+        };
+        mirror.fail_commit_from_page.store(2, Ordering::Release);
+
+        let copied = shadow.copy_stale(base_addr, base_addr + 4 * PAGE, 10, &[]);
+        assert_eq!(copied, 2 * PAGE);
+        assert_eq!(shadow.copied[0].load(Ordering::Acquire), 10);
+        assert_eq!(shadow.copied[1].load(Ordering::Acquire), 10);
+        assert_eq!(shadow.copied[2].load(Ordering::Acquire), 0);
+        assert_eq!(shadow.copied[3].load(Ordering::Acquire), 0);
+        assert_eq!(shadow.uncopied_pages.load(Ordering::Acquire), 2);
+        assert_eq!(shadow.ranged[0].2.load(Ordering::Relaxed), 0);
+
+        // Once commit succeeds, the remaining pages are copied and `ranged` advances.
+        mirror.fail_commit_from_page.store(usize::MAX, Ordering::Release);
+        let copied_retry = shadow.copy_stale(base_addr, base_addr + 4 * PAGE, 11, &[]);
+        assert_eq!(copied_retry, 2 * PAGE);
+        assert_eq!(shadow.copied[2].load(Ordering::Acquire), 11);
+        assert_eq!(shadow.copied[3].load(Ordering::Acquire), 11);
+        assert_eq!(shadow.uncopied_pages.load(Ordering::Acquire), 0);
+        if crate::watch::light() {
+            assert_eq!(shadow.ranged[0].2.load(Ordering::Relaxed), 11);
+        }
+
+        // Path B: whole `Shadow::copy` (`changes_only == false`, `!send_changed()`):
+        // B1: `< LONG` (3 pages) fails whole single-run `ensure_committed` -> 0 bytes, 0 marked.
+        // B2: `>= LONG` (4 pages, split into 2 parts) commits part 0 (`2 * PAGE`) and fails part 1.
+        if !send_changed() {
+            let seq = unbacked_virtual_shadow(base_addr as u64, (3 * PAGE) as u64);
+            let CardCpu::Virtual(seq_mirror) = &seq.card.as_ref().unwrap().staging else {
+                unreachable!();
+            };
+            seq_mirror.fail_commit_from_page.store(2, Ordering::Release);
+            let copied_seq = seq.copy_stale(base_addr, base_addr + 3 * PAGE, 15, &[]);
+            assert_eq!(copied_seq, 0);
+            assert!(seq.copied.iter().all(|c| c.load(Ordering::Acquire) == 0));
+            assert_eq!(seq.uncopied_pages.load(Ordering::Acquire), 3);
+            assert_eq!(seq.ranged[0].2.load(Ordering::Relaxed), 0);
+
+            let wide = unbacked_virtual_shadow(base_addr as u64, (4 * PAGE) as u64);
+            let CardCpu::Virtual(wide_mirror) = &wide.card.as_ref().unwrap().staging else {
+                unreachable!();
+            };
+            wide_mirror.fail_commit_from_page.store(2, Ordering::Release);
+            let copied_wide = wide.copy_stale(base_addr, base_addr + 4 * PAGE, 16, &[]);
+            let expected_wide = if crate::watch::light() { 2 * PAGE } else { 0 };
+            assert_eq!(copied_wide, expected_wide);
+            if crate::watch::light() {
+                assert_eq!(wide.copied[0].load(Ordering::Acquire), 16);
+                assert_eq!(wide.copied[1].load(Ordering::Acquire), 16);
+            }
+            assert_eq!(wide.copied[2].load(Ordering::Acquire), 0);
+            assert_eq!(wide.copied[3].load(Ordering::Acquire), 0);
+            assert_eq!(
+                wide.uncopied_pages.load(Ordering::Acquire),
+                if crate::watch::light() { 2 } else { 4 }
+            );
+            assert_eq!(wide.ranged[0].2.load(Ordering::Relaxed), 0);
+        }
     }
 }

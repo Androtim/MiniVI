@@ -22,7 +22,7 @@ pub(super) struct PreludePlan {
     aliasing: Vec<D3D12_RESOURCE_BARRIER>,
     to_copy: Vec<D3D12_RESOURCE_BARRIER>,
     syncs: Vec<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>, bool)>,
-    uploads: Vec<(crate::texture::PreludeUpload, bool)>,
+    uploads: Vec<(crate::texture::PreludeUpload, crate::texture::StagedCpu, bool)>,
     barriers: Vec<D3D12_RESOURCE_BARRIER>,
 }
 
@@ -35,7 +35,7 @@ unsafe impl Sync for PreludePlan {}
 impl HostList {
     /// Plans resource state transitions and depth-twin / upload copies ahead of
     /// [`HostList::record_prelude`], returning `None` when the list needs no prelude.
-    pub(super) fn plan_prelude(&self, uploads: Vec<(crate::texture::PreludeUpload, bool)>) -> Option<PreludePlan> {
+    pub(super) fn plan_prelude(&self, uploads: Vec<(crate::texture::PreludeUpload, crate::texture::StagedCpu, bool)>) -> Option<PreludePlan> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -86,7 +86,7 @@ impl HostList {
         // destination state, and from there to the state the list starts
         // with (back to its real state if the list does not use it).
         let mut aliasing = Vec::new();
-        for (upload, first_upload) in &uploads {
+        for (upload, _, first_upload) in &uploads {
             let copy = &upload.copy;
             let key = std::sync::Arc::as_ptr(copy) as usize;
             // A texture cut from a block may lie where another did: what the
@@ -167,8 +167,8 @@ impl HostList {
                 for (depth, twin, colour) in &plan.syncs {
                     record_twin_copy(list, &depth.texture, twin, *colour);
                 }
-                for (upload, _) in &plan.uploads {
-                    upload.record(list);
+                for (upload, cpu, _) in &plan.uploads {
+                    upload.record_with(list, cpu);
                 }
                 if !plan.barriers.is_empty() {
                     list.ResourceBarrier(&plan.barriers);

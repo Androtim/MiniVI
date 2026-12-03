@@ -5803,7 +5803,7 @@ mod prelude;
 mod reserved;
 mod send;
 mod sizes;
-pub(crate) use send::{goes_as_words, words_under};
+pub(crate) use send::{goes_as_words, own as send_own, words_under};
 pub(crate) use sizes::settle_for_present as settle_sizes_for_present;
 mod sweep;
 pub(crate) use sweep::bury_lag;
@@ -6544,10 +6544,13 @@ impl Host {
                         own.record(self, list, &dirty, |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)));
                     }
                     for (shadow, ranges) in &dirty {
-                        let Some((staging, before, _)) = shadow.card_sides() else {
+                        let Some(before) = shadow.card_before_buffer() else {
                             continue;
                         };
-                        if own.is_none() {
+                        if own.is_none() && !ranges.is_empty() {
+                            let Some(staging) = shadow.card_staging(self, ranges) else {
+                                continue;
+                            };
                             let card_off = shadow.card_offset();
                             for &(a, b) in ranges.iter() {
                                 list.CopyBufferRegion(&shadow.buffer, card_off + a as u64, staging, a as u64, (b - a) as u64);
@@ -6716,7 +6719,7 @@ impl Host {
                 }
                 &sorted[..write]
             };
-            let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
+            let twin = shadow.card_has_before();
             let lazy_copy = twin && lazy::on(shadow);
             let start = shadow.span().0 as usize;
             for &(from, to) in merged {
@@ -6762,7 +6765,7 @@ impl Host {
             }
         }
         for (shadow, from, len) in &looked {
-            let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
+            let twin = shadow.card_has_before();
             if let Some(span) = shadow.card_span(*from, from + len)
                 && twin
                 && u64::from(at + span.pieces) * 4 <= work.differs.2
@@ -6783,7 +6786,7 @@ impl Host {
             let mut copies: Vec<&Arc<crate::shadow::Shadow>> = Vec::new();
             for shadow in declared.iter().map(|d| &d.0).chain(plan._synced.iter()) {
                 if lazy::on(shadow)
-                    && shadow.card_sides().is_some_and(|(_, before, _)| before.is_some())
+                    && shadow.card_has_before()
                     && !copies.iter().any(|s| Arc::ptr_eq(s, shadow))
                 {
                     copies.push(shadow);
@@ -8456,7 +8459,7 @@ impl Host {
                 uploads = claimed;
             }
             if crate::descriptor::host::show_uploaded() {
-                for (upload, _) in &uploads {
+                for (upload, ..) in &uploads {
                     upload
                         .copy
                         .uploaded_in
@@ -10351,7 +10354,7 @@ impl HostList {
     /// host copy. Their staging buffers are refreshed first (those the
     /// submission's steps left pending). Ported from
     /// Belobug/VIctory-Belobug-AMD 5d6bd84.
-    fn prelude_uploads(&self, batch: &mut Batch) -> Vec<(crate::texture::PreludeUpload, bool)> {
+    fn prelude_uploads(&self, batch: &mut Batch) -> Vec<(crate::texture::PreludeUpload, crate::texture::StagedCpu, bool)> {
         let waiting = self.deferred().prelude_uploads.clone();
         if waiting.is_empty() {
             return Vec::new();
@@ -10360,11 +10363,11 @@ impl HostList {
         waiting
             .into_iter()
             .filter_map(|upload| {
-                let first = upload.finish_refresh();
+                let res = upload.finish_refresh(self);
                 if upload.was_hoisted() {
-                    crate::texture::hoist::own_list(first.is_some());
+                    crate::texture::hoist::own_list(res.is_some());
                 }
-                first.map(|first| (upload, first))
+                res.map(|(cpu, first)| (upload, cpu, first))
             })
             .collect()
     }
@@ -10376,7 +10379,7 @@ impl HostList {
         &self,
         batch: &mut Batch,
         hoisted: Vec<crate::texture::PreludeUpload>,
-    ) -> Vec<(crate::texture::PreludeUpload, bool)> {
+    ) -> Vec<(crate::texture::PreludeUpload, crate::texture::StagedCpu, bool)> {
         for upload in &hoisted {
             let staging = upload.staging();
             if batch.texture_due(&staging) {
@@ -10387,11 +10390,11 @@ impl HostList {
         let total = hoisted.len();
         let claimed: Vec<_> = hoisted
             .into_iter()
-            .filter_map(|upload| upload.finish_refresh().map(|first| (upload, first)))
+            .filter_map(|upload| upload.finish_refresh(self).map(|(cpu, first)| (upload, cpu, first)))
             .collect();
         crate::texture::hoist::claimed(claimed.len(), total - claimed.len());
         let mut deferred = self.deferred();
-        for (upload, _) in &claimed {
+        for (upload, _, _) in &claimed {
             upload.note_hoisted();
             deferred.hoisted_uploads.push(upload.clone());
         }
