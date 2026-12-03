@@ -3924,7 +3924,7 @@ fn callback_state_write_post_merge_flow_guard_old_val_and_cndmask_bail() {
         (
             Mode::BlocksPostBranchStateReset,
             "Blocks post-merge diamond resetting v_state = 3",
-            "post-merge commit forwarding move is guarded or narrowed",
+            "post-merge commit flow uses conditional or modified move",
         ),
         (
             Mode::BlocksGuardedStateWrongOldVal,
@@ -3939,7 +3939,7 @@ fn callback_state_write_post_merge_flow_guard_old_val_and_cndmask_bail() {
         (
             Mode::InlinePostEndGuardedStateReset,
             "Inline search_blk[end..] guarded reset v_state = 3",
-            "post-merge commit forwarding move is guarded or narrowed",
+            "post-merge commit flow uses conditional or modified move",
         ),
         (
             Mode::InlinePostEndCndmaskStateWithAttrCommit,
@@ -3962,4 +3962,211 @@ fn callback_state_write_post_merge_flow_guard_old_val_and_cndmask_bail() {
         );
         assert!(!dxil_bad.is_empty());
     }
+}
+
+#[test]
+fn callback_cndmask_old_state_and_inline_zero_abort_state_validation() {
+    let _g = HwRt::on(true);
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        ValidOldStateInlineZeroCndmask,
+        UnhandledOtherStateInlineZeroCndmask,
+        UnhandledNonMovStateWrite,
+    }
+
+    let make_prog = |mode: Mode| -> NativeProgram {
+        let mut w = Vec::new();
+        push_bvh64_preheader(&mut w);
+        w.push(vop1(0x01, 32, c_int(3))); // v32 = v_state = 3 (header PHI)
+        w.push(s_mov_b32(20, 128));
+        let (loop_hdr_word, br_miss) = push_bvh64_loop_to_tri_hit(&mut w);
+
+        // search_blk (`CallbackKind::Blocks`):
+        w.push(vop1(0x01, 43, vgpr(3))); // stage old tmax
+        w.push(sop1(0x03, 18, 126)); // s18 = exec_lo
+        w.push(vopc(0xD5, c_int(1), 34)); // v_cmpx_ne_u32 exec_lo, 1, v34
+        let br_merge = w.len();
+        w.push(sopp(0x08, 0)); // s_cbranch_execz -> B_merge
+
+        // B_cb:
+        w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0))); // vcc_lo = (v0 != 0)
+        match mode {
+            Mode::ValidOldStateInlineZeroCndmask => {
+                // Pattern B committing v_t AND aborting via `v_cndmask_b32 v32, v32_hdr, 0, vcc_lo`.
+                w.push(vop2(0x01, 43, vgpr(3), 28)); // v_cndmask_b32 v43, v3, v28, vcc_lo
+                w.extend(vop3(0x101, 32, vgpr(32), c_int(0), 106)); // v_cndmask_b32_e64 v32, v32, 0, vcc_lo
+            }
+            Mode::UnhandledOtherStateInlineZeroCndmask => {
+                // Unconditional v_t commit paired with unrecognized `v_cndmask_b32 v32, v0, 0, vcc_lo`:
+                // must NOT silently lift with `abort_on_commit = false`!
+                w.push(vop1(0x01, 43, vgpr(28)));
+                w.extend(vop3(0x101, 32, vgpr(0), c_int(0), 106)); // v_cndmask_b32_e64 v32, v0, 0, vcc_lo
+            }
+            Mode::UnhandledNonMovStateWrite => {
+                // Unconditional v_t commit paired with non-`v_mov_b32` state write `v_and_b32 v32, v32, v0`:
+                // must bail instead of lifting with `abort_on_commit = false`.
+                w.push(vop1(0x01, 43, vgpr(28)));
+                w.push(vop2(0x1B, 32, vgpr(32), 0)); // v_and_b32 v32, v32, v0
+            }
+        }
+
+        // B_merge (`tri_merge_block`):
+        let merge_word = w.len();
+        patch_branch_rel(&mut w, br_merge, 0x08, merge_word);
+        w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+        w.push(vop1(0x01, 3, vgpr(43)));
+
+        // B_latch:
+        let miss_word = w.len();
+        patch_branch_rel(&mut w, br_miss, 0x08, miss_word);
+        w.push(sop1(0x03, 126, 17)); // s_mov_b32 exec_lo, s17
+        w.push(vopc(0xC5, c_int(3), 32)); // v_cmp_ne_u32 vcc_lo, 3, v32
+        w.push(vop1(0x01, 14, vgpr(14)));
+        w.push(vop1(0x01, 15, vgpr(15)));
+        w.push(vop1(0x01, 13, vgpr(13)));
+        w.push(vop1(0x01, 3, vgpr(3)));
+        w.push(vop1(0x01, 32, vgpr(32)));
+        w.push(vop1(0x01, 33, vgpr(33)));
+        w.push(sop2(0x00, 20, 20, 128 + 1));
+        w.push(sopc(0x0A, 20, 128 + 2));
+        emit_branch_rel(&mut w, 0x05, loop_hdr_word);
+
+        w.extend(buffer_store_dword(3, 12));
+        w.push(0xBF81_0000);
+        NativeProgram { vgprs: 48, ..native(&w) }
+    };
+
+    // Positive: `v_cndmask_b32 v_state, v_state_hdr, 0, cond` lifts with `abort_on_commit = true`.
+    let n_ok = make_prog(Mode::ValidOldStateInlineZeroCndmask);
+    let plan_ok = analyze_native(&n_ok);
+    assert_eq!(
+        plan_ok.lifted, [1, 0],
+        "v_cndmask_b32 v_state, v_state_hdr, 0, cond should lift: {:?}",
+        plan_ok.counts().why
+    );
+    let cb_ok = plan_ok.query_list[0].callback.as_ref().unwrap();
+    assert!(cb_ok.abort_on_commit, "old-state inline-0 cndmask must set abort_on_commit");
+    assert!(matches!(cb_ok.commit_decision, CommitDecision::Mask { .. }));
+    let (dxil_ok, rq_ok) = lowered_native(&n_ok);
+    assert_eq!(rq_ok.lifted, [1, 0]);
+    assert_dxil_valid(&dxil_ok);
+
+    // Negative 1: unrecognized `v_cndmask_b32 v_state, v_other, 0, cond` must bail cleanly.
+    let n_bad1 = make_prog(Mode::UnhandledOtherStateInlineZeroCndmask);
+    let (dxil_bad1, rq_bad1) = lowered_native(&n_bad1);
+    assert_eq!(rq_bad1.lifted, [0, 0], "unrecognized inline-0 state cndmask must bail");
+    assert!(
+        rq_bad1.why.as_deref().is_some_and(|w| {
+            w.contains("unrecognized abort state flow through tri_merge_block PHI")
+                || w.contains("unhandled abort state write in callback")
+        }),
+        "unexpected bail reason for unrecognized inline-0 state cndmask: {:?}",
+        rq_bad1.why
+    );
+    assert!(!dxil_bad1.is_empty());
+
+    // Negative 2: non-`v_mov_b32` state write `v_and_b32 v_state, v_state, v0` must bail cleanly.
+    let n_bad2 = make_prog(Mode::UnhandledNonMovStateWrite);
+    let (dxil_bad2, rq_bad2) = lowered_native(&n_bad2);
+    assert_eq!(rq_bad2.lifted, [0, 0], "non-v_mov_b32 abort-state write must bail");
+    assert!(
+        rq_bad2
+            .why
+            .as_deref()
+            .is_some_and(|w| w.contains("unhandled abort state write in callback")),
+        "unexpected bail reason for non-v_mov_b32 state write: {:?}",
+        rq_bad2.why
+    );
+    assert!(!dxil_bad2.is_empty());
+}
+
+#[test]
+fn callback_unguarded_post_merge_overwrite_does_not_masquerade_as_forwarding() {
+    let _g = HwRt::on(true);
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        PostMergeOverwriteTWithOld,
+        PostMergeOverwriteStateWithThree,
+    }
+
+    let make_prog = |mode: Mode| -> NativeProgram {
+        let mut w = Vec::new();
+        push_bvh64_preheader(&mut w);
+        w.push(vop1(0x01, 32, c_int(3))); // v32 = v_state = 3
+        w.push(s_mov_b32(20, 128));
+        let (loop_hdr_word, br_miss) = push_bvh64_loop_to_tri_hit(&mut w);
+
+        // search_blk (`CallbackKind::Inline`):
+        w.push(vop1(0x01, 44, vgpr(3))); // v44 = copy of old v_t before callback
+        w.push(sop1(0x03, 18, 126)); // s18 = exec_lo
+        w.push(vopc(0xD5, c_int(1), 34)); // v_cmpx_ne_u32 exec_lo, 1, v34
+        w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0))); // vcc_lo = (v0 != 0)
+        match mode {
+            Mode::PostMergeOverwriteTWithOld => {
+                // Pattern B commits v_t into v3 inside [start..end), then search_blk[end..]
+                // unconditionally overwrites `v_mov_b32 v3, v44` (`v_t_old`)!
+                w.push(vop2(0x01, 3, vgpr(3), 28)); // v_cndmask_b32 v3, v3_old, v28, vcc_lo
+                w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18 (`end`)
+                w.push(vop1(0x01, 3, vgpr(44))); // unguarded post-merge overwrite v_t = v_t_old!
+            }
+            Mode::PostMergeOverwriteStateWithThree => {
+                // Callback commits v_t and writes `v_mov_b32 v32, 0`, then search_blk[end..]
+                // unconditionally overwrites `v_mov_b32 v32, 3` (killing the abort state write).
+                w.push(vop1(0x01, 3, vgpr(28))); // Always commit v_t
+                w.push(vop1(0x01, 32, c_int(0))); // killed by unguarded v_mov_b32 v32, 3 below
+                w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18 (`end`)
+                w.push(vop1(0x01, 32, c_int(3))); // unguarded post-merge overwrite v_state = 3!
+            }
+        }
+
+        // B_latch:
+        let miss_word = w.len();
+        patch_branch_rel(&mut w, br_miss, 0x08, miss_word);
+        w.push(sop1(0x03, 126, 17)); // s_mov_b32 exec_lo, s17
+        w.push(vopc(0xC5, c_int(3), 32)); // v_cmp_ne_u32 vcc_lo, 3, v32
+        w.push(vop1(0x01, 14, vgpr(14)));
+        w.push(vop1(0x01, 15, vgpr(15)));
+        w.push(vop1(0x01, 13, vgpr(13)));
+        w.push(vop1(0x01, 3, vgpr(3)));
+        w.push(vop1(0x01, 32, vgpr(32)));
+        w.push(vop1(0x01, 33, vgpr(33)));
+        w.push(sop2(0x00, 20, 20, 128 + 1));
+        w.push(sopc(0x0A, 20, 128 + 2));
+        emit_branch_rel(&mut w, 0x05, loop_hdr_word);
+
+        w.extend(buffer_store_dword(3, 12));
+        w.push(0xBF81_0000);
+        NativeProgram { vgprs: 48, ..native(&w) }
+    };
+
+    // 1. Unguarded post-merge overwrite `v_mov_b32 v_t, v_t_old` must fail validation rather than
+    //    being treated as a forwarding move via its implicit old-dst read.
+    let n_overwrite_t = make_prog(Mode::PostMergeOverwriteTWithOld);
+    let (dxil_t, rq_t) = lowered_native(&n_overwrite_t);
+    assert_eq!(
+        rq_t.lifted, [0, 0],
+        "unguarded post-merge v_mov_b32 v_t, v_t_old must not lift"
+    );
+    assert!(
+        rq_t.why
+            .as_deref()
+            .is_some_and(|w| w.contains("post-merge commit flow uses conditional or modified move")),
+        "expected post-merge overwrite rejection, got: {:?}",
+        rq_t.why
+    );
+    assert!(!dxil_t.is_empty());
+
+    // 2. Unguarded post-merge overwrite `v_mov_b32 v_state, 3` kills `v_mov_b32 v_state, 0`,
+    //    so `feeds_latch_state_impl` and `verify_post_merge_flow_unconditional` must not follow
+    //    the implicit old-dst read into a false `abort_on_commit = true` lift.
+    let n_overwrite_state = make_prog(Mode::PostMergeOverwriteStateWithThree);
+    let (dxil_state, rq_state) = lowered_native(&n_overwrite_state);
+    assert_eq!(
+        rq_state.lifted, [0, 0],
+        "killed v_state = 0 followed by unguarded v_state = 3 must not lift as abort_on_commit"
+    );
+    assert!(rq_state.why.is_some());
+    assert!(!dxil_state.is_empty());
 }
