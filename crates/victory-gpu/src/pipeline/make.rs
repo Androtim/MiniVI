@@ -147,8 +147,13 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     None
 }
 
+/// Compute program that builds character heads' blend-shape mappings (`scene_input`),
+/// dispatched once at character load (adapted from `TrustNo1/Darner`, GPL-3.0).
+const HEAD_BLEND_SHAPE_MAP: &str = "61e54e90adccaf6a";
+
 /// Confirmed first-scene producers. Prepare these at creation even on a cold
-/// launch so cutscene lighting, tiling, and bakes never miss their first frame.
+/// launch so cutscene lighting, tiling, facial blend shapes, and bakes never
+/// miss their single/opening-frame dispatch.
 fn scene_input(shaders: &[Arc<Shader>]) -> bool {
     shaders.iter().any(|s| {
         matches!(
@@ -159,6 +164,7 @@ fn scene_input(shaders: &[Arc<Shader>]) -> bool {
                 | "ebe4e53f031f5249"
                 | "2cc4c197ee29e291"
                 | "369cbe906ea72764"
+                | HEAD_BLEND_SHAPE_MAP
         ) || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str())
     })
 }
@@ -1025,5 +1031,40 @@ mod tests {
         let before = Instant::now();
         wait(&rt_req1, 900_999);
         assert!(before.elapsed() < Duration::from_millis(20));
+    }
+
+    #[test]
+    fn the_head_blend_shape_map_is_made_at_creation() {
+        let cs_shader = |hash: &str| {
+            Arc::new(super::super::Shader {
+                stage: "compute",
+                hash: hash.to_owned(),
+                container: Vec::new(),
+                #[cfg(windows)]
+                ambient: None,
+                #[cfg(windows)]
+                mirror: None,
+                #[cfg(windows)]
+                translated: OnceLock::new(),
+                #[cfg(windows)]
+                mask: None,
+                #[cfg(windows)]
+                masked_twins: Mutex::new(Vec::new()),
+            })
+        };
+        let head = Arc::new(Pending::new(vec![cs_shader(HEAD_BLEND_SHAPE_MAP)], None));
+        assert!(
+            head.scene_input && head.screen,
+            "head blend-shape mapping must prepare at creation with screen priority and wait budget"
+        );
+        let other = Arc::new(Pending::new(vec![cs_shader("0123456789abcdef")], None));
+        assert!(!other.scene_input && !other.screen);
+
+        let mut queue = Queue::new();
+        assert_eq!(queue.push(&other, REQUESTED), Some(true));
+        assert_eq!(queue.push(&head, REQUESTED), Some(true));
+        assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &head));
+        assert!(queue.pop(true, 1).is_none());
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &other));
     }
 }
