@@ -1095,14 +1095,10 @@ fn plain_const_val(ir: &IrIndex<'_>, st: &crate::structure::Structured, v: Value
 /// Returns true iff `inst` at `site` unconditionally overwrites its full 32-bit destination
 /// VGPR(s) across all active lanes (no EXEC guard, no DPP, no partial-half/byte preserve,
 /// no cross-lane partial write, no RMW/M0-relative write, and no sub-32-bit/atomic memory op).
-fn unconditionally_overwrites_vgpr_32(
-    inst: &Inst,
-    st: &crate::structure::Structured,
-    site: Site,
-) -> bool {
-    if st.guards[site.0][site.1].is_some() {
-        return false;
-    }
+/// Returns true iff `inst` itself is an unguarded-shape full 32-bit VGPR overwrite
+/// (disregarding `st.guards`), rejecting partial 16-bit writes, DPP/SDWA partial writes,
+/// cross-lane/M0-relative moves, RMW accumulators, DS/scalar/export ops, and sub-32-bit/atomic loads.
+fn unconditionally_overwrites_vgpr_32_shape(inst: &Inst) -> bool {
     let name = inst.name();
     match &inst.fields {
         Fields::Valu(val) => {
@@ -1175,6 +1171,46 @@ fn unconditionally_overwrites_vgpr_32(
         | Fields::Smem { .. }
         | Fields::Exp { .. } => false,
     }
+}
+
+fn unconditionally_overwrites_vgpr_32(
+    inst: &Inst,
+    st: &crate::structure::Structured,
+    site: Site,
+) -> bool {
+    st.guards[site.0][site.1].is_none() && unconditionally_overwrites_vgpr_32_shape(inst)
+}
+
+/// Returns true iff `site` executes inside a self-contained waterfall `s_andn2_wrexec`
+/// loop block that visits every active lane matching `v_cmpx_*` before restoring `EXEC`.
+fn is_waterfall_exec_loop_overwrite(p: &Program, site: Site) -> bool {
+    let blk = &p.blocks[site.0];
+    let crate::ir::Exit::Branch { taken, not_taken } = blk.exit else {
+        return false;
+    };
+    if taken != site.0
+        || not_taken == site.0
+        || blk.insts.last().map(Inst::name) != Some("s_cbranch_execnz")
+    {
+        return false;
+    }
+    let has_wrexec_after = blk.insts[site.1 + 1..]
+        .iter()
+        .any(|i| matches!(i.name(), "s_andn2_wrexec_b32" | "s_andn2_wrexec_b64"));
+    if !has_wrexec_after {
+        return false;
+    }
+    let exec_writes_before = blk.insts[..=site.1]
+        .iter()
+        .filter(|i| i.writes.iter().any(|&(r, _)| r == Reg::S(EXEC)))
+        .collect::<Vec<_>>();
+    if exec_writes_before.len() != 1 || !exec_writes_before[0].name().starts_with("v_cmpx_") {
+        return false;
+    }
+    p.blocks[not_taken].insts.first().is_some_and(|i| {
+        matches!(i.name(), "s_mov_b32" | "s_mov_b64")
+            && i.writes.iter().any(|&(r, _)| r == Reg::S(EXEC))
+    })
 }
 
 /// Returns true iff `phi` is a `Reg::V(_)` exit PHI whose value is never read
@@ -3872,8 +3908,11 @@ fn find_triangle_hit_info(
         let mut visited = HashSet::new();
         let mut work = vec![start];
         while let Some(v) = work.pop() {
-            if !visited.insert(v) || visited.len() > 128 {
+            if !visited.insert(v) {
                 continue;
+            }
+            if visited.len() > 128 {
+                return true;
             }
             if st.masks.contains_key(&v) || st.highs.contains_key(&v) {
                 continue;
@@ -3936,7 +3975,7 @@ fn find_triangle_hit_info(
                     continue;
                 }
                 let updated_hp = find_updated_header_phi(ir, phi.value, header, loop_blocks)
-                    .filter(|_| val_has_explicit_read(ir, phi.value));
+                    .filter(|_| val_has_explicit_read(ir, st, phi.value));
                 let is_state_phi = feeds_latch_state_check(ir, phi.value, loop_blocks);
                 if updated_hp.is_none() && !is_state_phi {
                     continue;
@@ -4314,16 +4353,20 @@ fn find_triangle_hit_info(
             }
             if let Some(k) = phi_kind {
                 let mut cb_arm_raw_cand = false;
+                let mut saw_masked_cb_arm = false;
+                let mut saw_old_cb_arm = false;
                 for (&pred, &arg) in p.blocks[tri_merge_block].preds.iter().zip(&phi.args) {
                     if cb_block_set.contains(&pred) {
                         if cndmask_kind_of(arg) == Some(k)
                             || guarded_cb_mov_kind_of(arg) == Some(k)
                         {
                             // Validated Pattern B cndmask or Pattern C EXEC-guarded move.
+                            saw_masked_cb_arm = true;
                         } else if cand_kind_of(arg) == Some(k) {
                             cb_arm_raw_cand = true;
                         } else if is_old_val(arg, phi_v, k) {
                             // Callback skip arm preserving old committed value.
+                            saw_old_cb_arm = true;
                         } else {
                             return Err(
                                 "unrecognized callback arm in tri_merge_block PHI".to_owned(),
@@ -4336,6 +4379,12 @@ fn find_triangle_hit_info(
                             "unrecognized non-callback arm in tri_merge_block PHI".to_owned(),
                         );
                     }
+                }
+                if saw_masked_cb_arm && (saw_old_cb_arm || cb_arm_raw_cand) {
+                    return Err(
+                        "mixed masked/guarded and skip/raw callback arms in tri_merge_block PHI"
+                            .to_owned(),
+                    );
                 }
                 // Keep `from_merge_phi = false` if a callback arm passes an unconditional raw
                 // candidate copy without Pattern A `MergeEdges`, preserving ambiguity rejection.
@@ -4610,7 +4659,7 @@ fn find_triangle_hit_info(
                 continue;
             }
             let updated_hp = find_updated_header_phi(ir, phi.value, header, loop_blocks)
-                .filter(|_| val_has_explicit_read(ir, phi.value));
+                .filter(|_| val_has_explicit_read(ir, st, phi.value));
             let is_state = feeds_latch_state_check(ir, phi.value, loop_blocks);
             if updated_hp.is_none() && !is_state {
                 continue;
@@ -4649,7 +4698,7 @@ fn find_triangle_hit_info(
                     && feeds_latch_state_check(ir, w, loop_blocks));
                 touches_cand
                     && (find_updated_header_phi(ir, w, header, loop_blocks)
-                        .is_some_and(|hp| val_has_explicit_read(ir, hp))
+                        .is_some_and(|hp| val_has_explicit_read(ir, st, hp))
                         || feeds_latch_state_check(ir, w, loop_blocks))
             }) || matches!(&cb_kind, CallbackKind::Blocks { merge_block, .. } if p.blocks[*merge_block].phis.iter().any(|phi| {
                 p.blocks[*merge_block].preds.iter().enumerate().any(|(idx, &pr)| {
@@ -4658,7 +4707,7 @@ fn find_triangle_hit_info(
                             || (cb_val_reaches(phi.args[idx], true)
                                 && feeds_latch_state_check(ir, phi.value, loop_blocks)))
                 }) && (find_updated_header_phi(ir, phi.value, header, loop_blocks)
-                    .is_some_and(|_| val_has_explicit_read(ir, phi.value))
+                    .is_some_and(|_| val_has_explicit_read(ir, st, phi.value))
                     || feeds_latch_state_check(ir, phi.value, loop_blocks))
             }));
             if leaks_commit {
@@ -5099,9 +5148,10 @@ fn find_updated_header_phi(
     None
 }
 
-/// Returns true iff `start` (or a PHI chain fed by `start`) has at least one explicit instruction read.
-/// This filters out dead SSA PHIs kept alive solely by conservative `old_dst` implicit reads.
-fn val_has_explicit_read(ir: &IrIndex<'_>, start: Value) -> bool {
+/// Returns true iff `start` (or a PHI chain fed by `start`) has at least one explicit instruction
+/// read or non-full/guarded `Reg::V` overwrite preserving parts/lanes (excluding full-32-bit
+/// waterfall-loop overwrites). Filters out dead SSA PHIs kept solely by `old_dst` implicit reads.
+fn val_has_explicit_read(ir: &IrIndex<'_>, st: &crate::structure::Structured, start: Value) -> bool {
     let mut seen = HashSet::new();
     let mut work = vec![start];
     while let Some(v) = work.pop() {
@@ -5111,7 +5161,14 @@ fn val_has_explicit_read(ir: &IrIndex<'_>, start: Value) -> bool {
         if let Some(uses) = ir.inst_uses.get(&v) {
             for &u in uses {
                 let ui = ir.inst(u);
-                if ui.reads.iter().any(|&(r, rv)| rv == v && is_explicit_read(ui, r)) {
+                if ui.reads.iter().any(|&(r, rv)| {
+                    rv == v
+                        && (is_explicit_read(ui, r)
+                            || (matches!(r, Reg::V(_))
+                                && !unconditionally_overwrites_vgpr_32(ui, st, u)
+                                && !(unconditionally_overwrites_vgpr_32_shape(ui)
+                                    && is_waterfall_exec_loop_overwrite(ir.p, u))))
+                }) {
                     return true;
                 }
             }
@@ -5541,8 +5598,10 @@ pub(super) fn is_explicit_read(inst: &Inst, reg: Reg) -> bool {
                 || sampler.as_ref().is_some_and(op_reads)
                 || ((name.contains("store") || name.contains("atomic")) && op_reads(data))
         }
-        Fields::Ds { addr, data, .. } => {
-            addr.as_ref().is_some_and(op_reads) || data.iter().any(op_reads)
+        Fields::Ds { dst, addr, data, .. } => {
+            addr.as_ref().is_some_and(op_reads)
+                || data.iter().any(op_reads)
+                || (rmw && dst.as_ref().is_some_and(op_reads))
         }
         Fields::Vintrp { dst, src, .. } => {
             op_reads(src) || (name.starts_with("v_interp_p2") && op_reads(dst))

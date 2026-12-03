@@ -563,6 +563,7 @@ enum BvhVariant {
     BlocksNestedInnerMergeCommit {
         with_mask: bool,
     },
+    BlocksMixedMaskedAndOldArmBail,
     BlocksWaterfallInCallback {
         restore_merge_exec: bool,
     },
@@ -995,6 +996,37 @@ fn bvh64_variant_program(variant: BvhVariant) -> Vec<u32> {
             w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
             w.push(vop1(0x01, 3, vgpr(43)));
             w.push(vop1(0x01, 33, vgpr(41)));
+        }
+        BvhVariant::BlocksMixedMaskedAndOldArmBail => {
+            let br_skip_hit = w.len();
+            w.push(0); // s_cbranch_vccz -> B_latch
+            br_to_latch = Some(br_skip_hit);
+            w.push(vop1(0x01, 43, vgpr(3))); // pre-callback old tmax
+            w.extend(vop3(0x371, 34, vgpr(24), c_int(1), c_int(0)));
+            w.push(sop1(0x03, 18, 126)); // s_mov_b32 s18, exec_lo
+            w.push(vopc(0xD5, c_int(1), 34)); // v_cmpx_ne_u32 exec_lo, 1, v34
+            let br_merge = w.len();
+            w.push(0); // s_cbranch_execz -> B_merge
+            // B_cb_entry: compute Pattern B `v_cndmask_b32` for tmax, then branch `cb_a` vs `cb_b`.
+            w.push(vopc(0xC5, c_int(0), 36)); // v_cmp_ne_u32 vcc_lo, 0, v36
+            w.push(vop2(0x01, 43, vgpr(3), 28)); // masked tmax candidate in dominating cb_entry
+            w.push(vopc(0xC5, c_int(0), 29)); // v_cmp_ne_u32 vcc_lo, 0, v29
+            let br_cb_b = w.len();
+            w.push(0); // s_cbranch_vccz -> B_cb_b
+            // B_cb_a: passes the `v_cndmask_b32` output into `B_merge`.
+            w.push(vop1(0x01, 40, c_int(1)));
+            let br_cb_a_to_merge = w.len();
+            w.push(0); // s_branch -> B_merge
+            // B_cb_b: preserves `old` tmax (`v3`) into `B_merge`.
+            let cb_b_word = w.len();
+            patch_branch_rel(&mut w, br_cb_b, 0x06, cb_b_word);
+            w.push(vop1(0x01, 43, vgpr(3)));
+            // B_merge:
+            let merge_word = w.len();
+            patch_branch_rel(&mut w, br_merge, 0x08, merge_word);
+            patch_branch_rel(&mut w, br_cb_a_to_merge, 0x02, merge_word);
+            w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+            w.push(vop1(0x01, 3, vgpr(43)));
         }
         BvhVariant::BlocksWaterfallInCallback { restore_merge_exec } => {
             let br_skip_hit = w.len();
@@ -1479,6 +1511,22 @@ fn pattern_c_blocks_exec_mask_opaque_only_and_ambiguous_tri_merge_validate_with_
             plan_nested.counts().why
         );
     }
+
+    // 11. Negative: mixing a `v_cndmask_b32`/guarded callback arm with an old-value skip arm
+    //     across `tri_merge_block` PHI arms must bail rather than dropping the arm branch.
+    let w_mixed_cb = bvh64_variant_program(BvhVariant::BlocksMixedMaskedAndOldArmBail);
+    let n_mixed_cb = NativeProgram { vgprs: 48, ..native(&w_mixed_cb) };
+    let plan_mixed_cb = analyze_native(&n_mixed_cb);
+    assert_eq!(plan_mixed_cb.lifted, [0, 0]);
+    assert!(
+        plan_mixed_cb
+            .counts()
+            .why
+            .as_deref()
+            .is_some_and(|w| w.contains("mixed masked/guarded and skip/raw callback arms in tri_merge_block PHI")),
+        "expected mixed masked/skip callback arm bail, got {:?}",
+        plan_mixed_cb.counts().why
+    );
 }
 
 #[test]
