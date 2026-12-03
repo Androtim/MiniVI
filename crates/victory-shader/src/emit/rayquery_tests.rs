@@ -3566,3 +3566,400 @@ fn callback_guarded_mov_forwarded_to_tri_merge_requires_old_val_and_plain_mov() 
     assert!(rq_neg.why.is_some());
     assert!(!dxil_neg.is_empty());
 }
+
+#[test]
+fn callback_blocks_tri_merge_conditional_cndmask_and_state_mov_checks() {
+    let _g = HwRt::on(true);
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        Valid,
+        MergeCndmaskAttr,
+        MergeCndmaskState,
+        MergeGuardedState,
+        MergeUnrestoredState,
+        MergeNegState,
+    }
+
+    let push_state_latch = |w: &mut Vec<u32>, loop_hdr_word: usize, br_miss: usize| {
+        let miss_word = w.len();
+        patch_branch_rel(w, br_miss, 0x08, miss_word);
+        w.push(sop1(0x03, 126, 17)); // s_mov_b32 exec_lo, s17
+        w.push(vopc(0xC5, c_int(3), 32)); // v_cmp_ne_u32 vcc_lo, 3, v32
+        w.push(vop1(0x01, 14, vgpr(14)));
+        w.push(vop1(0x01, 15, vgpr(15)));
+        w.push(vop1(0x01, 13, vgpr(13)));
+        w.push(vop1(0x01, 3, vgpr(3)));
+        w.push(vop1(0x01, 32, vgpr(32)));
+        w.push(vop1(0x01, 33, vgpr(33)));
+        w.push(sop2(0x00, 20, 20, 128 + 1));
+        w.push(sopc(0x0A, 20, 128 + 2));
+        emit_branch_rel(w, 0x05, loop_hdr_word);
+    };
+
+    let make_prog = |mode: Mode| -> NativeProgram {
+        let mut w = Vec::new();
+        push_bvh64_preheader(&mut w);
+        w.push(vop1(0x01, 32, c_int(3))); // v32 = v_state = 3
+        w.push(s_mov_b32(20, 128));
+        let (loop_hdr_word, br_miss) = push_bvh64_loop_to_tri_hit(&mut w);
+
+        // search_blk: stage opaque v43 = v3, v42 = v32, save s18 = exec_lo, branch non-opaque.
+        w.push(vop1(0x01, 43, vgpr(3)));
+        w.push(vop1(0x01, 42, vgpr(32)));
+        w.push(sop1(0x03, 18, 126)); // s18 = exec_lo
+        w.push(vopc(0xD5, c_int(1), 34)); // v_cmpx_ne_u32 exec_lo, 1, v34
+        let br_merge = w.len();
+        w.push(sopp(0x08, 0)); // s_cbranch_execz -> B_merge
+
+        match mode {
+            Mode::MergeCndmaskAttr => {
+                // Pattern B stages v43, while v42 stays 32; B_merge tries conditional v_cndmask on v3.
+                w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0)));
+                w.push(vop2(0x01, 43, vgpr(3), 28)); // v_cndmask_b32 v43, v3, v28, vcc_lo
+                w.push(vop1(0x01, 42, vgpr(32)));
+            }
+            Mode::MergeCndmaskState => {
+                // Single-block callback commits v43 = v28 and v42 = 0.
+                w.push(vop1(0x01, 43, vgpr(28)));
+                w.push(vop1(0x01, 42, c_int(0)));
+            }
+            Mode::Valid | Mode::MergeGuardedState | Mode::MergeUnrestoredState | Mode::MergeNegState => {
+                // Pattern A branched callback: B_cb_commit (v43=v28, v42=0) vs B_cb_skip (v43=v3, v42=v32).
+                w.push(vopc(0xC5, c_int(0), 36));
+                let br_skip = w.len();
+                w.push(sopp(0x06, 0)); // s_cbranch_vccz -> B_cb_skip
+                // B_cb_commit:
+                w.push(vop1(0x01, 43, vgpr(28)));
+                w.push(vop1(0x01, 42, c_int(0)));
+                let br_end_commit = w.len();
+                w.push(sopp(0x02, 0)); // s_branch -> B_merge
+                // B_cb_skip:
+                let skip_word = w.len();
+                patch_branch_rel(&mut w, br_skip, 0x06, skip_word);
+                w.push(vop1(0x01, 43, vgpr(3)));
+                w.push(vop1(0x01, 42, vgpr(32)));
+                let merge_word = w.len();
+                patch_branch_rel(&mut w, br_merge, 0x08, merge_word);
+                patch_branch_rel(&mut w, br_end_commit, 0x02, merge_word);
+            }
+        }
+
+        if matches!(mode, Mode::MergeCndmaskAttr | Mode::MergeCndmaskState) {
+            let merge_word = w.len();
+            patch_branch_rel(&mut w, br_merge, 0x08, merge_word);
+        }
+
+        // B_merge (`tri_merge_block`):
+        match mode {
+            Mode::Valid => {
+                w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+                w.push(vop1(0x01, 3, vgpr(43)));
+                w.push(vop1(0x01, 32, vgpr(42)));
+            }
+            Mode::MergeCndmaskAttr => {
+                w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+                w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0))); // post_cond
+                w.push(vop2(0x01, 3, vgpr(3), 43)); // conditional v_cndmask_b32 v3, v3, phi_43, post_cond!
+                w.push(vop1(0x01, 32, vgpr(42)));
+            }
+            Mode::MergeCndmaskState => {
+                w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+                w.push(vop1(0x01, 3, vgpr(43)));
+                w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0))); // post_cond
+                w.push(vop2(0x01, 32, c_int(3), 42)); // conditional v_cndmask_b32 v32, 3, phi_42, post_cond!
+            }
+            Mode::MergeGuardedState => {
+                w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+                w.push(vop1(0x01, 3, vgpr(43)));
+                w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0))); // post_cond
+                w.push(sop1(0x3C, 19, 106)); // s_and_saveexec_b32 s19, vcc_lo
+                w.push(vop1(0x01, 32, vgpr(42))); // guarded state move in tri_merge_block!
+                w.push(sop1(0x03, 126, 19));
+            }
+            Mode::MergeUnrestoredState => {
+                w.push(vop1(0x01, 32, vgpr(42))); // state move BEFORE exec_lo restore!
+                w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+                w.push(vop1(0x01, 3, vgpr(43)));
+            }
+            Mode::MergeNegState => {
+                w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+                w.push(vop1(0x01, 3, vgpr(43)));
+                w.extend(vop3_mov_neg(32, vgpr(42))); // non-plain -phi_42 on v_state!
+            }
+        }
+
+        push_state_latch(&mut w, loop_hdr_word, br_miss);
+        w.extend(buffer_store_dword(3, 12));
+        w.push(0xBF81_0000);
+        NativeProgram { vgprs: 48, ..native(&w) }
+    };
+
+    // Positive control: plain, unguarded, EXEC-restored `tri_merge_block` attribute + state moves lift.
+    let n_ok = make_prog(Mode::Valid);
+    let plan_ok = analyze_native(&n_ok);
+    assert_eq!(plan_ok.lifted, [1, 0], "valid Blocks tri_merge state+attr should lift: {:?}", plan_ok.counts().why);
+    let cb_ok = plan_ok.query_list[0].callback.as_ref().unwrap();
+    assert!(cb_ok.abort_on_commit);
+    assert!(matches!(cb_ok.commit_decision, CommitDecision::MergeEdges { .. }));
+    let (dxil_ok, rq_ok) = lowered_native(&n_ok);
+    assert_eq!(rq_ok.lifted, [1, 0]);
+    assert_dxil_valid(&dxil_ok);
+
+    // Negative controls for Blocker 1: all conditional/guarded/unrestored/modified tri_merge_block moves bail.
+    for (mode, label, expected_why) in [
+        (
+            Mode::MergeCndmaskAttr,
+            "v_cndmask_b32 on attr in tri_merge_block",
+            "post-merge commit flow uses conditional or modified move",
+        ),
+        (
+            Mode::MergeCndmaskState,
+            "v_cndmask_b32 on v_state in tri_merge_block",
+            "post-merge commit flow uses conditional or modified move",
+        ),
+        (
+            Mode::MergeGuardedState,
+            "guarded v_mov_b32 on v_state in tri_merge_block",
+            "post-merge commit forwarding move is guarded or narrowed",
+        ),
+        (
+            Mode::MergeUnrestoredState,
+            "unrestored EXEC v_mov_b32 on v_state in tri_merge_block",
+            "post-merge commit forwarding move is guarded or narrowed",
+        ),
+        (
+            Mode::MergeNegState,
+            "non-plain v_mov_b32_e64 -src on v_state in tri_merge_block",
+            "post-merge commit flow uses conditional or modified move",
+        ),
+    ] {
+        let n_bad = make_prog(mode);
+        let (dxil_bad, rq_bad) = lowered_native(&n_bad);
+        assert_eq!(rq_bad.lifted, [0, 0], "{label} must bail cleanly");
+        assert!(
+            rq_bad.why.as_deref().is_some_and(|w| w.contains(expected_why)),
+            "expected `{expected_why}` for {label}, got: {:?}",
+            rq_bad.why
+        );
+        assert!(!dxil_bad.is_empty());
+    }
+}
+
+#[test]
+fn callback_state_write_post_merge_flow_guard_old_val_and_cndmask_bail() {
+    let _g = HwRt::on(true);
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        ValidBlocksGuardedState,
+        ValidInlineState,
+        BlocksPostBranchStateReset,
+        BlocksGuardedStateWrongOldVal,
+        BlocksPostMergeCndmaskStateWithAttrCommit,
+        InlinePostEndGuardedStateReset,
+        InlinePostEndCndmaskStateWithAttrCommit,
+        InlinePostBlockCndmaskStateWithAttrCommit,
+    }
+
+    let make_prog = |mode: Mode| -> NativeProgram {
+        let mut w = Vec::new();
+        push_bvh64_preheader(&mut w);
+        w.push(vop1(0x01, 32, c_int(3))); // v32 = v_state = 3
+        w.push(s_mov_b32(20, 128));
+        let (loop_hdr_word, br_miss) = push_bvh64_loop_to_tri_hit(&mut w);
+
+        let mut br_post_then_to_latch = None;
+        let mut br_merge = None;
+
+        match mode {
+            Mode::ValidBlocksGuardedState
+            | Mode::BlocksPostBranchStateReset
+            | Mode::BlocksGuardedStateWrongOldVal
+            | Mode::BlocksPostMergeCndmaskStateWithAttrCommit => {
+                // search_blk (`CallbackKind::Blocks`):
+                w.push(vop1(0x01, 43, vgpr(3)));
+                w.push(sop1(0x03, 18, 126)); // s18 = exec_lo
+                w.push(vopc(0xD5, c_int(1), 34)); // v_cmpx_ne_u32 exec_lo, 1, v34
+                let bm = w.len();
+                br_merge = Some(bm);
+                w.push(sopp(0x08, 0)); // s_cbranch_execz -> B_merge
+
+                // B_cb_entry (cb_preds.len() == 1):
+                match mode {
+                    Mode::ValidBlocksGuardedState => {
+                        w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0))); // guard = (v0 != 0)
+                        w.push(sop1(0x3C, 19, 106)); // s_and_saveexec_b32 s19, vcc_lo
+                        w.push(vop1(0x01, 43, vgpr(28))); // GuardBool commit v3
+                        w.push(vop1(0x01, 32, c_int(0))); // GuardBool state write with old_state = 3
+                        w.push(sop1(0x03, 126, 19));
+                    }
+                    Mode::BlocksGuardedStateWrongOldVal => {
+                        w.push(vop1(0x01, 32, c_int(1))); // clobber v32 = 1 before guarded v32 = 0!
+                        w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0)));
+                        w.push(sop1(0x3C, 19, 106));
+                        w.push(vop1(0x01, 43, vgpr(28)));
+                        w.push(vop1(0x01, 32, c_int(0))); // wreg_old is 1, NOT 3!
+                        w.push(sop1(0x03, 126, 19));
+                    }
+                    Mode::BlocksPostBranchStateReset | Mode::BlocksPostMergeCndmaskStateWithAttrCommit => {
+                        w.push(vop1(0x01, 43, vgpr(28))); // Always commit v3
+                        w.push(vop1(0x01, 32, c_int(0))); // v_mov_b32 v32, 0 inside B_cb
+                    }
+                    _ => unreachable!(),
+                }
+
+                // B_merge (`tri_merge_block`):
+                let merge_word = w.len();
+                patch_branch_rel(&mut w, bm, 0x08, merge_word);
+                w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+                w.push(vop1(0x01, 3, vgpr(43)));
+
+                if matches!(mode, Mode::BlocksPostBranchStateReset) {
+                    // Post-merge branch diamond (`B_merge -> {B_post_then, B_post_else} -> B_latch`):
+                    w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0)));
+                    let br_post_else = w.len();
+                    w.push(sopp(0x06, 0)); // s_cbranch_vccz -> B_post_else
+                    // B_post_then: keeps v32 from callback/merge PHI
+                    let bt = w.len();
+                    br_post_then_to_latch = Some(bt);
+                    w.push(sopp(0x02, 0)); // s_branch -> B_latch
+                    // B_post_else: resets v32 = 3!
+                    let post_else_word = w.len();
+                    patch_branch_rel(&mut w, br_post_else, 0x06, post_else_word);
+                    w.push(vop1(0x01, 32, c_int(3)));
+                } else if matches!(mode, Mode::BlocksPostMergeCndmaskStateWithAttrCommit) {
+                    // Separate post-merge block B_post after B_merge selects `v32 = cndmask(3, phi_32, post_cond)`.
+                    let br_post = w.len();
+                    w.push(sopp(0x02, 0)); // s_branch -> B_post (separate block after tri_merge_block)
+                    let post_word = w.len();
+                    patch_branch_rel(&mut w, br_post, 0x02, post_word);
+                    w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0)));
+                    w.push(vop2(0x01, 32, c_int(3), 32)); // v_cndmask_b32 v32, 3, phi_32, vcc_lo
+                }
+            }
+            Mode::ValidInlineState
+            | Mode::InlinePostEndGuardedStateReset
+            | Mode::InlinePostEndCndmaskStateWithAttrCommit
+            | Mode::InlinePostBlockCndmaskStateWithAttrCommit => {
+                // search_blk (`CallbackKind::Inline`):
+                w.push(sop1(0x03, 18, 126)); // s18 = exec_lo
+                w.push(vopc(0xD5, c_int(1), 34)); // v_cmpx_ne_u32 exec_lo, 1, v34
+                w.push(vop1(0x01, 3, vgpr(28))); // Always commit v3 inside [start..end)
+                w.push(vop1(0x01, 32, c_int(0))); // v_mov_b32 v32, 0 inside [start..end)
+                w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18 (`end`)
+
+                match mode {
+                    Mode::ValidInlineState => {}
+                    Mode::InlinePostEndGuardedStateReset => {
+                        w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0))); // post_cond
+                        w.push(sop1(0x3C, 19, 106)); // s_and_saveexec_b32 s19, vcc_lo
+                        w.push(vop1(0x01, 32, c_int(3))); // guarded reset to 3 in search_blk[end..]!
+                        w.push(sop1(0x03, 126, 19));
+                    }
+                    Mode::InlinePostEndCndmaskStateWithAttrCommit => {
+                        w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0))); // post_cond
+                        w.push(vop2(0x01, 32, c_int(3), 32)); // v_cndmask_b32 v32, 3, v32, post_cond in search_blk[end..]!
+                    }
+                    Mode::InlinePostBlockCndmaskStateWithAttrCommit => {
+                        // Separate post-merge block B_post after search_blk (no tri_merge_block state PHI):
+                        let br_post = w.len();
+                        w.push(sopp(0x02, 0)); // s_branch -> B_post
+                        let post_word = w.len();
+                        patch_branch_rel(&mut w, br_post, 0x02, post_word);
+                        w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0))); // post_cond
+                        w.push(vop2(0x01, 32, c_int(3), 32)); // v_cndmask_b32 v32, 3, v32_cb, post_cond in B_post!
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+        let _ = br_merge;
+
+        // B_latch:
+        let miss_word = w.len();
+        patch_branch_rel(&mut w, br_miss, 0x08, miss_word);
+        if let Some(bt) = br_post_then_to_latch {
+            patch_branch_rel(&mut w, bt, 0x02, miss_word);
+        }
+        w.push(sop1(0x03, 126, 17)); // s_mov_b32 exec_lo, s17
+        w.push(vopc(0xC5, c_int(3), 32)); // v_cmp_ne_u32 vcc_lo, 3, v32
+        w.push(vop1(0x01, 14, vgpr(14)));
+        w.push(vop1(0x01, 15, vgpr(15)));
+        w.push(vop1(0x01, 13, vgpr(13)));
+        w.push(vop1(0x01, 3, vgpr(3)));
+        w.push(vop1(0x01, 32, vgpr(32)));
+        w.push(vop1(0x01, 33, vgpr(33)));
+        w.push(sop2(0x00, 20, 20, 128 + 1));
+        w.push(sopc(0x0A, 20, 128 + 2));
+        emit_branch_rel(&mut w, 0x05, loop_hdr_word);
+
+        w.extend(buffer_store_dword(3, 12));
+        w.push(0xBF81_0000);
+        NativeProgram { vgprs: 48, ..native(&w) }
+    };
+
+    // Positive controls: GuardBool (Blocks) and Always (Inline) v_state = 0 lift cleanly.
+    for (mode, expect_guard, label) in [
+        (Mode::ValidBlocksGuardedState, true, "Blocks GuardBool state write"),
+        (Mode::ValidInlineState, false, "Inline Always state write"),
+    ] {
+        let n_ok = make_prog(mode);
+        let plan_ok = analyze_native(&n_ok);
+        assert_eq!(plan_ok.lifted, [1, 0], "{label} should lift: {:?}", plan_ok.counts().why);
+        let cb_ok = plan_ok.query_list[0].callback.as_ref().unwrap();
+        assert!(cb_ok.abort_on_commit, "{label} must set abort_on_commit");
+        if expect_guard {
+            assert!(matches!(cb_ok.commit_decision, CommitDecision::GuardBool(_)));
+        } else {
+            assert!(matches!(cb_ok.commit_decision, CommitDecision::Always));
+        }
+        let (dxil_ok, rq_ok) = lowered_native(&n_ok);
+        assert_eq!(rq_ok.lifted, [1, 0]);
+        assert_dxil_valid(&dxil_ok);
+    }
+
+    // Negative controls for Blocker 2:
+    for (mode, label, expected_why) in [
+        (
+            Mode::BlocksPostBranchStateReset,
+            "Blocks post-merge diamond resetting v_state = 3",
+            "post-merge commit forwarding move is guarded or narrowed",
+        ),
+        (
+            Mode::BlocksGuardedStateWrongOldVal,
+            "guarded v_mov_b32 v_state, 0 with wreg_old == 1",
+            "guarded callback state write does not preserve old traversal state",
+        ),
+        (
+            Mode::BlocksPostMergeCndmaskStateWithAttrCommit,
+            "Blocks B_post v_cndmask_b32 on v_state with attr commit",
+            "post-merge commit flow uses conditional or modified move",
+        ),
+        (
+            Mode::InlinePostEndGuardedStateReset,
+            "Inline search_blk[end..] guarded reset v_state = 3",
+            "post-merge commit forwarding move is guarded or narrowed",
+        ),
+        (
+            Mode::InlinePostEndCndmaskStateWithAttrCommit,
+            "Inline search_blk[end..] v_cndmask_b32 on v_state with attr commit",
+            "post-merge commit flow uses conditional or modified move",
+        ),
+        (
+            Mode::InlinePostBlockCndmaskStateWithAttrCommit,
+            "Inline separate B_post v_cndmask_b32 on v_state with attr commit",
+            "unhandled abort state write in callback",
+        ),
+    ] {
+        let n_bad = make_prog(mode);
+        let (dxil_bad, rq_bad) = lowered_native(&n_bad);
+        assert_eq!(rq_bad.lifted, [0, 0], "{label} must bail cleanly");
+        assert!(
+            rq_bad.why.as_deref().is_some_and(|w| w.contains(expected_why)),
+            "expected `{expected_why}` for {label}, got: {:?}",
+            rq_bad.why
+        );
+        assert!(!dxil_bad.is_empty());
+    }
+}
