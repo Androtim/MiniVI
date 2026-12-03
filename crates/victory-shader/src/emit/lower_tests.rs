@@ -2206,6 +2206,7 @@ fn global_load_cluster_coalesces_contiguous_loads_and_handles_page_cross() {
             root_uavs: lowered.root_uavs,
             root_indexed_views: res.root_indexed_views,
             code_table: lowered.code_table,
+            ray_queries: lowered.ray_queries,
         };
 
         let src_base = 0x0010_FFF0u64;

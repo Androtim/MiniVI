@@ -100,6 +100,8 @@ mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
 pub(crate) mod rayquery;
+#[cfg(all(test, windows))]
+mod rayquery_tests;
 mod rect;
 mod sampler;
 mod shader;
@@ -245,6 +247,50 @@ static EARLY_DEPTH_COUNTS: [std::sync::atomic::AtomicU64; 3] =
 /// counted: a first run with the switch on translates every program anew.)
 pub fn early_depth_counts() -> [u64; 3] {
     EARLY_DEPTH_COUNTS.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Unit-test override for [`hw_rt`].
+    pub(crate) static TEST_HW_RT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Unit-test override for [`hw_rt_lift`].
+    pub(crate) static TEST_HW_RT_LIFT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Hardware DXR 1.1 `RayQuery` lifting for ray-tracing traversal loops
+/// (`VICTORY_HW_RT=1`, off by default while incubating). Part of the
+/// translation: the shader cache keys on it.
+pub fn hw_rt() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HW_RT.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT").is_some_and(|v| v == "1"))
+}
+
+/// Diagnostic toggle (`VICTORY_HW_RT_LIFT=0`): with [`hw_rt`] on, keep BVH
+/// traversal loops found and counted, but leave every loop in the software
+/// fallback form ([`bvh_miss`]).
+pub fn hw_rt_lift() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HW_RT_LIFT.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_LIFT").is_none_or(|v| v != "0"))
+}
+
+/// Whether unlifted BVH node tests miss all nodes without touching title memory.
+pub fn bvh_miss() -> bool {
+    lower::intersect::bvh_miss()
+}
+
+/// Short 32-bit key identifying a console shader container in logs.
+pub fn program_key(container: &[u8]) -> u32 {
+    Container::parse(container).map_or(0, |c| {
+        u32::from_le_bytes(c.digest[..4].try_into().unwrap_or([0; 4]))
+    })
 }
 
 /// Which of a translated program's group barriers wait for the whole
@@ -441,6 +487,32 @@ fn parse_loop_limit(value: Option<&str>) -> u32 {
     }
 }
 
+/// Native DXR 1.1 `RayQuery` metadata recorded while lowering a compute shader.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RayQueries {
+    /// Root `RaytracingAccelerationStructure` SRVs (`t<slot>`, `space = ROOT_CBV_SPACE`):
+    /// `(tlas_slot, table_root_slot, table_dword)`.
+    pub tlas_srvs: Vec<(u8, u8, u32)>,
+    /// BVH traversal loops discovered (`[bvh64, bvh32]`).
+    pub found: [u16; 2],
+    /// BVH traversal loops lifted to `RayQuery` (`[bvh64, bvh32]`).
+    pub lifted: [u16; 2],
+    /// Reason the first unlifted loop fell back to software traversal, if any.
+    pub why: Option<String>,
+}
+
+impl RayQueries {
+    /// Total traversal loops discovered across both BVH templates.
+    pub fn found(&self) -> usize {
+        usize::from(self.found[0]) + usize::from(self.found[1])
+    }
+
+    /// Total traversal loops lifted to `RayQuery`.
+    pub fn lifted(&self) -> usize {
+        usize::from(self.lifted[0]) + usize::from(self.lifted[1])
+    }
+}
+
 /// A translated shader and what the host binds for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostShader {
@@ -468,6 +540,8 @@ pub struct HostShader {
     /// Program constant table dwords read from `t<SLOT_CODE_TABLE>` in
     /// [`ROOT_CBV_SPACE`] when not inlined inside the shader (`VICTORY_CODE_TABLE_PRIVATE=1`).
     pub code_table: Vec<u32>,
+    /// Native DXR 1.1 `RayQuery` bindings and lifting counts.
+    pub ray_queries: RayQueries,
 }
 
 impl HostShader {
@@ -1219,6 +1293,7 @@ fn emit_program_plain(
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
         code_table: l.code_table,
+        ray_queries: l.ray_queries,
     };
     Ok((shader, wave_size))
 }
@@ -2154,6 +2229,7 @@ mod tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             code_table: Vec::new(),
+            ray_queries: Default::default(),
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -2167,6 +2243,7 @@ mod tests {
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
                 code_table: Vec::new(),
+                ray_queries: Default::default(),
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -2777,6 +2854,7 @@ mod tests {
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
             code_table: l.code_table,
+            ray_queries: Default::default(),
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
@@ -2924,6 +3002,7 @@ mod tests {
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
             code_table: l.code_table,
+            ray_queries: Default::default(),
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         let cases: [(u32, u32, u32, u32); 12] = [
@@ -3087,6 +3166,7 @@ mod tests {
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
                 code_table: l.code_table,
+                ray_queries: Default::default(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -3629,6 +3709,7 @@ mod barycentric_tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             code_table: Vec::new(),
+            ray_queries: Default::default(),
         };
         validate(&vs);
         // One triangle covers an 8x8 target, with attribute values 2, 6, 10.

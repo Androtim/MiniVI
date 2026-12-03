@@ -233,7 +233,12 @@ impl Host {
             .iter()
             .flat_map(|(s, _)| {
                 let cbvs = s.root_cbvs.iter().map(|&r| (r, 0));
-                let srvs = s.root_srvs.iter().map(|&r| (r, 1));
+                let srvs = s
+                    .root_srvs
+                    .iter()
+                    .copied()
+                    .chain(s.ray_queries.tlas_srvs.iter().map(|&(r, _, _)| r))
+                    .map(|r| (r, 1));
                 cbvs.chain(srvs).chain(s.root_uavs.iter().map(|&r| (r, 2)))
             })
             .collect();
@@ -684,6 +689,7 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
         code_table: Vec::new(),
+        ray_queries: Default::default(),
     }
 }
 

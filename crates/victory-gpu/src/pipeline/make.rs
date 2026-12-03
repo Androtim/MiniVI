@@ -108,10 +108,20 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
     let skip_rt = *SKIP_RT_RESOLVE.get_or_init(|| {
         let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
-        if builder {
-            return false;
+        let hw_rt = {
+            #[cfg(windows)]
+            {
+                crate::hwrt::requested()
+            }
+            #[cfg(not(windows))]
+            {
+                false
+            }
+        };
+        if builder || hw_rt {
+            return std::env::var_os("VICTORY_RT_RESOLVE").is_some_and(|v| v == "0");
         }
-        // Without BVH, ~1,000 CS_RaytracingResolve shaders shade no hits while
+        // Without BVH/HW-RT, ~1,000 CS_RaytracingResolve shaders shade no hits while
         // clogging the cold compiler queue; skip unless VICTORY_RT_RESOLVE=1.
         std::env::var_os("VICTORY_RT_RESOLVE").is_none_or(|v| v == "0")
     });
