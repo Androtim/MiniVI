@@ -481,6 +481,9 @@ pub struct Structured {
     /// Blocks ending in `s_cbranch_vccz`/`s_cbranch_vccnz` where `VCC` may hold bits in lanes
     /// outside current `EXEC` (e.g. built before narrowing `EXEC` or via non-active mask SOPs).
     pub vcc_outside_exec: HashSet<usize>,
+    /// Blocks ending in `s_cbranch_vccz`/`s_cbranch_vccnz` where `EXEC` could not be tracked across
+    /// a join or back-edge without an intervening `EXEC` read/write.
+    pub vcc_unknown_exec: HashSet<usize>,
 }
 
 impl Structured {
@@ -591,6 +594,8 @@ struct Lanes<'a> {
     scc_every: HashSet<Value>,
     /// See [`Structured::vcc_outside_exec`].
     vcc_outside_exec: HashSet<usize>,
+    /// See [`Structured::vcc_unknown_exec`].
+    vcc_unknown_exec: HashSet<usize>,
     /// See [`Structured::wave_any`].
     wave_any: Vec<Option<bool>>,
 }
@@ -674,6 +679,7 @@ impl<'a> Lanes<'a> {
             host: HashSet::new(),
             scc_every: HashSet::new(),
             vcc_outside_exec: HashSet::new(),
+            vcc_unknown_exec: HashSet::new(),
             wave_any: vec![None; blocks.len()],
         })
     }
@@ -686,6 +692,7 @@ impl<'a> Lanes<'a> {
         self.scc_lane.clear();
         self.scc_every.clear();
         self.vcc_outside_exec.clear();
+        self.vcc_unknown_exec.clear();
         self.wave_any.fill(None);
         self.joins.clear();
         self.phi_joins.clear();
@@ -729,11 +736,17 @@ impl<'a> Lanes<'a> {
                     self.active.insert(phi.value);
                 }
             }
-            // EXEC where known in this block (carried from a single predecessor, read, or written).
-            let mut now = match p.blocks[b].preds.as_slice() {
-                &[q] if self.index[q] < n => end_exec[q],
-                _ => None,
-            };
+            // EXEC where known in this block (carried from forward predecessors with
+            // matching EXEC, read, or written).
+            let mut now = p.blocks[b]
+                .preds
+                .first()
+                .and_then(|&q0| (self.index[q0] < n).then_some(end_exec[q0]).flatten())
+                .filter(|&e| {
+                    p.blocks[b].preds[1..]
+                        .iter()
+                        .all(|&q| self.index[q] < n && end_exec[q] == Some(e))
+                });
             for (i, inst) in p.blocks[b].insts.iter().enumerate() {
                 if inst.read(Reg::S(EXEC)).is_some() {
                     let e = self.exec(inst);
@@ -750,18 +763,24 @@ impl<'a> Lanes<'a> {
                 && let Some(last) = p.blocks[b].insts.last()
             {
                 let when = self.branch(last);
-                if matches!(last.name(), "s_cbranch_vccz" | "s_cbranch_vccnz") {
-                    let exec = now.unwrap_or(Bool::TRUE);
-                    let outside = match self.key(|r| last.read(r), VCC) {
-                        Some(k) => {
-                            let vcc = self.mask(k).0;
-                            !self.b.implies(vcc, exec)
-                                || (self.defs.contains_key(&k.0) && !self.active.contains(&k.0))
+                if matches!(last.name(), "s_cbranch_vccz" | "s_cbranch_vccnz")
+                    && let Some(k) = self.key(|r| last.read(r), VCC)
+                {
+                    let vcc = self.mask(k).0;
+                    let unsafe_def = self.defs.contains_key(&k.0) && !self.active.contains(&k.0);
+                    match now {
+                        Some(exec) => {
+                            if !self.b.implies(vcc, exec) || unsafe_def {
+                                self.vcc_outside_exec.insert(b);
+                            }
                         }
-                        None => false,
-                    };
-                    if outside {
-                        self.vcc_outside_exec.insert(b);
+                        None => {
+                            if unsafe_def {
+                                self.vcc_outside_exec.insert(b);
+                            } else {
+                                self.vcc_unknown_exec.insert(b);
+                            }
+                        }
                     }
                 }
                 self.when[b] = Some(when);
@@ -948,6 +967,7 @@ impl<'a> Lanes<'a> {
                 .map(|(&scc, &m)| (scc, m))
                 .collect(),
             vcc_outside_exec: self.vcc_outside_exec,
+            vcc_unknown_exec: self.vcc_unknown_exec,
             phi_masks,
             bools: self.b,
             exits,

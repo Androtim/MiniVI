@@ -1223,6 +1223,49 @@ fn vram_budget_cap() -> Option<u64> {
     })
 }
 
+/// Cards whose DXGI local budget is at or below 7,500 MiB (`<= 8 GB` cards)
+/// automatically reserve [`small_card_headroom`] below the system budget
+/// (inspired by TrustNo1/Darner commit `aa2bd4b`, GPL-3.0).
+const SMALL_CARD_BUDGET: u64 = 7500 << 20;
+
+/// Default headroom reserved below DXGI local budget on `<= 8 GB` cards (in MiB).
+const DEFAULT_SMALL_CARD_HEADROOM_MB: u64 = 640;
+
+/// Minimum planned VRAM budget floor (2 GiB).
+const MIN_PLANNED_BUDGET: u64 = 2048 << 20;
+
+/// Headroom held back below DXGI budget on small-VRAM cards (`budget_mb <= 7500`)
+/// when `VICTORY_VRAM_BUDGET_MB` is unset (`VICTORY_SMALL_CARD_HEADROOM_MB`,
+/// default 640 MiB, 0 = off, max 2048).
+///
+/// DLSS, the D3D12 driver, and the swap chain allocate card memory outside the
+/// texture/buffer planners; on 8 GB GPUs at 4K output this headroom keeps
+/// process dedicated usage strictly below the WDDM budget cliff.
+fn small_card_headroom() -> u64 {
+    static MB: OnceLock<u64> = OnceLock::new();
+    *MB.get_or_init(|| {
+        std::env::var("VICTORY_SMALL_CARD_HEADROOM_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_SMALL_CARD_HEADROOM_MB)
+            .min(2048)
+    }) << 20
+}
+
+/// Returns the internal VRAM budget planned against: an explicit `cap` wins;
+/// otherwise cards with `0 < system <= SMALL_CARD_BUDGET` reserve `headroom`
+/// (clamped so the planned budget never falls below 2 GiB unless `system`
+/// itself is smaller).
+fn planned_budget(system: u64, cap: Option<u64>, headroom: u64) -> u64 {
+    if let Some(cap) = cap {
+        return system.min(cap);
+    }
+    if system == 0 || system > SMALL_CARD_BUDGET || headroom == 0 {
+        return system;
+    }
+    system.saturating_sub(headroom).max(MIN_PLANNED_BUDGET).min(system)
+}
+
 /// The host if it has been made (never makes it).
 pub(crate) fn host_made() -> Option<&'static Host> {
     HOST.get().and_then(|h| h.as_ref())
@@ -13657,10 +13700,23 @@ impl Host {
     }
 
     /// The card's memory as the system accounts it to this process, in
-    /// bytes: the budget and the use of the card's own memory, then of the
+    /// bytes: the planned budget and the use of the card's own memory, then of the
     /// PC's memory shared with the card (where the system moves what does
     /// not fit on the card).
     pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
+        self.video_memory_with_system().map(|(planned, _)| planned)
+    }
+
+    /// System/capped DXGI memory counters without the small-card planning
+    /// headroom subtracted, for telemetry and overlay reporting.
+    pub(crate) fn system_video_memory(&self) -> Option<[u64; 4]> {
+        self.video_memory_with_system().map(|(mut m, system)| {
+            m[0] = vram_budget_cap().map_or(system, |cap| system.min(cap));
+            m
+        })
+    }
+
+    fn video_memory_with_system(&self) -> Option<([u64; 4], u64)> {
         let adapter = self.adapter.as_ref()?;
         let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
         let mut shared = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
@@ -13693,9 +13749,19 @@ impl Host {
             );
             self.log_video_memory("right after that change");
         }
-        // (`VICTORY_VRAM_BUDGET_MB`: no more than that is taken as the budget)
-        let budget = vram_budget_cap().map_or(own.Budget, |cap| own.Budget.min(cap));
-        Some([budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
+        let budget = planned_budget(own.Budget, vram_budget_cap(), small_card_headroom());
+        static LOGGED_HEADROOM: std::sync::Once = std::sync::Once::new();
+        if budget < own.Budget && vram_budget_cap().is_none() {
+            LOGGED_HEADROOM.call_once(|| {
+                tracing::info!(
+                    system_mb = own.Budget >> 20,
+                    planned_mb = budget >> 20,
+                    headroom_mb = (own.Budget - budget) >> 20,
+                    "small-card VRAM headroom active (VICTORY_SMALL_CARD_HEADROOM_MB=0 disables)"
+                );
+            });
+        }
+        Some(([budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage], own.Budget))
     }
 
     /// Both of the system's memory groups for this process, in bytes: for
@@ -14500,6 +14566,27 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         }
         d.clear();
         assert!(d.refreshed.is_empty() && d.refreshed.capacity() < 5000);
+    }
+
+    #[test]
+    fn small_card_planned_budget_reserves_headroom_only_below_threshold() {
+        use super::{DEFAULT_SMALL_CARD_HEADROOM_MB, SMALL_CARD_BUDGET, planned_budget};
+        const MIB: u64 = 1 << 20;
+        let headroom = DEFAULT_SMALL_CARD_HEADROOM_MB * MIB;
+        assert_eq!(headroom, 640 * MIB);
+
+        // 8 GB card under 4K DLSS Quality (budget ~6,654 MB): plans 640 MB lower.
+        assert_eq!(planned_budget(6654 * MIB, None, headroom), 6014 * MIB);
+        // Boundary <= 7500 MB triggers headroom; > 7500 MB (e.g. 12 GB/16 GB) stays untouched.
+        assert_eq!(planned_budget(SMALL_CARD_BUDGET, None, headroom), 7500 * MIB - headroom);
+        assert_eq!(planned_budget(7501 * MIB, None, headroom), 7501 * MIB);
+        assert_eq!(planned_budget(11_000 * MIB, None, headroom), 11_000 * MIB);
+        // Explicit user cap overrides automatic headroom; headroom 0 disables; 2 GiB floor applies.
+        assert_eq!(planned_budget(6654 * MIB, Some(5120 * MIB), headroom), 5120 * MIB);
+        assert_eq!(planned_budget(6654 * MIB, Some(8192 * MIB), headroom), 6654 * MIB);
+        assert_eq!(planned_budget(6654 * MIB, None, 0), 6654 * MIB);
+        assert_eq!(planned_budget(2300 * MIB, None, headroom), 2048 * MIB);
+        assert_eq!(planned_budget(0, None, headroom), 0);
     }
 }
 

@@ -125,7 +125,7 @@ impl MemorySnapshot {
 /// private commit, and remaining system commit.
 pub(super) fn log_memory(host: Option<&Host>) {
     let snap = MemorySnapshot::from_bytes(
-        host.and_then(Host::video_memory),
+        host.and_then(Host::system_video_memory),
         super::panel::process_memory(),
         super::panel::pc_memory(),
     );

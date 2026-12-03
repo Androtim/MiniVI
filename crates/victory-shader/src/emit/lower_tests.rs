@@ -2445,3 +2445,170 @@ fn smem_memory_load_divergent_sgpr_keeps_nonuniform_handle() {
         v.validate(&mut copy).expect("DXIL validation failed (divergent phi)");
     }
 }
+
+#[test]
+fn multi_wave_readfirstlane_lds_skips_split_lds_and_fits_32kib_on_wave32_host() {
+    // Multi-wave (group = 128) Wave64 compute shader using full 32 KiB LDS and a
+    // non-waterfall v_readfirstlane_b32: must lower cleanly on Wave32 hosts without
+    // forcing split_lds or extra halves/pairs LDS dwords, while Wave64 hosts emit WaveSize(64).
+    let native = wave64_cs_program(
+        &[
+            0x4A02_0000, // v_add_nc_u32 v1, s0, v0
+            0x7E0C_0501, // v_readfirstlane_b32 s6, v1
+            0x3404_0082, // v_lshlrev_b32 v2, 2, v0
+            0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+            0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+            0xBF88_0004, // s_cbranch_execz +4
+            0xD834_0000,
+            0x0000_0202, // ds_write_b32 v2, v2
+            0xD8D8_0000,
+            0x0400_0002, // ds_read_b32 v4, v2
+            0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xBF8A_0000, // s_barrier
+            0x7E08_0206, // v_mov_b32 v4, s6
+            0xE070_0000,
+            0x8002_0400, // buffer_store_dword v4, off, s[8:11], 0
+        ],
+        128,
+        64, // 32 KiB = HOST_LDS_DWORDS
+    );
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+    assert!(res.waterfall.reads.is_empty());
+    let parts = Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+    };
+
+    {
+        let _guard32 = HostWaveGuard(super::TEST_HOST_WAVE.replace(Some(32)));
+        let w32 = lower(&parts).expect("multi-wave readfirstlane + 32 KiB LDS lowers on Wave32");
+        assert!(!w32.split_lds);
+        assert_eq!(w32.wave_size, None);
+        assert_eq!(w32.lds_dwords, super::HOST_LDS_DWORDS);
+    }
+
+    let _guard64 = HostWaveGuard(super::TEST_HOST_WAVE.replace(Some(64)));
+    let w64 = lower(&parts).expect("multi-wave readfirstlane lowers on Wave64 host");
+    assert_eq!(w64.wave_size, Some(64));
+}
+
+#[test]
+fn vcc_branch_fed_by_s_and_exec_across_scalar_branch_does_not_widen() {
+    // Regression test for PR #356 false-positive MASK_ELSEWHERE when VCC is masked
+    // with EXEC in a predecessor block (`s_and_b64 vcc, exec, s[0:1]`), followed by a
+    // scalar branch (`s_cbranch_scc1`) before `s_cbranch_vccnz` inside an EXEC branch.
+    let native = wave64_cs_program(
+        &[
+            0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+            0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+            0xBF88_0008, // s_cbranch_execz -> restore
+            0x87EA_007E, // s_and_b64 vcc, exec, s[0:1]
+            0xBF08_9000, // s_cmp_gt_u32 s0, 16
+            0xBF85_0001, // s_cbranch_scc1 -> vcc_blk_taken
+            0x7E04_0281, // v_mov_b32 v2, 1 (falls through to join with same EXEC)
+            // vcc_blk:
+            0xBF87_0003, // s_cbranch_vccnz -> skip_store
+            0x7E04_0282, // v_mov_b32 v2, 2
+            0xE070_0000,
+            0x8002_0200, // buffer_store_dword v2, off, s[8:11], 0
+            // restore:
+            0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        ],
+        64,
+        0,
+    );
+    let p = ir::build(&native.code, true, 16).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let vcc_blk = (0..p.blocks.len())
+        .find(|&b| p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_vccnz"))
+        .expect("vccnz branch");
+    assert!(
+        !st.vcc_outside_exec.contains(&vcc_blk),
+        "VCC masked with EXEC in forward predecessor must not be flagged vcc_outside_exec"
+    );
+    let io = io::raise(&p, &native).expect("io::raise");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+
+    for host_wave in [32, 64] {
+        let _guard = HostWaveGuard(super::TEST_HOST_WAVE.replace(Some(host_wave)));
+        let _ = lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        })
+        .expect("VCC & EXEC across scalar branch must lower without MASK_ELSEWHERE");
+    }
+}
+
+#[test]
+fn post_dom_matches_reference_bitset_across_cfgs() {
+    fn reference_pdom(succ: &[Vec<usize>]) -> Vec<Vec<bool>> {
+        let n = succ.len();
+        let mut pdom = vec![vec![true; n]; n];
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for b in (0..n).rev() {
+                let mut next = vec![false; n];
+                next[b] = true;
+                if !succ[b].is_empty() {
+                    let mut common = vec![true; n];
+                    for &s in &succ[b] {
+                        for i in 0..n {
+                            common[i] &= pdom[s][i];
+                        }
+                    }
+                    for i in 0..n {
+                        next[i] |= common[i];
+                    }
+                }
+                if pdom[b] != next {
+                    pdom[b] = next;
+                    changed = true;
+                }
+            }
+        }
+        pdom
+    }
+
+    let cfgs: Vec<Vec<Vec<usize>>> = vec![
+        // Single exit block
+        vec![vec![]],
+        // Diamond with early exit
+        vec![vec![1, 2], vec![3], vec![], vec![]],
+        // Loop with break + back-edge + dead-end loop (nodes 4, 5 have no path to exit)
+        vec![vec![1, 4], vec![2, 3], vec![1, 3], vec![], vec![5], vec![4]],
+        // Multi-exit with non-trivial post-dominator merge
+        vec![vec![1, 2], vec![3, 4], vec![4, 5], vec![6], vec![6], vec![], vec![]],
+    ];
+    for succ in cfgs {
+        let pdom = super::PostDom::new(&succ);
+        let expected = reference_pdom(&succ);
+        for (node, row) in expected.iter().enumerate() {
+            for (cand, &want) in row.iter().enumerate() {
+                assert_eq!(
+                    pdom.post_dominates(cand, node),
+                    want,
+                    "cand={cand}, node={node}, succ={succ:?}"
+                );
+            }
+        }
+    }
+}
