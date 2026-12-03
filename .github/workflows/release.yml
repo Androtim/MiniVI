@@ -110,6 +110,17 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = $env:GITHUB_REF_NAME
+          $releases = gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=30" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $draft = $releases | Where-Object { $_.tag_name -eq $tag -and $_.draft -eq $true } | Select-Object -First 1
+          if ($draft) {
+            Write-Host "Found draft release $($draft.id) for $tag; uploading assets and publishing atomically."
+            gh release upload $tag target/release/MiniVI.exe MiniVI.exe.sha256 --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release edit $tag --draft=false
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            exit 0
+          }
           $notes = @"
           ### MiniVI $tag
 
@@ -130,3 +141,4 @@ jobs:
             --title "MiniVI $tag" `
             --notes $notes `
             --generate-notes
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

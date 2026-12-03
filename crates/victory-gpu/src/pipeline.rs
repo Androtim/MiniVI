@@ -366,15 +366,19 @@ pub(crate) fn is_builder(this: This) -> bool {
 
 /// Dead ray-tracing compute passes that only feed unused RT outputs/BVHs when
 /// ray tracing is completely off (`upsidedownstack/VIctory-Performance`
-/// `487fc68`, GPL-3.0).
+/// `487fc68`, GPL-3.0). Opt-in only (`=1`) because skipping resolve/trace
+/// passes breaks diffuse/reflection radiance buffers and ambient stand-ins on
+/// titles/profiles that still read them.
 #[cfg(windows)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DeadRt {
-    /// `CS_RaytracingResolve` (`VICTORY_RT_SKIP_RESOLVE`, default on unless `0`).
+    /// `CS_RaytracingResolve` (`VICTORY_RT_SKIP_RESOLVE=1`, default off).
     Resolve,
-    /// BVH-feeding / BVH-only compute passes (`CSComputeSkinning`,
-    /// `CSGenerateHairVB`, `CS_ScreenProbes_TraceRays*`, `CS_RaytraceVBuffer*`
-    /// without `Voxels`/`Fallback`; `VICTORY_RT_SKIP_DEAD`, default on unless `0`).
+    /// BVH-feeding / BVH-only compute passes (`CSGenerateHairVB`,
+    /// `CS_ScreenProbes_TraceRays*`, `CS_RaytraceVBuffer*` without
+    /// `Voxels`/`Fallback`; `VICTORY_RT_SKIP_DEAD=1`, default off).
+    /// `CSComputeSkinning` is intentionally excluded because it drives live
+    /// character mesh deformation.
     Feeds,
 }
 
@@ -388,7 +392,7 @@ fn dead_rt_of_bytes(container: &[u8]) -> Option<DeadRt> {
     if bytes_contain(container, b"CS_RaytracingResolve") {
         return Some(DeadRt::Resolve);
     }
-    if bytes_contain(container, b"CSComputeSkinning") || bytes_contain(container, b"CSGenerateHairVB") {
+    if bytes_contain(container, b"CSGenerateHairVB") {
         return Some(DeadRt::Feeds);
     }
     if (bytes_contain(container, b"CS_ScreenProbes_TraceRays") || bytes_contain(container, b"CS_RaytraceVBuffer"))
@@ -422,8 +426,8 @@ fn dead_rt_skip_policy(
         return false;
     }
     match kind {
-        DeadRt::Resolve => skip_resolve.is_none_or(|v| v.trim() != "0"),
-        DeadRt::Feeds => skip_dead.is_none_or(|v| v.trim() != "0"),
+        DeadRt::Resolve => skip_resolve.is_some_and(|v| v.trim() == "1"),
+        DeadRt::Feeds => skip_dead.is_some_and(|v| v.trim() == "1"),
     }
 }
 
@@ -1230,15 +1234,15 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn dead_rt_identifies_rt_only_shaders_and_preserves_voxels_and_fallbacks() {
+    fn dead_rt_identifies_rt_only_shaders_and_preserves_skinning_voxels_and_fallbacks() {
         assert_eq!(dead_rt_of_bytes(b"xx_CS_RaytracingResolve_yy"), Some(DeadRt::Resolve));
-        assert_eq!(dead_rt_of_bytes(b"CSComputeSkinning_0"), Some(DeadRt::Feeds));
         assert_eq!(dead_rt_of_bytes(b"CSGenerateHairVB"), Some(DeadRt::Feeds));
         assert_eq!(dead_rt_of_bytes(b"CS_ScreenProbes_TraceRays"), Some(DeadRt::Feeds));
         assert_eq!(dead_rt_of_bytes(b"CS_ScreenProbes_TraceRays_BVH"), Some(DeadRt::Feeds));
         assert_eq!(dead_rt_of_bytes(b"CS_RaytraceVBuffer"), Some(DeadRt::Feeds));
 
-        // Voxel and fallback variants must stay alive when RT is off.
+        // Character skinning, voxel, and fallback variants must stay alive when RT is off.
+        assert_eq!(dead_rt_of_bytes(b"CSComputeSkinning_0"), None);
         assert_eq!(dead_rt_of_bytes(b"CS_ScreenProbes_TraceRays_Voxels"), None);
         assert_eq!(dead_rt_of_bytes(b"CS_ScreenProbes_TraceRays_Fallback"), None);
         assert_eq!(dead_rt_of_bytes(b"CS_RaytraceVBuffer_Voxels"), None);
@@ -1252,17 +1256,20 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn dead_rt_skip_policy_defaults_on_and_stays_disabled_when_rt_active() {
-        assert!(dead_rt_skip_policy(DeadRt::Resolve, false, false, false, None, None));
-        assert!(dead_rt_skip_policy(DeadRt::Feeds, false, false, false, None, None));
+    fn dead_rt_skip_policy_defaults_off_and_stays_disabled_when_rt_active() {
+        // Default off: neither resolve nor feeds skip unless explicitly opted in with `=1`.
+        assert!(!dead_rt_skip_policy(DeadRt::Resolve, false, false, false, None, None));
+        assert!(!dead_rt_skip_policy(DeadRt::Feeds, false, false, false, None, None));
+        assert!(!dead_rt_skip_policy(DeadRt::Resolve, false, false, false, Some("0"), Some("0")));
+        assert!(!dead_rt_skip_policy(DeadRt::Feeds, false, false, false, Some("0"), Some("0")));
 
-        // Individual kill switches work independently.
-        assert!(!dead_rt_skip_policy(DeadRt::Resolve, false, false, false, Some("0"), None));
-        assert!(dead_rt_skip_policy(DeadRt::Feeds, false, false, false, Some("0"), None));
-        assert!(dead_rt_skip_policy(DeadRt::Resolve, false, false, false, None, Some(" 0 ")));
-        assert!(!dead_rt_skip_policy(DeadRt::Feeds, false, false, false, None, Some(" 0 ")));
+        // Opt-in flags work independently.
+        assert!(dead_rt_skip_policy(DeadRt::Resolve, false, false, false, Some("1"), None));
+        assert!(!dead_rt_skip_policy(DeadRt::Feeds, false, false, false, Some("1"), None));
+        assert!(!dead_rt_skip_policy(DeadRt::Resolve, false, false, false, None, Some(" 1 ")));
+        assert!(dead_rt_skip_policy(DeadRt::Feeds, false, false, false, None, Some(" 1 ")));
 
-        // Any active RT mode keeps all DeadRt passes running.
+        // Any active RT mode keeps all DeadRt passes running even when opted in.
         for (hwrt, builder, rays) in [(true, false, false), (false, true, false), (false, false, true)] {
             assert!(!dead_rt_skip_policy(DeadRt::Resolve, hwrt, builder, rays, Some("1"), Some("1")));
             assert!(!dead_rt_skip_policy(DeadRt::Feeds, hwrt, builder, rays, Some("1"), Some("1")));
@@ -1274,7 +1281,8 @@ mod tests {
     fn create_compute_populates_dead_rt_on_pipeline() {
         for (bytes, expected) in [
             (b"CS_RaytracingResolve_pdb".as_slice(), Some(DeadRt::Resolve)),
-            (b"CSComputeSkinning_pdb".as_slice(), Some(DeadRt::Feeds)),
+            (b"CSGenerateHairVB_pdb".as_slice(), Some(DeadRt::Feeds)),
+            (b"CSComputeSkinning_pdb".as_slice(), None),
             (b"CS_ScreenProbes_TraceRays_Voxels".as_slice(), None),
         ] {
             let desc = ComputeHead {
