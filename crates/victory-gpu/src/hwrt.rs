@@ -2681,6 +2681,10 @@ impl HwRtManager {
         );
     }
 
+    fn allows_uav(flags: D3D12_RESOURCE_FLAGS) -> bool {
+        flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0
+    }
+
     fn emit_postbuild(
         &self,
         list: &HostList,
@@ -2726,6 +2730,17 @@ impl HwRtManager {
             let Some(sh) = crate::shadow::find(dest_va, bytes) else {
                 continue;
             };
+            // SAFETY: live shadow buffer resource.
+            if !Self::allows_uav(unsafe { sh.buffer.GetDesc() }.Flags) {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    tracing::warn!(
+                        dest_va = format_args!("{dest_va:#x}"),
+                        "hwrt: postbuild destination shadow buffer lacks ALLOW_UNORDERED_ACCESS; skipping UAV write"
+                    );
+                });
+                continue;
+            }
             let dst_gpu = sh.gpu(dest_va);
             if dst_gpu == 0 || !dst_gpu.is_multiple_of(4) {
                 continue;
@@ -3852,5 +3867,14 @@ mod tests {
         assert_eq!(super::deferred_tx_words(false, 42, 43, tx), None);
         // Missing snapshot: falls back to live memory.
         assert_eq!(super::deferred_tx_words(true, 42, 43, None), None);
+    }
+
+    #[test]
+    fn allows_uav_checks_unordered_access_flag() {
+        assert!(!super::HwRtManager::allows_uav(D3D12_RESOURCE_FLAG_NONE));
+        assert!(super::HwRtManager::allows_uav(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
+        assert!(super::HwRtManager::allows_uav(
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+        ));
     }
 }
