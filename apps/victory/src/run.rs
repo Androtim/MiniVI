@@ -460,6 +460,7 @@ pub fn run(
     // VICTORY_SKIP_BINK asks for it (bound as before otherwise); beneath
     // the FidelityFX interposer, which only looks at its own DLL.
     let with_dlls = victory_hle::modules::bink::SkipMovies { inner: &with_dlls };
+    let with_dlls = victory_hle::modules::xboxbvh::Interpose { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
@@ -746,9 +747,10 @@ impl LateDlls {
                     inner: &old,
                     dlls: &new,
                 };
-                // As at startup: Bink imports of DLLs loaded later too
-                // (VICTORY_SKIP_BINK; bound as before otherwise).
+                // As at startup: Bink imports and RT-off `XboxBvhBuilder.dll`
+                // stubs apply to DLLs loaded later too.
                 let resolver = victory_hle::modules::bink::SkipMovies { inner: &resolver };
+                let resolver = victory_hle::modules::xboxbvh::Interpose { inner: &resolver };
                 let mut bound_err = None;
                 for (name, dll) in &new {
                     println!(
