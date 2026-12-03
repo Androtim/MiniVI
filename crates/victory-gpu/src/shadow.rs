@@ -205,6 +205,11 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// CPU-only [`Shadow::unbacked`] tests call [`Shadow::writing`] without
+    /// `Host::execute` calling [`take_snapshots`]; copy the snapshot inline
+    /// instead of queueing into global [`SNAPS`].
+    #[cfg(test)]
+    inline_snapshots: bool,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -4876,6 +4881,8 @@ impl Shadow {
             retired: AtomicBool::new(false),
             quiet: Default::default(),
             place: None,
+            #[cfg(test)]
+            inline_snapshots: false,
         }
     }
 
@@ -5073,7 +5080,11 @@ impl Shadow {
             }
             return;
         }
-        if wide_back() {
+        #[cfg(test)]
+        let defer_wide_back = wide_back() && !self.inline_snapshots;
+        #[cfg(not(test))]
+        let defer_wide_back = wide_back();
+        if defer_wide_back {
             // Noted, and taken with the submission's other snapshots when
             // its refreshes are done (`take_snapshots`): the range is
             // declared from here on, so nothing changes its bytes before
@@ -7079,6 +7090,7 @@ impl Shadow {
         // SAFETY: an interface pointer nothing calls.
         let none = || unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
         let mut shadow = Shadow::new(none(), data, 0, start, len);
+        shadow.inline_snapshots = true;
         if card {
             shadow.card = Some(Card {
                 staging: CardCpu::Resource(none()),
@@ -9580,6 +9592,17 @@ mod card_staging_tests {
         let written = shadow.copy_back_with(addr, len, None);
         assert!(written > 0);
         assert_eq!(&title[64..68], &[0xDE, 0xAD, 0xBE, 0xEF]);
+        shadow.copy_back_done(&[(addr, addr + len)]);
+
+        // Non-zero baseline bytes must also be snapshotted before GPU execution so
+        // `back_piece` never treats stale/uninitialized snapshot memory as a CPU write.
+        title[256..260].fill(0x33);
+        host[256..260].fill(0x33);
+        shadow.writing(addr, len);
+        host[256..260].copy_from_slice(&[0xCA, 0xFE, 0xBA, 0xBE]);
+        let written_nonzero = shadow.copy_back_with(addr, len, None);
+        assert!(written_nonzero > 0);
+        assert_eq!(&title[256..260], &[0xCA, 0xFE, 0xBA, 0xBE]);
         shadow.copy_back_done(&[(addr, addr + len)]);
 
         // `[P1]` 3 regression: concurrent CPU equality (written == 0 despite non-empty differing)
