@@ -5851,6 +5851,11 @@ impl Shadow {
         if !self.has_pending.load(Ordering::Acquire) {
             return check_gap(from, to);
         }
+        // Fast lock-free whole-range check: if every page in `[from, to)` is
+        // already known clean, every sub-gap outside `pending` is clean too.
+        if check_gap(from, to) {
+            return true;
+        }
         let mut busy: Vec<(usize, usize)> = self
             .pending
             .lock()
@@ -5860,7 +5865,7 @@ impl Shadow {
             .filter(|&(a, e)| a < to && e > from)
             .collect();
         if busy.is_empty() {
-            return check_gap(from, to);
+            return false;
         }
         busy.sort_unstable();
         let mut at = from;
@@ -5890,7 +5895,7 @@ impl Shadow {
         }
         let all_copied = self.uncopied_pages.load(Ordering::Acquire) == 0;
         let same = self.gaps_nothing_new(from, to, |a, b| {
-            crate::watch::nothing_new_single(a, b, start / PAGE, &self.copied, self.ranged_lockfree(a, b), all_copied)
+            crate::watch::nothing_new_single(a, b, start / PAGE, &self.copied, || self.ranged_lockfree(a, b), all_copied)
         });
         #[cfg(feature = "diagnostics")]
         if same {
@@ -5903,7 +5908,7 @@ impl Shadow {
 
     /// Lock-free [`Shadow::nothing_new`] using a pre-snapshotted `ahead` list
     /// from [`crate::watch::ahead_snapshot_into`]. Acquires zero locks on the
-    /// common (no pending shader writes) path.
+    /// common (no pending shader writes, or provably clean whole range) path.
     pub(crate) fn nothing_new_with(&self, ahead: &[(usize, usize)], address: usize, len: usize) -> bool {
         if self.place.is_some() {
             return true;
@@ -5913,12 +5918,12 @@ impl Shadow {
         if from >= to {
             return true;
         }
-        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
+        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) || !crate::watch::light() {
             return false;
         }
         let all_copied = self.uncopied_pages.load(Ordering::Acquire) == 0;
         let same = self.gaps_nothing_new(from, to, |a, b| {
-            crate::watch::nothing_new_with(ahead, a, b, start / PAGE, &self.copied, self.ranged_lockfree(a, b), all_copied)
+            crate::watch::nothing_new_with(ahead, a, b, start / PAGE, &self.copied, || self.ranged_lockfree(a, b), all_copied)
         });
         #[cfg(feature = "diagnostics")]
         if same {
@@ -8923,6 +8928,112 @@ mod hash_pool_tests {
         partial.writing(p_addr + PAGE, PAGE);
         let partial_ahead = vec![(p_addr / PAGE, p_addr / PAGE + 3)];
         assert!(!partial.nothing_new_with(&partial_ahead, p_addr, 3 * PAGE));
+    }
+
+    #[test]
+    fn nothing_new_with_skips_clean_and_pending_lock_while_retaining_dirty_unwatched_pending_ranged() {
+        use super::{NOT_WATCHED, PAGE, Shadow};
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+        let mut backing_raw = vec![0x11u8; 5 * PAGE];
+        let align_off = backing_raw.as_ptr().align_offset(PAGE);
+        let backing = &mut backing_raw[align_off..align_off + 4 * PAGE];
+        let mut side = vec![0u8; 4 * PAGE];
+        let base_addr = backing.as_ptr() as usize;
+        let shadow = Shadow::unbacked(base_addr as u64, side.as_mut_ptr(), (4 * PAGE) as u64, false);
+        shadow.watched.store(1, super::Ordering::Relaxed);
+        shadow.copy_stale(base_addr, base_addr + 4 * PAGE, 10, &[]);
+        let ahead = vec![(base_addr / PAGE, base_addr / PAGE + 4)];
+
+        // Clean span is skipped, even when `has_pending` is true and `pending` lock is held.
+        shadow.writing(base_addr + PAGE, PAGE);
+        {
+            let _hold_pending = shadow.pending.lock().unwrap();
+            assert!(
+                shadow.nothing_new_with(&ahead, base_addr, 4 * PAGE),
+                "clean whole range must skip pending.lock()"
+            );
+        }
+        shadow.copy_back_done(&[(base_addr + PAGE, base_addr + 2 * PAGE)]);
+
+        // Unwatched shadow (`NOT_WATCHED`) is always retained.
+        shadow.watched.store(NOT_WATCHED, super::Ordering::Relaxed);
+        assert!(shadow.unwatched());
+        assert!(!shadow.nothing_new_with(&ahead, base_addr, 4 * PAGE));
+        shadow.watched.store(1, super::Ordering::Relaxed);
+
+        // Dirty write-watched shadow (written after copy) is retained.
+        // SAFETY: dedicated write-watched allocation freed at end of test.
+        let watched_addr = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                2 * PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            ) as usize
+        };
+        assert_ne!(watched_addr, 0);
+        let mut watched_side = vec![0u8; 2 * PAGE];
+        let watched = Shadow::unbacked(watched_addr as u64, watched_side.as_mut_ptr(), (2 * PAGE) as u64, false);
+        watched.update(watched_addr, 2 * PAGE);
+        let watched_ahead = vec![(watched_addr / PAGE, watched_addr / PAGE + 2)];
+        // SAFETY: committed allocation.
+        unsafe { (watched_addr as *mut u8).write_volatile(0x5A) };
+        let _ = crate::watch::writes(watched_addr, watched_addr + 2 * PAGE, false);
+        assert!(!watched.nothing_new_with(&watched_ahead, watched_addr, 2 * PAGE));
+        // SAFETY: owned allocation.
+        unsafe { VirtualFree(watched_addr as *mut _, 0, MEM_RELEASE) };
+
+        // Pending shadow: uncopied gap is retained, while a fully covered pending span is skipped.
+        let mut partial_raw = vec![0u8; 4 * PAGE];
+        let p_off = partial_raw.as_ptr().align_offset(PAGE);
+        let partial_backing = &mut partial_raw[p_off..p_off + 3 * PAGE];
+        let mut partial_side = vec![0u8; 3 * PAGE];
+        let p_addr = partial_backing.as_mut_ptr() as usize;
+        let partial = Shadow::unbacked(p_addr as u64, partial_side.as_mut_ptr(), (3 * PAGE) as u64, false);
+        partial.watched.store(1, super::Ordering::Relaxed);
+        partial.writing(p_addr + PAGE, PAGE);
+        let partial_ahead = vec![(p_addr / PAGE, p_addr / PAGE + 3)];
+        assert!(!partial.nothing_new_with(&partial_ahead, p_addr, 3 * PAGE));
+        partial.writing(p_addr, 3 * PAGE);
+        assert!(partial.nothing_new_with(&partial_ahead, p_addr, 3 * PAGE));
+
+        // Partial-page range covered by `ranged` is skipped until `ranged_seq` publishes a narrower range.
+        let mut ranged_raw = vec![0u8; 4 * PAGE];
+        let r_off = ranged_raw.as_ptr().align_offset(PAGE);
+        let ranged_backing = &mut ranged_raw[r_off..r_off + 3 * PAGE];
+        let mut ranged_side = vec![0u8; 3 * PAGE];
+        let r_addr = ranged_backing.as_mut_ptr() as usize;
+        let ranged = Shadow::unbacked(r_addr as u64, ranged_side.as_mut_ptr(), (3 * PAGE) as u64, false);
+        ranged.watched.store(1, super::Ordering::Relaxed);
+        ranged.copy_stale(r_addr + 512, r_addr + 2 * PAGE + 512, 20, &[]);
+        let ranged_ahead = vec![(r_addr / PAGE, r_addr / PAGE + 3)];
+        assert!(ranged.nothing_new_with(&ranged_ahead, r_addr + 512, 2 * PAGE));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let observed = std::thread::scope(|s| {
+            let ranged_ref = &ranged;
+            s.spawn(move || {
+                let seq = ranged_ref.ranged_seq.load(super::Ordering::Relaxed);
+                ranged_ref.ranged_seq.store(seq + 1, super::Ordering::Relaxed);
+                std::sync::atomic::fence(super::Ordering::Release);
+                tx.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                ranged_ref.ranged[0].0.store(r_addr + PAGE, super::Ordering::Relaxed);
+                ranged_ref.ranged[0].1.store(r_addr + 2 * PAGE, super::Ordering::Relaxed);
+                ranged_ref.ranged[0].2.store(25, super::Ordering::Relaxed);
+                ranged_ref.ranged[1].0.store(r_addr + PAGE, super::Ordering::Relaxed);
+                ranged_ref.ranged[1].1.store(r_addr + 2 * PAGE, super::Ordering::Relaxed);
+                ranged_ref.ranged[1].2.store(25, super::Ordering::Relaxed);
+                ranged_ref.ranged_seq.store(seq + 2, super::Ordering::Release);
+            });
+            rx.recv().unwrap();
+            ranged.nothing_new_with(&ranged_ahead, r_addr + 512, 2 * PAGE)
+        });
+        assert!(!observed, "ranged_seq update to non-covering range must retain span");
     }
 
     #[test]
