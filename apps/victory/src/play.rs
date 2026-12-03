@@ -600,11 +600,47 @@ pub(crate) fn get_dlss() -> Result<()> {
     fetch(&to)
 }
 
+/// Whether this process has an attached console window (false in a `CREATE_NO_WINDOW`
+/// windowless console session, where `stdin().is_terminal()` still reports true on `CONIN$`).
+#[cfg(windows)]
+fn has_console_window() -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetConsoleWindow() -> *mut std::ffi::c_void;
+    }
+    // SAFETY: plain Win32 query returning the console HWND (or null when headless).
+    unsafe { !GetConsoleWindow().is_null() }
+}
+
+#[cfg(not(windows))]
+fn has_console_window() -> bool {
+    true
+}
+
+/// Pure gate for interactive stdin prompts: requires a terminal stdin, a visible
+/// console window, and that `VICTORY_NO_CONSOLE=1` is not set.
+fn is_interactive_console(
+    stdin_is_terminal: bool,
+    no_console: Option<&std::ffi::OsStr>,
+    has_console_window: bool,
+) -> bool {
+    stdin_is_terminal && has_console_window && !no_console.is_some_and(|v| v == "1")
+}
+
+/// Whether a human can actually see and answer an interactive stdin prompt.
+fn interactive_console() -> bool {
+    is_interactive_console(
+        std::io::stdin().is_terminal(),
+        std::env::var_os("VICTORY_NO_CONSOLE").as_deref(),
+        has_console_window(),
+    )
+}
+
 /// Asks once, at a start without NVIDIA's files, whether to fetch them.
 fn offer_dlss() {
     let Ok(to) = nvidia_home() else { return };
     let declined = to.join("declined");
-    if declined.exists() || !std::io::stdin().is_terminal() {
+    if declined.exists() || !interactive_console() {
         println!("No NVIDIA files: running without DLSS and frame generation (`MiniVI get-dlss` fetches them).");
         return;
     }
@@ -654,7 +690,7 @@ pub(crate) fn get_fsr() -> Result<()> {
 fn offer_fsr(card: &str) {
     let Ok(to) = amd_home() else { return };
     let declined = to.join("declined");
-    if declined.exists() || !std::io::stdin().is_terminal() {
+    if declined.exists() || !interactive_console() {
         println!("No AMD FSR 3 files: frame generation stays off on this card (`MiniVI get-fsr` fetches them).");
         return;
     }
@@ -735,7 +771,7 @@ pub(crate) fn get_mfg() -> Result<()> {
 fn offer_mfg(card: &str, menu_file: &Path) -> bool {
     let Ok(to) = mfg_home() else { return false };
     let declined = to.join("declined");
-    if declined.exists() || !std::io::stdin().is_terminal() {
+    if declined.exists() || !interactive_console() {
         return false;
     }
     println!("This card ({card}) runs DLSS, but NVIDIA's DLSS frame generation only on RTX 40 and later.");
@@ -875,7 +911,7 @@ fn check_shader_model() -> Result<()> {
         }
         println!("It is Microsoft's own, under Microsoft's licence, from nuget.org (about 22 MB, once),");
         println!("and goes into {}.", to.display());
-        let yes = if std::io::stdin().is_terminal() {
+        let yes = if interactive_console() {
             print!("Download it now? [Y/n] ");
             let _ = std::io::stdout().flush();
             let mut answer = String::new();
@@ -1143,7 +1179,7 @@ fn restart_args(exe: &Path, o: &Play) -> String {
 /// After a start that went wrong in a window of its own (a double click):
 /// the text stays until a key is pressed.
 pub(crate) fn hold_window() {
-    if std::io::stdin().is_terminal() {
+    if interactive_console() {
         print!("Press Enter to close this window.");
         let _ = std::io::stdout().flush();
         let _ = std::io::stdin().read_line(&mut String::new());
@@ -1560,5 +1596,20 @@ mod tests {
     fn kept_preserves_silent_restart_env_vars() {
         assert!(KEPT.contains(&"VICTORY_NO_CONSOLE"));
         assert!(KEPT.contains(&"VICTORY_RESTART_EXIT_CODE"));
+    }
+
+    #[test]
+    fn interactive_console_blocks_prompts_when_headless_or_non_tty() {
+        use std::ffi::OsStr;
+        assert!(is_interactive_console(true, None, true));
+        assert!(is_interactive_console(true, Some(OsStr::new("0")), true));
+        assert!(is_interactive_console(true, Some(OsStr::new("")), true));
+        // GUI launcher set VICTORY_NO_CONSOLE=1
+        assert!(!is_interactive_console(true, Some(OsStr::new("1")), true));
+        // CREATE_NO_WINDOW creates a windowless console where stdin.is_terminal() is true on CONIN$
+        assert!(!is_interactive_console(true, None, false));
+        // Piped or NUL stdin
+        assert!(!is_interactive_console(false, None, true));
+        assert!(!is_interactive_console(false, Some(OsStr::new("1")), false));
     }
 }
