@@ -323,6 +323,10 @@ pub(crate) struct HostHeap {
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<DynamicPool>,
+    /// Per-thread chunk reservations (`VICTORY_DYNAMIC_CHUNK`) carved out of
+    /// [`Self::next`] so recording threads allocate dynamic descriptor tables
+    /// without serializing on the heap mutex.
+    chunks: [Mutex<(u32, u32)>; CHUNKS],
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a table needs, the search is not made. Once the world
     /// had taken them all, every later table of the frame searched every
@@ -2617,6 +2621,48 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
     dynamic_slots_for(count, null, requested)
 }
 
+// Per-thread dynamic descriptor chunking (`VICTORY_DYNAMIC_CHUNK`): adapted from
+// `SandBar-developer/VIctory-SandBar@d0132b2` (GPL-3.0).
+
+/// Number of per-thread chunk buckets used by `VICTORY_DYNAMIC_CHUNK`.
+const CHUNKS: usize = 32;
+
+/// Slots a recording thread claims at once from [`HostHeap::next`]
+/// (`VICTORY_DYNAMIC_CHUNK`, `0` unless set so default allocation order stays
+/// exact until enabled by app settings).
+fn dynamic_chunk() -> u32 {
+    static CHUNK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *CHUNK.get_or_init(|| {
+        let chunk = std::env::var("VICTORY_DYNAMIC_CHUNK")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0);
+        tracing::info!(
+            chunk,
+            "descriptor: per-thread dynamic slot chunk (VICTORY_DYNAMIC_CHUNK)"
+        );
+        chunk
+    })
+}
+
+fn chunk_index() -> usize {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    std::thread_local! {
+        static BUCKET: usize = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & (CHUNKS - 1);
+    }
+    BUCKET.with(|b| *b)
+}
+
+fn bump(at: &mut u32, left: &mut u32, n: u32) -> Option<u32> {
+    if *left < n {
+        return None;
+    }
+    let first = *at;
+    *at += n;
+    *left -= n;
+    Some(first)
+}
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
@@ -2756,6 +2802,7 @@ impl HostHeap {
             rtas_count: std::sync::atomic::AtomicUsize::new(0),
             kept_raw: (0..count + extra).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
             next: Mutex::new(DynamicPool::new(extra)),
+            chunks: std::array::from_fn(|_| Mutex::new((0, 0))),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
@@ -2934,6 +2981,10 @@ impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
+        self.dynamic_in(n, dynamic_chunk())
+    }
+
+    pub(crate) fn dynamic_in(&self, n: u32, chunk: u32) -> Option<u32> {
         if self.sampler || n == 0 || n > self.dynamic {
             return None;
         }
@@ -2941,15 +2992,68 @@ impl HostHeap {
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let free = self.free.load(std::sync::atomic::Ordering::Relaxed);
-        let enough = free >= n && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
-        let found = if enough { guard.alloc(n as usize) } else { None };
-        let Some(first) = found else {
-            if enough {
-                self.too_long.fetch_min(n, std::sync::atomic::Ordering::Relaxed);
+
+        if chunk > n && chunk <= self.dynamic {
+            let mut mine = self.chunks[chunk_index()]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let tail = &mut *mine;
+            if let Some(first) = bump(&mut tail.0, &mut tail.1, n) {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(
+                    crate::copystat::C::DynamicNs,
+                    started.elapsed().as_nanos() as u64,
+                );
+                return Some(self.count + first);
             }
-            self.note_room();
+            let (old_at, old_left) = std::mem::replace(&mut *mine, (0, 0));
+            let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            if old_left > 0 {
+                let returned = guard.clear_taken(old_at as usize, old_left as usize);
+                if returned > 0 {
+                    self.free
+                        .fetch_add(returned, std::sync::atomic::Ordering::Relaxed);
+                    self.too_long
+                        .store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            let free = self.free.load(std::sync::atomic::Ordering::Relaxed);
+            let enough =
+                free >= chunk && chunk < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
+            if let Some(first) = enough.then(|| guard.alloc(chunk as usize)).flatten() {
+                let first = first as u32;
+                self.free
+                    .fetch_sub(chunk, std::sync::atomic::Ordering::Relaxed);
+                self.note_room();
+                drop(guard);
+                *mine = (first + n, chunk - n);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(
+                    crate::copystat::C::DynamicNs,
+                    started.elapsed().as_nanos() as u64,
+                );
+                return Some(self.count + first);
+            }
+            if old_left > 0 {
+                self.note_room();
+            }
+        }
+
+        let found = self.dynamic_direct(n).or_else(|| {
+            (self.drain_chunk_tails() > 0)
+                .then(|| self.dynamic_direct(n))
+                .flatten()
+        });
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::copystat::{C, add};
+            if found.is_none() {
+                add(C::DynamicRefused, 1);
+            }
+            add(C::DynamicNs, started.elapsed().as_nanos() as u64);
+        }
+        if found.is_none() {
+            let free = self.free.load(std::sync::atomic::Ordering::Relaxed);
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| {
                 tracing::warn!(
@@ -2960,19 +3064,51 @@ impl HostHeap {
                     "no free dynamic descriptor slots: a table is not made"
                 );
             });
-            #[cfg(feature = "diagnostics")]
-            {
-                use crate::copystat::{C, add};
-                add(C::DynamicRefused, 1);
-                add(C::DynamicNs, started.elapsed().as_nanos() as u64);
-            }
-            return None;
-        };
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        self.free.fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
+        }
+        found
+    }
+
+    fn dynamic_direct(&self, n: u32) -> Option<u32> {
+        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let free = self.free.load(std::sync::atomic::Ordering::Relaxed);
+        let enough = free >= n && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
+        if let Some(first) = enough.then(|| guard.alloc(n as usize)).flatten() {
+            self.free
+                .fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
+            self.note_room();
+            return Some(self.count + first as u32);
+        }
+        if enough {
+            self.too_long
+                .fetch_min(n, std::sync::atomic::Ordering::Relaxed);
+        }
         self.note_room();
-        Some(self.count + first as u32)
+        None
+    }
+
+    /// Returns any idle chunk tails held in thread buckets back to [`Self::next`].
+    /// Never locks a bucket while holding [`Self::next`] (acyclic lock order).
+    pub(crate) fn drain_chunk_tails(&self) -> u32 {
+        let mut total = 0u32;
+        for bucket in &self.chunks {
+            let tail = {
+                let mut guard = bucket.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::replace(&mut *guard, (0, 0))
+            };
+            if tail.1 > 0 {
+                let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+                let given = guard.clear_taken(tail.0 as usize, tail.1 as usize);
+                if given > 0 {
+                    self.free
+                        .fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+                    self.too_long
+                        .store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+                    self.note_room();
+                    total += given;
+                }
+            }
+        }
+        total
     }
 
     /// Notes the dynamic slots free now ([`DYNAMIC_FREE`]), if no bigger
@@ -9884,5 +10020,96 @@ mod cbv_batch_tests {
         assert_eq!(ranges, 2);
         assert_eq!(&starts[..2], &[10, 20]);
         assert_eq!(&sizes[..2], &[3, 2]);
+    }
+}
+
+#[cfg(test)]
+mod chunk_tests {
+    use super::{HostHeap, bump};
+
+    #[test]
+    fn bump_slices_contiguous_ranges_until_exhausted() {
+        let (mut at, mut left) = (100u32, 10u32);
+        assert_eq!(bump(&mut at, &mut left, 4), Some(100));
+        assert_eq!((at, left), (104, 6));
+        assert_eq!(bump(&mut at, &mut left, 7), None);
+        assert_eq!((at, left), (104, 6));
+        assert_eq!(bump(&mut at, &mut left, 6), Some(104));
+        assert_eq!((at, left), (110, 0));
+    }
+
+    #[test]
+    fn chunked_dynamic_alloc_and_multithreaded_release_preserve_free_slots() {
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return;
+        };
+        let initial_free = heap.dynamic_free();
+        assert!(initial_free >= 256);
+
+        // Multi-threaded chunked claims allocate disjoint dynamic ranges across workers,
+        // return unused chunk tails accurately, and restore exact capacity after release_batch.
+        let heap = std::sync::Arc::new(heap);
+        let allocated = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for t in 0..4u32 {
+                let h = heap.clone();
+                handles.push(scope.spawn(move || {
+                    let mut got = Vec::new();
+                    for i in 0..80u32 {
+                        let width = ((t + i) % 15) + 1;
+                        if let Some(first) = h.dynamic_in(width, 256) {
+                            got.push((h.id(), first, width));
+                        }
+                    }
+                    // Also mix a large request >= chunk to exercise direct path + tail drain.
+                    if let Some(big) = h.dynamic_in(300, 256) {
+                        got.push((h.id(), big, 300));
+                    }
+                    got
+                }));
+            }
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().expect("worker join"))
+                .collect::<Vec<_>>()
+        });
+        assert!(!allocated.is_empty());
+
+        // Verify no overlapping dynamic ranges were handed out across threads.
+        let mut spans: Vec<(u32, u32)> = allocated
+            .iter()
+            .map(|&(_, first, len)| (first, first + len))
+            .collect();
+        spans.sort_unstable();
+        for pair in spans.windows(2) {
+            assert!(
+                pair[0].1 <= pair[1].0,
+                "overlapping dynamic chunk spans: {:?} vs {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+
+        // Release all handed-out ranges and drain idle chunk tails; every slot must return.
+        heap.release_batch(&allocated);
+        let _ = heap.drain_chunk_tails();
+        assert_eq!(heap.dynamic_free(), initial_free);
+    }
+
+    #[test]
+    fn chunk_tail_drain_recovers_stranded_slots_before_refusal() {
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return;
+        };
+        let total = heap.dynamic_free();
+        // Reserve a chunk via small allocation so 255 slots sit in this thread's tail.
+        let first = heap.dynamic_in(1, 256).expect("first small alloc");
+        // Asking for all remaining slots minus 1 requires reclaiming the idle 255-slot tail.
+        let big = heap.dynamic_in(total - 1, 256);
+        assert!(big.is_some(), "drain_chunk_tails must reclaim idle chunk tail");
+        let big = big.unwrap();
+        heap.release_batch(&[(heap.id(), first, 1), (heap.id(), big, total - 1)]);
+        let _ = heap.drain_chunk_tails();
+        assert_eq!(heap.dynamic_free(), total);
     }
 }

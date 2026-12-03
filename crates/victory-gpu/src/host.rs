@@ -146,6 +146,12 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
     (now >> 32).saturating_sub(moment >> 32) >= frames && tenths * 100 >= ms
 }
 
+/// What the host has left to commit (physical memory and page file
+/// together) in bytes, from `GlobalMemoryStatusEx`.
+pub(crate) fn commit_left() -> Option<u64> {
+    crate::residency::memory_status().map(|s| s.ullAvailPageFile)
+}
+
 /// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
 pub(crate) fn available_physical_ram() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -1821,12 +1827,11 @@ type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 /// one then and gives it back at its reset; the lists in the air hold
 /// theirs. `VICTORY_PRELUDE_POOL=0`: each list keeps its own, as before.
 /// (Each with when its allocator was made, for [`allocator_trim`].)
-static PRELUDES: Mutex<Vec<(Prelude, u64)>> = Mutex::new(Vec::new());
-
 impl Drop for HostList {
     fn drop(&mut self) {
         if self.prelude.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
             PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
+            PRELUDES_GONE.fetch_add(1, Ordering::Relaxed);
         }
         let mut uavs = Vec::new();
         if let Some(card) = self.card_budget.take().flatten() {
@@ -1840,46 +1845,6 @@ impl Drop for HostList {
         uav_pool::retire_uavs(uavs);
     }
 }
-
-/// The most preludes [`PRELUDES`] keeps (tighter on `<= 18 GiB` RAM hosts).
-const PRELUDES_KEPT: usize = 256;
-const PRELUDES_KEPT_TINY: usize = 64;
-
-fn preludes_kept() -> usize {
-    if crate::residency::tiny_host_ram() {
-        PRELUDES_KEPT_TINY
-    } else {
-        PRELUDES_KEPT
-    }
-}
-
-fn prelude_pressure_keep(critical: bool) -> usize {
-    if critical { 0 } else { 16 }
-}
-
-/// Drops excess idle prelude command allocators/lists under host RAM pressure
-/// and releases them off-thread via [`drop_aside`].
-pub(crate) fn trim_preludes_on_pressure(critical: bool) {
-    let keep = prelude_pressure_keep(critical);
-    let dropped: Vec<(Prelude, u64)> = {
-        let mut kept = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
-        let excess = kept.len().saturating_sub(keep);
-        if excess == 0 {
-            return;
-        }
-        kept.drain(..excess).collect()
-    };
-    PRELUDES_ALIVE.fetch_sub(dropped.len() as u64, Ordering::Relaxed);
-    drop_aside(dropped);
-}
-
-fn prelude_pool() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PRELUDE_POOL").is_none_or(|v| v != "0"))
-}
-
-/// Preludes alive (held by a list or kept), for the memory line.
-pub(crate) static PRELUDES_ALIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Whether the new host list each of the title's lists gets when it is
 /// submitted is left open for the title's next reset ([`HostList::leave_open`];
@@ -1915,70 +1880,6 @@ fn fresh_open_line(frames: f64) {
 fn lazy_prelude() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_PRELUDE").is_none_or(|v| v != "0"))
-}
-
-// Allocator trim: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),
-// patches 13 and 17.
-
-/// Parses `VICTORY_ALLOCATOR_TRIM` / `VICTORY_ALLOCATOR_TRIM_S` (default on at
-/// `30 s`, clamped `5..=3600`; `VICTORY_ALLOCATOR_TRIM=0` disables).
-fn parse_allocator_trim(toggle: Option<&str>, secs: Option<&str>) -> Option<u64> {
-    if toggle.is_some_and(|v| v.trim() == "0") {
-        return None;
-    }
-    Some(secs.and_then(|v| v.trim().parse().ok()).unwrap_or(30u64).clamp(5, 3600))
-}
-
-/// Whether host command allocators are rotated periodically (default on at `30 s`;
-/// `VICTORY_ALLOCATOR_TRIM=0` disables), and after how many seconds. A D3D12 command
-/// allocator retains peak recording memory for its lifetime, so rotating idle/reset
-/// allocators (`VICTORY_ALLOCATOR_TRIM_S`, `5..=3600`, default `30`) bounds private
-/// commit growth across long sessions and scene loads.
-pub(crate) fn allocator_trim() -> Option<u64> {
-    static S: OnceLock<Option<u64>> = OnceLock::new();
-    *S.get_or_init(|| {
-        parse_allocator_trim(
-            std::env::var("VICTORY_ALLOCATOR_TRIM").ok().as_deref(),
-            std::env::var("VICTORY_ALLOCATOR_TRIM_S").ok().as_deref(),
-        )
-    })
-}
-
-/// Since the start: host list allocators and prelude allocators taken anew
-/// ([`allocator_trim`]).
-pub(crate) static ALLOCATOR_TRIMS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-
-/// With [`allocator_trim`]: `allocator`, made at `made`, is replaced by a
-/// new one if it is old enough, and the old one is retired. Whether it was
-/// (the new one needs no reset). To be called only where the allocator's
-/// last commands have run. Without the switch: nothing, false.
-fn allocator_refresh(allocator: &mut ID3D12CommandAllocator, made: &mut u64, count: &std::sync::atomic::AtomicU64) -> bool {
-    let Some(secs) = allocator_trim() else {
-        return false;
-    };
-    let now = now_ms();
-    if now.saturating_sub(*made) < secs * 1000 {
-        return false;
-    }
-    let Some(host) = host() else {
-        return false;
-    };
-    // SAFETY: plain object creation.
-    let fresh: windows::core::Result<ID3D12CommandAllocator> =
-        unsafe { host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) };
-    match fresh {
-        Ok(fresh) => {
-            retire(std::mem::replace(allocator, fresh));
-            *made = now;
-            count.fetch_add(1, Ordering::Relaxed);
-            true
-        }
-        Err(_) => {
-            // No new one now: the old one serves on, and is asked again later.
-            *made = now;
-            false
-        }
-    }
 }
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
@@ -2272,9 +2173,13 @@ impl Counted {
     }
 }
 
+/// Host lists dropped since the start (with their allocators and driver command memory).
+static LISTS_GONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl Drop for Counted {
     fn drop(&mut self) {
         ALIVE[0].fetch_sub(1, Ordering::Relaxed);
+        LISTS_GONE.fetch_add(1, Ordering::Relaxed);
         self.used();
     }
 }
@@ -4086,6 +3991,8 @@ struct Sent {
     texture_back_ranges: Vec<(usize, usize)>,
     /// Its bottom-of-pipe writes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
+    /// Pooled barrier preludes held until the GPU submission completes.
+    barriers: PooledPreludes,
     /// Background send handoff when [`split_send`] is enabled.
     handoff: Option<Box<Handoff>>,
 }
@@ -4226,6 +4133,8 @@ struct Flight {
     /// The list of ours that ran ahead of them ([`card_steps`]).
     own: Option<card_steps::Taken>,
     texture_back_ranges: Vec<(usize, usize)>,
+    /// Pooled barrier preludes held until the flight lands on the GPU.
+    barriers: PooledPreludes,
 }
 
 /// One thing in the line of what waits for the card, in order.
@@ -5355,6 +5264,7 @@ fn late_line(frames: f64) {
             w[WHY_FENCE],
         );
     }
+    parts::parts_line(frames, s[0]);
     if relay() {
         let r: Vec<f64> = RELAY_STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         tracing::info!(
@@ -5424,21 +5334,31 @@ pub(crate) mod awake;
 mod card_steps;
 pub(crate) mod heap_order;
 pub(crate) mod indirects;
+mod keep;
+pub(crate) use keep::{ALLOCATOR_TRIMS, allocator_trim, card_over_budget_lately, keep_host_buffers};
+use keep::{allocator_refresh, command_memory_line};
+#[cfg(test)]
+use keep::parse_allocator_trim;
 pub(crate) mod lazy;
 mod font;
 mod menu;
 mod panel;
+mod parts;
 mod screenshot;
 pub(crate) mod telemetry;
 mod place;
 mod prelude;
+pub(crate) use prelude::{PRELUDES_ALIVE, PRELUDES_GONE, trim_preludes_on_pressure};
+#[cfg(feature = "diagnostics")]
+pub(crate) use prelude::{PRELUDES_TAKEN, preludes_spare};
+use prelude::{PooledPreludes, give_prelude_one, give_preludes, prelude_pool, take_prelude};
 mod reserved;
 mod send;
 mod sizes;
 pub(crate) use send::{goes_as_words, own as send_own, words_under};
 pub(crate) use sizes::settle_for_present as settle_sizes_for_present;
 mod sweep;
-pub(crate) use sweep::bury_lag;
+pub(crate) use sweep::{bury_lag, register_pressure_trim};
 use sweep::{landed_lag, sweep_async_on, trigger_sweep};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
@@ -7107,6 +7027,7 @@ impl Host {
                             detached.release_tables();
                         }
                     }
+                    give_preludes(std::mem::take(&mut flight.barriers));
                     landed.push((flight.lists, flight.order));
                     telling = crate::land::spent(crate::land::stat::READ_BACKS, telling);
                 }
@@ -7457,6 +7378,7 @@ impl Host {
                 back: sent.back,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
+                barriers: sent.barriers,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
             *flying >= late_most()
@@ -7536,6 +7458,7 @@ impl Host {
                 back: sent.back,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
+                barriers: sent.barriers,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
         }
@@ -7684,6 +7607,7 @@ impl Host {
                         for detached in &mut flight.lists {
                             detached.release_tables();
                         }
+                        give_preludes(std::mem::take(&mut flight.barriers));
                         landed.push((flight.lists, flight.order));
                     }
                     Late::Write(at, what, bytes) => what.write(at as *mut u8, bytes),
@@ -7775,17 +7699,26 @@ impl Host {
             h.lists.push(Some(behind));
             h.firsts.iter_mut().for_each(|first| *first += 1);
         }
-        let cuts: Vec<usize> = h.parts.iter().filter_map(|&n| h.firsts.get(n).copied()).collect();
+        let mut barriers = PooledPreludes::default();
+        let cuts: Vec<usize> = h.parts.iter().filter(|&&n| n > 0).filter_map(|&n| h.firsts.get(n).copied()).collect();
+        let (prepared, inside_len) = self.prepare_part_barriers(h.lists, &cuts, &mut barriers);
         // SAFETY: closed lists; fence value was assigned monotonically under `self.submitted`.
         let signalled = unsafe {
-            let mut from = 0;
-            for to in cuts.into_iter().chain([h.lists.len()]) {
-                before_send(&self.queue);
-                self.queue.ExecuteCommandLists(&h.lists[from..to]);
-                from = to;
-            }
+            self.execute_part_lists(&prepared, &cuts, inside_len);
             self.queue.Signal(&self.fence, h.fence)
         };
+        if !barriers.is_empty() {
+            let mut line = line();
+            if let Some(flight) = line.line.iter_mut().find_map(|l| match l {
+                Late::Run(f) if f.number == h.number => Some(f),
+                _ => None,
+            }) {
+                flight.barriers = barriers;
+            } else {
+                drop(line);
+                retire(barriers);
+            }
+        }
         if crate::detile::on() {
             crate::detile::sent(h.fence);
         }
@@ -8201,6 +8134,7 @@ impl Host {
                 own,
                 texture_back_ranges,
                 writes,
+                barriers: PooledPreludes::default(),
                 handoff: Some(Box::new(handoff)),
             };
             batch.give_back();
@@ -8218,7 +8152,7 @@ impl Host {
         // lists that may read them run.
         crate::descriptor::make_waiting();
         split.part(15);
-        let prepared = std::time::Instant::now();
+        let prepared_at = std::time::Instant::now();
         stage.next("submit: sending");
         // When it runs on the card, for the timeline.
         #[cfg(feature = "diagnostics")]
@@ -8239,15 +8173,12 @@ impl Host {
                 lists.push(Some(behind));
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
-            let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            let mut barriers = PooledPreludes::default();
+            let cuts: Vec<usize> = parts.iter().filter(|&&n| n > 0).filter_map(|&n| firsts.get(n).copied()).collect();
+            let (prepared, inside_len) = self.prepare_part_barriers(lists, &cuts, &mut barriers);
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
-                let mut from = 0;
-                for to in cuts.into_iter().chain([lists.len()]) {
-                    before_send(&self.queue);
-                    self.queue.ExecuteCommandLists(&lists[from..to]);
-                    from = to;
-                }
+                self.execute_part_lists(&prepared, &cuts, inside_len);
                 self.queue.Signal(&self.fence, *submitted)
             };
             if crate::detile::on() {
@@ -8268,7 +8199,7 @@ impl Host {
                 texture_back_ranges.extend(list.deferred().texture_backs.iter().map(crate::texback::Back::range));
             }
             let writes = runs.iter().flat_map(|l| l.deferred().writes.clone()).collect();
-            SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
+            SUBMISSION_US[0].fetch_add((prepared_at - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock);
@@ -8279,6 +8210,7 @@ impl Host {
                 own,
                 texture_back_ranges,
                 writes,
+                barriers,
                 handoff: None,
             };
             batch.give_back();
@@ -8360,8 +8292,8 @@ impl Host {
         let _ = &firsts;
         FINISHED.store(this_submission, Ordering::Release);
         bury(this_submission);
-        let gpu = prepared.elapsed();
-        SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
+        let gpu = prepared_at.elapsed();
+        SUBMISSION_US[0].fetch_add((prepared_at - started).as_micros() as u64, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
@@ -8919,19 +8851,7 @@ impl HostList {
         let Some(prelude) = self.prelude.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             return;
         };
-        let cap = if crate::residency::pressured() {
-            prelude_pressure_keep(crate::residency::critical_commit())
-        } else {
-            preludes_kept()
-        };
-        let mut kept = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
-        if kept.len() < cap {
-            kept.push(prelude);
-        } else {
-            drop(kept);
-            drop(prelude);
-            PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
-        }
+        give_prelude_one(prelude);
     }
 
     /// Only after the list's last submission finished (every one is waited
@@ -12298,6 +12218,7 @@ impl Meter {
         crate::shadow::exact_line(frames);
         crate::descriptor::sync_line(frames);
         late_line(frames);
+        command_memory_line();
         crate::queue::behind_line(frames);
         crate::streamline::line(frames);
         card_clock_line(frames, ms);
