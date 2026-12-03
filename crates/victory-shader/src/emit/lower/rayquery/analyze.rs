@@ -1213,8 +1213,76 @@ fn is_waterfall_exec_loop_overwrite(p: &Program, site: Site) -> bool {
     })
 }
 
+/// Returns true iff guarded instruction `start` only reads `start_val` as an implicit
+/// `old_dst` of one 32-bit `Reg::V` register, unconditionally overwrites that 32-bit register
+/// when its guard holds, and is followed in the same basic block by a straight-line single-use
+/// chain of implicit-only full-32-bit overwrites whose guards cover every active lane reaching
+/// `start.0` (`st.bools.meet(&conds) == false`).
+fn guarded_vgpr_overwrite_closes_in_block(
+    ir: &IrIndex<'_>,
+    st: &crate::structure::Structured,
+    start: Site,
+    start_val: Value,
+) -> bool {
+    let b = start.0;
+    let mut conds = Vec::new();
+    let mut site = start;
+    let mut val = start_val;
+    for _ in 0..32 {
+        let ui = ir.inst(site);
+        if !unconditionally_overwrites_vgpr_32_shape(ui) {
+            return false;
+        }
+        let mut reg_opt = None;
+        for &(r, rv) in &ui.reads {
+            if rv == val {
+                if !matches!(r, Reg::V(_)) || is_explicit_read(ui, r) || reg_opt.is_some() {
+                    return false;
+                }
+                reg_opt = Some(r);
+            }
+        }
+        let Some(reg) = reg_opt else {
+            return false;
+        };
+        let Some(next_val) = ui.write(reg) else {
+            return false;
+        };
+        match st.guards[b][site.1] {
+            None => return true,
+            Some(g) => conds.push((g, false)),
+        }
+        if !st.bools.meet(&conds) {
+            return true;
+        }
+        if conds.len() > 1 {
+            let mut with_reach = Vec::with_capacity(conds.len() + 1);
+            with_reach.push((st.reach[b], true));
+            with_reach.extend_from_slice(&conds);
+            if !st.bools.meet(&with_reach) {
+                return true;
+            }
+        }
+        if ir.phi_uses.get(&next_val).is_some_and(|ps| !ps.is_empty()) {
+            return false;
+        }
+        let uses = ir.inst_uses.get(&next_val).map_or(&[][..], Vec::as_slice);
+        if uses.len() != 1 {
+            return false;
+        }
+        let next_site = uses[0];
+        if next_site.0 != b || next_site.1 <= site.1 {
+            return false;
+        }
+        site = next_site;
+        val = next_val;
+    }
+    false
+}
+
 /// Returns true iff `phi` is a `Reg::V(_)` exit PHI whose value is never read
-/// explicitly and whose uses are exclusively full-32-bit unconditional VGPR overwrites.
+/// explicitly and whose uses are exclusively full-32-bit VGPR overwrites (either
+/// unguarded or closing across an exhaustive same-block guard partition).
 fn is_dead_vgpr_exit_phi(
     ir: &IrIndex<'_>,
     st: &crate::structure::Structured,
@@ -1239,7 +1307,9 @@ fn is_dead_vgpr_exit_phi(
                 {
                     return false;
                 }
-                if !unconditionally_overwrites_vgpr_32(ui, st, u) {
+                if !unconditionally_overwrites_vgpr_32(ui, st, u)
+                    && !guarded_vgpr_overwrite_closes_in_block(ir, st, u, v)
+                {
                     return false;
                 }
             }
@@ -2073,52 +2143,88 @@ struct LeafFetchInfo {
 /// Expands `root` forward through `v_mov_b32`, `s_mov_b32`, and PHIs inside `loop_blocks`
 /// (stopping before `header` PHIs so we don't wrap around the back-edge).
 /// When `plain_st` is `Some(st)`, only unguarded, modifier-free copies are followed.
+/// When `inner_loop` is `Some((inner_header, inner_blocks))`, PHIs at `inner_header`
+/// are only entered if they are purely invariant across `inner_blocks` (never via an
+/// inner-loop backedge carrying committed state).
 fn expand_forward_in_loop_opt(
     ir: &IrIndex<'_>,
     plain_st: Option<&crate::structure::Structured>,
     root: Value,
     header: usize,
     loop_blocks: &HashSet<usize>,
+    inner_loop: Option<(usize, &HashSet<usize>)>,
 ) -> HashSet<Value> {
     let mut set = HashSet::from([root]);
     let mut work = vec![root];
-    while let Some(v) = work.pop() {
-        if let Some(uses) = ir.inst_uses.get(&v) {
-            for &u in uses {
-                if !loop_blocks.contains(&u.0) {
-                    continue;
-                }
-                if plain_st.is_some_and(|st| st.guards[u.0][u.1].is_some()) {
-                    continue;
-                }
-                let ui = ir.inst(u);
-                let is_mov = match (ui.name(), &ui.fields) {
-                    ("v_mov_b32", Fields::Valu(val)) if val.src.len() == 1 => {
-                        plain_st.is_none_or(|_| is_plain_valu(val))
-                            && read_op(ui, &val.src[0]) == Some(v)
+    loop {
+        while let Some(v) = work.pop() {
+            if let Some(uses) = ir.inst_uses.get(&v) {
+                for &u in uses {
+                    if !loop_blocks.contains(&u.0) {
+                        continue;
                     }
-                    ("s_mov_b32", Fields::Sop { src, .. }) if src.len() == 1 => {
-                        read_op(ui, &src[0]) == Some(v)
+                    if plain_st.is_some_and(|st| st.guards[u.0][u.1].is_some()) {
+                        continue;
                     }
-                    _ => false,
-                };
-                if is_mov
-                    && let Some(w) = primary_write(ui)
-                    && set.insert(w)
-                {
-                    work.push(w);
+                    let ui = ir.inst(u);
+                    let is_mov = match (ui.name(), &ui.fields) {
+                        ("v_mov_b32", Fields::Valu(val)) if val.src.len() == 1 => {
+                            plain_st.is_none_or(|_| is_plain_valu(val))
+                                && read_op(ui, &val.src[0]) == Some(v)
+                        }
+                        ("s_mov_b32", Fields::Sop { src, .. }) if src.len() == 1 => {
+                            read_op(ui, &src[0]) == Some(v)
+                        }
+                        _ => false,
+                    };
+                    if is_mov
+                        && let Some(w) = primary_write(ui)
+                        && set.insert(w)
+                    {
+                        work.push(w);
+                    }
+                }
+            }
+            if let Some(puses) = ir.phi_uses.get(&v) {
+                for &(pb, pi) in puses {
+                    if pb != header
+                        && inner_loop.is_none_or(|(ih, _)| pb != ih)
+                        && loop_blocks.contains(&pb)
+                    {
+                        let pv = ir.p.blocks[pb].phis[pi].value;
+                        if set.insert(pv) {
+                            work.push(pv);
+                        }
+                    }
                 }
             }
         }
-        if let Some(puses) = ir.phi_uses.get(&v) {
-            for &(pb, pi) in puses {
-                if pb != header && loop_blocks.contains(&pb) {
-                    let pv = ir.p.blocks[pb].phis[pi].value;
-                    if set.insert(pv) {
-                        work.push(pv);
+        let Some((ih, inner_blocks)) = inner_loop else {
+            break;
+        };
+        if ih == header || !loop_blocks.contains(&ih) {
+            break;
+        }
+        let iblk = &ir.p.blocks[ih];
+        let mut added = false;
+        for phi in &iblk.phis {
+            if !iblk.preds.is_empty()
+                && iblk.preds.len() == phi.args.len()
+                && iblk.preds.iter().zip(&phi.args).all(|(&pred, &arg)| {
+                    if inner_blocks.contains(&pred) {
+                        arg == phi.value
+                    } else {
+                        set.contains(&arg)
                     }
-                }
+                })
+                && set.insert(phi.value)
+            {
+                work.push(phi.value);
+                added = true;
             }
+        }
+        if !added {
+            break;
         }
     }
     set
@@ -2130,7 +2236,7 @@ fn expand_forward_in_loop(
     header: usize,
     loop_blocks: &HashSet<usize>,
 ) -> HashSet<Value> {
-    expand_forward_in_loop_opt(ir, None, root, header, loop_blocks)
+    expand_forward_in_loop_opt(ir, None, root, header, loop_blocks, None)
 }
 
 fn expand_plain_forward_in_loop(
@@ -2140,7 +2246,26 @@ fn expand_plain_forward_in_loop(
     header: usize,
     loop_blocks: &HashSet<usize>,
 ) -> HashSet<Value> {
-    expand_forward_in_loop_opt(ir, Some(st), root, header, loop_blocks)
+    expand_forward_in_loop_opt(ir, Some(st), root, header, loop_blocks, None)
+}
+
+fn expand_plain_forward_in_nested_loop(
+    ir: &IrIndex<'_>,
+    st: &crate::structure::Structured,
+    root: Value,
+    outer_header: usize,
+    outer_blocks: &HashSet<usize>,
+    inner_header: usize,
+    inner_blocks: &HashSet<usize>,
+) -> HashSet<Value> {
+    expand_forward_in_loop_opt(
+        ir,
+        Some(st),
+        root,
+        outer_header,
+        outer_blocks,
+        Some((inner_header, inner_blocks)),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2168,7 +2293,15 @@ fn find_leaf_fetch_info_bvh32(
                 && const_u32(soffset) == Some(0)
                 && let Some(d0) = inst.write(Reg::S(*code))
             {
-                dw0_vals.extend(expand_plain_forward_in_loop(ir, st, d0, outer_header, outer_blocks));
+                dw0_vals.extend(expand_plain_forward_in_nested_loop(
+                    ir,
+                    st,
+                    d0,
+                    outer_header,
+                    outer_blocks,
+                    inner_bvh.0,
+                    inner_blocks,
+                ));
             }
         }
     }
@@ -2176,8 +2309,16 @@ fn find_leaf_fetch_info_bvh32(
         return Err("no outer s_load_dwordx4 instance fetch in bvh32 loop".to_owned());
     }
 
-    // 2. Collect `cur_inst_vals` from scalar `s_node_phi`!
-    let cur_inst_vals = expand_plain_forward_in_loop(ir, st, s_node_phi, outer_header, outer_blocks);
+    // 2. Collect `cur_inst_vals` from scalar `s_node_phi` (never wrapping back across `inner_bvh.0`'s backedge)!
+    let cur_inst_vals = expand_plain_forward_in_nested_loop(
+        ir,
+        st,
+        s_node_phi,
+        outer_header,
+        outer_blocks,
+        inner_bvh.0,
+        inner_blocks,
+    );
 
     // 3. Inside `inner_blocks` (dominated by `inner_bvh.0`), find the `global_load_dword`
     //    fetching `[tri_node + 48]` and its companion `v_mov_b32 v_cur_tri, inner_v_node`!
@@ -2218,9 +2359,9 @@ fn find_leaf_fetch_info_bvh32(
         }
     }
     let cur_tri_val = cur_tri_val.ok_or("cannot find inner bvh32 cur_tri copy beside [tri+48] load")?;
-    let cur_tri_vals = expand_plain_forward_in_loop(ir, st, cur_tri_val, outer_header, outer_blocks);
+    let cur_tri_vals = expand_plain_forward_in_loop(ir, st, cur_tri_val, inner_bvh.0, inner_blocks);
     let tri_dw12_vals = tri_dw12_val
-        .map(|v| expand_plain_forward_in_loop(ir, st, v, outer_header, outer_blocks))
+        .map(|v| expand_plain_forward_in_loop(ir, st, v, inner_bvh.0, inner_blocks))
         .unwrap_or_default();
 
     Ok(LeafFetchInfo {

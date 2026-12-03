@@ -2352,3 +2352,192 @@ fn opacity_cull_polarity_postloop_attr_load_and_is_eliminated() {
     assert!(!plan.is_eliminated(2, 6));
     assert!(plan.is_eliminated(2, 7));
 }
+
+#[test]
+fn bvh32_multi_exit_exhaustive_if_else_overwrite_ignores_dead_phi_and_partial_bails() {
+    #[derive(Clone, Copy)]
+    enum PartitionMode {
+        ExhaustiveIfElseThenRead,
+        ExplicitReadBeforeElse,
+        IncompleteElseGuard,
+    }
+    let build = |mode: PartitionMode| -> Vec<u32> {
+        let mut w = vec![
+            vop1(0x01, 3, c_int(0)),
+            vop1(0x01, 4, c_int(1)),
+            vop1(0x01, 7, c_int(1)), // v7_init
+            s_mov_b32(20, 128),
+        ];
+        let b1 = w.len();
+        w.push(sopc(0x08, 20, 128 + 5)); // s_cmp_gt_u32 s20, 5
+        let br_exit = w.len();
+        w.push(0); // s_cbranch_scc1 -> exit
+        w.push(vop1(0x01, 7, c_int(2))); // disagreeing v7 inside loop B2
+        w.push(sop2(0x00, 20, 20, 128 + 1));
+        w.push(sopc(0x0A, 20, 128 + 2));
+        emit_branch_rel(&mut w, 0x05, b1);
+        let ex = w.len();
+        patch_branch_rel(&mut w, br_exit, 0x05, ex);
+        // Exit block: if (v3 != 0) { v7 = 1 } else { ... v7 = 2 }; v8 = v7
+        w.push(vop1(0x01, 5, vgpr(3)));
+        w.push(vopc(0xC5, c_int(0), 3)); // v_cmp_ne_u32 vcc_lo, 0, v3
+        w.push(sop1(0x3C, 19, 106)); // s_and_saveexec_b32 s19, vcc_lo
+        w.push(vop1(0x01, 7, c_int(1))); // guarded overwrite under then-mask
+        if matches!(mode, PartitionMode::ExplicitReadBeforeElse) {
+            w.push(sop2(0x14, 126, 19, 126)); // s_andn2_b32 exec_lo, s19, exec_lo (else-mask)
+            w.push(vop1(0x01, 8, vgpr(7))); // explicit read of v7 before else overwrite!
+            w.push(vop1(0x01, 7, c_int(2)));
+        } else {
+            w.push(sop2(0x14, 126, 19, 126)); // s_andn2_b32 exec_lo, s19, exec_lo (else-mask)
+            if matches!(mode, PartitionMode::IncompleteElseGuard) {
+                w.push(vopc(0xC5, c_int(1), 4)); // v_cmp_ne_u32 vcc_lo, 1, v4
+                w.push(sop1(0x3C, 21, 106)); // s_and_saveexec_b32 s21, vcc_lo (partial else!)
+            }
+            w.push(vop1(0x01, 7, c_int(2))); // guarded overwrite under else-mask
+            if matches!(mode, PartitionMode::IncompleteElseGuard) {
+                w.push(sop1(0x03, 126, 21));
+            }
+        }
+        w.push(sop1(0x03, 126, 19)); // restore exec_lo
+        w.push(vop1(0x01, 8, vgpr(7))); // downstream explicit read of v7
+        w.push(0xBF81_0000);
+        w
+    };
+
+    let outer = std::collections::HashSet::from([1usize, 2]);
+    let to_ir = |words: &[u32]| {
+        let bytes: Vec<u8> = words.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let p = ir::build(&bytes, false, 16).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let ex = p.blocks.len() - 1;
+        (p, st, ex)
+    };
+
+    let (p_ok, st_ok, ex_ok) = to_ir(&build(PartitionMode::ExhaustiveIfElseThenRead));
+    assert!(
+        select_bvh32_exit_latch(&p_ok, &st_ok, ex_ok, &[1, 2], &outer).is_ok(),
+        "exhaustive if/else full-32-bit overwrite of disagreeing v7 exit PHI must be treated as dead"
+    );
+
+    let (p_mid, st_mid, ex_mid) = to_ir(&build(PartitionMode::ExplicitReadBeforeElse));
+    assert!(
+        select_bvh32_exit_latch(&p_mid, &st_mid, ex_mid, &[1, 2], &outer).is_err(),
+        "explicit read before closing else overwrite must still bail"
+    );
+
+    let (p_inc, st_inc, ex_inc) = to_ir(&build(PartitionMode::IncompleteElseGuard));
+    assert!(
+        select_bvh32_exit_latch(&p_inc, &st_inc, ex_inc, &[1, 2], &outer).is_err(),
+        "non-exhaustive else overwrite must still bail"
+    );
+}
+
+#[test]
+fn nested_bvh32_staged_cndmask_callback_does_not_pollute_inner_header_phis() {
+    let mut w = Vec::new();
+    // Pre-loop setup (B0): load TLAS + UAV descriptors, init ray state and committed hit registers.
+    w.push(s_mov_b32(5, 128)); // s5 = 0
+    w.extend(s_load_dwordx4(8, 4, 0x0)); // s[8:11] = TLAS descriptor
+    w.extend(s_load_dwordx4(12, 4, 0x20)); // s[12:15] = UAV descriptor
+    w.push(sop2(0x21, 16, 8, 128 + 8)); // s_lshr_b64 s[16:17], s[8:9], 8
+    w.push(s_mov_b32(24, 16)); // rsrc[0] traces back to s_lshr_b64
+    w.push(0xBE99_0B81); // s_brev_b32 s25, 1 (constant word(1) for BvhNodes::Memory)
+    w.push(s_mov_b32(26, 193)); // -1
+    w.extend([s_mov_b32(27, 255), 0x8900_03FF]);
+    w.push(s_mov_b32(18, 128)); // s18 = s_node init = 0
+    w.push(s_mov_b32(20, 128)); // s20 = outer loop counter
+    w.extend([vop1(0x01, 3, 255), 100.0f32.to_bits()]); // v3 = committed tmax = 100.0
+    for k in 4..=6 {
+        w.push(vop1(0x01, k, c_int(0))); // origin = 0
+    }
+    for k in 7..=12 {
+        w.push(vop1(0x01, k, 242)); // dir / inv_dir = 1.0
+    }
+    w.push(vop1(0x01, 31, c_int(0))); // v31 = ray flags
+    w.push(vop1(0x01, 33, c_int(0))); // v33 = committed_tri init
+    w.push(vop1(0x01, 38, c_int(0))); // v38 = committed_inst init
+
+    // Outer BVH32 loop header (outer_header):
+    let outer_hdr_word = w.len();
+    w.push(vop1(0x01, 1, 18)); // v_mov_b32 v1, s18 (outer addr[0] = v_node from s_node_phi)
+    // image_bvh_intersect_ray v[13:16], [v1, v3..v12], s[24:27]
+    w.extend([0xF198_9F07, 0x0000_0D01 | (24 >> 2) << 16, 0x0605_0403, 0x0A09_0807, 0x0000_0C0B]);
+    // Outer instance fetch & mask check in outer_blocks \ inner_blocks:
+    w.extend(s_load_dwordx4(32, 16, 0x0)); // s[32:35] = instance dw0..dw3
+    w.extend([sop2(0x0E, 36, 32, 255), 0xFF00_0000]); // s_and_b32 s36, s32, 0xFF000000 -> Const(0xFF)
+    w.push(vop1(0x01, 25, 33)); // v25 = instance dw1 (cull flags source)
+    w.push(vop2(0x09, 29, c_int(1), 25)); // v_mul_i32_i24 v29, 1, v25 (cull back)
+    w.push(vop2(0x1B, 30, c_int(3), 29)); // v_and_b32 v30, 3, v29
+    w.push(vop2(0x1C, 30, c_int(0), 30)); // v_or_b32 v30, 0, v30
+    w.push(vop2(0x1A, 30, c_int(2), 30)); // v_lshlrev_b32 v30, 2, v30
+    w.extend(vop3(0x14A, 31, c_int(60), vgpr(30), vgpr(31))); // v_bfi_b32 v31, 60, v30, v31
+    w.push(vop1(0x01, 20, vgpr(14))); // v20 = inner v_node init
+    w.push(vop1(0x01, 44, 18)); // v44 = copy of cur_inst (s18) entering inner loop
+    w.push(s_mov_b32(21, 128)); // s21 = inner loop counter
+
+    // Inner BVH32 triangle loop header (inner_header):
+    let inner_hdr_word = w.len();
+    w.push(vop2(0x1C, 22, c_int(48), 20)); // v_or_b32 v22, 48, v20
+    w.extend(global_load_dword(23, 22, 0)); // [tri + 48] dword12
+    w.push(vop1(0x01, 36, vgpr(20))); // v36 = cur_tri copy beside [tri+48]
+    // image_bvh_intersect_ray v[13:16], [v20, v3..v12], s[24:27]
+    w.extend([0xF198_9F07, 0x0000_0D14 | (24 >> 2) << 16, 0x0605_0403, 0x0A09_0807, 0x0000_0C0B]);
+    w.push(vop1(0x2A, 29, vgpr(14))); // v_rcp_f32 v29, v14 (inv_d)
+    w.push(vop2(0x08, 28, vgpr(29), 13)); // v_mul_f32 v28, v29, v13 (v_t)
+    w.extend(vop3(0x004, 106, c_int(0), vgpr(28), c_int(0))); // v_cmp_gt_f32 vcc_lo, 0, v28
+    w.extend(vop3(0x004, 106, vgpr(3), vgpr(28), c_int(0))); // v_cmp_gt_f32 vcc_lo, tmax, v28
+    let br_skip_hit = w.len();
+    w.push(0); // s_cbranch_vccz -> inner_latch
+    // Stage candidates BEFORE v_cmpx_ne_u32 so the direct search_blk->tri_merge edge carries
+    // raw candidates while committed merge PHIs wrap around `inner_header`'s backedge into v33/v38!
+    w.push(vop1(0x01, 41, vgpr(36))); // v41 = staged cur_tri
+    w.push(vop1(0x01, 42, vgpr(44))); // v42 = staged cur_inst
+    w.push(vop1(0x01, 43, vgpr(28))); // v43 = staged v_t
+    w.extend(vop3(0x371, 34, vgpr(23), c_int(1), c_int(0)));
+    w.push(sop1(0x03, 30, 126)); // s_mov_b32 s30, exec_lo
+    w.push(vopc(0xD5, c_int(1), 34)); // v_cmpx_ne_u32 exec_lo, 1, v34
+    let br_merge = w.len();
+    w.push(0); // s_cbranch_execz -> tri_merge
+    // B_cb: Pattern B v_cndmask_b32 selecting old_committed vs candidate.
+    w.push(vopc(0xC5, c_int(0), 36)); // v_cmp_ne_u32 vcc_lo, 0, v36
+    w.push(vop2(0x01, 43, vgpr(3), 28)); // v_cndmask_b32 v43, v3(old_t), v28(cand_t), vcc_lo
+    w.push(vop2(0x01, 41, vgpr(33), 36)); // v_cndmask_b32 v41, v33(old_tri), v36(cand_tri), vcc_lo
+    w.push(vop2(0x01, 42, vgpr(38), 44)); // v_cndmask_b32 v42, v38(old_inst), v44(cand_inst), vcc_lo
+    // tri_merge: restore EXEC and write merge PHIs into committed inner_header registers v3/v33/v38!
+    let merge_word = w.len();
+    patch_branch_rel(&mut w, br_merge, 0x08, merge_word);
+    w.push(sop1(0x03, 126, 30)); // s_mov_b32 exec_lo, s30
+    w.push(vop1(0x01, 3, vgpr(43)));
+    w.push(vop1(0x01, 33, vgpr(41)));
+    w.push(vop1(0x01, 38, vgpr(42)));
+    // inner_latch:
+    let inner_latch_word = w.len();
+    patch_branch_rel(&mut w, br_skip_hit, 0x06, inner_latch_word);
+    w.push(vop1(0x01, 20, vgpr(15))); // advance inner v_node -> backedge PHI
+    w.push(vop1(0x01, 3, vgpr(3)));
+    w.push(vop1(0x01, 33, vgpr(33)));
+    w.push(vop1(0x01, 38, vgpr(38)));
+    w.push(sop2(0x00, 21, 21, 128 + 1)); // s_add_u32 s21, s21, 1
+    w.push(sopc(0x0A, 21, 128 + 2)); // s_cmp_lt_u32 s21, 2
+    emit_branch_rel(&mut w, 0x05, inner_hdr_word);
+    // outer_latch:
+    w.push(s_mov_b32(18, 33)); // s18 = next instance node -> backedge PHI
+    w.push(vop1(0x01, 3, vgpr(3)));
+    w.push(vop1(0x01, 33, vgpr(33)));
+    w.push(vop1(0x01, 38, vgpr(38)));
+    w.push(sop2(0x00, 20, 20, 128 + 1)); // s_add_u32 s20, s20, 1
+    w.push(sopc(0x0A, 20, 128 + 2)); // s_cmp_lt_u32 s20, 2
+    emit_branch_rel(&mut w, 0x05, outer_hdr_word);
+    // Exit (use committed t, tri, and inst so their header PHIs stay live):
+    w.push(vop2(0x1C, 3, vgpr(3), 33)); // v_or_b32 v3, v3, v33
+    w.push(vop2(0x1C, 3, vgpr(3), 38)); // v_or_b32 v3, v3, v38
+    w.extend(buffer_store_dword(3, 12));
+    w.push(0xBF81_0000);
+
+    let _g = HwRt::on(true);
+    let (mut dxil, rq) = lowered(&w);
+    assert_eq!(rq.found, [0, 1], "found 1 bvh32 nested query");
+    assert_eq!(rq.why, None, "nested bvh32 callback must lift without bail: {:?}", rq.why);
+    assert_eq!(rq.lifted, [0, 1], "lifted nested bvh32 query");
+    assert_dxil_valid(&mut dxil);
+}
