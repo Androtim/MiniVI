@@ -433,11 +433,31 @@ pub(crate) fn trim_on_pressure(critical: bool) {
     }
 }
 
+/// Whether idle host lists may be destroyed purely for age (`!keep_host_buffers || constrained`).
+#[cfg(windows)]
+fn age_trim_for(keep_host_buffers: bool, constrained: bool, idle_secs: Option<u64>) -> Option<u64> {
+    if keep_host_buffers && !constrained {
+        return None;
+    }
+    idle_secs
+}
+
+#[cfg(windows)]
+fn active_idle_trim_secs() -> Option<u64> {
+    let secs = idle_trim()?;
+    age_trim_for(
+        crate::host::keep_host_buffers(),
+        crate::host::card_over_budget_lately(),
+        Some(secs),
+    )
+}
+
 /// Retires idle host lists older than `idle_trim()` so peak command allocator
-/// commit from load spikes is returned promptly even during quiet frames.
+/// commit from load spikes is returned promptly even during quiet frames,
+/// unless `VICTORY_KEEP_HOST_BUFFERS=1` is keeping warm buffers under budget.
 #[cfg(windows)]
 pub(crate) fn trim_stale_idle() {
-    let Some(secs) = idle_trim() else {
+    let Some(secs) = active_idle_trim_secs() else {
         return;
     };
     let now = crate::host::now_ms();
@@ -581,8 +601,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             // With `VICTORY_ALLOCATOR_TRIM=1` (memory stack by skornuta,
             // skornuta/victory-memory-stack 57fb136, GPL-3.0): lists the
             // frames did not need for that long are destroyed, with their
-            // allocators. Their submissions have run, as every idle list's.
-            if let Some(secs) = idle_trim() {
+            // allocators, unless `VICTORY_KEEP_HOST_BUFFERS=1` keeps them under budget.
+            if let Some(secs) = active_idle_trim_secs() {
                 let n = stale(idle.0.iter().map(|i| i.2), now, secs * 1000);
                 let gone: Vec<Idle> = idle.0.drain(..n).collect();
                 idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
@@ -3371,5 +3391,14 @@ mod bc_copy_tests {
         unsafe { drop(Box::from_raw(raw)) };
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(allocator), 0);
+    }
+
+    #[test]
+    fn keep_host_buffers_suppresses_idle_age_trim_only_when_unconstrained() {
+        assert_eq!(super::age_trim_for(false, false, Some(30)), Some(30));
+        assert_eq!(super::age_trim_for(false, true, Some(30)), Some(30));
+        assert_eq!(super::age_trim_for(true, false, Some(30)), None);
+        assert_eq!(super::age_trim_for(true, true, Some(30)), Some(30));
+        assert_eq!(super::age_trim_for(true, true, None), None);
     }
 }

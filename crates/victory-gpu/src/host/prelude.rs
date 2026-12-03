@@ -2,6 +2,141 @@
 
 use super::*;
 
+static PRELUDES: Mutex<Vec<(Prelude, u64)>> = Mutex::new(Vec::new());
+
+/// The most preludes [`PRELUDES`] keeps (tighter on `<= 18 GiB` RAM hosts).
+const PRELUDES_KEPT: usize = 256;
+const PRELUDES_KEPT_TINY: usize = 64;
+
+fn preludes_kept() -> usize {
+    if crate::residency::tiny_host_ram() {
+        PRELUDES_KEPT_TINY
+    } else {
+        PRELUDES_KEPT
+    }
+}
+
+fn prelude_pressure_keep(critical: bool) -> usize {
+    if critical { 0 } else { 16 }
+}
+
+/// Drops excess idle prelude command allocators/lists under host RAM pressure
+/// and releases them off-thread via [`drop_aside`].
+pub(crate) fn trim_preludes_on_pressure(critical: bool) {
+    let keep = prelude_pressure_keep(critical);
+    let dropped: Vec<(Prelude, u64)> = {
+        let mut kept = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
+        let excess = kept.len().saturating_sub(keep);
+        if excess == 0 {
+            return;
+        }
+        kept.drain(..excess).collect()
+    };
+    let n = dropped.len() as u64;
+    PRELUDES_ALIVE.fetch_sub(n, Ordering::Relaxed);
+    PRELUDES_GONE.fetch_add(n, Ordering::Relaxed);
+    drop_aside(dropped);
+}
+
+pub(super) fn prelude_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_PRELUDE_POOL").is_none_or(|v| v != "0")
+            && std::env::var_os("VICTORY_PRELUDE_SHARED").is_none_or(|v| v != "0")
+    })
+}
+
+/// Preludes alive (held by a list or kept), for the memory line.
+pub(crate) static PRELUDES_ALIVE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Preludes taken from [`PRELUDES`] (shared pool hits) since the start.
+pub(crate) static PRELUDES_TAKEN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Preludes dropped (let go) since the start.
+pub(crate) static PRELUDES_GONE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// How many preludes wait in [`PRELUDES`] to be reused.
+pub(crate) fn preludes_spare() -> usize {
+    PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
+
+/// Pops a reusable prelude from [`PRELUDES`] if pooling is enabled.
+pub(super) fn take_prelude_from_pool() -> Option<(Prelude, u64)> {
+    if !prelude_pool() {
+        return None;
+    }
+    let taken = PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).pop();
+    if taken.is_some() {
+        PRELUDES_TAKEN.fetch_add(1, Ordering::Relaxed);
+    }
+    taken
+}
+
+/// Takes a prelude from [`PRELUDES`] or creates a fresh one on `host`.
+pub(super) fn take_prelude(host: &Host) -> Option<(Prelude, u64)> {
+    take_prelude_from_pool().or_else(|| host.make_prelude().map(|p| (p, now_ms())))
+}
+
+/// Returns a single prelude back to [`PRELUDES`] (or drops overflow outside the lock).
+pub(super) fn give_prelude_one(prelude: (Prelude, u64)) {
+    if !prelude_pool() {
+        drop(prelude);
+        PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
+        PRELUDES_GONE.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let cap = if crate::residency::pressured() {
+        prelude_pressure_keep(crate::residency::critical_commit())
+    } else {
+        preludes_kept()
+    };
+    let mut kept = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
+    if kept.len() < cap {
+        kept.push(prelude);
+    } else {
+        drop(kept);
+        drop(prelude);
+        PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
+        PRELUDES_GONE.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Owns pooled barrier preludes across an in-flight GPU submission so their
+/// command allocators remain alive until the fence finishes, and guarantees
+/// [`PRELUDES_ALIVE`]/[`PRELUDES_GONE`] accounting if dropped early.
+#[derive(Default)]
+pub(super) struct PooledPreludes(pub(super) Vec<(Prelude, u64)>);
+
+impl PooledPreludes {
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(super) fn push(&mut self, item: (Prelude, u64)) {
+        self.0.push(item);
+    }
+}
+
+impl Drop for PooledPreludes {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            let n = self.0.len() as u64;
+            PRELUDES_ALIVE.fetch_sub(n, Ordering::Relaxed);
+            PRELUDES_GONE.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Returns barrier preludes after their GPU submission has completed.
+pub(super) fn give_preludes(mut list: PooledPreludes) {
+    for prelude in std::mem::take(&mut list.0) {
+        give_prelude_one(prelude);
+    }
+}
+
 fn parse_parallel_preludes(raw: Option<&str>) -> bool {
     raw.is_none_or(|v| v.trim() != "0")
 }
@@ -138,12 +273,7 @@ impl HostList {
     pub(super) fn record_prelude(&self, plan: &PreludePlan) -> Option<ID3D12CommandList> {
         let mut held = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
         if held.is_none() {
-            let kept = if prelude_pool() {
-                PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).pop()
-            } else {
-                None
-            };
-            *held = kept.or_else(|| host().and_then(|h| h.make_prelude()).map(|p| (p, now_ms())));
+            *held = take_prelude_from_pool().or_else(|| host().and_then(|h| h.make_prelude()).map(|p| (p, now_ms())));
         }
         let Some(((allocator, list), made)) = held.as_mut() else {
             fail(format_args!("no host list for a state prelude"));
@@ -230,5 +360,31 @@ mod tests {
         assert!(super::parse_parallel_preludes(Some("1")));
         assert!(!super::parse_parallel_preludes(Some("0")));
         assert!(!super::parse_parallel_preludes(Some(" 0 ")));
+    }
+
+    #[test]
+    fn pooled_preludes_early_drop_updates_alive_and_gone_counts() {
+        use std::sync::atomic::Ordering;
+        let Some(host) = super::super::host() else {
+            return;
+        };
+        let Some(prelude) = super::take_prelude(host) else {
+            return;
+        };
+        let alive_before = super::PRELUDES_ALIVE.load(Ordering::Relaxed);
+        let gone_before = super::PRELUDES_GONE.load(Ordering::Relaxed);
+        let mut owned = super::PooledPreludes::default();
+        assert!(owned.is_empty());
+        owned.push(prelude);
+        assert!(!owned.is_empty());
+        drop(owned);
+        assert_eq!(
+            super::PRELUDES_ALIVE.load(Ordering::Relaxed) + 1,
+            alive_before
+        );
+        assert_eq!(
+            super::PRELUDES_GONE.load(Ordering::Relaxed),
+            gone_before + 1
+        );
     }
 }

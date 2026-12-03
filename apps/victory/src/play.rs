@@ -105,6 +105,7 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_SPANS_QUICK", "1"),
     ("VICTORY_SYNC_FINE", "1"),
     ("VICTORY_HEAP_SYNC_AT_SUBMIT", "1"),
+    ("VICTORY_DYNAMIC_CHUNK", "256"),
     // Light without the title's ray tracing
     ("VICTORY_AMBIENT", "0.8"),
     ("VICTORY_AMBIENT_AIR", "1"),
@@ -1415,6 +1416,7 @@ mod tests {
         assert_eq!(get("VICTORY_TEXTURE_STAGE_MS"), Some("24"));
         assert_eq!(get("VICTORY_TEXTURE_MIP_DROP"), None);
         assert_eq!(get("VICTORY_CARD_BUFFERS_MB"), None);
+        assert_eq!(get("VICTORY_DYNAMIC_CHUNK"), Some("256"));
     }
 
     #[test]

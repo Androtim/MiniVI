@@ -194,8 +194,9 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let files = Files::new(file, Io::chosen());
+    let id = decoded::file_id(&kept);
     let path = kept.encode_utf16().collect();
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files, path });
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files, id, path });
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
     }
@@ -345,6 +346,8 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     files: Files,
+    /// Stable 128-bit lowercase path hash used as the decoded-chunk cache key.
+    id: u128,
     /// The path as the title named it, for error records.
     path: Vec<u16>,
 }
@@ -1057,6 +1060,7 @@ impl Lanes {
         if elapsed.as_secs() >= 5 {
             let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();
             let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;
+            let cache = decoded::stats();
             tracing::debug!(
                 requests = *requests,
                 mb_per_s = format_args!("{:.1}", *bytes as f64 / elapsed.as_secs_f64() / 1e6),
@@ -1065,6 +1069,10 @@ impl Lanes {
                 staging_waits = std::mem::take(&mut self.refused),
                 bcpack_mb = self.bcpack.0 / 1_000_000,
                 bcpack_workers = format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
+                cache_hits = cache.hits,
+                cache_misses = cache.misses,
+                cache_mb = cache.mb,
+                cache_evictions = cache.evictions,
                 waiting,
                 "dstorage: last {:.1} s",
                 elapsed.as_secs_f64()
@@ -1713,6 +1721,502 @@ fn pending_ranges(request: &Request, size: usize) -> Vec<(usize, usize)> {
     super::xmem::shown_at(&pages, offset, size)
 }
 
+/// Sharded LRU cache of decoded (`ZLIB` / `BCPACK`) DirectStorage chunks
+/// (`VICTORY_DSTORAGE_CACHE=0` disables; `VICTORY_DSTORAGE_CACHE_MB` sets the
+/// byte ceiling, defaulting to 512 MiB when host RAM <= 18 GiB and 1536 MiB
+/// otherwise).
+///
+/// Chunks are admitted on their second identical decode request so one-shot
+/// streaming reads never churn RAM, while revisited geometry/texture assets hit
+/// memory without re-reading or re-decoding. Commit-floor checks protect 16 GB
+/// hosts from pagefile exhaustion.
+mod decoded {
+    use std::collections::{HashMap, HashSet, VecDeque};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::Instant;
+
+    use super::{BCPACK, ZLIB};
+
+    const SHARDS: usize = 16;
+    /// Maximum decoded size of a single cached chunk (32 MiB).
+    const LARGEST: usize = 32 << 20;
+    /// Bounded first-sight history per shard (65,536 keys max across all shards).
+    const SEEN_CAP_PER_SHARD: usize = 4096;
+    /// Free Windows commit reserved for the OS and title (3 GiB).
+    pub(super) const FREE_COMMIT_FLOOR: u64 = 3 << 30;
+    /// Trim cached entries proactively if free commit dips below 2.5 GiB.
+    pub(super) const TRIM_COMMIT_FLOOR: u64 = FREE_COMMIT_FLOOR - (512 << 20);
+    /// Drain the cache if free commit dips below 1.5 GiB.
+    pub(super) const CRITICAL_COMMIT_FLOOR: u64 = FREE_COMMIT_FLOOR / 2;
+    const SAMPLE_INTERVAL_MS: u64 = 32;
+    const SAMPLE_BYTES_STEP: u64 = 4 << 20;
+    const HARD_TRIM_SLACK: u64 = 64 << 20;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub(super) struct Key {
+        file: u128,
+        offset: u64,
+        source_size: u32,
+        destination_size: u32,
+        options: u8,
+    }
+
+    pub(super) fn key(
+        file: u128,
+        offset: u64,
+        source_size: u32,
+        destination_size: u32,
+        options: u64,
+    ) -> Key {
+        Key {
+            file,
+            offset,
+            source_size,
+            destination_size,
+            options: (options & (ZLIB | BCPACK)) as u8,
+        }
+    }
+
+    /// 128-bit case-insensitive FNV-1a file path identifier (`/` normalized to `\`).
+    pub(super) fn file_id(path: &str) -> u128 {
+        const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+        const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+        let mut h = OFFSET;
+        for &raw in path.as_bytes() {
+            let b = if raw == b'/' {
+                b'\\'
+            } else {
+                raw.to_ascii_lowercase()
+            };
+            h ^= u128::from(b);
+            h = h.wrapping_mul(PRIME);
+        }
+        h
+    }
+
+    pub(super) fn configured_limit(
+        tiny_ram: bool,
+        cache_switch: Option<&str>,
+        mb_override: Option<&str>,
+    ) -> u64 {
+        if cache_switch.is_some_and(|v| v.trim() == "0") {
+            return 0;
+        }
+        let default_mb = if tiny_ram { 512 } else { 1536 };
+        let mb = mb_override
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(default_mb);
+        mb << 20
+    }
+
+    fn shard_index(key: &Key) -> usize {
+        let mixed = (key.file as u64)
+            ^ ((key.file >> 64) as u64)
+            ^ key.offset
+            ^ u64::from(key.source_size)
+            ^ (u64::from(key.destination_size) << 32)
+            ^ u64::from(key.options);
+        (mixed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60) as usize & (SHARDS - 1)
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum CommitAction {
+        Allow,
+        Refuse,
+        TrimAndRefuse,
+        Drain,
+    }
+
+    struct CommitSampler {
+        created: Instant,
+        last_check_ms: AtomicU64,
+        checked_commit: AtomicU64,
+        added_since: AtomicU64,
+        resample: Mutex<()>,
+    }
+
+    impl CommitSampler {
+        fn new() -> Self {
+            Self {
+                created: Instant::now(),
+                last_check_ms: AtomicU64::new(u64::MAX),
+                checked_commit: AtomicU64::new(u64::MAX),
+                added_since: AtomicU64::new(0),
+                resample: Mutex::new(()),
+            }
+        }
+
+        fn evaluate(avail: Option<u64>, needed: u64) -> CommitAction {
+            let Some(avail) = avail else {
+                return CommitAction::Allow;
+            };
+            if avail < CRITICAL_COMMIT_FLOOR {
+                CommitAction::Drain
+            } else if avail < TRIM_COMMIT_FLOOR {
+                CommitAction::TrimAndRefuse
+            } else if avail < FREE_COMMIT_FLOOR.saturating_add(needed) {
+                CommitAction::Refuse
+            } else {
+                CommitAction::Allow
+            }
+        }
+
+        fn check(&self, needed: u64, commit_probe: &dyn Fn() -> Option<u64>) -> CommitAction {
+            let now_ms = self.created.elapsed().as_millis() as u64;
+            let last = self.last_check_ms.load(Ordering::Acquire);
+            let added = self.added_since.load(Ordering::Relaxed);
+            if last != u64::MAX
+                && now_ms.saturating_sub(last) < SAMPLE_INTERVAL_MS
+                && added < SAMPLE_BYTES_STEP
+            {
+                let sampled = self.checked_commit.load(Ordering::Acquire);
+                let est = (sampled != u64::MAX).then(|| sampled.saturating_sub(added));
+                return Self::evaluate(est, needed);
+            }
+            let _guard = self.resample.lock().unwrap_or_else(|e| e.into_inner());
+            let now_ms = self.created.elapsed().as_millis() as u64;
+            let last = self.last_check_ms.load(Ordering::Acquire);
+            let added = self.added_since.load(Ordering::Relaxed);
+            if last != u64::MAX
+                && now_ms.saturating_sub(last) < SAMPLE_INTERVAL_MS
+                && added < SAMPLE_BYTES_STEP
+            {
+                let sampled = self.checked_commit.load(Ordering::Acquire);
+                let est = (sampled != u64::MAX).then(|| sampled.saturating_sub(added));
+                return Self::evaluate(est, needed);
+            }
+            let sampled = commit_probe();
+            self.added_since.store(0, Ordering::Relaxed);
+            self.checked_commit
+                .store(sampled.unwrap_or(u64::MAX), Ordering::Release);
+            self.last_check_ms.store(now_ms, Ordering::Release);
+            Self::evaluate(sampled, needed)
+        }
+    }
+
+    struct Entry {
+        data: Arc<[u8]>,
+        tick: u64,
+    }
+
+    #[derive(Default)]
+    struct Shard {
+        entries: HashMap<Key, Entry>,
+        seen: HashSet<Key>,
+        seen_order: VecDeque<Key>,
+    }
+
+    impl Shard {
+        fn mark_or_check_seen(&mut self, key: Key) -> bool {
+            if self.seen.contains(&key) {
+                return true;
+            }
+            if self.seen_order.len() >= SEEN_CAP_PER_SHARD
+                && let Some(evicted) = self.seen_order.pop_front()
+            {
+                self.seen.remove(&evicted);
+            }
+            if self.seen.insert(key) {
+                self.seen_order.push_back(key);
+            }
+            false
+        }
+    }
+
+    pub(super) struct DecodedCache {
+        shards: [Mutex<Shard>; SHARDS],
+        limit: u64,
+        bytes: AtomicU64,
+        clock: AtomicU64,
+        trimming: Mutex<()>,
+        sampler: CommitSampler,
+        hits: AtomicU64,
+        misses: AtomicU64,
+        evictions: AtomicU64,
+    }
+
+    impl DecodedCache {
+        pub(super) fn with_limit(limit: u64) -> Self {
+            Self {
+                shards: std::array::from_fn(|_| Mutex::default()),
+                limit,
+                bytes: AtomicU64::new(0),
+                clock: AtomicU64::new(1),
+                trimming: Mutex::default(),
+                sampler: CommitSampler::new(),
+                hits: AtomicU64::new(0),
+                misses: AtomicU64::new(0),
+                evictions: AtomicU64::new(0),
+            }
+        }
+
+        pub(super) fn bytes(&self) -> u64 {
+            self.bytes.load(Ordering::Acquire)
+        }
+
+        #[cfg(test)]
+        pub(super) fn len(&self) -> u64 {
+            self.shards
+                .iter()
+                .map(|shard| shard.lock().unwrap_or_else(|e| e.into_inner()).entries.len() as u64)
+                .sum()
+        }
+
+        #[cfg(test)]
+        pub(super) fn exact_sum_for_test(&self) -> u64 {
+            self.shards
+                .iter()
+                .map(|shard| {
+                    shard
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .entries
+                        .values()
+                        .map(|e| e.data.len() as u64)
+                        .sum::<u64>()
+                })
+                .sum()
+        }
+
+        #[cfg(test)]
+        pub(super) fn expire_commit_sample_for_test(&self) {
+            self.sampler
+                .last_check_ms
+                .store(u64::MAX, Ordering::Release);
+            self.sampler.added_since.store(0, Ordering::Relaxed);
+        }
+
+        pub(super) fn get(&self, key: Key) -> Option<Arc<[u8]>> {
+            if self.limit == 0 {
+                return None;
+            }
+            let tick = self.clock.fetch_add(1, Ordering::Relaxed);
+            let mut shard = self.shards[shard_index(&key)]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = shard.entries.get_mut(&key) {
+                entry.tick = tick;
+                let data = Arc::clone(&entry.data);
+                drop(shard);
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                return Some(data);
+            }
+            drop(shard);
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+
+        fn check_commit(&self, needed: u64, commit_probe: &dyn Fn() -> Option<u64>) -> bool {
+            match self.sampler.check(needed, commit_probe) {
+                CommitAction::Allow => true,
+                CommitAction::Refuse => false,
+                CommitAction::TrimAndRefuse => {
+                    let target = self.bytes().saturating_mul(3) / 4;
+                    self.trim(target);
+                    false
+                }
+                CommitAction::Drain => {
+                    self.trim(0);
+                    false
+                }
+            }
+        }
+
+        pub(super) fn should_capture_with(
+            &self,
+            key: Key,
+            len: usize,
+            commit_probe: &dyn Fn() -> Option<u64>,
+        ) -> bool {
+            if self.limit == 0 || len == 0 || len > LARGEST || (len as u64) > self.limit {
+                return false;
+            }
+            if self.bytes.load(Ordering::Acquire) > 0 && !self.check_commit(0, commit_probe) {
+                return false;
+            }
+            let seen = {
+                let mut shard = self.shards[shard_index(&key)]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                shard.mark_or_check_seen(key)
+            };
+            if !seen {
+                return false;
+            }
+            let needed = len as u64;
+            if !self.check_commit(needed, commit_probe) {
+                return false;
+            }
+            self.sampler.added_since.fetch_add(needed, Ordering::Relaxed);
+            true
+        }
+
+        pub(super) fn put(&self, key: Key, data: Arc<[u8]>) {
+            let len = data.len() as u64;
+            if self.limit == 0 || data.is_empty() || data.len() > LARGEST || len > self.limit {
+                return;
+            }
+            let tick = self.clock.fetch_add(1, Ordering::Relaxed);
+            {
+                let mut shard = self.shards[shard_index(&key)]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                // Maintain `self.bytes` strictly under the shard lock so concurrent
+                // `trim()` passes can never race past an insert and underflow it.
+                if let Some(old) = shard.entries.insert(key, Entry { data, tick }) {
+                    let old_len = old.data.len() as u64;
+                    if len >= old_len {
+                        self.bytes.fetch_add(len - old_len, Ordering::SeqCst);
+                    } else {
+                        self.bytes.fetch_sub(old_len - len, Ordering::SeqCst);
+                    }
+                } else {
+                    self.bytes.fetch_add(len, Ordering::SeqCst);
+                }
+            }
+            if self.bytes.load(Ordering::Acquire) > self.limit {
+                self.trim(self.limit);
+            }
+        }
+
+        pub(super) fn trim(&self, target: u64) {
+            let _trim_guard = if self.bytes.load(Ordering::Acquire) > target.saturating_add(HARD_TRIM_SLACK)
+                || target == 0
+            {
+                self.trimming.lock().unwrap_or_else(|e| e.into_inner())
+            } else if let Ok(guard) = self.trimming.try_lock() {
+                guard
+            } else {
+                return;
+            };
+            if self.bytes.load(Ordering::Acquire) <= target {
+                return;
+            }
+            if target == 0 {
+                let mut removed_entries = 0u64;
+                for shard_lock in &self.shards {
+                    let mut shard = shard_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if shard.entries.is_empty() {
+                        continue;
+                    }
+                    let shard_bytes: u64 = shard.entries.values().map(|e| e.data.len() as u64).sum();
+                    let shard_count = shard.entries.len() as u64;
+                    shard.entries.clear();
+                    self.bytes.fetch_sub(shard_bytes, Ordering::SeqCst);
+                    removed_entries += shard_count;
+                }
+                if removed_entries > 0 {
+                    self.evictions.fetch_add(removed_entries, Ordering::Relaxed);
+                }
+                return;
+            }
+            for _ in 0..2 {
+                let current = self.bytes.load(Ordering::Acquire);
+                if current <= target {
+                    break;
+                }
+                let mut candidates: Vec<(usize, Key, u64, u64)> = Vec::new();
+                for (shard_idx, shard_lock) in self.shards.iter().enumerate() {
+                    let shard = shard_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    candidates.reserve(shard.entries.len());
+                    for (&key, entry) in &shard.entries {
+                        candidates.push((shard_idx, key, entry.tick, entry.data.len() as u64));
+                    }
+                }
+                candidates.sort_unstable_by_key(|item| item.2);
+                let mut by_shard: [Vec<(Key, u64)>; SHARDS] = std::array::from_fn(|_| Vec::new());
+                let mut planned = 0u64;
+                let need_to_free = current - target;
+                for (shard_idx, key, tick, len) in candidates {
+                    by_shard[shard_idx].push((key, tick));
+                    planned += len;
+                    if planned >= need_to_free {
+                        break;
+                    }
+                }
+                let mut evicted = 0u64;
+                for (shard_idx, victims) in by_shard.into_iter().enumerate() {
+                    if victims.is_empty() || self.bytes.load(Ordering::Acquire) <= target {
+                        continue;
+                    }
+                    let mut shard = self.shards[shard_idx]
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    for (key, victim_tick) in victims {
+                        if self.bytes.load(Ordering::Acquire) <= target {
+                            break;
+                        }
+                        if shard
+                            .entries
+                            .get(&key)
+                            .is_some_and(|entry| entry.tick <= victim_tick)
+                            && let Some(removed) = shard.entries.remove(&key)
+                        {
+                            self.bytes
+                                .fetch_sub(removed.data.len() as u64, Ordering::SeqCst);
+                            evicted += 1;
+                        }
+                    }
+                }
+                if evicted > 0 {
+                    self.evictions.fetch_add(evicted, Ordering::Relaxed);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    pub(super) struct Stats {
+        pub(super) hits: u64,
+        pub(super) misses: u64,
+        pub(super) mb: u64,
+        pub(super) evictions: u64,
+    }
+
+    fn global() -> &'static DecodedCache {
+        static CACHE: OnceLock<DecodedCache> = OnceLock::new();
+        CACHE.get_or_init(|| {
+            let switch = std::env::var("VICTORY_DSTORAGE_CACHE").ok();
+            let mb = std::env::var("VICTORY_DSTORAGE_CACHE_MB").ok();
+            let limit = configured_limit(
+                victory_gpu::tiny_host_ram(),
+                switch.as_deref(),
+                mb.as_deref(),
+            );
+            tracing::info!(
+                limit_mb = limit >> 20,
+                tiny_host_ram = victory_gpu::tiny_host_ram(),
+                "dstorage: decoded chunk LRU cache (VICTORY_DSTORAGE_CACHE / VICTORY_DSTORAGE_CACHE_MB)"
+            );
+            DecodedCache::with_limit(limit)
+        })
+    }
+
+    pub(super) fn get(key: Key) -> Option<Arc<[u8]>> {
+        global().get(key)
+    }
+
+    pub(super) fn should_capture(key: Key, len: usize) -> bool {
+        global().should_capture_with(key, len, &victory_gpu::commit_left)
+    }
+
+    pub(super) fn put(key: Key, data: Arc<[u8]>) {
+        global().put(key, data);
+    }
+
+    pub(super) fn stats() -> Stats {
+        let cache = global();
+        Stats {
+            hits: cache.hits.swap(0, Ordering::Relaxed),
+            misses: cache.misses.swap(0, Ordering::Relaxed),
+            mb: cache.bytes() >> 20,
+            evictions: cache.evictions.swap(0, Ordering::Relaxed),
+        }
+    }
+}
+
 /// Reads, inflates and/or unpacks, and writes one request.
 fn execute(request: &Request) -> Result<(), HRESULT> {
     let options = request.options;
@@ -1751,6 +2255,34 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         return into_destination(request, size, |out| read_into(request, out).map(|()| size))
             .map_err(|hr| fail(hr, "copying"));
     }
+    let key = (options & MEMORY_SOURCE == 0).then(|| {
+        // SAFETY: a file object we created (`MEMORY_SOURCE` excluded above).
+        let id = unsafe { &*request.source.cast::<Instance<File>>() }.state.id;
+        decoded::key(
+            id,
+            request.offset,
+            request.source_size,
+            request.destination_size,
+            options,
+        )
+    });
+    if let Some(key) = key
+        && let Some(hit) = decoded::get(key)
+    {
+        into_destination(request, size, |out| {
+            let n = hit.len().min(out.len());
+            out[..n].copy_from_slice(&hit[..n]);
+            Ok(n)
+        })?;
+        tracing::trace!(
+            options = format_args!("{options:#x}"),
+            offset = request.offset,
+            size,
+            cached = true,
+            "dstorage: request done"
+        );
+        return Ok(());
+    }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
@@ -1762,12 +2294,25 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     } else {
         source
     };
-    into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+    let mut capture = None;
+    into_destination(request, size, |out| {
+        let written = match tables {
+            Some(tables) => bcpack::decode(bc, &source, out, tables)
+                .map(|()| out.len())
+                .map_err(|e| fail(INVALID_DATA, &e.to_string()))?,
+            None => inflate(&source, out).map_err(|hr| fail(hr, "zlib"))?,
+        };
+        if let Some(key) = key
+            && capture.is_none()
+            && decoded::should_capture(key, written)
+        {
+            capture = Some(std::sync::Arc::<[u8]>::from(&out[..written]));
+        }
+        Ok(written)
     })?;
+    if let (Some(key), Some(bytes)) = (key, capture) {
+        decoded::put(key, bytes);
+    }
     tracing::trace!(
         options = format_args!("{options:#x}"),
         offset = request.offset,
@@ -3633,5 +4178,139 @@ mod tests {
 
         let page_source = request(PAGE_SOURCE, std::ptr::null_mut(), 4, sentinel, 0, 4);
         assert!(RetainedFile::retain(&page_source).is_none());
+    }
+
+    #[test]
+    fn decoded_cache_file_id_is_case_and_slash_insensitive() {
+        let a = decoded::file_id(r"C:\assets\archive.pak");
+        let b = decoded::file_id("c:/ASSETS/ARCHIVE.PAK");
+        let c = decoded::file_id(r"C:\assets\other.pak");
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+    }
+
+    #[test]
+    fn decoded_cache_limit_respects_ram_tier_and_overrides() {
+        assert_eq!(decoded::configured_limit(true, None, None), 512 << 20);
+        assert_eq!(decoded::configured_limit(false, None, None), 1536 << 20);
+        assert_eq!(decoded::configured_limit(false, Some("0"), Some("1024")), 0);
+        assert_eq!(
+            decoded::configured_limit(true, Some("1"), Some("768")),
+            768 << 20
+        );
+        assert_eq!(decoded::configured_limit(true, None, Some("0")), 0);
+    }
+
+    #[test]
+    fn decoded_cache_admits_on_second_request_and_evicts_lru() {
+        let cache = decoded::DecodedCache::with_limit(2048);
+        let ample_commit = || Some(8 << 30);
+        let file = decoded::file_id(r"C:\assets\world.pak");
+        let k1 = decoded::key(file, 0x1000, 256, 1024, ZLIB);
+        let k2 = decoded::key(file, 0x2000, 256, 1024, BCPACK);
+        let k3 = decoded::key(file, 0x3000, 256, 1024, ZLIB | BCPACK);
+
+        // First sighting never captures (one-shot streaming reads do not churn RAM).
+        assert!(!cache.should_capture_with(k1, 1024, &ample_commit));
+        assert!(cache.get(k1).is_none());
+        // Second request captures and hits thereafter.
+        assert!(cache.should_capture_with(k1, 1024, &ample_commit));
+        cache.put(k1, std::sync::Arc::from(vec![0xAAu8; 1024]));
+        assert_eq!(cache.bytes(), 1024);
+
+        assert!(!cache.should_capture_with(k2, 1024, &ample_commit));
+        assert!(cache.should_capture_with(k2, 1024, &ample_commit));
+        cache.put(k2, std::sync::Arc::from(vec![0xBBu8; 1024]));
+        assert_eq!(cache.bytes(), 2048);
+
+        // Touch k1 so k2 becomes the oldest LRU entry.
+        let got = cache.get(k1).expect("k1 hit");
+        assert_eq!(got.len(), 1024);
+        assert_eq!(got[0], 0xAA);
+
+        assert!(!cache.should_capture_with(k3, 1024, &ample_commit));
+        assert!(cache.should_capture_with(k3, 1024, &ample_commit));
+        cache.put(k3, std::sync::Arc::from(vec![0xCCu8; 1024]));
+
+        assert_eq!(cache.bytes(), 2048);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get(k1).is_some());
+        assert!(cache.get(k3).is_some());
+        assert!(cache.get(k2).is_none());
+    }
+
+    #[test]
+    fn decoded_cache_respects_commit_floors_and_drains_under_pressure() {
+        let cache = decoded::DecodedCache::with_limit(64 << 20);
+        let commit_left = AtomicU64::new(decoded::FREE_COMMIT_FLOOR + (16 << 20));
+        let probe = || Some(commit_left.load(Ordering::Relaxed));
+        let file = decoded::file_id(r"C:\assets\textures.pak");
+
+        let k1 = decoded::key(file, 0x1000, 1024, 4 << 20, BCPACK);
+        let k2 = decoded::key(file, 0x2000, 1024, 4 << 20, BCPACK);
+        let k3 = decoded::key(file, 0x3000, 1024, 4 << 20, BCPACK);
+        let k4 = decoded::key(file, 0x4000, 1024, 2 << 20, BCPACK);
+        for (k, sz) in [(k1, 4 << 20), (k2, 4 << 20), (k3, 4 << 20), (k4, 2 << 20)] {
+            assert!(!cache.should_capture_with(k, sz, &probe));
+        }
+
+        // Seed k1 + k2 + k3 (total 12 MiB); still above the 3 GiB floor.
+        for (i, k) in [k1, k2, k3].into_iter().enumerate() {
+            assert!(cache.should_capture_with(k, 4 << 20, &probe));
+            cache.put(k, std::sync::Arc::from(vec![i as u8 + 1; 4 << 20]));
+        }
+        assert_eq!(cache.bytes(), 12 << 20);
+
+        // Inter-sample `added_since` deduction blocks admitting k4 when remaining headroom < 3 GiB + 2 MiB
+        // even before another OS poll occurs (here k3 put brought sampled commit to 3 GiB + 4 MiB -> remaining 0 after resample if dropped).
+        commit_left.store(decoded::FREE_COMMIT_FLOOR + (1 << 20), Ordering::Relaxed);
+        cache.expire_commit_sample_for_test();
+        assert!(!cache.should_capture_with(k4, 2 << 20, &probe));
+        // Just below 3 GiB (but >= 2.5 GiB) refuses new growth without discarding existing 12 MiB.
+        assert_eq!(cache.bytes(), 12 << 20);
+
+        // Below TRIM_COMMIT_FLOOR (2.5 GiB): actively trims by at least 25% and refuses.
+        commit_left.store(decoded::TRIM_COMMIT_FLOOR - (1 << 20), Ordering::Relaxed);
+        cache.expire_commit_sample_for_test();
+        assert!(!cache.should_capture_with(k4, 2 << 20, &probe));
+        assert!(cache.bytes() <= (9 << 20));
+        assert_eq!(cache.bytes(), cache.exact_sum_for_test());
+
+        // Below CRITICAL_COMMIT_FLOOR (1.5 GiB): drains completely to 0.
+        commit_left.store(decoded::CRITICAL_COMMIT_FLOOR - 1, Ordering::Relaxed);
+        cache.expire_commit_sample_for_test();
+        assert!(!cache.should_capture_with(k4, 2 << 20, &probe));
+        assert_eq!(cache.bytes(), 0);
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn decoded_cache_concurrent_operations_keep_exact_byte_invariant() {
+        let limit = 64 * 1024u64;
+        let cache = std::sync::Arc::new(decoded::DecodedCache::with_limit(limit));
+        let ample = std::sync::Arc::new(|| Some(16u64 << 30));
+        let file = decoded::file_id(r"C:\assets\shared.pak");
+        std::thread::scope(|scope| {
+            for t in 0..8u64 {
+                let cache = cache.clone();
+                let ample = ample.clone();
+                scope.spawn(move || {
+                    for iter in 0..120u64 {
+                        let slot = (iter * 7 + t) % 24;
+                        let key = decoded::key(file, slot * 4096, 512, 8192, ZLIB);
+                        let _ = cache.get(key);
+                        let sz = 4096 + (((slot + iter) % 3) as usize) * 2048;
+                        if cache.should_capture_with(key, sz, &*ample) {
+                            cache.put(key, std::sync::Arc::from(vec![(slot & 0xff) as u8; sz]));
+                        }
+                        if iter % 15 == 0 {
+                            cache.trim(limit / 2);
+                        }
+                    }
+                });
+            }
+        });
+        assert!(cache.bytes() <= limit);
+        assert_eq!(cache.bytes(), cache.exact_sum_for_test());
     }
 }

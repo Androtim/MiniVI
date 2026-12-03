@@ -7611,6 +7611,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     let end = at.saturating_add(len);
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
     {
+        let _making = MAKING.lock().unwrap_or_else(|e| e.into_inner());
         let mut map = LOOSE.write();
         let keys: Vec<(u64, u64)> = map
             .range((at.saturating_sub(WINDOW), 0)..(end, 0))
@@ -8115,9 +8116,29 @@ pub(crate) fn by_address_in(
 static LOOSE: crate::listcpu::ReadMostly<BTreeMap<(u64, u64), Arc<Shadow>>> =
     crate::listcpu::ReadMostly::new(BTreeMap::new(), crate::listcpu::shadow_sharded, 2);
 
+/// Serializes creation (and `in_place_let_go` invalidation) of loose windows so
+/// host allocations happen outside [`LOOSE`]'s write lock without duplicate work.
+static MAKING: Mutex<()> = Mutex::new(());
+
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
+    let use_tails = unsized_ask && tails();
+    let use_holder = any && fine() && !unsized_ask;
+    let pick = |map: &BTreeMap<(u64, u64), Arc<Shadow>>| {
+        if use_tails {
+            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+            longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
+        } else if use_holder {
+            // The windows that begin in the ask's cell at or below the ask (one
+            // that begins in a cell below and reaches this far is passed over:
+            // the ask then makes its own).
+            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+            holder(there, address, end).unwrap_or(named)
+        } else {
+            named
+        }
+    };
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| {
         // (Read first: the lines are shared by all recording threads.)
@@ -8135,38 +8156,51 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
         }
     };
+    loose_in(&LOOSE, &MAKING, pick, note, made_window)
+}
+
+fn loose_in<F>(
+    map_lock: &'static crate::listcpu::ReadMostly<BTreeMap<(u64, u64), Arc<Shadow>>>,
+    making: &Mutex<()>,
+    pick: impl Fn(&BTreeMap<(u64, u64), Arc<Shadow>>) -> (u64, u64),
+    note: impl Fn(&Shadow),
+    make: F,
+) -> Option<Arc<Shadow>>
+where
+    F: FnOnce(u64, u64) -> Option<Arc<Shadow>>,
+{
     // The window is there already (nearly always): readers share the lock.
-    if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
-        let map = LOOSE.read();
-        if let Some(shadow) = map.get(&named) {
+    {
+        let map = map_lock.read();
+        let key = pick(&map);
+        if let Some(shadow) = map.get(&key) {
             note(shadow);
             return Some(shadow.clone());
         }
     }
-    let mut map = LOOSE.write();
-    let (start, len) = if unsized_ask && tails() {
-        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-        longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
-    } else if any && fine() && !unsized_ask {
-        // The windows that begin in the ask's cell at or below the ask (one
-        // that begins in a cell below and reaches this far is passed over:
-        // the ask then makes its own).
-        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-        holder(there, address, end).unwrap_or(named)
-    } else {
-        named
+    let _making = making.lock().unwrap_or_else(|e| e.into_inner());
+    let (start, len) = {
+        let map = map_lock.read();
+        let key = pick(&map);
+        if let Some(shadow) = map.get(&key) {
+            note(shadow);
+            return Some(shadow.clone());
+        }
+        key
     };
-    if let Some(shadow) = map.get(&(start, len)) {
-        note(shadow);
-        return Some(shadow.clone());
-    }
+    let shadow = make(start, len)?;
+    note(&shadow);
+    map_lock.write().insert((start, len), shadow.clone());
+    Some(shadow)
+}
+
+/// Allocates or opens the backing host storage for a loose window `[start, start + len)`
+/// outside [`LOOSE`]'s write lock.
+fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
     if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
-        let shadow = Arc::new(Shadow::placed(placed, start, len, true));
-        note(&shadow);
-        map.insert((start, len), shadow.clone());
-        return Some(shadow);
+        return Some(Arc::new(Shadow::placed(placed, start, len, true)));
     }
     // One buffer in the card's memory, filled by the CPU through the bus.
     if let Some((buffer, data)) = window_mapped_for(len) {
@@ -8176,10 +8210,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         shadow.window = true;
         shadow.mapped = true;
-        let shadow = Arc::new(shadow);
-        note(&shadow);
-        map.insert((start, len), shadow.clone());
-        return Some(shadow);
+        return Some(Arc::new(shadow));
     }
     // With room for windows on the card (`window_card_most`): shaders get a
     // buffer there, and the CPU-side staging buffer skips per-buffer `mapped()`.
@@ -8217,8 +8248,6 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     if shadow.card.is_some() {
         carded(&shadow);
     }
-    note(&shadow);
-    map.insert((start, len), shadow.clone());
     Some(shadow)
 }
 
@@ -8627,6 +8656,81 @@ mod window_tests {
         assert!(!shadow.has_pending.load(super::Ordering::Acquire));
         assert!(!shadow.writes_pending());
         assert!(!shadow.writes_pending_in(0x1000, 0x2000));
+    }
+
+    #[test]
+    fn loose_in_shares_read_lock_on_hit_and_creates_once_outside_write_lock() {
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier, Mutex};
+
+        static TEST_MAP: crate::listcpu::ReadMostly<BTreeMap<(u64, u64), Arc<super::Shadow>>> =
+            crate::listcpu::ReadMostly::new(BTreeMap::new(), || true, 2);
+        static TEST_MAKING: Mutex<()> = Mutex::new(());
+        let mut backing = vec![0u8; 0x1000];
+        let addr = 0xd_1200_0000u64;
+        let win = (addr, 0x1000u64);
+        let ptr_addr = backing.as_mut_ptr() as usize;
+        let make_calls = Arc::new(AtomicUsize::new(0));
+        let noted = Arc::new(AtomicUsize::new(0));
+
+        // 8 threads race on the initial miss: MAKING serializes creation to once,
+        // `make` executes with `TEST_MAP` NOT write-locked (verified by taking `TEST_MAP.read()`
+        // inside `make`), and every caller gets an Arc to the same Shadow.
+        let barrier = Arc::new(Barrier::new(8));
+        let results: Vec<Arc<super::Shadow>> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                let barrier = barrier.clone();
+                let make_calls = make_calls.clone();
+                let noted = noted.clone();
+                handles.push(scope.spawn(move || {
+                    barrier.wait();
+                    super::loose_in(
+                        &TEST_MAP,
+                        &TEST_MAKING,
+                        |_| win,
+                        |_| {
+                            noted.fetch_add(1, Ordering::Relaxed);
+                        },
+                        |start, len| {
+                            make_calls.fetch_add(1, Ordering::SeqCst);
+                            let _probe_read = TEST_MAP.read();
+                            Some(super::Shadow::unbacked(start, ptr_addr as *mut u8, len, true))
+                        },
+                    )
+                    .expect("loose window")
+                }));
+            }
+            handles.into_iter().map(|h| h.join().expect("worker")).collect()
+        });
+        assert_eq!(make_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(noted.load(Ordering::Relaxed), 8);
+        for s in &results {
+            assert!(Arc::ptr_eq(s, &results[0]));
+        }
+
+        // Subsequent hits share `TEST_MAP.read()` without upgrading to write: holding a read
+        // lock on this thread cannot block another thread hitting `loose_in`.
+        let held_read = TEST_MAP.read();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(move || {
+                    let hit = super::loose_in(
+                        &TEST_MAP,
+                        &TEST_MAKING,
+                        |_| win,
+                        |_| {},
+                        |_, _| panic!("must not recreate cached loose window"),
+                    )
+                    .expect("read-locked hit");
+                    assert!(Arc::ptr_eq(&hit, &results[0]));
+                })
+                .join()
+                .expect("concurrent reader");
+        });
+        drop(held_read);
+        TEST_MAP.write().clear();
     }
 }
 
