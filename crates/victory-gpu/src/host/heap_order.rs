@@ -82,7 +82,7 @@ pub(crate) fn take_into(first: &HostList) {
     STATS[2].fetch_add(taken.items.len() as u64, Ordering::Relaxed);
     STATS[3].fetch_add(steps.len() as u64, Ordering::Relaxed);
     STATS[4].fetch_add(bytes, Ordering::Relaxed);
-    first.deferred().steps_raw.splice(0..0, steps);
+    first.deferred().prepend_refreshes(steps);
 }
 
 /// Logs periodic statistics when enabled.

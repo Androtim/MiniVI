@@ -1715,6 +1715,15 @@ impl Host {
         if chosen.is_empty() {
             return Ok(None);
         }
+        // From here on the wait for flights is not looked at any more: refuse
+        // if that would leave a copy at its place read on the CPU with bytes
+        // that are not there yet (`VICTORY_PLACED_STALE_FIX`).
+        if place::stale_fix() {
+            let taken: std::collections::HashSet<(usize, usize)> = chosen.iter().map(|&(i, _)| steps_list[i]).collect();
+            if place::left_stale(runs, written, |list, i| taken.contains(&(list, i))) {
+                return Err("a copy at its place would be read on the CPU with bytes not there yet");
+            }
+        }
         spent.next("steps on the card: what holds their bytes");
         let mut writers = {
             let line = line();
