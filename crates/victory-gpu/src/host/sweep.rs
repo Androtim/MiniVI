@@ -100,6 +100,8 @@ fn sweep_once() {
         send::trim_under_pressure(critical);
         crate::shadow::trim_snapshot_pool(critical);
         crate::list::trim_on_pressure(critical);
+        trim_preludes_on_pressure(critical);
+        crate::hwrt::trim_on_pressure(critical);
     }
     crate::list::trim_stale_idle();
     uav_pool::sweep_uav_spare();

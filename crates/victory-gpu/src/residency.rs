@@ -8,11 +8,15 @@ const GIB: u64 = 1 << 30;
 static PRESSURED: AtomicBool = AtomicBool::new(false);
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
 
-fn memory_status() -> Option<MEMORYSTATUSEX> {
+pub(crate) fn memory_status() -> Option<MEMORYSTATUSEX> {
     // SAFETY: the API initializes the fields of a correctly sized structure.
     let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status)
+}
+
+pub(crate) fn physical_free() -> u64 {
+    memory_status().map_or(0, |s| s.ullAvailPhys)
 }
 
 // The texture sweep may run for seconds inside a single submitted frame.
@@ -172,8 +176,21 @@ pub(crate) fn limited_host_ram() -> bool {
     *LIMITED.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
 }
 
-fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
-    if was {
+/// Hosts with `<= 18 GiB` total physical RAM (e.g. 16 GiB PCs) that need tighter
+/// pool caps and earlier memory-pressure trimming to avoid Windows paging stalls.
+pub(crate) fn tiny_host_ram() -> bool {
+    static TINY: OnceLock<bool> = OnceLock::new();
+    *TINY.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 18 * GIB))
+}
+
+fn next_pressure(was: bool, physical: u64, commit: u64, tiny: bool) -> bool {
+    if tiny {
+        if was {
+            physical < (9 * GIB) / 2 || commit < 8 * GIB
+        } else {
+            physical <= 3 * GIB || commit <= 6 * GIB
+        }
+    } else if was {
         physical < 5 * GIB || commit < 6 * GIB
     } else {
         physical <= 3 * GIB || commit <= 4 * GIB
@@ -182,11 +199,12 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
 
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh() {
+    crate::trim::start();
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
     let was = pressured();
-    let pressure = next_pressure(was, physical, commit);
+    let pressure = next_pressure(was, physical, commit, tiny_host_ram());
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
@@ -320,12 +338,20 @@ mod tests {
 
     #[test]
     fn either_constraint_enters_pressure_and_both_must_recover() {
-        assert!(next_pressure(false, 12 * GIB, 4 * GIB));
-        assert!(next_pressure(false, 3 * GIB, 16 * GIB));
-        assert!(next_pressure(true, 4 * GIB, 7 * GIB));
-        assert!(next_pressure(true, 6 * GIB, 5 * GIB));
-        assert!(!next_pressure(true, 5 * GIB, 6 * GIB));
-        assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
+        assert!(next_pressure(false, 12 * GIB, 4 * GIB, false));
+        assert!(next_pressure(false, 3 * GIB, 16 * GIB, false));
+        assert!(next_pressure(true, 4 * GIB, 7 * GIB, false));
+        assert!(next_pressure(true, 6 * GIB, 5 * GIB, false));
+        assert!(!next_pressure(true, 5 * GIB, 6 * GIB, false));
+        assert!(!next_pressure(false, 4 * GIB, 5 * GIB, false));
+        // <= 18 GiB (16 GB) hosts trigger commit pressure earlier while keeping
+        // physical recovery reachable (~4.5 GiB free) during gameplay.
+        assert!(next_pressure(false, 3 * GIB, 10 * GIB, true));
+        assert!(next_pressure(false, 8 * GIB, 6 * GIB, true));
+        assert!(!next_pressure(false, 4 * GIB, 7 * GIB, true));
+        assert!(next_pressure(true, 4 * GIB, 9 * GIB, true));
+        assert!(next_pressure(true, 5 * GIB, 7 * GIB, true));
+        assert!(!next_pressure(true, (9 * GIB) / 2, 8 * GIB, true));
     }
 
     #[test]

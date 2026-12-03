@@ -94,6 +94,8 @@ pub mod replay;
 #[cfg(windows)]
 mod residency;
 #[cfg(windows)]
+mod trim;
+#[cfg(windows)]
 mod fetchmem;
 pub mod resource;
 pub mod root;

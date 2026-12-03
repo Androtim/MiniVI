@@ -919,7 +919,14 @@ fn scalar_table_load_uses_the_base_index_and_computed_soffset() {
             .call_args("dx.op.createHandleFromHeap")
             .map(|args| m.address_value(args[1], &[160, 2, 3]))
             .collect();
-        assert_eq!(slots, [Some((160 + (2 << 5) + (3 << 5) + 32) >> 5)]);
+        // The loads' handle and the buffer size query's dedicated non-uniform handle at the same index.
+        assert_eq!(slots.len(), 2, "{slots:?}");
+        assert!(
+            slots
+                .iter()
+                .all(|&s| s == Some((160 + (2 << 5) + (3 << 5) + 32) >> 5)),
+            "{slots:?}"
+        );
     }));
     lower_with(
         &resource::tests::TWO_TERM_TABLE_LOAD,
