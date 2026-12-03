@@ -175,33 +175,35 @@ thread_local! {
 /// so per-call handlers reuse the held lock instead of acquiring and releasing
 /// it for every command in the stream.
 #[cfg(windows)]
-pub(super) struct StateHold<'a> {
+pub(super) struct StateHold {
     prev: (usize, *mut crate::draw::State),
-    _guard: Option<std::sync::MutexGuard<'a, crate::draw::State>>,
 }
 
 #[cfg(windows)]
-impl StateHold<'_> {
-    pub(super) fn acquire(this: This) -> Self {
+impl StateHold {
+    /// Locks `this`'s draw-state mutex for the duration of `f`, keeping the
+    /// `MutexGuard` stationary on this stack frame while `HELD_STATE` points
+    /// into it and restoring `HELD_STATE` before unlocking.
+    pub(super) fn scope<R>(this: This, f: impl FnOnce() -> R) -> R {
         let prev = HELD_STATE.get();
         if this.is_null() || prev.0 == this as usize {
-            return Self { prev, _guard: None };
+            return f();
         }
-        // SAFETY: `this` names a live `List` for the scope of this guard, and
+        // SAFETY: `this` names a live `List` for the scope of this call, and
         // `thin` serializes translation of a recording across chunks.
         let state = unsafe { &(*this.cast::<List>()).state };
         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
         let ptr: *mut crate::draw::State = &mut *guard;
         HELD_STATE.set((this as usize, ptr));
-        Self {
-            prev,
-            _guard: Some(guard),
-        }
+        // Declared after `guard` so `Drop` restores `HELD_STATE` before
+        // `guard` unlocks `List::state` on return or unwind.
+        let _restore = Self { prev };
+        f()
     }
 }
 
 #[cfg(windows)]
-impl Drop for StateHold<'_> {
+impl Drop for StateHold {
     fn drop(&mut self) {
         HELD_STATE.set(self.prev);
     }
@@ -616,14 +618,16 @@ fn cut(this: This, wait: ValueWait) {
     if this.is_null() {
         return;
     }
+    let list = this.cast_mut().cast::<List>();
     // SAFETY: the title passes one of our lists; a list is recorded by one
-    // thread at a time and is not submitted while it records.
-    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-    let Some(current) = list.host.as_ref() else {
+    // thread at a time and is not submitted while it records. Project only
+    // disjoint fields so any active `StateHold` borrow of `state` stays valid.
+    let Some(current) = (unsafe { (*list).host.as_ref() }) else {
         return;
     };
     if current.untouched() {
-        list.gate.push(wait);
+        // SAFETY: `this` is live and `gate` is disjoint from `state`.
+        unsafe { (*list).gate.push(wait) };
         return;
     }
     let Some(fresh) = fresh_list() else {
@@ -631,20 +635,37 @@ fn cut(this: This, wait: ValueWait) {
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!("no host list for the part after a wait: the wait moves to the part's start"));
-        list.gate.push(wait);
+        // SAFETY: `this` is live and `gate` is disjoint from `state`.
+        unsafe { (*list).gate.push(wait) };
         return;
     };
     current.close();
     static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
-        tracing::info!(parts = list.earlier.len() + 2, "a list is cut at a wait for a memory value");
+        // SAFETY: `this` is live and `earlier` is disjoint from `state`.
+        let parts = unsafe { (*list).earlier.len() } + 2;
+        tracing::info!(parts, "a list is cut at a wait for a memory value");
     }
-    if let Some(done) = list.host.replace(fresh) {
-        let waits = std::mem::replace(&mut list.gate, vec![wait]);
-        list.earlier.push(Part { waits, host: done });
+    cut_to_fresh(this, fresh, vec![wait]);
+}
+
+/// Moves `this`'s closed host list and pending `gate` into `earlier`, installs
+/// `fresh` with `next_gate`, and replays draw state onto the new host list.
+#[cfg(windows)]
+fn cut_to_fresh(this: This, fresh: crate::host::HostList, next_gate: Vec<ValueWait>) {
+    let list = this.cast_mut().cast::<List>();
+    // SAFETY: `this` names a live `List` recorded by one thread at a time;
+    // project only disjoint fields (`host`, `gate`, `earlier`) so any active
+    // `StateHold` borrow of `state` stays valid.
+    unsafe {
+        if let Some(done) = (*list).host.replace(fresh) {
+            let waits = std::mem::replace(&mut (*list).gate, next_gate);
+            (*list).earlier.push(Part { waits, host: done });
+        }
     }
-    // What the title set so far, on the new host list.
-    if let Some(host) = list.host.as_ref() {
+    // What the title set so far, on the new host list. No `&mut` field borrow
+    // from `list` remains live across `with_locked_state`.
+    if let Some(host) = host_list_held(this) {
         with_locked_state(this, |s| s.replay(host));
     }
 }
@@ -974,11 +995,14 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     // (a submission takes the parts it runs).
     #[cfg(windows)]
     {
+        let list = this.cast_mut().cast::<List>();
         // SAFETY: the title passes one of our lists, and neither records
-        // into it nor submits it during its reset.
-        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        list.earlier.clear();
-        list.gate.clear();
+        // into it nor submits it during its reset. Project only disjoint
+        // fields so any active `StateHold` borrow of `state` stays valid.
+        unsafe {
+            (*list).earlier.clear();
+            (*list).gate.clear();
+        }
     }
     #[cfg(windows)]
     with_state(this, |host, state| {
@@ -2784,25 +2808,20 @@ fn value_written(this: This, address: u64, value: u64) {
         {
             return;
         }
+        let list = this.cast_mut().cast::<List>();
         // SAFETY: the title passes one of our lists; a list is recorded by
-        // one thread at a time and is not submitted while it records.
-        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(current) = list.host.as_ref() else {
+        // one thread at a time and is not submitted while it records. Project
+        // only `host` so any active `StateHold` borrow of `state` stays valid.
+        let Some(current) = (unsafe { (*list).host.as_ref() }) else {
             return;
         };
         let Some(fresh) = fresh_list() else {
             return;
         };
         current.close();
-        if let Some(done) = list.host.replace(fresh) {
-            // The part so far keeps its waits; nothing stands before the
-            // next one but this part itself.
-            let waits = std::mem::take(&mut list.gate);
-            list.earlier.push(Part { waits, host: done });
-        }
-        if let Some(host) = list.host.as_ref() {
-            with_locked_state(this, |s| s.replay(host));
-        }
+        // The part so far keeps its waits; nothing stands before the next one
+        // but this part itself.
+        cut_to_fresh(this, fresh, Vec::new());
     }
     #[cfg(not(windows))]
     let _ = (this, address, value);
@@ -3233,8 +3252,7 @@ mod bc_copy_tests {
         assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
         let mut list = null;
         assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list), S_OK);
-        {
-            let _hold = StateHold::acquire(list);
+        StateHold::scope(list, || {
             // SAFETY: valid test list created above.
             let raw_state = unsafe { &(*list.cast::<List>()).state };
             assert!(raw_state.try_lock().is_err(), "StateHold must hold mutex across chunk");
@@ -3243,13 +3261,110 @@ mod bc_copy_tests {
                 ran = true;
             });
             assert!(ran);
-        }
+            // Nested scope for the same list must reuse the active hold without deadlocking.
+            StateHold::scope(list, || {
+                with_locked_state(list, |_| {});
+            });
+        });
         // SAFETY: valid test list created above.
         assert!(unsafe { &(*list.cast::<List>()).state }.try_lock().is_ok());
+        assert_eq!(HELD_STATE.get(), (0, std::ptr::null_mut()));
         // Null list must be a safe no-op.
-        let _null_hold = StateHold::acquire(null);
+        StateHold::scope(null, || {});
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(list), 0);
+        assert_eq!(release(allocator), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn state_hold_allows_reset_and_cut_across_held_state() {
+        use crate::object::slot;
+        let null = std::ptr::null();
+        let mut allocator = null;
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        let raw = Box::into_raw(boxed(0, null, false));
+        let list: This = raw.cast_const().cast();
+        let wait = ValueWait {
+            address: 0x1000,
+            comparison: 3,
+            reference: 1,
+            mask: u32::MAX as u64,
+            wide: false,
+        };
+        // Pre-populate gate so `reset` mutates it while `StateHold` holds `state`.
+        // SAFETY: `raw` is uniquely owned here before entering `StateHold::scope`.
+        unsafe { (*raw).gate.push(wait) };
+
+        StateHold::scope(list, || {
+            // SAFETY: `raw` points to the live `List` created above; project only disjoint fields.
+            let raw_state = unsafe { &(*raw).state };
+            assert!(raw_state.try_lock().is_err());
+
+            assert_eq!(close(list), S_OK);
+            assert_eq!(reset(list, allocator, null), S_OK);
+            // SAFETY: only disjoint `gate` and `earlier` fields are read.
+            unsafe {
+                assert!((*raw).gate.is_empty());
+                assert!((*raw).earlier.is_empty());
+            }
+            assert!(raw_state.try_lock().is_err(), "reset must keep StateHold lock intact");
+
+            // SAFETY: only `host` presence is checked.
+            if unsafe { (*raw).host.is_some() } {
+                // Untouched `cut` records into `gate`.
+                cut(list, wait);
+                // SAFETY: only `gate` is checked.
+                assert_eq!(unsafe { (*raw).gate.len() }, 1);
+                // Touch the host list and mutate draw state through the held lock.
+                state::topology(list, 4);
+                defer_write(list, 0x1000, Written::Value(1), 4);
+                // Touched `cut` closes the current host list, pushes to `earlier`,
+                // and replays `state` onto the fresh host list via `with_locked_state`.
+                cut(list, wait);
+                // SAFETY: only disjoint `earlier` and `gate` fields are read.
+                unsafe {
+                    assert_eq!((*raw).earlier.len(), 1);
+                    assert_eq!((*raw).gate.len(), 1);
+                }
+                assert!(raw_state.try_lock().is_err(), "cut must keep StateHold lock intact");
+
+                // Exercise the `value_written` cut path (`next_gate = []`) under `StateHold`.
+                if let Some(fresh) = fresh_list() {
+                    // SAFETY: only `host` is read to close the active host list first.
+                    if let Some(current) = unsafe { (*raw).host.as_ref() } {
+                        current.close();
+                    }
+                    cut_to_fresh(list, fresh, Vec::new());
+                    // SAFETY: only disjoint `earlier` and `gate` fields are read.
+                    unsafe {
+                        assert_eq!((*raw).earlier.len(), 2);
+                        assert!((*raw).gate.is_empty());
+                    }
+                    assert!(raw_state.try_lock().is_err());
+                }
+                assert_eq!(close(list), S_OK);
+                assert_eq!(reset(list, allocator, null), S_OK);
+                // SAFETY: only disjoint `earlier` and `gate` fields are read.
+                unsafe {
+                    assert!((*raw).earlier.is_empty());
+                    assert!((*raw).gate.is_empty());
+                }
+            } else {
+                // Without a host device, `cut` and `value_written` return cleanly without aliasing.
+                cut(list, wait);
+            }
+            value_written(list, 0x1000, 1);
+            assert!(raw_state.try_lock().is_err());
+            assert_eq!(close(list), S_OK);
+        });
+
+        // SAFETY: `raw` is live until reclaimed below.
+        assert!(unsafe { &(*raw).state }.try_lock().is_ok());
+        assert_eq!(HELD_STATE.get(), (0, std::ptr::null_mut()));
+        // SAFETY: `raw` came from `Box::into_raw` above.
+        unsafe { drop(Box::from_raw(raw)) };
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(allocator), 0);
     }
 }
