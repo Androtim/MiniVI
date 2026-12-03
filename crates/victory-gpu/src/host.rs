@@ -1837,8 +1837,37 @@ impl Drop for HostList {
     }
 }
 
-/// The most preludes [`PRELUDES`] keeps.
+/// The most preludes [`PRELUDES`] keeps (tighter on `<= 18 GiB` RAM hosts).
 const PRELUDES_KEPT: usize = 256;
+const PRELUDES_KEPT_TINY: usize = 64;
+
+fn preludes_kept() -> usize {
+    if crate::residency::tiny_host_ram() {
+        PRELUDES_KEPT_TINY
+    } else {
+        PRELUDES_KEPT
+    }
+}
+
+fn prelude_pressure_keep(critical: bool) -> usize {
+    if critical { 0 } else { 16 }
+}
+
+/// Drops excess idle prelude command allocators/lists under host RAM pressure
+/// and releases them off-thread via [`drop_aside`].
+pub(crate) fn trim_preludes_on_pressure(critical: bool) {
+    let keep = prelude_pressure_keep(critical);
+    let dropped: Vec<(Prelude, u64)> = {
+        let mut kept = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
+        let excess = kept.len().saturating_sub(keep);
+        if excess == 0 {
+            return;
+        }
+        kept.drain(..excess).collect()
+    };
+    PRELUDES_ALIVE.fetch_sub(dropped.len() as u64, Ordering::Relaxed);
+    drop_aside(dropped);
+}
 
 fn prelude_pool() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -9254,8 +9283,13 @@ impl HostList {
         let Some(prelude) = self.prelude.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             return;
         };
+        let cap = if crate::residency::pressured() {
+            prelude_pressure_keep(crate::residency::critical_commit())
+        } else {
+            preludes_kept()
+        };
         let mut kept = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
-        if kept.len() < PRELUDES_KEPT {
+        if kept.len() < cap {
             kept.push(prelude);
         } else {
             drop(kept);

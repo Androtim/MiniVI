@@ -30,6 +30,7 @@ mod hdr;
 #[cfg(test)]
 pub(super) use hdr::code_table_start;
 
+mod amd;
 mod minmax;
 mod post_dom;
 use post_dom::{PostDom, RegionWalker, exit_successors};
@@ -8305,7 +8306,7 @@ impl<'a> Lower<'a> {
         (first, props, image, uav, used)
         };
         let src = Source::Loaded { load: site, first };
-        let h = self.handle(site, &src, false, props)?;
+        let h = self.size_view_handle(site, first, &src, props, image.is_none())?;
         let c = self.cur;
         let i32t = self.s.t.i32;
         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
