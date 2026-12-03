@@ -72,6 +72,7 @@ const TRANSLATOR_ENV_KEYS: &[&str] = &[
     "VICTORY_MINMAX_NONZERO",
     "VICTORY_MED3_CLAMP",
     "VICTORY_LEGACY_MUL",
+    "VICTORY_OPT_INTERP_LIVE",
 ];
 
 fn append_translator_env(bytes: &mut Vec<u8>, get_env: impl Fn(&str) -> Option<std::ffi::OsString>) {
@@ -662,6 +663,14 @@ mod tests {
         assert_ne!(unset, one);
         assert_ne!(unset, partial);
         assert_ne!(one, partial);
+    }
+
+    #[test]
+    fn opt_interp_live_env_changes_shader_cache_key() {
+        assert!(TRANSLATOR_ENV_KEYS.contains(&"VICTORY_OPT_INTERP_LIVE"));
+        let unset = translator_env_key_for("VICTORY_OPT_INTERP_LIVE", None);
+        let off = translator_env_key_for("VICTORY_OPT_INTERP_LIVE", Some("0"));
+        assert_ne!(unset, off);
     }
 
     #[test]

@@ -124,6 +124,9 @@ $settings = @{
     VICTORY_READBACK_POOL_MB        = '64'
     VICTORY_NAN_SCRUB               = '1'
     VICTORY_D3D12_DRED              = 'light'
+    VICTORY_WINDOW_KB               = '256'
+    VICTORY_WINDOW_TAILS            = '1'
+    VICTORY_STREAM_BOUND            = '1'
 }
 
 if (-not $Amd -and $Dlss -ne 'off') {

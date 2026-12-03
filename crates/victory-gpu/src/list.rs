@@ -485,6 +485,43 @@ pub(crate) fn trim_stale_idle() {
 #[cfg(windows)]
 pub(crate) static TRIMMED_LISTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Maximum idle host lists kept when an aperture segment of card memory is
+/// tight (`crate::host::segments`; ported from `caiocpl/victory-low-end`
+/// `b084391`, GPL-3.0).
+#[cfg(windows)]
+const IDLE_WHEN_TIGHT: usize = 64;
+
+#[cfg(windows)]
+fn drain_idle_excess<T>(
+    entries: &mut Vec<T>,
+    total_bytes: &mut u64,
+    keep: usize,
+    bytes_of: impl Fn(&T) -> u64,
+) -> Vec<T> {
+    let excess = entries.len().saturating_sub(keep);
+    if excess == 0 {
+        return Vec::new();
+    }
+    let gone: Vec<T> = entries.drain(..excess).collect();
+    let freed: u64 = gone.iter().map(bytes_of).sum();
+    *total_bytes = total_bytes.saturating_sub(freed);
+    gone
+}
+
+/// Retires idle host lists beyond [`IDLE_WHEN_TIGHT`] so their command
+/// allocators' aperture segment commit returns off-thread under segment pressure.
+#[cfg(windows)]
+pub(crate) fn trim_idle() {
+    let gone = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let (list, total) = &mut *idle;
+        drain_idle_excess(list, total, IDLE_WHEN_TIGHT, |Idle(_, b, _)| *b)
+    };
+    if !gone.is_empty() {
+        crate::host::drop_aside(gone);
+    }
+}
+
 /// After how many seconds an idle list nobody took is destroyed, with its
 /// command allocators: `VICTORY_LIST_POOL_IDLE_S=<seconds>`, or with
 /// `VICTORY_ALLOCATOR_TRIM=1` its time (`crate::host::allocator_trim`);
@@ -578,14 +615,43 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if !pools() {
         return;
     }
-    for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
-        // The descriptor slots and the upload memory its commands named.
-        drop(_state);
-        drop(_uploads);
+    keep_idle(
+        lists.into_iter().map(|Detached { host, _uploads, _state }| {
+            // The descriptor slots and the upload memory its commands named.
+            drop(_state);
+            drop(_uploads);
+            host
+        }),
+        ran,
+    );
+}
+
+/// [`recycle`] for landed flights sent ahead (`crate::host::land`, ported from
+/// `caiocpl/victory-low-end` `8382649`, GPL-3.0): retires what each list's
+/// commands named (descriptor slots, upload memory, deferred work, host textures,
+/// twins, async refreshes, indirect run) through `bury_lag`, then resets and
+/// pools the `HostList` and its command allocator immediately.
+#[cfg(windows)]
+pub(crate) fn recycle_landed(lists: Vec<Detached>, ran: &[usize]) {
+    let hosts = lists.into_iter().map(|Detached { host, _uploads, _state }| {
+        crate::host::retire((_state, _uploads, host.take_held()));
+        host
+    });
+    if pools() {
+        keep_idle(hosts, ran);
+    } else {
+        hosts.for_each(crate::host::retire);
+    }
+}
+
+#[cfg(windows)]
+fn keep_idle(hosts: impl Iterator<Item = crate::host::HostList>, ran: &[usize]) {
+    let max_idle = idle_most();
+    for (i, host) in hosts.enumerate() {
         if !ran.contains(&i) {
             continue;
         }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= idle_most() {
+        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= max_idle {
             // Its submission has run: its prelude serves another list.
             host.give_prelude();
             continue;
@@ -594,25 +660,34 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // goes, its allocators stay.
         host.reset();
         let bytes = host.scratch_kept();
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < idle_most() && idle.1 + bytes <= IDLE_MOST.1 {
-            let now = crate::host::now_ms();
-            idle.0.push(Idle(host, bytes, now));
-            idle.1 += bytes;
-            // With `VICTORY_ALLOCATOR_TRIM=1` (memory stack by skornuta,
-            // skornuta/victory-memory-stack 57fb136, GPL-3.0): lists the
-            // frames did not need for that long are destroyed, with their
-            // allocators, unless `VICTORY_KEEP_HOST_BUFFERS=1` keeps them under budget.
-            if let Some(secs) = active_idle_trim_secs() {
-                let n = stale(idle.0.iter().map(|i| i.2), now, secs * 1000);
-                let gone: Vec<Idle> = idle.0.drain(..n).collect();
-                idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
-                TRIMMED_LISTS.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-                drop(idle);
-                if !gone.is_empty() {
-                    crate::host::drop_aside(gone);
+        let mut stale_or_overflow = None;
+        let mut overflow = None;
+        {
+            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            if idle.0.len() < max_idle && idle.1 + bytes <= IDLE_MOST.1 {
+                let now = crate::host::now_ms();
+                idle.0.push(Idle(host, bytes, now));
+                idle.1 += bytes;
+                // With `VICTORY_ALLOCATOR_TRIM=1` (memory stack by skornuta,
+                // skornuta/victory-memory-stack 57fb136, GPL-3.0): lists the
+                // frames did not need for that long are destroyed, with their
+                // allocators, unless `VICTORY_KEEP_HOST_BUFFERS=1` keeps them under budget.
+                if let Some(secs) = active_idle_trim_secs() {
+                    let n = stale(idle.0.iter().map(|i| i.2), now, secs * 1000);
+                    if n > 0 {
+                        let gone: Vec<Idle> = idle.0.drain(..n).collect();
+                        idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
+                        TRIMMED_LISTS.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                        stale_or_overflow = Some(gone);
+                    }
                 }
+            } else {
+                overflow = Some(host);
             }
+        }
+        drop(overflow);
+        if let Some(gone) = stale_or_overflow {
+            crate::host::drop_aside(gone);
         }
     }
 }
@@ -3010,6 +3085,21 @@ mod tests {
         assert_eq!(stale(std::iter::empty(), 1000, 100), 0);
         // A clock that reads earlier than a push does not make it stale.
         assert_eq!(stale([2000u64].into_iter(), 1000, 100), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn drain_idle_excess_evicts_oldest_entries_past_cap_and_updates_bytes() {
+        let mut entries = vec![(0usize, 100u64), (1, 200), (2, 300), (3, 400)];
+        let mut total = 1000u64;
+        let gone = drain_idle_excess(&mut entries, &mut total, 2, |e| e.1);
+        assert_eq!(gone, vec![(0, 100), (1, 200)]);
+        assert_eq!(entries, vec![(2, 300), (3, 400)]);
+        assert_eq!(total, 700);
+        // Under cap: no-op.
+        assert!(drain_idle_excess(&mut entries, &mut total, 64, |e| e.1).is_empty());
+        assert_eq!(total, 700);
+        const { assert!(IDLE_WHEN_TIGHT == 64) };
     }
 
     #[test]
