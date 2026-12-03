@@ -193,8 +193,8 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
+    let id = decoded::file_id_for_handle(&kept, &file);
     let files = Files::new(file, Io::chosen());
-    let id = decoded::file_id(&kept);
     let path = kept.encode_utf16().collect();
     let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files, id, path });
     if stream_log::on() {
@@ -346,8 +346,10 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     files: Files,
-    /// Stable 128-bit lowercase path hash used as the decoded-chunk cache key.
-    id: u128,
+    /// Stable 128-bit cache key derived from file identity, modification time,
+    /// size, and normalized path; `None` if `GetFileInformationByHandle` failed
+    /// (caching is skipped for that handle).
+    id: Option<u128>,
     /// The path as the title named it, for error records.
     path: Vec<u16>,
 }
@@ -1728,8 +1730,10 @@ fn pending_ranges(request: &Request, size: usize) -> Vec<(usize, usize)> {
 ///
 /// Chunks are admitted on their second identical decode request so one-shot
 /// streaming reads never churn RAM, while revisited geometry/texture assets hit
-/// memory without re-reading or re-decoding. Commit-floor checks protect 16 GB
-/// hosts from pagefile exhaustion.
+/// memory without re-reading or re-decoding. Commit-floor checks and host
+/// pressure-trim callbacks protect 16 GB / 32 GB hosts from pagefile exhaustion.
+///
+/// Adapted from `ReZOnGithub/VIctory-lap@133b952` (GPL-3.0).
 mod decoded {
     use std::collections::{HashMap, HashSet, VecDeque};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1778,21 +1782,87 @@ mod decoded {
         }
     }
 
-    /// 128-bit case-insensitive FNV-1a file path identifier (`/` normalized to `\`).
-    pub(super) fn file_id(path: &str) -> u128 {
+    /// File identity, modification timestamp, and size queried from an open
+    /// handle via `GetFileInformationByHandle`. Folded into [`file_id`] so a
+    /// file that is modified, truncated, replaced, or redirected between opens
+    /// never collides with stale decoded cache entries.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct FileStamp {
+        pub(super) volume_serial: u32,
+        pub(super) file_index_high: u32,
+        pub(super) file_index_low: u32,
+        pub(super) last_write_high: u32,
+        pub(super) last_write_low: u32,
+        pub(super) size_high: u32,
+        pub(super) size_low: u32,
+    }
+
+    impl FileStamp {
+        pub(super) fn from_file(file: &std::fs::File) -> Option<Self> {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Foundation::HANDLE;
+            use windows_sys::Win32::Storage::FileSystem::{
+                BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+            };
+            // SAFETY: zero-initialized Win32 struct filled by GetFileInformationByHandle.
+            let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+            let handle = file.as_raw_handle() as HANDLE;
+            // SAFETY: `handle` is an open file handle owned by `file`.
+            if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+                return None;
+            }
+            Some(Self {
+                volume_serial: info.dwVolumeSerialNumber,
+                file_index_high: info.nFileIndexHigh,
+                file_index_low: info.nFileIndexLow,
+                last_write_high: info.ftLastWriteTime.dwHighDateTime,
+                last_write_low: info.ftLastWriteTime.dwLowDateTime,
+                size_high: info.nFileSizeHigh,
+                size_low: info.nFileSizeLow,
+            })
+        }
+    }
+
+    /// 128-bit FNV-1a file cache identifier folding the normalized lowercase
+    /// path (`/` -> `\`) together with its [`FileStamp`] (volume serial, file
+    /// index, last-write timestamp, and file size).
+    pub(super) fn file_id(path: &str, stamp: FileStamp) -> u128 {
         const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
         const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
         let mut h = OFFSET;
+        let mut fold = |b: u8| {
+            h ^= u128::from(b);
+            h = h.wrapping_mul(PRIME);
+        };
         for &raw in path.as_bytes() {
             let b = if raw == b'/' {
                 b'\\'
             } else {
                 raw.to_ascii_lowercase()
             };
-            h ^= u128::from(b);
-            h = h.wrapping_mul(PRIME);
+            fold(b);
+        }
+        fold(0xff);
+        for word in [
+            stamp.volume_serial,
+            stamp.file_index_high,
+            stamp.file_index_low,
+            stamp.last_write_high,
+            stamp.last_write_low,
+            stamp.size_high,
+            stamp.size_low,
+        ] {
+            for b in word.to_le_bytes() {
+                fold(b);
+            }
         }
         h
+    }
+
+    /// Computes a cache key for an opened file handle; returns `None` if
+    /// `GetFileInformationByHandle` fails so caching is skipped for that handle.
+    pub(super) fn file_id_for_handle(path: &str, file: &std::fs::File) -> Option<u128> {
+        FileStamp::from_file(file).map(|stamp| file_id(path, stamp))
     }
 
     pub(super) fn configured_limit(
@@ -1860,6 +1930,16 @@ mod decoded {
             } else {
                 CommitAction::Allow
             }
+        }
+
+        fn is_stale(&self) -> bool {
+            let last = self.last_check_ms.load(Ordering::Acquire);
+            if last == u64::MAX {
+                return true;
+            }
+            let now_ms = self.created.elapsed().as_millis() as u64;
+            now_ms.saturating_sub(last) >= SAMPLE_INTERVAL_MS
+                || self.added_since.load(Ordering::Relaxed) >= SAMPLE_BYTES_STEP
         }
 
         fn check(&self, needed: u64, commit_probe: &dyn Fn() -> Option<u64>) -> CommitAction {
@@ -1987,9 +2067,16 @@ mod decoded {
             self.sampler.added_since.store(0, Ordering::Relaxed);
         }
 
-        pub(super) fn get(&self, key: Key) -> Option<Arc<[u8]>> {
+        pub(super) fn get_with(
+            &self,
+            key: Key,
+            commit_probe: &dyn Fn() -> Option<u64>,
+        ) -> Option<Arc<[u8]>> {
             if self.limit == 0 {
                 return None;
+            }
+            if self.bytes.load(Ordering::Acquire) > 0 && self.sampler.is_stale() {
+                let _ = self.check_commit(0, commit_probe);
             }
             let tick = self.clock.fetch_add(1, Ordering::Relaxed);
             let mut shard = self.shards[shard_index(&key)]
@@ -2005,6 +2092,23 @@ mod decoded {
             drop(shard);
             self.misses.fetch_add(1, Ordering::Relaxed);
             None
+        }
+
+        #[cfg(test)]
+        pub(super) fn get(&self, key: Key) -> Option<Arc<[u8]>> {
+            self.get_with(key, &|| None)
+        }
+
+        pub(super) fn trim_on_pressure(&self, critical: bool) {
+            if self.limit == 0 || self.bytes.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            if critical {
+                self.trim(0);
+            } else {
+                let target = self.bytes().saturating_mul(3) / 4;
+                self.trim(target);
+            }
         }
 
         fn check_commit(&self, needed: u64, commit_probe: &dyn Fn() -> Option<u64>) -> bool {
@@ -2175,8 +2279,15 @@ mod decoded {
         pub(super) evictions: u64,
     }
 
+    static CACHE: OnceLock<DecodedCache> = OnceLock::new();
+
+    pub(super) fn trim_on_pressure(critical: bool) {
+        if let Some(cache) = CACHE.get() {
+            cache.trim_on_pressure(critical);
+        }
+    }
+
     fn global() -> &'static DecodedCache {
-        static CACHE: OnceLock<DecodedCache> = OnceLock::new();
         CACHE.get_or_init(|| {
             let switch = std::env::var("VICTORY_DSTORAGE_CACHE").ok();
             let mb = std::env::var("VICTORY_DSTORAGE_CACHE_MB").ok();
@@ -2190,12 +2301,15 @@ mod decoded {
                 tiny_host_ram = victory_gpu::tiny_host_ram(),
                 "dstorage: decoded chunk LRU cache (VICTORY_DSTORAGE_CACHE / VICTORY_DSTORAGE_CACHE_MB)"
             );
+            if limit > 0 {
+                victory_gpu::register_pressure_trim(trim_on_pressure);
+            }
             DecodedCache::with_limit(limit)
         })
     }
 
     pub(super) fn get(key: Key) -> Option<Arc<[u8]>> {
-        global().get(key)
+        global().get_with(key, &victory_gpu::commit_left)
     }
 
     pub(super) fn should_capture(key: Key, len: usize) -> bool {
@@ -2255,17 +2369,21 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         return into_destination(request, size, |out| read_into(request, out).map(|()| size))
             .map_err(|hr| fail(hr, "copying"));
     }
-    let key = (options & MEMORY_SOURCE == 0).then(|| {
-        // SAFETY: a file object we created (`MEMORY_SOURCE` excluded above).
-        let id = unsafe { &*request.source.cast::<Instance<File>>() }.state.id;
-        decoded::key(
-            id,
-            request.offset,
-            request.source_size,
-            request.destination_size,
-            options,
-        )
-    });
+    let key = (options & MEMORY_SOURCE == 0)
+        .then(|| {
+            // SAFETY: a file object we created (`MEMORY_SOURCE` excluded above).
+            unsafe { &*request.source.cast::<Instance<File>>() }.state.id
+        })
+        .flatten()
+        .map(|id| {
+            decoded::key(
+                id,
+                request.offset,
+                request.source_size,
+                request.destination_size,
+                options,
+            )
+        });
     if let Some(key) = key
         && let Some(hit) = decoded::get(key)
     {
@@ -4180,13 +4298,138 @@ mod tests {
         assert!(RetainedFile::retain(&page_source).is_none());
     }
 
+    fn test_stamp() -> decoded::FileStamp {
+        decoded::FileStamp {
+            volume_serial: 0x1122_3344,
+            file_index_high: 0x0000_0001,
+            file_index_low: 0x0000_0042,
+            last_write_high: 0x01db_0000,
+            last_write_low: 0x1234_5678,
+            size_high: 0,
+            size_low: 0x0010_0000,
+        }
+    }
+
     #[test]
     fn decoded_cache_file_id_is_case_and_slash_insensitive() {
-        let a = decoded::file_id(r"C:\assets\archive.pak");
-        let b = decoded::file_id("c:/ASSETS/ARCHIVE.PAK");
-        let c = decoded::file_id(r"C:\assets\other.pak");
+        let stamp = test_stamp();
+        let a = decoded::file_id(r"C:\assets\archive.pak", stamp);
+        let b = decoded::file_id("c:/ASSETS/ARCHIVE.PAK", stamp);
+        let c = decoded::file_id(r"C:\assets\other.pak", stamp);
         assert_eq!(a, b);
         assert_ne!(a, c);
+    }
+
+    #[test]
+    fn decoded_cache_file_id_changes_with_stamp_fields() {
+        let base = test_stamp();
+        let base_id = decoded::file_id(r"C:\assets\archive.pak", base);
+        let variants = [
+            decoded::FileStamp { volume_serial: base.volume_serial ^ 1, ..base },
+            decoded::FileStamp { file_index_high: base.file_index_high ^ 1, ..base },
+            decoded::FileStamp { file_index_low: base.file_index_low ^ 1, ..base },
+            decoded::FileStamp { last_write_high: base.last_write_high ^ 1, ..base },
+            decoded::FileStamp { last_write_low: base.last_write_low ^ 1, ..base },
+            decoded::FileStamp { size_high: base.size_high ^ 1, ..base },
+            decoded::FileStamp { size_low: base.size_low ^ 1, ..base },
+        ];
+        for variant in variants {
+            assert_ne!(
+                decoded::file_id(r"C:\assets\archive.pak", variant),
+                base_id
+            );
+        }
+    }
+
+    #[test]
+    fn decoded_cache_never_serves_stale_bytes_after_file_modify_or_truncate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chunk.pak");
+
+        // Two distinct payloads padded to the same compressed size so even an
+        // in-place overwrite with identical file size is tested via mtime change.
+        let plain_a = vec![0x41u8; 4096];
+        let plain_b = vec![0x42u8; 4096];
+        let comp_a = compress_zlib(&plain_a);
+        let comp_b = compress_zlib(&plain_b);
+        let max_comp = comp_a.len().max(comp_b.len());
+        let mut buf_a = comp_a.clone();
+        buf_a.resize(max_comp, 0);
+        let mut buf_b = comp_b.clone();
+        buf_b.resize(max_comp, 0);
+
+        std::fs::write(&path, &buf_a).unwrap();
+        let file1 = open(&path);
+        // SAFETY: `open` returns a valid `Instance<File>`.
+        let id1 = unsafe { &*file1.cast::<Instance<File>>() }.state.id;
+        assert!(id1.is_some());
+
+        // Read twice so the decoded cache admits the chunk.
+        let mut out = vec![0u8; plain_a.len()];
+        let req1 = request(
+            ZLIB,
+            out.as_mut_ptr().cast(),
+            out.len(),
+            file1,
+            0,
+            comp_a.len(),
+        );
+        assert_eq!(execute(&req1), Ok(()));
+        assert_eq!(out, plain_a);
+        out.fill(0);
+        assert_eq!(execute(&req1), Ok(()));
+        assert_eq!(out, plain_a);
+        let release_fn: extern "system" fn(*mut c_void) -> u32 = call(file1, 0x10);
+        assert_eq!(release_fn(file1), 0);
+
+        // Overwrite with new content and advance mtime explicitly so identity changes
+        // even when file size and NTFS file index are unchanged.
+        std::fs::write(&path, &buf_b).unwrap();
+        {
+            let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            let future = std::time::SystemTime::now() + Duration::from_secs(120);
+            f.set_modified(future).unwrap();
+        }
+
+        let file2 = open(&path);
+        // SAFETY: `open` returns a valid `Instance<File>`.
+        let id2 = unsafe { &*file2.cast::<Instance<File>>() }.state.id;
+        assert!(id2.is_some());
+        assert_ne!(id1, id2);
+
+        out.fill(0);
+        let req2 = request(
+            ZLIB,
+            out.as_mut_ptr().cast(),
+            out.len(),
+            file2,
+            0,
+            comp_b.len(),
+        );
+        assert_eq!(execute(&req2), Ok(()));
+        assert_eq!(out, plain_b);
+        assert_eq!(release_fn(file2), 0);
+
+        // Truncate the file on disk and reopen: must fail with EOF instead of
+        // returning stale cached bytes.
+        std::fs::write(&path, &buf_b[..4]).unwrap();
+        let file3 = open(&path);
+        // SAFETY: `open` returns a valid `Instance<File>`.
+        let id3 = unsafe { &*file3.cast::<Instance<File>>() }.state.id;
+        assert!(id3.is_some());
+        assert_ne!(id2, id3);
+
+        out.fill(0);
+        let req3 = request(
+            ZLIB,
+            out.as_mut_ptr().cast(),
+            out.len(),
+            file3,
+            0,
+            comp_b.len(),
+        );
+        assert_eq!(execute(&req3), Err(END_OF_FILE));
+        assert_eq!(release_fn(file3), 0);
     }
 
     #[test]
@@ -4205,7 +4448,7 @@ mod tests {
     fn decoded_cache_admits_on_second_request_and_evicts_lru() {
         let cache = decoded::DecodedCache::with_limit(2048);
         let ample_commit = || Some(8 << 30);
-        let file = decoded::file_id(r"C:\assets\world.pak");
+        let file = decoded::file_id(r"C:\assets\world.pak", test_stamp());
         let k1 = decoded::key(file, 0x1000, 256, 1024, ZLIB);
         let k2 = decoded::key(file, 0x2000, 256, 1024, BCPACK);
         let k3 = decoded::key(file, 0x3000, 256, 1024, ZLIB | BCPACK);
@@ -4244,7 +4487,7 @@ mod tests {
         let cache = decoded::DecodedCache::with_limit(64 << 20);
         let commit_left = AtomicU64::new(decoded::FREE_COMMIT_FLOOR + (16 << 20));
         let probe = || Some(commit_left.load(Ordering::Relaxed));
-        let file = decoded::file_id(r"C:\assets\textures.pak");
+        let file = decoded::file_id(r"C:\assets\textures.pak", test_stamp());
 
         let k1 = decoded::key(file, 0x1000, 1024, 4 << 20, BCPACK);
         let k2 = decoded::key(file, 0x2000, 1024, 4 << 20, BCPACK);
@@ -4285,11 +4528,48 @@ mod tests {
     }
 
     #[test]
+    fn decoded_cache_trims_on_pressure_callback_and_on_stale_get() {
+        let cache = decoded::DecodedCache::with_limit(64 << 20);
+        let commit_left = AtomicU64::new(decoded::FREE_COMMIT_FLOOR + (64 << 20));
+        let probe = || Some(commit_left.load(Ordering::Relaxed));
+        let file = decoded::file_id(r"C:\assets\pressure.pak", test_stamp());
+
+        let keys: Vec<_> = (0..4u64)
+            .map(|i| decoded::key(file, i * 0x1000, 1024, 4 << 20, BCPACK))
+            .collect();
+        for (i, &k) in keys.iter().enumerate() {
+            assert!(!cache.should_capture_with(k, 4 << 20, &probe));
+            assert!(cache.should_capture_with(k, 4 << 20, &probe));
+            cache.put(k, std::sync::Arc::from(vec![i as u8 + 1; 4 << 20]));
+        }
+        assert_eq!(cache.bytes(), 16 << 20);
+
+        // External sweep callback trims by 25% on non-critical pressure,
+        // even when DStorage itself is completely idle.
+        cache.trim_on_pressure(false);
+        assert_eq!(cache.bytes(), 12 << 20);
+        assert_eq!(cache.bytes(), cache.exact_sum_for_test());
+
+        // When serving cache hits through `get_with`, a stale commit sample below
+        // TRIM_COMMIT_FLOOR trims without needing a `should_capture_with` call.
+        commit_left.store(decoded::TRIM_COMMIT_FLOOR - (1 << 20), Ordering::Relaxed);
+        cache.expire_commit_sample_for_test();
+        let _ = cache.get_with(keys[3], &probe);
+        assert!(cache.bytes() <= (9 << 20));
+        assert_eq!(cache.bytes(), cache.exact_sum_for_test());
+
+        // External sweep callback drains completely on critical commit pressure.
+        cache.trim_on_pressure(true);
+        assert_eq!(cache.bytes(), 0);
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
     fn decoded_cache_concurrent_operations_keep_exact_byte_invariant() {
         let limit = 64 * 1024u64;
         let cache = std::sync::Arc::new(decoded::DecodedCache::with_limit(limit));
         let ample = std::sync::Arc::new(|| Some(16u64 << 30));
-        let file = decoded::file_id(r"C:\assets\shared.pak");
+        let file = decoded::file_id(r"C:\assets\shared.pak", test_stamp());
         std::thread::scope(|scope| {
             for t in 0..8u64 {
                 let cache = cache.clone();

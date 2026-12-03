@@ -2621,6 +2621,9 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
     dynamic_slots_for(count, null, requested)
 }
 
+// Per-thread dynamic descriptor chunking (`VICTORY_DYNAMIC_CHUNK`): adapted from
+// `SandBar-developer/VIctory-SandBar@d0132b2` (GPL-3.0).
+
 /// Number of per-thread chunk buckets used by `VICTORY_DYNAMIC_CHUNK`.
 const CHUNKS: usize = 32;
 

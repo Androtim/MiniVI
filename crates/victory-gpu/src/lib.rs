@@ -191,6 +191,17 @@ pub fn tiny_host_ram() -> bool {
 pub fn tiny_host_ram() -> bool {
     false
 }
+
+/// Registers an external cache trim callback invoked by the periodic host
+/// memory sweep whenever host commit/RAM is pressured (`critical == true`
+/// requests an aggressive drain).
+#[cfg(windows)]
+pub fn register_pressure_trim(cb: fn(bool)) {
+    host::register_pressure_trim(cb);
+}
+
+#[cfg(not(windows))]
+pub fn register_pressure_trim(_cb: fn(bool)) {}
 #[cfg(windows)]
 pub use inplace::{
     SectionWindow, title_memory_freeing, title_memory_section, title_memory_section_gone,

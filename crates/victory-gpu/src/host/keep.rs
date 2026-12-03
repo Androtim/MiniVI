@@ -5,6 +5,8 @@ use super::*;
 
 // Allocator trim: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),
 // patches 13 and 17.
+// Host buffer retention (`VICTORY_KEEP_HOST_BUFFERS`): adapted from
+// `lobomfz/VIctory-xmem` PR #332 (`0e8e798`, GPL-3.0).
 
 /// Parses `VICTORY_ALLOCATOR_TRIM` / `VICTORY_ALLOCATOR_TRIM_S` (default on at
 /// `30 s`, clamped `5..=3600`; `VICTORY_ALLOCATOR_TRIM=0` disables).

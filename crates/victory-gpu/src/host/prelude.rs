@@ -1,4 +1,7 @@
 //! Parallel planning and recording of per-list D3D12 prelude state barriers and uploads.
+//!
+//! Shared prelude pooling (`VICTORY_PRELUDE_SHARED`) adapted from
+//! `ReZOnGithub/VIctory-lap@133b952` (GPL-3.0).
 
 use super::*;
 

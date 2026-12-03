@@ -4,6 +4,8 @@
 //! boundaries within an ahead submission are separated by pooled global-barrier
 //! command lists so all parts run in one `ExecuteCommandLists` call without
 //! inter-call GPU queue idle gaps.
+//!
+//! Adapted from `lobomfz/VIctory-xmem` PR #330 (`294219a`, `d192205`, GPL-3.0).
 
 use super::*;
 

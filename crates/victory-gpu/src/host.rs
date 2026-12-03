@@ -5726,7 +5726,7 @@ mod sizes;
 pub(crate) use send::{goes_as_words, own as send_own, words_under};
 pub(crate) use sizes::settle_for_present as settle_sizes_for_present;
 mod sweep;
-pub(crate) use sweep::bury_lag;
+pub(crate) use sweep::{bury_lag, register_pressure_trim};
 use sweep::{landed_lag, sweep_async_on, trigger_sweep};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;

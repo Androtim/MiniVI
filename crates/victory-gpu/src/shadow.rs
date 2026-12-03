@@ -8118,6 +8118,7 @@ static LOOSE: crate::listcpu::ReadMostly<BTreeMap<(u64, u64), Arc<Shadow>>> =
 
 /// Serializes creation (and `in_place_let_go` invalidation) of loose windows so
 /// host allocations happen outside [`LOOSE`]'s write lock without duplicate work.
+/// Adapted from `SandBar-developer/VIctory-SandBar@d0132b2` (GPL-3.0).
 static MAKING: Mutex<()> = Mutex::new(());
 
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {

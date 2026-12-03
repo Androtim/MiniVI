@@ -90,6 +90,28 @@ pub(super) fn trigger_sweep() {
     }
 }
 
+static PRESSURE_TRIMS: Mutex<Vec<fn(bool)>> = Mutex::new(Vec::new());
+
+/// Registers an external cache trim callback invoked by [`sweep_once`]
+/// whenever host commit/RAM is pressured (`critical == true` requests an
+/// aggressive drain). Duplicate function pointers are ignored.
+pub(crate) fn register_pressure_trim(cb: fn(bool)) {
+    let mut cbs = PRESSURE_TRIMS.lock().unwrap_or_else(|e| e.into_inner());
+    if !cbs.iter().any(|&existing| std::ptr::fn_addr_eq(existing, cb)) {
+        cbs.push(cb);
+    }
+}
+
+fn run_pressure_trims(critical: bool) {
+    let cbs: Vec<fn(bool)> = PRESSURE_TRIMS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    for cb in cbs {
+        cb(critical);
+    }
+}
+
 fn sweep_once() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
@@ -102,6 +124,7 @@ fn sweep_once() {
         crate::list::trim_on_pressure(critical);
         trim_preludes_on_pressure(critical);
         crate::hwrt::trim_on_pressure(critical);
+        run_pressure_trims(critical);
     }
     crate::list::trim_stale_idle();
     uav_pool::sweep_uav_spare();
@@ -152,7 +175,10 @@ pub(super) fn landed_lag() -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_bury_lag, parse_landed_lag, parse_sweep_async};
+    use super::{
+        parse_bury_lag, parse_landed_lag, parse_sweep_async, register_pressure_trim,
+        run_pressure_trims,
+    };
 
     #[test]
     fn sweep_async_defaults_off_and_honors_one_override() {
@@ -173,5 +199,33 @@ mod tests {
         assert_eq!(parse_landed_lag(Some("12"), 16), 12);
         assert_eq!(parse_landed_lag(Some("24"), 16), 16);
         assert_eq!(parse_landed_lag(None, 4), 4);
+    }
+
+    #[test]
+    fn pressure_trim_callbacks_deduplicate_and_receive_critical_flag() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NORMAL: AtomicUsize = AtomicUsize::new(0);
+        static CRITICAL: AtomicUsize = AtomicUsize::new(0);
+
+        fn record(critical: bool) {
+            if critical {
+                CRITICAL.fetch_add(1, Ordering::Relaxed);
+            } else {
+                NORMAL.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let n0 = NORMAL.load(Ordering::Relaxed);
+        let c0 = CRITICAL.load(Ordering::Relaxed);
+        register_pressure_trim(record);
+        register_pressure_trim(record);
+
+        run_pressure_trims(false);
+        assert_eq!(NORMAL.load(Ordering::Relaxed), n0 + 1);
+        assert_eq!(CRITICAL.load(Ordering::Relaxed), c0);
+
+        run_pressure_trims(true);
+        assert_eq!(NORMAL.load(Ordering::Relaxed), n0 + 1);
+        assert_eq!(CRITICAL.load(Ordering::Relaxed), c0 + 1);
     }
 }

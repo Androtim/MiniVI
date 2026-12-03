@@ -434,6 +434,7 @@ pub(crate) fn trim_on_pressure(critical: bool) {
 }
 
 /// Whether idle host lists may be destroyed purely for age (`!keep_host_buffers || constrained`).
+/// Adapted from `lobomfz/VIctory-xmem` PR #332 (`0e8e798`, GPL-3.0).
 #[cfg(windows)]
 fn age_trim_for(keep_host_buffers: bool, constrained: bool, idle_secs: Option<u64>) -> Option<u64> {
     if keep_host_buffers && !constrained {
