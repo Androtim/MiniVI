@@ -719,18 +719,18 @@ impl Menu {
         }
     }
 
-    /// Starts the launcher again (or exits with `VICTORY_RESTART_EXIT_CODE` for a parent
-    /// launcher to relaunch silently), and ends this run.
+    /// Starts the launcher again (or returns `VICTORY_RESTART_EXIT_CODE` for a parent
+    /// launcher to relaunch silently), returning the exit code for the caller to pass
+    /// to [`crate::ending::end_process`] after releasing the presenter lock.
     /// `preload`: the launcher makes every shader first (`VICTORY_PRELOAD=1`, for that start alone).
-    fn restart(&mut self, preload: bool) {
+    fn restart(&mut self, preload: bool) -> Option<u32> {
         if !preload && let Some(code) = restart_exit_code() {
             tracing::info!(code, "settings menu: exiting for parent launcher restart");
-            // Ended via bounded `ExitProcess` teardown so the driver finishes saving its shader cache.
-            crate::ending::end_process(code, true);
+            return Some(code);
         }
         let Some(play) = std::env::var_os("VICTORY_MENU_PLAY") else {
             self.note = "SAVED. START THE LAUNCHER AGAIN YOURSELF".to_owned();
-            return;
+            return None;
         };
         let play = play.to_string_lossy();
         let args = get("VICTORY_MENU_ARGS");
@@ -739,12 +739,12 @@ impl Menu {
         match spawn_restart(&command_line, headless) {
             Ok(()) => {
                 tracing::info!(command = %command_line, preload, headless, "settings menu: restarting");
-                // Ended via bounded `ExitProcess` teardown so the driver finishes saving its shader cache.
-                crate::ending::end_process(0, true);
+                Some(0)
             }
             Err(e) => {
                 tracing::warn!(error = %e, "settings menu: restart failed");
                 self.note = "SAVED, BUT THE RESTART FAILED".to_owned();
+                None
             }
         }
     }
@@ -756,21 +756,21 @@ impl Menu {
     /// start: a player who waited on the title screen ("press A", about ten
     /// draws a frame) was restarted after 20 seconds and still had the 14 fps
     /// first run after it (2026-11-27).
-    fn warmup(&mut self) {
+    fn warmup(&mut self) -> Option<u32> {
         static BEGAN: OnceLock<std::time::Instant> = OnceLock::new();
         static DONE: AtomicBool = AtomicBool::new(false);
         static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let Some(seconds) = warmup_seconds() else { return };
+        let seconds = warmup_seconds()?;
         if DONE.load(Ordering::Relaxed) {
-            return;
+            return None;
         }
         let ever = crate::list::draws_ever();
         let this_frame = ever.saturating_sub(LAST.swap(ever, Ordering::Relaxed));
         if BEGAN.get().is_none() && this_frame < SCENE_DRAWS {
-            return;
+            return None;
         }
         if BEGAN.get_or_init(std::time::Instant::now).elapsed() < Duration::from_secs(seconds) {
-            return;
+            return None;
         }
         DONE.store(true, Ordering::Relaxed);
         let mark = std::path::PathBuf::from(get("VICTORY_WARMUP_MARK"));
@@ -781,7 +781,7 @@ impl Menu {
             let _ = std::fs::write(&mark, "this victory.exe was warmed up (its first start, then a restart)\r\n");
         }
         tracing::info!(seconds, mark = %mark.display(), "first start of this victory.exe: warmed up; the game starts again");
-        self.restart(false);
+        self.restart(false)
     }
 
     /// Removes the settings file: the launcher's own settings at the next start.
@@ -802,12 +802,16 @@ impl Menu {
     }
 
     /// A frame was presented: the keys pressed since the last one.
-    pub(super) fn frame(&mut self) {
-        self.warmup();
+    /// Returns `Some(exit_code)` when a restart or warm-up restart requests
+    /// ending this process (called after the presenter lock is released).
+    pub(super) fn frame(&mut self) -> Option<u32> {
+        if let Some(code) = self.warmup() {
+            return Some(code);
+        }
         let pressed = std::mem::take(&mut *keys().lock().unwrap_or_else(|e| e.into_inner()));
         if pressed.is_empty() {
             self.hear_binding();
-            return;
+            return None;
         }
         for vk in pressed {
             let open = Self::open();
@@ -868,8 +872,8 @@ impl Menu {
                 VK_RETURN if self.at < ITEMS.len() => self.change_and_save(self.at, 1),
                 VK_RETURN => match self.at - ITEMS.len() {
                     0 => {
-                        if self.save() {
-                            self.restart(false);
+                        if self.save() && let Some(code) = self.restart(false) {
+                            return Some(code);
                         }
                     }
                     1 => {
@@ -877,8 +881,8 @@ impl Menu {
                     }
                     PRELOAD if !confirmed => self.note = CONFIRM_PRELOAD.to_owned(),
                     PRELOAD => {
-                        if self.save() {
-                            self.restart(true);
+                        if self.save() && let Some(code) = self.restart(true) {
+                            return Some(code);
                         }
                     }
                     3 => self.reset(),
@@ -896,6 +900,7 @@ impl Menu {
             self.changed = true;
         }
         self.hear_binding();
+        None
     }
 
     /// Records the copy of the box onto `back` (in the copy-destination state).

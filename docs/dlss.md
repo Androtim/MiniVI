@@ -294,10 +294,14 @@ Before it, once: `victory upscaler-check --present` (below, line 1).
   frame generation needs about 0.5 GB more at 1440p.
 - Latency: frame generation holds a frame back; it is meant for a base frame
   rate of 60 and up.
-- `slShutdown` is not called in the title; the process ends with the title.
-  Where the title leaves through the C runtime's exit with frame generation
-  on, the process may fail fast at its very end as the check did without its
-  shutdown (exit code 0xC0000409): no fault of the run before it.
+- Before a clean `ExitProcess` (window close, warm-up auto-restart, or settings
+  menu restart, with a healthy device and exit code `<= 255`),
+  `ending::end_process` turns DLSS Frame Generation off, drains in-flight GPU
+  work, retires FSR 3 Frame Generation if active, drops the swap chain, and
+  calls `slShutdown` so `sl.dlss_g.dll` releases its NGX feature handle before
+  `DLL_PROCESS_DETACH` tears down `nvngx_dlssg.dll`
+  (`VICTORY_STREAMLINE_TEARDOWN=0` disables this hook; fatal/device-removed
+  exits bypass teardown and terminate immediately).
 
 Credits: the FidelityFX description layouts and the image patch of the
 FidelityFX path are DexNom's (DexNom/VIctory, GPL-3.0-or-later).
