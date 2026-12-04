@@ -4576,9 +4576,10 @@ pub(crate) fn is_linear_2d_capture_rt(this: This) -> bool {
     at != 0 && !crate::shadow::is_write_combined(at as u64, 1)
 }
 
-/// Looks up a live render/depth/UAV target placed at `address` that already has
-/// a host GPU texture materialized, returning `(this, host_copy, layout, is_rt)`
-/// while holding `TARGETS_AT` so the resource cannot be dropped concurrently.
+/// Looks up a live 2D, single-sampled, non-stand-in render/depth/UAV target
+/// placed at `address` that already has a host GPU texture materialized,
+/// returning `(held, host_copy, layout, is_rt)` with an owned reference
+/// acquired under `TARGETS_AT` so the resource cannot be dropped concurrently.
 /// Used by `CopyMemoryToMemoryX` when the title copies a GPU-rendered texture
 /// into a CPU staging buffer (e.g. photo/screenshot readback).
 ///
@@ -4586,21 +4587,33 @@ pub(crate) fn is_linear_2d_capture_rt(this: This) -> bool {
 #[cfg(windows)]
 pub(crate) fn target_copy_at(
     address: u64,
-) -> Option<(This, std::sync::Arc<HostTexture>, victory_formats::texture::Layout, bool)> {
+) -> Option<(Held, std::sync::Arc<HostTexture>, victory_formats::texture::Layout, bool)> {
     if address == 0 {
         return None;
     }
-    let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-    let this = *targets.get(&address)? as This;
-    let r = resource(this);
+    let held = {
+        let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let this = *targets.get(&address)? as This;
+        crate::object::add_ref_alive(this).then(|| Held(this))?
+    };
+    let r = resource(held.get());
+    const TEXTURE_2D: u32 = 3;
+    if r.desc.dimension != TEXTURE_2D || r.desc.sample_count > 1 {
+        return None;
+    }
     let copy = r.host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.clone();
+    let own = pc_format(r.desc.format);
+    // SAFETY: `copy` holds a live COM reference to the host D3D12 texture.
+    if target_format(own) != own && unsafe { copy.texture.GetDesc() }.Format.0 as u32 == target_format(own) {
+        return None;
+    }
     let t = texture_layout(&r.desc)?;
     let [plane] = &t.planes[..] else {
         return None;
     };
     const ALLOW_RENDER_TARGET: u32 = 1;
     let is_rt = r.desc.flags & ALLOW_RENDER_TARGET != 0;
-    Some((this, copy, plane.layout.clone(), is_rt))
+    Some((held, copy, plane.layout.clone(), is_rt))
 }
 
 /// Texture `this`'s console layout (one plane), where it lies in title

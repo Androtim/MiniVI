@@ -267,6 +267,36 @@ impl Back {
     }
 }
 
+/// Records a GPU readback from a live target texture `tex` into title
+/// memory `[dst, dst + len)` at the current point in `list`
+/// (for `CopyMemoryToMemoryX` copying a GPU-rendered texture into CPU RAM).
+///
+/// Ported from `ReTerryDavis/ReVIctory` `fdc4843` (GPL-3.0).
+pub(crate) fn copy_to_memory(
+    list: &crate::host::HostList,
+    tex: This,
+    copy: Arc<crate::resource::HostTexture>,
+    layout: victory_formats::texture::Layout,
+    is_rt: bool,
+    dst: usize,
+    len: usize,
+) -> bool {
+    const COPY_SOURCE: u32 = 0x800;
+    list.twin_use(tex, false, false);
+    if crate::texture::title_written(&copy.texture) {
+        crate::texture::upload(list, tex, &copy.texture);
+    }
+    let Some(target) = Target::new_to(copy, layout, is_rt, dst, len) else {
+        return false;
+    };
+    list.settle(&target.copy, COPY_SOURCE);
+    let Some(back) = record(&list.list, target) else {
+        return false;
+    };
+    list.push_texture_back(back);
+    true
+}
+
 /// Records a host copy from a texture already in COPY_SOURCE.
 pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option<Back> {
     if !target.ticket.valid.load(Ordering::Acquire) {
@@ -276,8 +306,15 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
     let texture = &target.copy.texture;
     // SAFETY: a live texture kept through the command list's state tracking.
     let desc = unsafe { texture.GetDesc() };
+    if desc.SampleDesc.Count > 1 {
+        return None;
+    }
     let mips = u32::from(desc.MipLevels.max(1));
-    let subresources = mips * u32::from(desc.DepthOrArraySize.max(1));
+    let subresources = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        mips
+    } else {
+        mips * u32::from(desc.DepthOrArraySize.max(1))
+    };
     let n = subresources as usize;
     let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); n];
     let mut rows = vec![0u32; n];

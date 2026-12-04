@@ -2103,7 +2103,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         let len = len as usize;
         // Ported from `ReTerryDavis/ReVIctory` `fdc4843` (GPL-3.0).
         if let Some((tex, copy, layout, is_rt)) = crate::resource::target_copy_at(src)
-            && list.texture_copy_to_memory(tex, copy, layout, is_rt, dst as usize, len)
+            && crate::texback::copy_to_memory(list, tex.get(), copy, layout, is_rt, dst as usize, len)
         {
             with_state(this, |_, state| state.copied());
             return;
