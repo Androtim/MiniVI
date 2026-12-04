@@ -4146,13 +4146,48 @@ fn find_triangle_hit_info(
                     || opaque_state_writes.contains(&ov)
                     || opaque_state_writes.contains(&sov)))
     };
-    let is_plain_cand_kind = |x: Value, k: u8| -> bool {
-        let xs = strip_plain_mov(ir, st, x);
-        !ir.def_inst
-            .get(&x)
-            .is_some_and(|s| cb_site_set.contains(s) || st.guards[s.0][s.1].is_some())
-            && !ir.def_inst.get(&xs).is_some_and(|s| cb_site_set.contains(s))
-            && (cand_kind_of(x) == Some(k) || cand_kind_of(xs) == Some(k))
+    let is_plain_cand_kind = |mut cur: Value, k: u8| -> bool {
+        let mut seen = HashSet::new();
+        for _ in 0..16 {
+            if !seen.insert(cur) {
+                return false;
+            }
+            if ir
+                .def_inst
+                .get(&cur)
+                .is_some_and(|s| cb_site_set.contains(s) || st.guards[s.0][s.1].is_some())
+                || is_cb_or_merge_phi(cur)
+            {
+                return false;
+            }
+            let matched = match k {
+                0 => cur == v_t,
+                1 => leaf.cur_tri_vals.contains(&cur),
+                2 => leaf.cur_inst_vals.contains(&cur),
+                3 => cand_u == Some(cur),
+                4 => cand_v == Some(cur),
+                5 => cand_ff == Some(cur),
+                _ => false,
+            };
+            if matched {
+                return true;
+            }
+            let Some(&ds) = ir.def_inst.get(&cur) else {
+                return false;
+            };
+            let di = ir.inst(ds);
+            let Fields::Valu(dv) = &di.fields else {
+                return false;
+            };
+            if di.name() != "v_mov_b32" || dv.src.len() != 1 || !is_plain_valu(dv) {
+                return false;
+            }
+            let Some(next) = read_op(di, &dv.src[0]) else {
+                return false;
+            };
+            cur = next;
+        }
+        false
     };
     let is_valid_opaque_hit_old = |ov: Value, phi_v: Value, k: u8| -> bool {
         if is_old_val(ov, phi_v, k) || is_plain_cand_kind(ov, k) {
@@ -4185,23 +4220,27 @@ fn find_triangle_hit_info(
     };
     let guarded_cb_mov_chain_preserves_opaque =
         |mut v: Value, check_old: &dyn Fn(Value) -> bool| -> bool {
+            let mut seen = HashSet::new();
             for _ in 0..16 {
+                if !seen.insert(v) {
+                    return false;
+                }
                 let Some(&ds) = ir.def_inst.get(&v) else {
-                    break;
+                    return true;
                 };
                 if !cb_site_set.contains(&ds) {
-                    break;
+                    return true;
                 }
                 let di = ir.inst(ds);
                 let Fields::Valu(dv) = &di.fields else {
-                    break;
+                    return true;
                 };
                 if di.name() != "v_mov_b32"
                     || dv.src.len() != 1
                     || !is_plain_valu(dv)
                     || !is_cb_entry_guard(ds, di, st.guards[ds.0][ds.1])
                 {
-                    break;
+                    return true;
                 }
                 if st.guards[ds.0][ds.1].is_some()
                     && !read_old_dst(di, v).is_some_and(check_old)
@@ -4209,11 +4248,11 @@ fn find_triangle_hit_info(
                     return false;
                 }
                 let Some(next) = read_op(di, &dv.src[0]) else {
-                    break;
+                    return true;
                 };
                 v = next;
             }
-            true
+            false
         };
     let cb_val_reaches = |start: Value, check_zero_state: bool| -> bool {
         let mut visited = HashSet::new();
@@ -4637,13 +4676,13 @@ fn find_triangle_hit_info(
                         if plain_const_val(ir, st, arg) == Some(0) {
                             is_abort_phi = true;
                             commits.push(pred_b);
-                            continue;
-                        }
-                        if plain_const_val(ir, st, arg) == Some(3) || is_old_state_val(arg) {
+                        } else if plain_const_val(ir, st, arg) == Some(3) || is_old_state_val(arg) {
                             is_abort_phi = true;
                             skips.push(pred_b);
-                            continue;
+                        } else {
+                            invalid = true;
                         }
+                        continue;
                     }
                     if let Some(k) = cand_kind_of(arg) {
                         if let Some(hp) = updated_hp

@@ -5134,3 +5134,277 @@ fn case_1b_guarded_cb_mov_feeding_tri_merge_phi_clobbers_opaque_bails() {
         assert!(!dxil.is_empty());
     }
 }
+
+#[test]
+fn guarded_cb_mov_chain_over_16_hops_bails() {
+    let _g = HwRt::on(true);
+
+    // Case 1b (`without_execz_skips`): a >16-hop guarded `v_mov_b32` chain in `cb_site_set`
+    // where the outer 16 hops have valid `old_dst = 3` and the 17th hop (`v40 = 3`) has
+    // invalid `old_dst = 1` must fail closed rather than failing open past the 16-hop cap.
+    let mut w = Vec::new();
+    push_bvh64_preheader(&mut w);
+    w.push(vop1(0x01, 32, c_int(3))); // v32 = v_state = 3
+    w.push(s_mov_b32(20, 128));
+    let (loop_hdr_word, br_miss) = push_bvh64_loop_to_tri_hit(&mut w);
+
+    w.push(vop1(0x01, 40, c_int(1))); // v40_pre = 1 (invalid opaque state)
+    w.push(vop1(0x01, 41, c_int(3))); // v41_pre = 3 (valid opaque state)
+    w.push(vop1(0x01, 42, c_int(3))); // v42_pre = 3 (valid opaque state)
+    w.push(sop1(0x03, 18, 126)); // s18 = exec_lo
+    w.push(vopc(0xD5, c_int(1), 34)); // v_cmpx_ne_u32 exec_lo, 1, v34
+    let br_skip_merge = w.len();
+    w.push(sopp(0x08, 0)); // s_cbranch_execz -> tri_merge_block (stripped for Case 1b)
+
+    // cb_head:
+    w.push(vop1(0x01, 3, vgpr(28))); // commit v_t (Always)
+    w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0))); // vcc_lo = (v0 != 0)
+    let br_b2 = w.len();
+    w.push(sopp(0x06, 0)); // s_cbranch_vccz -> B2
+    // B1: 17-hop guarded v_mov_b32 chain ending in v41
+    w.push(vop1(0x01, 40, c_int(3))); // hop 17: old_dst = 1 (invalid!)
+    w.push(vop1(0x01, 41, vgpr(40))); // hop 16: old_dst = 3
+    for _ in 0..8 {
+        w.push(vop1(0x01, 42, vgpr(41)));
+        w.push(vop1(0x01, 41, vgpr(42)));
+    }
+    let br_merge = w.len();
+    w.push(sopp(0x02, 0)); // s_branch -> tri_merge_block
+    // B2:
+    let b2_word = w.len();
+    patch_branch_rel(&mut w, br_b2, 0x06, b2_word);
+    w.push(vop1(0x01, 41, c_int(3))); // old_dst = 3
+
+    // tri_merge_block:
+    let merge_word = w.len();
+    patch_branch_rel(&mut w, br_skip_merge, 0x08, merge_word);
+    patch_branch_rel(&mut w, br_merge, 0x02, merge_word);
+    w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+    w.push(vop1(0x01, 32, vgpr(41))); // post-merge v32 = v41_phi
+
+    let miss_word = w.len();
+    patch_branch_rel(&mut w, br_miss, 0x08, miss_word);
+    w.push(sop1(0x03, 126, 17));
+    w.push(vopc(0xC5, c_int(3), 32)); // v_cmp_ne_u32 vcc_lo, 3, v32
+    w.push(vop1(0x01, 14, vgpr(14)));
+    w.push(vop1(0x01, 15, vgpr(15)));
+    w.push(vop1(0x01, 13, vgpr(13)));
+    w.push(vop1(0x01, 3, vgpr(3)));
+    w.push(vop1(0x01, 32, vgpr(32)));
+    w.push(vop1(0x01, 33, vgpr(33)));
+    w.push(sop2(0x00, 20, 20, 128 + 1));
+    w.push(sopc(0x0A, 20, 128 + 2));
+    emit_branch_rel(&mut w, 0x05, loop_hdr_word);
+
+    w.extend(buffer_store_dword(3, 12));
+    w.push(0xBF81_0000);
+
+    let n_prog = NativeProgram { vgprs: 48, ..native(&w) };
+    let mut p = ir::build(&n_prog.code, n_prog.wave64, n_prog.vgprs).expect("ir");
+    let search_b = p
+        .blocks
+        .iter()
+        .position(|b| {
+            b.insts.len() >= 2
+                && b.insts[b.insts.len() - 2].name() == "v_cmpx_ne_u32"
+                && b.insts[b.insts.len() - 1].name() == "s_cbranch_execz"
+        })
+        .expect("search_blk with v_cmpx_ne_u32 + s_cbranch_execz");
+    let crate::ir::Exit::Branch { taken: merge_b, not_taken: cb_entry_b } = p.blocks[search_b].exit
+    else {
+        panic!("expected Branch exit in search_blk");
+    };
+    p.blocks[search_b].insts.pop();
+    p.blocks[search_b].exit = crate::ir::Exit::Jump(cb_entry_b);
+    if let Some(pos) = p.blocks[merge_b].preds.iter().position(|&pr| pr == search_b) {
+        p.blocks[merge_b].preds.remove(pos);
+        for phi in &mut p.blocks[merge_b].phis {
+            phi.args.remove(pos);
+        }
+    }
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &n_prog.layout, n_prog.stage, Some(&st)).expect("resources");
+    let io = io::raise(&p, &n_prog).expect("io");
+    let l = lower::lower(&lower::Parts {
+        native: &n_prog,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    })
+    .expect("lower");
+    assert_eq!(
+        l.ray_queries.lifted, [0, 0],
+        "over-16-hop guarded callback mov chain must fail closed, why={:?}",
+        l.ray_queries.why
+    );
+    assert!(
+        l.ray_queries
+            .why
+            .as_deref()
+            .is_some_and(|s| s.contains("unrecognized abort state flow through tri_merge_block PHI")),
+        "expected fail-closed state PHI bail, got {:?}",
+        l.ray_queries.why
+    );
+    assert!(!l.dxil.is_empty());
+}
+
+#[test]
+fn guarded_cand_u_copied_via_unguarded_mov_bails() {
+    let _g = HwRt::on(true);
+
+    // `cand_u` (v38) is computed under an inline EXEC guard (`v0 != 0`) with `old_dst = 0.0f`,
+    // then copied via an unguarded `v_mov_b32 v40, v38` into the non-callback arm of the
+    // `tri_merge_block` PHI for `hit_u` (v35). `is_plain_cand_kind` must reject guarded `xs`.
+    let mut w = Vec::new();
+    push_bvh64_preheader(&mut w);
+    w.push(vop1(0x01, 35, c_int(0))); // v35 = hit_u_hdr = 0.0f
+    w.push(s_mov_b32(20, 128));
+    let (loop_hdr_word, br_miss) = push_bvh64_loop_to_tri_hit(&mut w);
+
+    w.push(vop1(0x01, 42, vgpr(3))); // v42 = v3_hdr
+    w.push(vop1(0x01, 41, vgpr(35))); // v41 = v35_hdr
+    w.push(vop1(0x01, 38, c_int(0))); // v38 = 0.0f
+    w.push(sop1(0x03, 19, 126)); // s19 = exec_lo
+    w.push(vopc(0xD5, c_int(0), 0)); // v_cmpx_ne_u32 exec_lo, 0, v0 (narrow guard!)
+    w.push(vop2(0x08, 38, vgpr(29), 21)); // guarded cand_u: v_mul_f32 v38, v29 (inv_d), v21 (u_num)
+    w.push(sop1(0x03, 126, 19)); // s_mov_b32 exec_lo, s19
+    w.push(vop1(0x01, 40, vgpr(38))); // unguarded copy of guarded cand_u!
+    w.push(vop1(0x01, 35, vgpr(40))); // non-callback arm of hit_u PHI = v40
+    w.push(sop1(0x03, 18, 126)); // s18 = exec_lo
+    w.push(vopc(0xD5, c_int(1), 34)); // v_cmpx_ne_u32 exec_lo, 1, v34
+    let br_merge = w.len();
+    w.push(sopp(0x08, 0)); // s_cbranch_execz -> tri_merge_block
+
+    // B_cb_entry:
+    w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0))); // vcc_lo = (v0 != 0)
+    let br_skip = w.len();
+    w.push(sopp(0x06, 0)); // s_cbranch_vccz -> B_skip
+    // B_commit:
+    w.push(vop1(0x01, 3, vgpr(28))); // v3 = cand_t
+    w.push(vop1(0x01, 35, vgpr(38))); // v35 = cand_u
+    let br_done = w.len();
+    w.push(sopp(0x02, 0)); // s_branch -> tri_merge_block
+    // B_skip:
+    let skip_word = w.len();
+    patch_branch_rel(&mut w, br_skip, 0x06, skip_word);
+    w.push(vop1(0x01, 3, vgpr(42))); // v3 = v3_hdr
+    w.push(vop1(0x01, 35, vgpr(41))); // v35 = v35_hdr
+
+    // tri_merge_block:
+    let merge_word = w.len();
+    patch_branch_rel(&mut w, br_merge, 0x08, merge_word);
+    patch_branch_rel(&mut w, br_done, 0x02, merge_word);
+    w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+
+    let miss_word = w.len();
+    patch_branch_rel(&mut w, br_miss, 0x08, miss_word);
+    w.push(sop1(0x03, 126, 17));
+    w.push(vop1(0x01, 14, vgpr(14)));
+    w.push(vop1(0x01, 15, vgpr(15)));
+    w.push(vop1(0x01, 13, vgpr(13)));
+    w.push(vop1(0x01, 3, vgpr(3)));
+    w.push(vop1(0x01, 35, vgpr(35)));
+    w.push(vop1(0x01, 33, vgpr(33)));
+    w.push(sop2(0x00, 20, 20, 128 + 1));
+    w.push(sopc(0x0A, 20, 128 + 2));
+    emit_branch_rel(&mut w, 0x05, loop_hdr_word);
+
+    w.push(vop2(0x1C, 3, vgpr(3), 35)); // keep v35 live
+    w.extend(buffer_store_dword(3, 12));
+    w.push(0xBF81_0000);
+    let prog = NativeProgram { vgprs: 48, ..native(&w) };
+    let (dxil, rq) = lowered_native(&prog);
+    assert_eq!(
+        rq.lifted, [0, 0],
+        "guarded cand_u copied via unguarded mov into non-callback arm must bail, why={:?}",
+        rq.why
+    );
+    assert!(
+        rq.why
+            .as_deref()
+            .is_some_and(|s| s.contains("unrecognized non-callback arm in tri_merge_block PHI")),
+        "expected guarded cand_u non-callback arm bail, got {:?}",
+        rq.why
+    );
+    assert!(!dxil.is_empty());
+}
+
+#[test]
+fn pattern_a_mixed_state_and_cur_tri_phi_bails() {
+    let _g = HwRt::on(true);
+
+    // Pattern A: `v32_phi` feeds the latch `!= 3` state check (`is_state_phi == true`),
+    // receives `cur_tri` (`v36`) on `B_commit` and `3` on `B_skip`. Pattern A must NOT
+    // fall through from `is_state_phi` into `cand_kind_of`, which would miscompile abort
+    // behavior and corrupt `hit_tri_phi`.
+    let mut w = Vec::new();
+    push_bvh64_preheader(&mut w);
+    w.push(vop1(0x01, 32, c_int(3))); // v32 = v_state = 3
+    w.push(s_mov_b32(20, 128));
+    let (loop_hdr_word, br_miss) = push_bvh64_loop_to_tri_hit(&mut w);
+
+    w.push(vop1(0x01, 41, vgpr(3))); // v41 = v3_hdr
+    w.push(sop1(0x03, 18, 126)); // s18 = exec_lo
+    w.push(vopc(0xD5, c_int(1), 34)); // v_cmpx_ne_u32 exec_lo, 1, v34
+    let br_merge = w.len();
+    w.push(sopp(0x08, 0)); // s_cbranch_execz -> tri_merge_block
+
+    // B_cb_entry:
+    w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0))); // vcc_lo = (v0 != 0)
+    let br_skip = w.len();
+    w.push(sopp(0x06, 0)); // s_cbranch_vccz -> B_skip
+    // B_commit:
+    w.push(vop1(0x01, 3, vgpr(28))); // v3 = cand_t
+    w.push(vop1(0x01, 32, vgpr(36))); // v32 = cur_tri (NOT 0!)
+    let br_done = w.len();
+    w.push(sopp(0x02, 0)); // s_branch -> tri_merge_block
+    // B_skip:
+    let skip_word = w.len();
+    patch_branch_rel(&mut w, br_skip, 0x06, skip_word);
+    w.push(vop1(0x01, 3, vgpr(41))); // v3 = v3_hdr
+    w.push(vop1(0x01, 32, c_int(3))); // v32 = 3
+
+    // tri_merge_block:
+    let merge_word = w.len();
+    patch_branch_rel(&mut w, br_merge, 0x08, merge_word);
+    patch_branch_rel(&mut w, br_done, 0x02, merge_word);
+    w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+
+    let miss_word = w.len();
+    patch_branch_rel(&mut w, br_miss, 0x08, miss_word);
+    w.push(sop1(0x03, 126, 17));
+    w.push(vopc(0xC5, c_int(3), 32)); // v_cmp_ne_u32 vcc_lo, 3, v32
+    w.push(vop1(0x01, 14, vgpr(14)));
+    w.push(vop1(0x01, 15, vgpr(15)));
+    w.push(vop1(0x01, 13, vgpr(13)));
+    w.push(vop1(0x01, 3, vgpr(3)));
+    w.push(vop1(0x01, 32, vgpr(32)));
+    w.push(vop1(0x01, 33, vgpr(33)));
+    w.push(sop2(0x00, 20, 20, 128 + 1));
+    w.push(sopc(0x0A, 20, 128 + 2));
+    emit_branch_rel(&mut w, 0x05, loop_hdr_word);
+
+    w.push(vop2(0x1C, 3, vgpr(3), 32)); // keep v32 live
+    w.extend(buffer_store_dword(3, 12));
+    w.push(0xBF81_0000);
+    let prog = NativeProgram { vgprs: 48, ..native(&w) };
+    let (dxil, rq) = lowered_native(&prog);
+    assert_eq!(
+        rq.lifted, [0, 0],
+        "Pattern A state PHI mixing cur_tri and 3 must bail, why={:?}",
+        rq.why
+    );
+    assert!(
+        rq.why
+            .as_deref()
+            .is_some_and(|s| s.contains("unrecognized callback arm in tri_merge_block PHI")),
+        "expected state PHI bail, got {:?}",
+        rq.why
+    );
+    assert!(!dxil.is_empty());
+}
