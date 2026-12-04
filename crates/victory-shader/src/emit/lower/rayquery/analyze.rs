@@ -3527,6 +3527,11 @@ fn find_triangle_hit_info(
                                         || read_op(inst, &v.src[1]) == Some(inv_d))))
                             || (inst.name() == "v_mov_b32"
                                 && matches!(&inst.fields, Fields::Valu(v) if v.src.len() == 1 && read_op(inst, &v.src[0]) == Some(v_t)))
+                            || (inst.name() == "v_and_or_b32"
+                                && matches!(&inst.fields, Fields::Valu(v)
+                                    if v.src.len() >= 3
+                                        && const_u32(&v.src[1]) == Some(1)
+                                        && read_op(inst, &v.src[0]).is_some_and(|x| leaf.tri_dw12_vals.contains(&x))))
                     })
             };
             if is_accept(not_taken) {
@@ -3540,12 +3545,99 @@ fn find_triangle_hit_info(
         _ => None,
     };
 
-    // Look for `v_cmpx_ne_u32 exec..., 1, v_opaque` in `tri_accept_block` (or `tri_block`).
+    // Look for `v_cmpx_ne_u32 exec..., 1, v_opaque` in `tri_accept_block` (or `tri_block`),
+    // OR `s_and_saveexec_b32/64` fed by `!(1 == v_opaque)` / `(1 != v_opaque)` where
+    // `v_opaque` is `v_and_or_b32(tri_dw12, 1, ...)` in a block dominating `search_blk`.
     let search_blk = tri_accept_block.unwrap_or(tri_block);
-    let nonop_idx = p.blocks[search_blk].insts.iter().position(|inst| {
-        inst.name() == "v_cmpx_ne_u32"
-            && matches!(&inst.fields, Fields::Valu(v) if v.src.len() >= 2 && const_u32(&v.src[0]) == Some(1))
-    });
+    let is_tri_opacity_val = |v: Value| -> bool {
+        let v = strip_plain_mov(ir, st, v);
+        let Some(&ds) = ir.def_inst.get(&v) else {
+            return false;
+        };
+        if !loop_blocks.contains(&ds.0)
+            || !ir.dominates(ds.0, search_blk)
+            || st.guards[ds.0][ds.1].is_some()
+        {
+            return false;
+        }
+        let di = ir.inst(ds);
+        di.name() == "v_and_or_b32"
+            && matches!(&di.fields, Fields::Valu(val)
+                if val.src.len() >= 3
+                    && is_plain_valu(val)
+                    && const_u32(&val.src[1]) == Some(1)
+                    && read_op(di, &val.src[0]).is_some_and(|x| leaf.tri_dw12_vals.contains(&x)))
+    };
+    let is_non_opaque_mask = |m: Value| -> bool {
+        let m = strip_plain_mov(ir, st, m);
+        let Some(&ms) = ir.def_inst.get(&m) else {
+            return false;
+        };
+        if !loop_blocks.contains(&ms.0)
+            || !ir.dominates(ms.0, search_blk)
+            || st.guards[ms.0][ms.1].is_some()
+        {
+            return false;
+        }
+        let mi = ir.inst(ms);
+        let cmp_matches_one_opacity = |ci: &Inst, op_name: &str| -> bool {
+            ci.name() == op_name
+                && matches!(&ci.fields, Fields::Valu(val)
+                    if val.src.len() >= 2
+                        && is_plain_valu(val)
+                        && ((const_u32(&val.src[0]) == Some(1)
+                                && read_op(ci, &val.src[1]).is_some_and(&is_tri_opacity_val))
+                            || (const_u32(&val.src[1]) == Some(1)
+                                && read_op(ci, &val.src[0]).is_some_and(&is_tri_opacity_val))))
+        };
+        if cmp_matches_one_opacity(mi, "v_cmp_ne_u32") {
+            return true;
+        }
+        if matches!(mi.name(), "s_xor_b32" | "s_xor_b64")
+            && let Fields::Sop { src, .. } = &mi.fields
+            && src.len() >= 2
+        {
+            let inner = if const_u32(&src[1]) == Some(u32::MAX) {
+                read_op(mi, &src[0])
+            } else if const_u32(&src[0]) == Some(u32::MAX) {
+                read_op(mi, &src[1])
+            } else {
+                None
+            };
+            if let Some(iv) = inner {
+                let iv = strip_plain_mov(ir, st, iv);
+                if let Some(&cs) = ir.def_inst.get(&iv)
+                    && loop_blocks.contains(&cs.0)
+                    && ir.dominates(cs.0, search_blk)
+                    && st.guards[cs.0][cs.1].is_none()
+                    && cmp_matches_one_opacity(ir.inst(cs), "v_cmp_eq_u32")
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    let nonop_idx = p.blocks[search_blk]
+        .insts
+        .iter()
+        .enumerate()
+        .position(|(idx, inst)| {
+            if inst.name() == "v_cmpx_ne_u32"
+                && matches!(&inst.fields, Fields::Valu(v) if v.src.len() >= 2 && const_u32(&v.src[0]) == Some(1))
+            {
+                return true;
+            }
+            if st.guards[search_blk][idx].is_none()
+                && matches!(inst.name(), "s_and_saveexec_b32" | "s_and_saveexec_b64")
+                && let Fields::Sop { src, .. } = &inst.fields
+                && !src.is_empty()
+                && read_op(inst, &src[0]).is_some_and(&is_non_opaque_mask)
+            {
+                return true;
+            }
+            false
+        });
 
     // Helper: identify `cand_u`, `cand_v`, `cand_ff` computed in `search_blk` (before `nonop_idx` or whole block).
     let scan_end = nonop_idx.unwrap_or(p.blocks[search_blk].insts.len());
@@ -3612,15 +3704,19 @@ fn find_triangle_hit_info(
     if let Some(ni) = nonop_idx
         && ni > 0
     {
-        // Check last few instructions before `v_cmpx_ne_u32` for `v_mov_b32 v_state, 0`
-        // where `v_state` is later compared against 3 (`v_cmp[x]_ne_u32 ..., 3, v_state`)!
-        for inst in &p.blocks[search_blk].insts[ni.saturating_sub(4)..ni] {
-            if inst.name() == "v_mov_b32"
+        // Check unguarded `v_mov_b32 v_state, 0` before `v_cmpx_ne_u32` in `search_blk`
+        // where `v_state` flows directly (or through the iteration-overflow watchdog clamp)
+        // into `v_cmp[x]_ne_u32 ..., 3, v_state`!
+        let empty_cb: HashSet<Site> = HashSet::new();
+        for (ci, inst) in p.blocks[search_blk].insts[..ni].iter().enumerate() {
+            if st.guards[search_blk][ci].is_none()
+                && inst.name() == "v_mov_b32"
                 && let Fields::Valu(v) = &inst.fields
                 && v.src.len() == 1
+                && is_plain_valu(v)
                 && const_u32(&v.src[0]) == Some(0)
                 && let Some(w) = primary_write(inst)
-                && feeds_latch_state_direct(ir, st, w, loop_blocks)
+                && feeds_latch_state_direct_or_iter_cap(ir, st, w, loop_blocks, &empty_cb)
             {
                 opaque_sets_state_zero = true;
                 opaque_state_writes.insert(w);
@@ -3848,6 +3944,14 @@ fn find_triangle_hit_info(
         if let Some(ab) = tri_accept_block {
             hit_and_cb_blocks.insert(ab);
         }
+        let hit_root = tri_accept_block.unwrap_or(tri_block);
+        if hit_root != header {
+            for &b in loop_blocks {
+                if b != latch && ir.dominates(hit_root, b) {
+                    hit_and_cb_blocks.insert(b);
+                }
+            }
+        }
         return Ok(TriHitInfo {
             tmin,
             accept_first_hit: opaque_sets_state_zero,
@@ -4064,6 +4168,241 @@ fn find_triangle_hit_info(
             g.is_none()
         }
     };
+    let is_dominating_search_guard = |ds: Site, di: &Inst, g: Option<Bool>| -> bool {
+        if cb_site_set.contains(&ds) {
+            return false;
+        }
+        let Some(gb) = g else {
+            return false;
+        };
+        if !ir.dominates(ds.0, search_blk) {
+            return false;
+        }
+        let reach_implies_ds =
+            !st.bools.meet(&[(st.reach[search_blk], true), (st.reach[ds.0], false)]);
+        if reach_implies_ds
+            && !st.bools.meet(&[(st.reach[search_blk], true), (gb, false)])
+            && search_exec.is_some_and(|se| {
+                exec_mask_of(
+                    di.read(Reg::S(crate::ir::EXEC)),
+                    di.read(Reg::S(crate::ir::EXEC + 1)),
+                )
+                .is_some_and(|em| !st.bools.meet(&[(se, true), (em, false)]))
+            })
+        {
+            return true;
+        }
+        // In `bvh32`, the inner leaf-fetch `cur_tri` copy runs under an unguarded-entry
+        // `v_cmpx_ne_u32 EXEC, k, x` in `ds.0`, while the subsequent box/triangle branch
+        // splits on a separate `v_cmp_eq_u32 mask, k, x` of the exact same `(k, x)` in `ds.0`
+        // (so `st.bools` sees two distinct Boolean variables). Prove algebraically that
+        // `st.reach[search_blk] => !(k == x)` (hence `k != x` held at the `v_cmpx_ne_u32`).
+        let extract_cmp_const_val = |inst: &Inst, expected_name: &str| -> Option<(u32, Value)> {
+            if inst.name() != expected_name {
+                return None;
+            }
+            let Fields::Valu(val) = &inst.fields else {
+                return None;
+            };
+            if val.src.len() < 2 || !is_plain_valu(val) {
+                return None;
+            }
+            if let Some(c) = const_u32(&val.src[0])
+                && let Some(v) = read_op(inst, &val.src[1])
+            {
+                return Some((c, v));
+            }
+            if let Some(c) = const_u32(&val.src[1])
+                && let Some(v) = read_op(inst, &val.src[0])
+            {
+                return Some((c, v));
+            }
+            None
+        };
+        let Some(exec_val) = di.read(Reg::S(crate::ir::EXEC)) else {
+            return false;
+        };
+        let Some(&cmpx_site) = ir.def_inst.get(&exec_val) else {
+            return false;
+        };
+        if cmpx_site.0 != ds.0
+            || cmpx_site.1 >= ds.1
+            || st.guards[cmpx_site.0][cmpx_site.1].is_some()
+        {
+            return false;
+        }
+        let cmpx_inst = ir.inst(cmpx_site);
+        if di.read(Reg::S(crate::ir::EXEC + 1)) != cmpx_inst.write(Reg::S(crate::ir::EXEC + 1)) {
+            return false;
+        }
+        let (cmp_op, cmp_need_false) = if cmpx_inst.name() == "v_cmpx_ne_u32" {
+            ("v_cmp_eq_u32", true)
+        } else if cmpx_inst.name() == "v_cmpx_eq_u32" {
+            ("v_cmp_ne_u32", true)
+        } else {
+            return false;
+        };
+        let Some((k, x)) = extract_cmp_const_val(cmpx_inst, cmpx_inst.name()) else {
+            return false;
+        };
+        let cmpx_in_exec = cmpx_inst.read(Reg::S(crate::ir::EXEC));
+        let search_in_exec = ni_inst.read(Reg::S(crate::ir::EXEC));
+
+        // O(1) SSA EXEC-chain fallback for large shaders where `st.bools.meet` exceeds
+        // `MAX_MEET`: prove directly that `search_in_exec ⊆ cmpx_in_exec & ~cmp_mv`
+        // through subset-preserving EXEC narrows and exact `s_and_saveexec` / `s_andn2`
+        // complement pairs (no EXEC widening or un-restored `if`-branch masks).
+        let collapse_scalar_mov_phi = |mut v: Value| -> Value {
+            for _ in 0..12 {
+                if let Some(&s) = ir.def_inst.get(&v) {
+                    let si = ir.inst(s);
+                    if st.guards[s.0][s.1].is_none()
+                        && matches!(si.name(), "s_mov_b32" | "s_mov_b64")
+                        && let Fields::Sop { src, .. } = &si.fields
+                        && src.len() == 1
+                        && let Some(next) = read_op_word(si, &src[0], 0)
+                    {
+                        v = next;
+                        continue;
+                    }
+                } else if let Some(&(pb, pi)) = ir.def_phi.get(&v)
+                    && loop_blocks.contains(&pb)
+                {
+                    let mut uniq: Option<Value> = None;
+                    let mut ok = true;
+                    for (&pr, &arg) in p.blocks[pb].preds.iter().zip(&p.blocks[pb].phis[pi].args) {
+                        if ir.rpo[pr] == usize::MAX {
+                            continue;
+                        }
+                        let mut a = arg;
+                        for _ in 0..6 {
+                            if let Some(&asite) = ir.def_inst.get(&a) {
+                                let ai = ir.inst(asite);
+                                if st.guards[asite.0][asite.1].is_none()
+                                    && matches!(ai.name(), "s_mov_b32" | "s_mov_b64")
+                                    && let Fields::Sop { src, .. } = &ai.fields
+                                    && src.len() == 1
+                                    && let Some(next) = read_op_word(ai, &src[0], 0)
+                                {
+                                    a = next;
+                                    continue;
+                                }
+                            }
+                            break;
+                        }
+                        match uniq {
+                            None => uniq = Some(a),
+                            Some(prev) if prev == a => {}
+                            Some(_) => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok && let Some(u) = uniq {
+                        v = u;
+                        continue;
+                    }
+                }
+                break;
+            }
+            v
+        };
+        let exec_chain_proves_neg_cmp = |cmp_mv: Value| -> bool {
+            if p.wave64 {
+                return false;
+            }
+            let (Some(start_e), Some(target_e)) = (search_in_exec, cmpx_in_exec) else {
+                return false;
+            };
+            let target_e = collapse_scalar_mov_phi(target_e);
+            let mut cur = start_e;
+            let mut saw_neg = false;
+            for _ in 0..24 {
+                cur = collapse_scalar_mov_phi(cur);
+                if cur == target_e {
+                    return saw_neg;
+                }
+                let Some(&cs) = ir.def_inst.get(&cur) else {
+                    return false;
+                };
+                if !loop_blocks.contains(&cs.0) || st.guards[cs.0][cs.1].is_some() {
+                    return false;
+                }
+                let ci = ir.inst(cs);
+                match ci.name() {
+                    n if n.starts_with("v_cmpx_") => {
+                        let Some(prev_e) = ci.read(Reg::S(crate::ir::EXEC)) else {
+                            return false;
+                        };
+                        cur = prev_e;
+                    }
+                    "s_and_saveexec_b32" => {
+                        let Some(prev_e) = ci.read(Reg::S(crate::ir::EXEC)) else {
+                            return false;
+                        };
+                        cur = prev_e;
+                    }
+                    "s_andn2_b32" => {
+                        let Fields::Sop { src, .. } = &ci.fields else {
+                            return false;
+                        };
+                        if src.len() < 2 {
+                            return false;
+                        }
+                        let (Some(a), Some(b)) = (read_op(ci, &src[0]), read_op(ci, &src[1]))
+                        else {
+                            return false;
+                        };
+                        let a_col = collapse_scalar_mov_phi(a);
+                        let b_col = collapse_scalar_mov_phi(b);
+                        if let Some(&bs) = ir.def_inst.get(&b_col) {
+                            let bi = ir.inst(bs);
+                            if bi.name() == "s_and_saveexec_b32"
+                                && st.guards[bs.0][bs.1].is_none()
+                                && bi.write(Reg::S(crate::ir::EXEC)) == Some(b_col)
+                                && let Fields::Sop { dst: Some(dst_op), src: bsrc, .. } =
+                                    &bi.fields
+                                && !bsrc.is_empty()
+                                && read_op(bi, &bsrc[0]).map(&collapse_scalar_mov_phi)
+                                    == Some(cmp_mv)
+                                && let Operand::Scalar { code, .. } = dst_op
+                                && bi.write(Reg::S(*code)) == Some(a_col)
+                            {
+                                saw_neg = true;
+                            }
+                        }
+                        cur = a_col;
+                    }
+                    _ => return false,
+                }
+            }
+            false
+        };
+
+        for (idx, inst) in p.blocks[ds.0].insts.iter().enumerate() {
+            if st.guards[ds.0][idx].is_some() {
+                continue;
+            }
+            if extract_cmp_const_val(inst, cmp_op) == Some((k, x))
+                && let Some(mv) = primary_write(inst)
+            {
+                if reach_implies_ds
+                    && let Some(&mb) = st.masks.get(&mv)
+                    && !st.bools.meet(&[(st.reach[search_blk], true), (mb, cmp_need_false)])
+                {
+                    return true;
+                }
+                if exec_chain_proves_neg_cmp(mv)
+                    && inst.read(Reg::S(crate::ir::EXEC)).map(&collapse_scalar_mov_phi)
+                        == cmpx_in_exec.map(&collapse_scalar_mov_phi)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    };
     let is_unguarded_or_inline_entry = |val: Value| -> bool {
         let Some(&ds) = ir.def_inst.get(&val) else {
             return true;
@@ -4078,7 +4417,8 @@ fn find_triangle_hit_info(
         if !is_plain_valu(dv) {
             return false;
         }
-        is_cb_entry_guard(ds, di, st.guards[ds.0][ds.1])
+        let g = st.guards[ds.0][ds.1];
+        is_cb_entry_guard(ds, di, g) || is_dominating_search_guard(ds, di, g)
     };
     let strip_cand_mov = |mut v: Value| -> Value {
         for _ in 0..8 {
@@ -4273,6 +4613,39 @@ fn find_triangle_hit_info(
             .find(|&&(_, wv)| wv == w)
             .and_then(|&(r, _)| inst.read(r))
     };
+    let read_old_dst_inactive = |site: Site, inst: &Inst, w: Value| -> Option<Value> {
+        let mut ov = read_old_dst(inst, w)?;
+        let Some(cur_g) = st.guards[site.0][site.1] else {
+            return Some(ov);
+        };
+        let mut seen = HashSet::from([w]);
+        for _ in 0..16 {
+            if !seen.insert(ov) {
+                break;
+            }
+            let Some(&ps) = ir.def_inst.get(&ov) else {
+                break;
+            };
+            if !cb_site_set.contains(&ps) || st.reach[ps.0] != st.reach[site.0] {
+                break;
+            }
+            let Some(pg) = st.guards[ps.0][ps.1] else {
+                break;
+            };
+            let pi = ir.inst(ps);
+            // If `pg => cur_g` (equivalently `pg && !cur_g` is unsatisfiable), then every
+            // lane inactive at `site` (`!cur_g`) was also inactive at `ps`, so `ps` left
+            // the VGPR untouched for inactive/opaque lanes.
+            if !cb_exec_within_entry(pi) || st.bools.meet(&[(pg, true), (cur_g, false)]) {
+                break;
+            }
+            let Some(prev_ov) = read_old_dst(pi, ov) else {
+                break;
+            };
+            ov = prev_ov;
+        }
+        Some(ov)
+    };
     let guarded_cb_mov_chain_preserves_opaque =
         |mut v: Value, check_old: &dyn Fn(Value) -> bool| -> bool {
             let mut seen = HashSet::new();
@@ -4289,7 +4662,7 @@ fn find_triangle_hit_info(
                 let di = ir.inst(ds);
                 if !cb_exec_within_entry(di)
                     || (st.guards[ds.0][ds.1].is_some()
-                        && !read_old_dst(di, v).is_some_and(check_old))
+                        && !read_old_dst_inactive(ds, di, v).is_some_and(check_old))
                 {
                     return false;
                 }
@@ -4308,6 +4681,194 @@ fn find_triangle_hit_info(
                 v = next;
             }
             false
+        };
+    let cb_val_routes_raw_bvh_ptr = |start: Value| -> bool {
+        let mut visited = HashSet::new();
+        let mut work = vec![start];
+        while let Some(v) = work.pop() {
+            if !visited.insert(v) {
+                continue;
+            }
+            if visited.len() > 128 {
+                return true;
+            }
+            if st.masks.contains_key(&v) || st.highs.contains_key(&v) {
+                continue;
+            }
+            if matches!(cand_kind_of(v), Some(1 | 2))
+                || matches!(cand_kind_of(ir.strip_mov(v)), Some(1 | 2))
+            {
+                return true;
+            }
+            if let Some(&(b, pi)) = ir.def_phi.get(&v) {
+                if cb_block_set.contains(&b) || (is_blocks_cb && b == tri_merge_block) {
+                    for &arg in &p.blocks[b].phis[pi].args {
+                        work.push(arg);
+                    }
+                }
+                continue;
+            }
+            if let Some(&site) = ir.def_inst.get(&v)
+                && cb_block_set.contains(&site.0)
+            {
+                let inst = ir.inst(site);
+                if let Fields::Valu(val) = &inst.fields {
+                    match inst.name() {
+                        "v_mov_b32" if !val.src.is_empty() => {
+                            if let Some(sv) = read_op(inst, &val.src[0]) {
+                                work.push(sv);
+                            }
+                            if st.guards[site.0][site.1].is_some()
+                                && let Some(ov) = read_old_dst(inst, v)
+                            {
+                                work.push(ov);
+                            }
+                        }
+                        "v_cndmask_b32" if val.src.len() >= 2 => {
+                            if let Some(s0) = read_op(inst, &val.src[0]) {
+                                work.push(s0);
+                            }
+                            if let Some(s1) = read_op(inst, &val.src[1]) {
+                                work.push(s1);
+                            }
+                            if st.guards[site.0][site.1].is_some()
+                                && let Some(ov) = read_old_dst(inst, v)
+                            {
+                                work.push(ov);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        false
+    };
+    let is_callback_only_user_accumulator =
+        |hp: Value, known_hit_phis: &[Option<Value>]| -> bool {
+            if tmax_phi == Some(hp)
+                || flags_phi == Some(hp)
+                || known_hit_phis.contains(&Some(hp))
+                || feeds_latch_state_check(ir, st, hp, loop_blocks)
+            {
+                return false;
+            }
+            let Some(&(hb, hpi)) = ir.def_phi.get(&hp) else {
+                return false;
+            };
+            if hb != header || !matches!(p.blocks[hb].phis[hpi].reg, Reg::V(_)) {
+                return false;
+            }
+            let hdr_phi = &p.blocks[hb].phis[hpi];
+            let mut work = Vec::new();
+            for (&pred, &arg) in p.blocks[hb].preds.iter().zip(&hdr_phi.args) {
+                if loop_blocks.contains(&pred) && ir.rpo[pred] != usize::MAX {
+                    work.push(arg);
+                }
+            }
+            if work.is_empty() {
+                return false;
+            }
+            let mut visited = HashSet::new();
+            let mut saw_cb = false;
+            while let Some(v) = work.pop() {
+                if v == hp {
+                    continue;
+                }
+                if !visited.insert(v) {
+                    continue;
+                }
+                if visited.len() > 256 {
+                    return false;
+                }
+                if let Some(&(pb, pi)) = ir.def_phi.get(&v) {
+                    if !loop_blocks.contains(&pb) || pb == header {
+                        return false;
+                    }
+                    if is_blocks_cb && pb == tri_merge_block {
+                        for (&pred, &arg) in
+                            p.blocks[pb].preds.iter().zip(&p.blocks[pb].phis[pi].args)
+                        {
+                            if ir.rpo[pred] == usize::MAX {
+                                continue;
+                            }
+                            if cb_block_set.contains(&pred) {
+                                if cb_val_routes_raw_bvh_ptr(arg) {
+                                    return false;
+                                }
+                                saw_cb = true;
+                            } else {
+                                work.push(arg);
+                            }
+                        }
+                        continue;
+                    }
+                    if is_blocks_cb && cb_block_set.contains(&pb) {
+                        return false;
+                    }
+                    for (&pred, &arg) in
+                        p.blocks[pb].preds.iter().zip(&p.blocks[pb].phis[pi].args)
+                    {
+                        if ir.rpo[pred] == usize::MAX || !loop_blocks.contains(&pred) {
+                            continue;
+                        }
+                        work.push(arg);
+                    }
+                    continue;
+                }
+                if let Some(&ds) = ir.def_inst.get(&v) {
+                    if cb_site_set.contains(&ds) {
+                        if cb_val_routes_raw_bvh_ptr(v) {
+                            return false;
+                        }
+                        if is_blocks_cb {
+                            if !cb_dominates_merge(ds.0) {
+                                return false;
+                            }
+                            // Only sound without a `tri_merge_block` PHI if every reachable pred
+                            // of `tri_merge_block` is inside `cb_block_set` (no opaque skip edge).
+                            if p.blocks[tri_merge_block].preds.iter().any(|&pr| {
+                                ir.rpo[pr] != usize::MAX && !cb_block_set.contains(&pr)
+                            }) {
+                                return false;
+                            }
+                            saw_cb = true;
+                            continue;
+                        }
+                        // Inline callback: inactive (opaque) lanes preserve `read_old_dst_inactive`.
+                        let di = ir.inst(ds);
+                        if st.guards[ds.0][ds.1].is_none() {
+                            return false;
+                        }
+                        let Some(ov) = read_old_dst_inactive(ds, di, v) else {
+                            return false;
+                        };
+                        saw_cb = true;
+                        work.push(ov);
+                        continue;
+                    }
+                    if !loop_blocks.contains(&ds.0)
+                        || (is_blocks_cb && cb_block_set.contains(&ds.0))
+                        || st.guards[ds.0][ds.1].is_some()
+                    {
+                        return false;
+                    }
+                    let di = ir.inst(ds);
+                    let Fields::Valu(dv) = &di.fields else {
+                        return false;
+                    };
+                    if di.name() != "v_mov_b32" || dv.src.len() != 1 || !is_plain_valu(dv) {
+                        return false;
+                    }
+                    let Some(sv) = read_op(di, &dv.src[0]) else {
+                        return false;
+                    };
+                    work.push(sv);
+                    continue;
+                }
+                return false;
+            }
+            saw_cb
         };
     let cb_val_reaches = |start: Value, check_zero_state: bool| -> bool {
         let mut visited = HashSet::new();
@@ -4554,7 +5115,28 @@ fn find_triangle_hit_info(
                                     && is_plain_valu(val)
                                     && read_op(ui, &val.src[0]) == Some(v)
                         );
-                        if !is_plain {
+                        let is_state_target = match target {
+                            None => true,
+                            Some((hp, None)) => {
+                                tmax_phi != Some(hp)
+                                    && feeds_latch_state_check(ir, st, hp, loop_blocks)
+                            }
+                            Some((_, Some(_))) => false,
+                        };
+                        let is_iter_cap = !is_plain
+                            && is_state_target
+                            && !in_cb
+                            && u.0 != tri_merge_block
+                            && is_iter_overflow_state_cndmask(
+                                ir,
+                                st,
+                                u,
+                                ui,
+                                v,
+                                loop_blocks,
+                                &cb_site_set,
+                            );
+                        if !is_plain && !is_iter_cap {
                             return Err(
                                 "post-merge commit flow uses conditional or modified move"
                                     .to_owned(),
@@ -4571,8 +5153,9 @@ fn find_triangle_hit_info(
                             }
                             if st.guards[u.0][u.1].is_some() {
                                 let old_ok = match target {
-                                    None => read_old_dst(ui, nw).is_some_and(is_valid_opaque_state),
-                                    Some((hp, Some(k))) => read_old_dst(ui, nw)
+                                    None => read_old_dst_inactive(u, ui, nw)
+                                        .is_some_and(is_valid_opaque_state),
+                                    Some((hp, Some(k))) => read_old_dst_inactive(u, ui, nw)
                                         .is_some_and(|ov| is_valid_opaque_hit_old(ov, hp, k)),
                                     Some((_, None)) => false,
                                 };
@@ -4929,7 +5512,7 @@ fn find_triangle_hit_info(
                 return Err("unsupported guarded or modified callback state cndmask".to_owned());
             }
             if st.guards[site.0][site.1].is_some()
-                && !read_old_dst(inst, w).is_some_and(is_valid_opaque_state)
+                && !read_old_dst_inactive(site, inst, w).is_some_and(is_valid_opaque_state)
             {
                 return Err(
                     "guarded callback state cndmask does not preserve opaque traversal state"
@@ -4964,15 +5547,109 @@ fn find_triangle_hit_info(
         if k0.is_none() && k1.is_none() {
             continue;
         }
-        if !is_plain_valu(v) || !pattern_b_guard_ok(site, st.guards[site.0][site.1]) {
-            return Err("unsupported guarded or modified callback commit cndmask".to_owned());
-        }
         let target_phis = find_updated_header_phis(ir, st, w, header, loop_blocks);
         let relevant_targets: Vec<Value> = target_phis
             .iter()
             .copied()
             .filter(|&hp| tmax_phi == Some(hp) || val_has_explicit_read(ir, st, hp))
             .collect();
+        let known_hit_phis = [hit_tri_phi, hit_inst_phi, hit_u_phi, hit_v_phi, hit_ff_phi];
+        let reaches_any_phi = |start_v: Value, targets: &[Value]| -> bool {
+            if targets.is_empty() {
+                return false;
+            }
+            let mut seen = HashSet::new();
+            let mut work = vec![start_v];
+            while let Some(v) = work.pop() {
+                if !seen.insert(v) {
+                    continue;
+                }
+                if seen.len() > 256 {
+                    return true;
+                }
+                if let Some(puses) = ir.phi_uses.get(&v) {
+                    for &(pb, pi) in puses {
+                        let pv = p.blocks[pb].phis[pi].value;
+                        if pb == header {
+                            if targets.contains(&pv) {
+                                return true;
+                            }
+                            continue;
+                        }
+                        if loop_blocks.contains(&pb) {
+                            work.push(pv);
+                        }
+                    }
+                }
+                if let Some(uses) = ir.inst_uses.get(&v) {
+                    for &u in uses {
+                        if !loop_blocks.contains(&u.0) {
+                            continue;
+                        }
+                        let ui = ir.inst(u);
+                        for &(r, nw) in &ui.writes {
+                            if !matches!(r, Reg::V(_))
+                                || st.masks.contains_key(&nw)
+                                || st.highs.contains_key(&nw)
+                            {
+                                continue;
+                            }
+                            let explicit = ui.reads.iter().any(|&(rr, rv)| {
+                                rv == v
+                                    && is_explicit_read(ui, rr)
+                                    && !is_lane_mask_only_read(st, ui, rr, rv)
+                            });
+                            let preserved_old_dst = !explicit
+                                && (st.guards[u.0][u.1].is_some()
+                                    || !unconditionally_overwrites_vgpr_32_shape(ui))
+                                && ui.read(r) == Some(v);
+                            if explicit || preserved_old_dst {
+                                work.push(nw);
+                            }
+                        }
+                    }
+                }
+            }
+            false
+        };
+        let is_cand_t_only_cndmask =
+            matches!((k0, k1), (Some(0), None) | (None, Some(0)) | (Some(0), Some(0)));
+        // User callback accumulator updates selecting `cand_t` (e.g. `if (cond) accT = cand_t;`)
+        // into a proven callback-only non-`tmax` header PHI are executed verbatim by `emit_rq`
+        // rather than converted into `CommitNonOpaqueTriangleHit()`.
+        if is_cand_t_only_cndmask
+            && !relevant_targets.is_empty()
+            && relevant_targets
+                .iter()
+                .all(|&hp| is_callback_only_user_accumulator(hp, &known_hit_phis))
+            && !tmax_phi.is_some_and(|tp| reaches_any_phi(w, &[tp]))
+            && !feeds_latch_state_check(ir, st, w, loop_blocks)
+        {
+            continue;
+        }
+        if is_cand_t_only_cndmask
+            && relevant_targets.is_empty()
+            && (!is_plain_valu(v) || !pattern_b_guard_ok(site, st.guards[site.0][site.1]))
+            && !tmax_phi.is_some_and(|tp| reaches_any_phi(w, &[tp]))
+            && !feeds_latch_state_check(ir, st, w, loop_blocks)
+        {
+            let old_s = match (k0, k1, s0, s1) {
+                (None, Some(0), Some(os), _) | (Some(0), None, _, Some(os)) => Some(os),
+                _ => None,
+            };
+            let old_ok = old_s
+                .and_then(|os| ir.trace_to_header_phi(os, header, loop_blocks))
+                .is_none_or(|ohp| {
+                    is_callback_only_user_accumulator(ohp, &known_hit_phis)
+                        || !reaches_any_phi(w, &[ohp])
+                });
+            if old_ok {
+                continue;
+            }
+        }
+        if !is_plain_valu(v) || !pattern_b_guard_ok(site, st.guards[site.0][site.1]) {
+            return Err("unsupported guarded or modified callback commit cndmask".to_owned());
+        }
         let (cand_k, old_v, invert) = match (k0, k1, s0, s1) {
             (None, Some(k), Some(old_s), _) => (k, old_s, false),
             (Some(k), None, _, Some(old_s)) => (k, old_s, true),
@@ -4993,7 +5670,9 @@ fn find_triangle_hit_info(
                 .trace_to_header_phi(old_v, header, loop_blocks)
                 .or_else(|| (cand_k == 0).then_some(tmax_phi).flatten());
             let mut expected_hps = Vec::new();
-            if let Some(hp) = old_hdr_phi {
+            if let Some(hp) = old_hdr_phi
+                && !(cand_k == 0 && is_callback_only_user_accumulator(hp, &known_hit_phis))
+            {
                 expected_hps.push(hp);
             }
             if let Some(tp) = tmax_phi
@@ -5001,71 +5680,11 @@ fn find_triangle_hit_info(
             {
                 expected_hps.push(tp);
             }
-            if !expected_hps.is_empty() {
-                let mut seen = HashSet::new();
-                let mut work = vec![w];
-                let mut reaches_expected = false;
-                while let Some(v) = work.pop() {
-                    if !seen.insert(v) {
-                        continue;
-                    }
-                    if seen.len() > 256 {
-                        reaches_expected = true;
-                        break;
-                    }
-                    if let Some(puses) = ir.phi_uses.get(&v) {
-                        for &(pb, pi) in puses {
-                            let pv = p.blocks[pb].phis[pi].value;
-                            if pb == header {
-                                if expected_hps.contains(&pv) {
-                                    reaches_expected = true;
-                                    break;
-                                }
-                                continue;
-                            }
-                            if loop_blocks.contains(&pb) {
-                                work.push(pv);
-                            }
-                        }
-                        if reaches_expected {
-                            break;
-                        }
-                    }
-                    if let Some(uses) = ir.inst_uses.get(&v) {
-                        for &u in uses {
-                            if !loop_blocks.contains(&u.0) {
-                                continue;
-                            }
-                            let ui = ir.inst(u);
-                            for &(r, nw) in &ui.writes {
-                                if !matches!(r, Reg::V(_))
-                                    || st.masks.contains_key(&nw)
-                                    || st.highs.contains_key(&nw)
-                                {
-                                    continue;
-                                }
-                                let explicit = ui.reads.iter().any(|&(rr, rv)| {
-                                    rv == v
-                                        && is_explicit_read(ui, rr)
-                                        && !is_lane_mask_only_read(st, ui, rr, rv)
-                                });
-                                let preserved_old_dst = !explicit
-                                    && (st.guards[u.0][u.1].is_some()
-                                        || !unconditionally_overwrites_vgpr_32_shape(ui))
-                                    && ui.read(r) == Some(v);
-                                if explicit || preserved_old_dst {
-                                    work.push(nw);
-                                }
-                            }
-                        }
-                    }
-                }
-                if reaches_expected {
-                    return Err(
-                        "callback commit cndmask flows through unsupported op to header PHI"
-                            .to_owned(),
-                    );
-                }
+            if reaches_any_phi(w, &expected_hps) {
+                return Err(
+                    "callback commit cndmask flows through unsupported op to header PHI"
+                        .to_owned(),
+                );
             }
             continue;
         }
@@ -5088,7 +5707,8 @@ fn find_triangle_hit_info(
                 return Err("callback commit cndmask/mask does not dominate commit point".to_owned());
             }
             if st.guards[site.0][site.1].is_some()
-                && !read_old_dst(inst, w).is_some_and(|ov| is_valid_opaque_hit_old(ov, phi_v, cand_k))
+                && !read_old_dst_inactive(site, inst, w)
+                    .is_some_and(|ov| is_valid_opaque_hit_old(ov, phi_v, cand_k))
             {
                 return Err(
                     "guarded callback commit cndmask does not preserve opaque committed value"
@@ -5286,7 +5906,8 @@ fn find_triangle_hit_info(
         };
     let validate_tri_merge_phi = |phi: &crate::ir::Phi,
                                   phi_v: Value,
-                                  guarded_movs: &HashSet<(Value, u8, Value)>|
+                                  guarded_movs: &HashSet<(Value, u8, Value)>,
+                                  known_hit_phis: &[Option<Value>]|
      -> Result<Option<(u8, bool)>, String> {
         let mut phi_kind: Option<u8> = None;
         for &arg in &phi.args {
@@ -5305,6 +5926,12 @@ fn find_triangle_hit_info(
             }
         }
         if let Some(k) = phi_kind {
+            if k == 0
+                && tmax_phi != Some(phi_v)
+                && is_callback_only_user_accumulator(phi_v, known_hit_phis)
+            {
+                return Ok(None);
+            }
             if (k == 0) != (tmax_phi == Some(phi_v))
                 && (tmax_phi == Some(phi_v) || val_has_explicit_read(ir, st, phi_v))
             {
@@ -5375,6 +6002,11 @@ fn find_triangle_hit_info(
         }
         for (&pred, &arg) in p.blocks[tri_merge_block].preds.iter().zip(&phi.args) {
             if cb_block_set.contains(&pred) && cb_val_reaches(arg, false) {
+                if is_callback_only_user_accumulator(phi_v, known_hit_phis)
+                    && !cb_val_routes_raw_bvh_ptr(arg)
+                {
+                    continue;
+                }
                 return Err(
                     "unrecognized candidate flow through tri_merge_block PHI".to_owned(),
                 );
@@ -5593,7 +6225,7 @@ fn find_triangle_hit_info(
                 }
                 if !matches!(dec, CommitDecision::GuardBool(_))
                     && st.guards[site.0][site.1].is_some()
-                    && !read_old_dst(inst, w).is_some_and(is_valid_opaque_state)
+                    && !read_old_dst_inactive(site, inst, w).is_some_and(is_valid_opaque_state)
                 {
                     return Err(
                         "guarded callback state write does not preserve opaque traversal state"
@@ -5642,13 +6274,18 @@ fn find_triangle_hit_info(
         // pre-callback entry PHIs (`tri_merge_block == search_blk`) as merge PHIs.
         let src_root = strip_plain_mov(ir, st, src_v);
         for phi_v in target_phis {
+            let known_hit_phis = [hit_tri_phi, hit_inst_phi, hit_u_phi, hit_v_phi, hit_ff_phi];
             let (kind, from_merge_phi) = if is_blocks_cb
                 && let Some(&(pb, pi)) = ir.def_phi.get(&src_root)
                 && pb == tri_merge_block
             {
                 let phi = &p.blocks[pb].phis[pi];
-                let res =
-                    validate_tri_merge_phi(phi, phi_v, &validated_pattern_c_guarded_movs)?;
+                let res = validate_tri_merge_phi(
+                    phi,
+                    phi_v,
+                    &validated_pattern_c_guarded_movs,
+                    &known_hit_phis,
+                )?;
                 if let Some((k, _)) = res {
                     validated_merge_phis.insert((phi.value, phi_v));
                     validated_merge_phi_entries.insert((phi.value, k, phi_v));
@@ -5661,6 +6298,12 @@ fn find_triangle_hit_info(
                 (cand_kind_of(src_v), false)
             };
             let Some(k) = kind else { continue };
+            if k == 0
+                && tmax_phi != Some(phi_v)
+                && is_callback_only_user_accumulator(phi_v, &known_hit_phis)
+            {
+                continue;
+            }
             if (k == 0) != (tmax_phi == Some(phi_v)) {
                 if tmax_phi == Some(phi_v) || val_has_explicit_read(ir, st, phi_v) {
                     return Err(
@@ -5715,7 +6358,7 @@ fn find_triangle_hit_info(
                     }
                     if !matches!(dec, CommitDecision::GuardBool(_))
                         && st.guards[site.0][site.1].is_some()
-                        && !read_old_dst(inst, w)
+                        && !read_old_dst_inactive(site, inst, w)
                             .is_some_and(|ov| is_valid_opaque_hit_old(ov, phi_v, k))
                     {
                         return Err(
@@ -5774,6 +6417,9 @@ fn find_triangle_hit_info(
     // Ensure no unvisited `tri_merge_block` PHI in `CallbackKind::Blocks` carries an unhandled
     // candidate or abort-state flow out of the callback.
     if is_blocks_cb {
+        // Two passes: validate PHIs that carry direct candidate kinds first so `hit_*_phi`
+        // are fully populated before checking user callback accumulator PHIs.
+        let mut unvisited_non_cand: Vec<(&crate::ir::Phi, Value)> = Vec::new();
         for phi in &p.blocks[tri_merge_block].phis {
             if matches!(phi.reg, Reg::S(c) if c == EXEC || c == EXEC + 1) {
                 continue;
@@ -5794,7 +6440,25 @@ fn find_triangle_hit_info(
                 if validated_merge_phis.contains(&(phi.value, hp)) {
                     continue;
                 }
-                let res = validate_tri_merge_phi(phi, hp, &validated_pattern_c_guarded_movs)?;
+                let has_direct_kind = phi.args.iter().any(|&arg| {
+                    cndmask_kind_of(arg, hp)
+                        .or_else(|| {
+                            guarded_cb_mov_kind_of(arg, hp, &validated_pattern_c_guarded_movs)
+                        })
+                        .or_else(|| cand_kind_of(arg))
+                        .is_some()
+                });
+                if !has_direct_kind {
+                    unvisited_non_cand.push((phi, hp));
+                    continue;
+                }
+                let known_hit_phis = [hit_tri_phi, hit_inst_phi, hit_u_phi, hit_v_phi, hit_ff_phi];
+                let res = validate_tri_merge_phi(
+                    phi,
+                    hp,
+                    &validated_pattern_c_guarded_movs,
+                    &known_hit_phis,
+                )?;
                 if let Some((k, from_merge_phi)) = res {
                     validated_merge_phis.insert((phi.value, hp));
                     validated_merge_phi_entries.insert((phi.value, k, hp));
@@ -5859,6 +6523,19 @@ fn find_triangle_hit_info(
                 }
                 validated_state_merge_phis.insert(phi.value);
             }
+        }
+        let known_hit_phis = [hit_tri_phi, hit_inst_phi, hit_u_phi, hit_v_phi, hit_ff_phi];
+        for (phi, hp) in unvisited_non_cand {
+            if validated_merge_phis.contains(&(phi.value, hp)) {
+                continue;
+            }
+            let res = validate_tri_merge_phi(
+                phi,
+                hp,
+                &validated_pattern_c_guarded_movs,
+                &known_hit_phis,
+            )?;
+            verify_post_merge_flow_unconditional(phi.value, Some((hp, res.map(|(k, _)| k))))?;
         }
     }
 
@@ -6606,6 +7283,185 @@ fn valu_mov_or_cndmask_forwards_val(
     false
 }
 
+/// Returns true iff `ui` at post-merge site `u` is a compiler-generated BVH
+/// software iteration-overflow watchdog clamp:
+/// `v_cndmask_b32 v_state, 0, incoming_state, (v_iter < K)` (or inverted),
+/// where `K >= 1024` (e.g. `65535`) and `v_iter` is a pure `+1` loop iteration
+/// counter initialized to a constant `< K` outside `loop_blocks` and never
+/// modified inside `cb_site_set`.
+fn is_iter_overflow_state_cndmask(
+    ir: &IrIndex<'_>,
+    st: &crate::structure::Structured,
+    u: Site,
+    ui: &Inst,
+    incoming_state: Value,
+    loop_blocks: &HashSet<usize>,
+    cb_site_set: &HashSet<Site>,
+) -> bool {
+    if ui.name() != "v_cndmask_b32" || st.guards[u.0][u.1].is_some() {
+        return false;
+    }
+    let Fields::Valu(val) = &ui.fields else {
+        return false;
+    };
+    if val.src.len() < 3 || !is_plain_valu(val) {
+        return false;
+    }
+    let zero_on_false =
+        const_u32(&val.src[0]) == Some(0) && read_op(ui, &val.src[1]) == Some(incoming_state);
+    let zero_on_true =
+        read_op(ui, &val.src[0]) == Some(incoming_state) && const_u32(&val.src[1]) == Some(0);
+    if !zero_on_false && !zero_on_true {
+        return false;
+    }
+    let Some(mask_v) = read_op(ui, &val.src[2]) else {
+        return false;
+    };
+    let mask_root = strip_plain_mov(ir, st, mask_v);
+    let Some(&msite) = ir.def_inst.get(&mask_root) else {
+        return false;
+    };
+    if !loop_blocks.contains(&msite.0)
+        || cb_site_set.contains(&msite)
+        || st.guards[msite.0][msite.1].is_some()
+    {
+        return false;
+    }
+    let minst = ir.inst(msite);
+    let Fields::Valu(mv) = &minst.fields else {
+        return false;
+    };
+    if mv.src.len() < 2 || !is_plain_valu(mv) {
+        return false;
+    }
+    // Extract `(iter_val, threshold)` ensuring `mask == zero_on_false` holds on normal
+    // iterations (`iter < K` / `iter <= K`), so normal iterations preserve `incoming_state`.
+    let (iter_val, threshold) = if zero_on_false {
+        match minst.name() {
+            "v_cmp_gt_u32" | "v_cmp_ge_u32" => {
+                let (Some(k), Some(iv)) = (const_u32(&mv.src[0]), read_op(minst, &mv.src[1]))
+                else {
+                    return false;
+                };
+                (iv, k)
+            }
+            "v_cmp_lt_u32" | "v_cmp_le_u32" => {
+                let (Some(iv), Some(k)) = (read_op(minst, &mv.src[0]), const_u32(&mv.src[1]))
+                else {
+                    return false;
+                };
+                (iv, k)
+            }
+            _ => return false,
+        }
+    } else {
+        match minst.name() {
+            "v_cmp_le_u32" | "v_cmp_lt_u32" => {
+                let (Some(k), Some(iv)) = (const_u32(&mv.src[0]), read_op(minst, &mv.src[1]))
+                else {
+                    return false;
+                };
+                (iv, k)
+            }
+            "v_cmp_ge_u32" | "v_cmp_gt_u32" => {
+                let (Some(iv), Some(k)) = (read_op(minst, &mv.src[0]), const_u32(&mv.src[1]))
+                else {
+                    return false;
+                };
+                (iv, k)
+            }
+            _ => return false,
+        }
+    };
+    if threshold < 1024 {
+        return false;
+    }
+    // Verify `iter_val` is strictly a BVH-internal `+1` iteration counter initialized
+    // to a small constant `< threshold` outside `loop_blocks`.
+    let mut visited = HashSet::new();
+    let mut work = vec![iter_val];
+    let mut saw_inc = false;
+    let mut saw_init = false;
+    while let Some(v) = work.pop() {
+        if !visited.insert(v) {
+            continue;
+        }
+        if visited.len() > 128 {
+            return false;
+        }
+        if let Some(&isite) = ir.def_inst.get(&v) {
+            if cb_site_set.contains(&isite) {
+                return false;
+            }
+            if !loop_blocks.contains(&isite.0) {
+                let Some(c0) = plain_const_val(ir, st, v) else {
+                    return false;
+                };
+                if c0 >= threshold {
+                    return false;
+                }
+                saw_init = true;
+                continue;
+            }
+            let iinst = ir.inst(isite);
+            let Fields::Valu(iv) = &iinst.fields else {
+                return false;
+            };
+            if !is_plain_valu(iv) {
+                return false;
+            }
+            if iinst.name() == "v_add_nc_u32"
+                && iv.src.len() >= 2
+                && st.guards[isite.0][isite.1].is_none()
+            {
+                let prev = if const_u32(&iv.src[0]) == Some(1) {
+                    read_op(iinst, &iv.src[1])
+                } else if const_u32(&iv.src[1]) == Some(1) {
+                    read_op(iinst, &iv.src[0])
+                } else {
+                    None
+                };
+                let Some(prev) = prev else {
+                    return false;
+                };
+                saw_inc = true;
+                work.push(prev);
+                continue;
+            }
+            if iinst.name() == "v_mov_b32"
+                && iv.src.len() == 1
+                && st.guards[isite.0][isite.1].is_none()
+                && let Some(prev) = read_op(iinst, &iv.src[0])
+            {
+                work.push(prev);
+                continue;
+            }
+            return false;
+        }
+        if let Some(&(pb, pi)) = ir.def_phi.get(&v) {
+            if !loop_blocks.contains(&pb) {
+                let Some(c0) = plain_const_val(ir, st, v) else {
+                    return false;
+                };
+                if c0 >= threshold {
+                    return false;
+                }
+                saw_init = true;
+                continue;
+            }
+            for (&pred, &arg) in ir.p.blocks[pb].preds.iter().zip(&ir.p.blocks[pb].phis[pi].args) {
+                if ir.rpo[pred] == usize::MAX {
+                    continue;
+                }
+                work.push(arg);
+            }
+            continue;
+        }
+        return false;
+    }
+    saw_inc && saw_init
+}
+
 /// Checks whether `v_state_val` flows into the loop latch's `v_cmp[x]_ne_u32 ..., 3, v_state`.
 fn feeds_latch_state_check(
     ir: &IrIndex<'_>,
@@ -6613,7 +7469,7 @@ fn feeds_latch_state_check(
     start: Value,
     loop_blocks: &HashSet<usize>,
 ) -> bool {
-    feeds_latch_state_impl(ir, st, start, loop_blocks, true)
+    feeds_latch_state_impl(ir, st, start, loop_blocks, true, None)
 }
 
 /// Checks whether a constant `0` write flows into `v_cmp[x]_ne_u32 ..., 3, v_state`
@@ -6624,7 +7480,19 @@ fn feeds_latch_state_direct(
     start: Value,
     loop_blocks: &HashSet<usize>,
 ) -> bool {
-    feeds_latch_state_impl(ir, st, start, loop_blocks, false)
+    feeds_latch_state_impl(ir, st, start, loop_blocks, false, None)
+}
+
+/// Like [`feeds_latch_state_direct`], also stepping through a verified BVH software
+/// iteration-overflow watchdog clamp (`v_cndmask_b32 v_state, 0, v_state, iter < K`).
+fn feeds_latch_state_direct_or_iter_cap(
+    ir: &IrIndex<'_>,
+    st: &crate::structure::Structured,
+    start: Value,
+    loop_blocks: &HashSet<usize>,
+    cb_site_set: &HashSet<Site>,
+) -> bool {
+    feeds_latch_state_impl(ir, st, start, loop_blocks, false, Some(cb_site_set))
 }
 
 fn feeds_latch_state_impl(
@@ -6633,6 +7501,7 @@ fn feeds_latch_state_impl(
     start: Value,
     loop_blocks: &HashSet<usize>,
     through_cndmask: bool,
+    iter_cap_cb_sites: Option<&HashSet<Site>>,
 ) -> bool {
     let mut seen = HashSet::new();
     let mut work = vec![start];
@@ -6655,7 +7524,10 @@ fn feeds_latch_state_impl(
                     return true;
                 }
                 if let Some(w) = primary_write(ui)
-                    && valu_mov_or_cndmask_forwards_val(st, u, ui, v, w, through_cndmask)
+                    && (valu_mov_or_cndmask_forwards_val(st, u, ui, v, w, through_cndmask)
+                        || iter_cap_cb_sites.is_some_and(|cb_sites| {
+                            is_iter_overflow_state_cndmask(ir, st, u, ui, v, loop_blocks, cb_sites)
+                        }))
                 {
                     work.push(w);
                 }
@@ -6739,30 +7611,57 @@ fn find_updated_header_phi(
 /// read or non-full/guarded `Reg::V` overwrite preserving parts/lanes (excluding full-32-bit
 /// waterfall-loop overwrites). Filters out dead SSA PHIs kept solely by `old_dst` implicit reads.
 fn val_has_explicit_read(ir: &IrIndex<'_>, st: &crate::structure::Structured, start: Value) -> bool {
-    let mut seen = HashSet::new();
-    let mut work = vec![start];
-    while let Some(v) = work.pop() {
-        if !seen.insert(v) {
+    // Track `(val, excl)` where `excl = Some((def_blk, def_idx, excl_g))` means `val` only
+    // carries `start` on lanes in `def_blk` (for instructions strictly after `def_idx` in the
+    // same basic block) where `excl_g` is false (because a full 32-bit guarded write at
+    // `(def_blk, def_idx)` overwrote all 32 bits of the VGPR on `excl_g == true`).
+    // Any cross-block or PHI flow clears `excl` to `None` (conservative).
+    let mut seen: HashSet<(Value, Option<(usize, usize, Bool)>)> = HashSet::new();
+    let mut work: Vec<(Value, Option<(usize, usize, Bool)>)> = vec![(start, None)];
+    while let Some((v, excl)) = work.pop() {
+        if !seen.insert((v, excl)) {
             continue;
         }
         if let Some(uses) = ir.inst_uses.get(&v) {
             for &u in uses {
                 let ui = ir.inst(u);
-                if ui.reads.iter().any(|&(r, rv)| {
-                    rv == v
-                        && (is_explicit_read(ui, r)
-                            || (matches!(r, Reg::V(_))
-                                && !unconditionally_overwrites_vgpr_32(ui, st, u)
-                                && !(unconditionally_overwrites_vgpr_32_shape(ui)
-                                    && is_waterfall_exec_loop_overwrite(ir.p, u))))
-                }) {
-                    return true;
+                if ui.reads.iter().any(|&(r, rv)| rv == v && is_explicit_read(ui, r)) {
+                    let read_dead_on_old_lanes = excl.is_some_and(|(db, di, eg)| {
+                        u.0 == db
+                            && u.1 > di
+                            && st.guards[u.0][u.1].is_some_and(|ug| {
+                                !st.bools.meet(&[(st.reach[db], true), (eg, false), (ug, true)])
+                            })
+                    });
+                    if !read_dead_on_old_lanes {
+                        return true;
+                    }
+                }
+                // If a guarded or partial write preserves `v` on inactive/unwritten lanes,
+                // `v` is live iff that write's output is itself explicitly read on lanes
+                // that still carry `v`.
+                for &(r, w) in &ui.writes {
+                    if matches!(r, Reg::V(_))
+                        && ui.read(r) == Some(v)
+                        && !unconditionally_overwrites_vgpr_32(ui, st, u)
+                        && !(unconditionally_overwrites_vgpr_32_shape(ui)
+                            && is_waterfall_exec_loop_overwrite(ir.p, u))
+                    {
+                        let next_excl = if unconditionally_overwrites_vgpr_32_shape(ui)
+                            && let Some(wg) = st.guards[u.0][u.1]
+                        {
+                            Some((u.0, u.1, wg))
+                        } else {
+                            None
+                        };
+                        work.push((w, next_excl));
+                    }
                 }
             }
         }
         if let Some(puses) = ir.phi_uses.get(&v) {
             for &(pb, pi) in puses {
-                work.push(ir.p.blocks[pb].phis[pi].value);
+                work.push((ir.p.blocks[pb].phis[pi].value, None));
             }
         }
     }
@@ -8016,6 +8915,9 @@ fn classify_live_outs(
     // inner-loop / box-join merge PHIs (`v_add_nc_u32 v_iter, 1, v_iter` or
     // `s_add_i32 s_iter, s_iter, 1` outside callback, reading & feeding the same header PHI)!
     for &b in loop_blocks {
+        if b != header && tri.hit_and_cb_blocks.contains(&b) {
+            continue;
+        }
         for (i, inst) in p.blocks[b].insts.iter().enumerate() {
             if cb_site_set.contains(&(b, i)) {
                 continue;
@@ -8108,7 +9010,8 @@ fn classify_live_outs(
             // Otherwise, if there is a non-opaque callback, check if `hp` is a
             // user callback accumulator (modified inside `callback`!).
             if let Some(cb) = &tri.callback
-                && let Some(next_val) = find_callback_accumulator_next(ir, hp, v, cb, loop_blocks)
+                && let Some(next_val) =
+                    find_callback_accumulator_next(ir, st, header, hp, v, cb, loop_blocks)
             {
                 let acc_idx = if let Some(&idx) = acc_by_phi.get(&hp) {
                     accumulators[idx].out_vals.push(v);
@@ -8221,6 +9124,25 @@ fn classify_live_outs(
     // multiple `Proceed()` calls internally).
     if let Some(cb) = &tri.callback {
         let cb_sites_set: HashSet<Site> = callback_sites(p, cb).into_iter().collect();
+        let mut cb_bound_vals: HashSet<Value> = HashSet::from([cb.cand_t, cb.committed_t_old]);
+        cb_bound_vals.extend(
+            [
+                cb.cand_inv_d,
+                cb.cand_u,
+                cb.cand_v,
+                cb.cand_ff,
+                cb.committed_tri_old,
+                cb.committed_inst_old,
+                cb.committed_u_old,
+                cb.committed_v_old,
+                cb.committed_ff_old,
+            ]
+            .into_iter()
+            .flatten(),
+        );
+        cb_bound_vals.extend(&cb.cand_tris);
+        cb_bound_vals.extend(&cb.cand_insts);
+        cb_bound_vals.extend(&cb.cand_flags);
         for phi in &p.blocks[header].phis {
             let hp = phi.value;
             if tmax_phi == Some(hp)
@@ -8235,18 +9157,31 @@ fn classify_live_outs(
             {
                 continue;
             }
-            // Check if `hp` (or any in-loop copy / inner_header PHI of `hp`) is read inside `cb_sites_set`!
+            // Check if `hp` (or any non-prebound in-loop copy / inner_header PHI of `hp`)
+            // is meaningfully read inside `cb_sites_set`!
             let expanded = expand_forward_in_loop(ir, hp, header, loop_blocks);
             let read_in_cb = expanded.iter().any(|ev| {
-                ir.inst_uses
-                    .get(ev)
-                    .is_some_and(|uses| uses.iter().any(|u| cb_sites_set.contains(u)))
+                !cb_bound_vals.contains(ev)
+                    && ir.inst_uses.get(ev).is_some_and(|uses| {
+                        uses.iter().any(|&u| {
+                            if !cb_sites_set.contains(&u) {
+                                return false;
+                            }
+                            let ui = ir.inst(u);
+                            ui.reads.iter().any(|&(rr, rv)| {
+                                rv == *ev
+                                    && (is_explicit_read(ui, rr)
+                                        || st.guards[u.0][u.1].is_some()
+                                        || !unconditionally_overwrites_vgpr_32_shape(ui))
+                            })
+                        })
+                    })
             });
             if read_in_cb {
                 for &bi in &back_edge_indices {
                     let back_val = phi.args[bi];
                     if let Some(next_val) =
-                        find_callback_accumulator_next(ir, hp, back_val, cb, loop_blocks)
+                        find_callback_accumulator_next(ir, st, header, hp, back_val, cb, loop_blocks)
                     {
                         let idx = accumulators.len();
                         acc_by_phi.insert(hp, idx);
@@ -8258,7 +9193,14 @@ fn classify_live_outs(
                             out_vals: Vec::new(),
                         });
                         break;
-                    } else if value_touches_cb_sites(ir, back_val, &cb_sites_set, loop_blocks) {
+                    } else if value_touches_cb_sites(
+                        ir,
+                        st,
+                        back_val,
+                        header,
+                        &cb_sites_set,
+                        loop_blocks,
+                    ) {
                         return Err(format!(
                             "callback accumulator PHI {:?} update does not dominate callback exit",
                             hp
@@ -8545,7 +9487,9 @@ fn is_only_exec_or_dead_outside(
 
 fn value_touches_cb_sites(
     ir: &IrIndex<'_>,
+    st: &crate::structure::Structured,
     start: Value,
+    header: usize,
     cb_sites: &HashSet<Site>,
     loop_blocks: &HashSet<usize>,
 ) -> bool {
@@ -8560,14 +9504,22 @@ fn value_touches_cb_sites(
                 return true;
             }
             if loop_blocks.contains(&site.0) {
-                for &(r, rv) in &ir.inst(site).reads {
-                    if !matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1) && r != Reg::Scc {
+                let inst = ir.inst(site);
+                for &(r, rv) in &inst.reads {
+                    if matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1) || r == Reg::Scc {
+                        continue;
+                    }
+                    if is_explicit_read(inst, r)
+                        || st.guards[site.0][site.1].is_some()
+                        || !unconditionally_overwrites_vgpr_32_shape(inst)
+                    {
                         work.push(rv);
                     }
                 }
             }
         } else if let Some(&(pb, pi)) = ir.def_phi.get(&v)
             && loop_blocks.contains(&pb)
+            && pb != header
         {
             for &arg in &ir.p.blocks[pb].phis[pi].args {
                 work.push(arg);
@@ -8583,6 +9535,8 @@ fn value_touches_cb_sites(
 /// the callback exit/commit point.
 fn find_callback_accumulator_next(
     ir: &IrIndex<'_>,
+    st: &crate::structure::Structured,
+    header: usize,
     hp: Value,
     out_v: Value,
     cb: &Callback,
@@ -8634,6 +9588,41 @@ fn find_callback_accumulator_next(
         true
     };
 
+    let non_cb_arm_preserves_hp = |start: Value, merge_phi: Value| -> bool {
+        let mut vis = HashSet::new();
+        let mut stk = vec![start];
+        let mut saw_hp = false;
+        while let Some(cur) = stk.pop() {
+            let cur = strip_plain_mov(ir, st, cur);
+            if cur == hp {
+                saw_hp = true;
+                continue;
+            }
+            if cur == merge_phi || !vis.insert(cur) {
+                continue;
+            }
+            if vis.len() > 64 {
+                return false;
+            }
+            if let Some(&(pb, pi)) = ir.def_phi.get(&cur)
+                && pb != header
+                && loop_blocks.contains(&pb)
+                && !cb_blocks.contains(&pb)
+            {
+                for (&pr, &arg) in ir.p.blocks[pb].preds.iter().zip(&ir.p.blocks[pb].phis[pi].args)
+                {
+                    if ir.rpo[pr] == usize::MAX {
+                        continue;
+                    }
+                    stk.push(arg);
+                }
+                continue;
+            }
+            return false;
+        }
+        saw_hp
+    };
+
     let mut visited = HashSet::new();
     let mut work = vec![out_v];
     let mut found = None;
@@ -8643,35 +9632,70 @@ fn find_callback_accumulator_next(
         }
         if let Some(&site) = ir.def_inst.get(&v) {
             if cb_sites.contains(&site) {
-                if matches!(cb.kind, CallbackKind::Inline { .. }) || cb_dominates_merge(site.0) {
+                if (matches!(cb.kind, CallbackKind::Inline { .. })
+                    && st.guards[site.0][site.1].is_some())
+                    || (!matches!(cb.kind, CallbackKind::Inline { .. })
+                        && cb_dominates_merge(site.0))
+                {
+                    if let Some(prev) = found
+                        && prev != v
+                    {
+                        return None;
+                    }
                     found = Some(v);
-                    break;
+                    continue;
                 }
-                continue;
+                return None;
             }
-            // Follow `v_mov_b32` outside callback inside `loop_blocks`.
+            // Follow plain unguarded `v_mov_b32` outside callback inside `loop_blocks`.
             if loop_blocks.contains(&site.0)
+                && st.guards[site.0][site.1].is_none()
                 && ir.inst(site).name() == "v_mov_b32"
                 && let Fields::Valu(val) = &ir.inst(site).fields
                 && val.src.len() == 1
+                && is_plain_valu(val)
                 && let Some(src) = read_op(ir.inst(site), &val.src[0])
             {
                 work.push(src);
+                continue;
             }
+            // Non-callback modification inside `loop_blocks` disqualifies a callback-only accumulator!
+            return None;
         } else if let Some(&(pb, pi)) = ir.def_phi.get(&v) {
             if let CallbackKind::Blocks { merge_block, .. } = &cb.kind
                 && pb == *merge_block
             {
-                let touches_cb = ir.p.blocks[pb]
-                    .preds
-                    .iter()
-                    .zip(&ir.p.blocks[pb].phis[pi].args)
-                    .any(|(pr, &arg)| {
-                        cb_blocks.contains(pr) && value_touches_cb_sites(ir, arg, &cb_sites, loop_blocks)
-                    });
+                let mut touches_cb = false;
+                for (&pr, &arg) in ir.p.blocks[pb].preds.iter().zip(&ir.p.blocks[pb].phis[pi].args)
+                {
+                    if ir.rpo[pr] == usize::MAX {
+                        continue;
+                    }
+                    if cb_blocks.contains(&pr) {
+                        if value_touches_cb_sites(ir, st, arg, header, &cb_sites, loop_blocks) {
+                            touches_cb = true;
+                        }
+                    } else if !non_cb_arm_preserves_hp(arg, v) {
+                        return None;
+                    }
+                }
                 if touches_cb {
+                    if let Some(prev) = found
+                        && prev != v
+                    {
+                        return None;
+                    }
                     found = Some(v);
-                    break;
+                    continue;
+                }
+                for (&pr, &arg) in ir.p.blocks[pb].preds.iter().zip(&ir.p.blocks[pb].phis[pi].args)
+                {
+                    if ir.rpo[pr] == usize::MAX {
+                        continue;
+                    }
+                    if cb_blocks.contains(&pr) && !non_cb_arm_preserves_hp(arg, v) {
+                        return None;
+                    }
                 }
                 continue;
             }
@@ -8679,16 +9703,29 @@ fn find_callback_accumulator_next(
                 && !matches!(cb.kind, CallbackKind::Inline { .. })
                 && cb_dominates_merge(pb)
             {
+                if let Some(prev) = found
+                    && prev != v
+                {
+                    return None;
+                }
                 found = Some(v);
-                break;
+                continue;
             }
             if loop_blocks.contains(&pb) && !cb_blocks.contains(&pb) {
-                for &arg in &ir.p.blocks[pb].phis[pi].args {
+                for (&pr, &arg) in ir.p.blocks[pb].preds.iter().zip(&ir.p.blocks[pb].phis[pi].args)
+                {
+                    if ir.rpo[pr] == usize::MAX {
+                        continue;
+                    }
                     if arg != hp {
                         work.push(arg);
                     }
                 }
+                continue;
             }
+            return None;
+        } else {
+            return None;
         }
     }
     found

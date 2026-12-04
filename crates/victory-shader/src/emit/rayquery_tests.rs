@@ -6072,3 +6072,577 @@ fn in_callback_exec_widening_clobbering_opaque_hit_bails() {
         assert!(!dxil.is_empty());
     }
 }
+
+
+/// Phase 3 Pattern 1: post-merge BVH software iteration-overflow watchdog clamp
+/// (`v_cndmask_b32 v_state, 0, v_state, iter < K` with `K >= 1024`) lifts cleanly
+/// when `iter` is a pure `+1` BVH-internal counter initialized to a constant `< K`,
+/// and fails closed on wrong polarity, small threshold, dynamic init, callback-mutated
+/// counter, guarded increment, or non-zero fallback.
+#[test]
+fn post_merge_iter_overflow_watchdog_lifts_and_rejects_unsound_clamps() {
+    let _g = HwRt::on(true);
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Mode {
+        ValidGt,
+        ValidInvertedLe,
+        WrongPolarityLt,
+        SmallThreshold,
+        DynamicInit,
+        CallbackMutatedCounter,
+        GuardedCounterInc,
+        NonZeroFallback,
+    }
+
+    for (mode, label, expect_lift) in [
+        (Mode::ValidGt, "valid watchdog (65535 > iter ? state : 0)", true),
+        (Mode::ValidInvertedLe, "valid inverted watchdog (65535 <= iter ? 0 : state)", true),
+        (Mode::WrongPolarityLt, "wrong polarity (65535 < iter ? state : 0)", false),
+        (Mode::SmallThreshold, "small threshold (16 > iter ? state : 0)", false),
+        (Mode::DynamicInit, "dynamic counter init from v0", false),
+        (Mode::CallbackMutatedCounter, "counter mutated inside callback", false),
+        (Mode::GuardedCounterInc, "guarded counter increment", false),
+        (Mode::NonZeroFallback, "non-zero fallback (65535 > iter ? state : 3)", false),
+    ] {
+        let mut w = Vec::new();
+        push_bvh64_preheader(&mut w);
+        w.push(vop1(0x01, 32, c_int(3))); // v32 = v_state = 3
+        if mode == Mode::DynamicInit {
+            w.push(vop1(0x01, 42, vgpr(0))); // v42 = dynamic v0 (not const < K)
+        } else {
+            w.push(vop1(0x01, 42, c_int(0))); // v42 = iter = 0
+        }
+        w.push(s_mov_b32(20, 128));
+
+        let (loop_hdr_word, br_miss) = push_bvh64_loop_to_tri_hit(&mut w);
+
+        // Opaque hit sets `v32 = 0` before `v_cmpx_ne_u32` (accept-first-hit).
+        w.push(vop1(0x01, 43, vgpr(33))); // v43 = old hit_tri before opaque overwrite
+        w.push(vop1(0x01, 32, c_int(0)));
+        w.push(vop1(0x01, 33, vgpr(36))); // opaque committed cur_tri
+        w.push(sop1(0x03, 18, 126)); // s18 = exec_lo
+        w.push(vopc(0xD5, c_int(1), 34)); // v_cmpx_ne_u32 exec_lo, 1, v34
+        let br_merge = w.len();
+        w.push(sopp(0x08, 0)); // s_cbranch_execz -> tri_merge_block
+
+        // Non-opaque callback commits on `v0 != 0` via Pattern B `v_cndmask_b32`.
+        if mode == Mode::CallbackMutatedCounter {
+            w.push(vop2(0x25, 42, c_int(1), 42)); // illegal callback counter mutation
+        }
+        w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0))); // vcc_lo = (v0 != 0)
+        w.extend(vop3(0x101, 32, c_int(3), c_int(0), 106)); // v_cndmask_b32 v32, 3, 0, vcc_lo
+        w.push(vop2(0x01, 33, vgpr(43), 36)); // v_cndmask_b32 v33, old_hit_tri, v36, vcc_lo
+        let merge_word = w.len();
+        patch_branch_rel(&mut w, br_merge, 0x08, merge_word);
+        w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+
+        let miss_word = w.len();
+        patch_branch_rel(&mut w, br_miss, 0x08, miss_word);
+        w.push(sop1(0x03, 126, 17)); // s_mov_b32 exec_lo, s17
+
+        // Increment `v42` unconditionally in latch (or guarded for negative test).
+        if mode == Mode::GuardedCounterInc {
+            w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0))); // vcc_lo = (v0 != 0)
+            w.push(sop1(0x3C, 19, 106)); // s_and_saveexec_b32 s19, vcc_lo
+            w.push(vop2(0x25, 42, c_int(1), 42)); // guarded v_add_nc_u32 v42, 1, v42
+            w.push(sop1(0x03, 126, 19)); // s_mov_b32 exec_lo, s19
+        } else {
+            w.push(vop2(0x25, 42, c_int(1), 42)); // v_add_nc_u32 v42, 1, v42
+        }
+
+        // Post-merge iteration-overflow watchdog clamp before latch state check.
+        match mode {
+            Mode::ValidGt => {
+                w.extend([vopc(0xC4, 255, 42), 65535]); // v_cmp_gt_u32 vcc_lo, 65535, v42
+                w.push(vop2(0x01, 32, c_int(0), 32)); // v_cndmask_b32 v32, 0, v32, vcc_lo
+            }
+            Mode::ValidInvertedLe => {
+                w.extend([vopc(0xC3, 255, 42), 65535]); // v_cmp_le_u32 vcc_lo, 65535, v42
+                w.extend(vop3(0x101, 32, vgpr(32), c_int(0), 106)); // v_cndmask_b32 v32, v32, 0, vcc_lo
+            }
+            Mode::WrongPolarityLt => {
+                w.extend([vopc(0xC1, 255, 42), 65535]); // v_cmp_lt_u32 vcc_lo, 65535, v42 (inverted!)
+                w.push(vop2(0x01, 32, c_int(0), 32)); // zeroes on normal iterations!
+            }
+            Mode::SmallThreshold => {
+                w.push(vopc(0xC4, c_int(16), 42)); // v_cmp_gt_u32 vcc_lo, 16, v42 (< 1024)
+                w.push(vop2(0x01, 32, c_int(0), 32));
+            }
+            Mode::DynamicInit | Mode::CallbackMutatedCounter | Mode::GuardedCounterInc => {
+                w.extend([vopc(0xC4, 255, 42), 65535]);
+                w.push(vop2(0x01, 32, c_int(0), 32));
+            }
+            Mode::NonZeroFallback => {
+                w.extend([vopc(0xC4, 255, 42), 65535]);
+                w.push(vop2(0x01, 32, c_int(3), 32)); // fallback 3 instead of 0!
+            }
+        }
+
+        w.push(vopc(0xC5, c_int(3), 32)); // v_cmp_ne_u32 vcc_lo, 3, v32
+        w.push(vop1(0x01, 14, vgpr(14)));
+        w.push(vop1(0x01, 15, vgpr(15)));
+        w.push(vop1(0x01, 13, vgpr(13)));
+        w.push(vop1(0x01, 3, vgpr(3)));
+        w.push(vop1(0x01, 32, vgpr(32)));
+        w.push(vop1(0x01, 33, vgpr(33)));
+        w.push(vop1(0x01, 42, vgpr(42)));
+        w.push(sop2(0x00, 20, 20, 128 + 1));
+        w.push(sopc(0x0A, 20, 128 + 2));
+        emit_branch_rel(&mut w, 0x05, loop_hdr_word);
+
+        w.extend(buffer_store_dword(33, 12));
+        w.push(0xBF81_0000);
+        let prog = NativeProgram { vgprs: 48, ..native(&w) };
+        let (dxil, rq) = lowered_native(&prog);
+        if expect_lift {
+            assert_eq!(rq.lifted, [1, 0], "{label} must lift, why={:?}", rq.why);
+            assert_dxil_valid(&dxil);
+        } else {
+            assert_eq!(rq.lifted, [0, 0], "{label} must bail, why={:?}", rq.why);
+            assert!(
+                rq.why
+                    .as_deref()
+                    .is_some_and(|s| s.contains("post-merge commit flow uses conditional or modified move")),
+                "{label}: unexpected skip reason {:?}",
+                rq.why
+            );
+            assert!(!dxil.is_empty());
+        }
+    }
+}
+
+/// Phase 3 Patterns 2 & 3: callback-only user accumulators reading `cand_t`
+/// (via `v_min_f32`, unguarded `v_cndmask_b32`, or inner-guarded `v_cndmask_b32`)
+/// flow cleanly through `tri_merge_block` PHIs, while opaque-mutated accumulators,
+/// raw `cur_tri` routing, and `tmax_phi` `v_min_f32` mutations fail closed.
+#[test]
+fn callback_only_user_accumulator_cand_t_flows_lift_and_reject_unsound() {
+    let _g = HwRt::on(true);
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Mode {
+        BlocksMinF32Acc,
+        BlocksCndmaskCandTAcc,
+        BlocksGuardedCndmaskCandTAcc,
+        OpaqueArmMutatesAcc,
+        RawCurTriThroughMergePhi,
+        TmaxMutatedViaMinF32,
+    }
+
+    for (mode, label, expect_lift) in [
+        (Mode::BlocksMinF32Acc, "Blocks user accumulator v_min_f32(acc, cand_t)", true),
+        (Mode::BlocksCndmaskCandTAcc, "Blocks user accumulator v_cndmask_b32(acc, cand_t, cond2)", true),
+        (Mode::BlocksGuardedCndmaskCandTAcc, "Blocks inner-guarded user accumulator v_cndmask_b32(acc, cand_t)", true),
+        (Mode::OpaqueArmMutatesAcc, "opaque arm also mutates accumulator", false),
+        (Mode::RawCurTriThroughMergePhi, "raw cur_tri routed into user accumulator through tri_merge_block PHI", false),
+        (Mode::TmaxMutatedViaMinF32, "tmax_phi mutated via v_min_f32 inside callback", false),
+    ] {
+        let mut w = Vec::new();
+        push_bvh64_preheader(&mut w);
+        w.extend([vop1(0x01, 41, 255), 50.0f32.to_bits()]); // v41 = user accumulator
+        w.push(s_mov_b32(20, 128));
+        let (loop_hdr_word, br_miss) = push_bvh64_loop_to_tri_hit(&mut w);
+
+        // Save pre-hit `tmax` & `cur_tri` for opaque-hit preservation.
+        w.push(vop1(0x01, 40, vgpr(3))); // v40 = old tmax
+        w.push(vop1(0x01, 43, vgpr(33))); // v43 = old hit_tri
+        w.push(vopc(0xC2, c_int(1), 34)); // vcc_lo = (1 == v34) (opaque?)
+        w.push(vop2(0x01, 3, vgpr(3), 28)); // opaque commit tmax
+        w.push(vop2(0x01, 33, vgpr(33), 36)); // opaque commit hit_tri
+        if mode == Mode::OpaqueArmMutatesAcc {
+            w.push(vop2(0x0F, 41, vgpr(41), 28)); // opaque path mutates v41!
+        }
+
+        w.push(sop1(0x03, 18, 126)); // s18 = exec_lo
+        w.push(vopc(0xD5, c_int(1), 34)); // v_cmpx_ne_u32 exec_lo, 1, v34
+        let br_merge = w.len();
+        w.push(sopp(0x08, 0)); // s_cbranch_execz -> tri_merge_block
+
+        // Separate user condition `s22 = (v0 == 7)` vs commit mask `vcc_lo = (v0 != 0)`.
+        w.extend(vop3(0x0C2, 22, c_int(7), vgpr(0), c_int(0)));
+        match mode {
+            Mode::BlocksMinF32Acc | Mode::OpaqueArmMutatesAcc => {
+                w.push(vop2(0x0F, 41, vgpr(41), 28)); // v_min_f32 v41, v41, v28 (cand_t)
+            }
+            Mode::BlocksCndmaskCandTAcc => {
+                w.extend(vop3(0x101, 41, vgpr(41), vgpr(28), 22)); // v_cndmask_b32 v41, v41, v28, s22
+            }
+            Mode::BlocksGuardedCndmaskCandTAcc => {
+                w.push(sop1(0x3C, 19, 22)); // s_and_saveexec_b32 s19, s22
+                w.extend(vop3(0x101, 41, vgpr(41), vgpr(28), 22)); // guarded v_cndmask_b32
+                w.push(sop1(0x03, 126, 19)); // s_mov_b32 exec_lo, s19
+            }
+            Mode::RawCurTriThroughMergePhi => {
+                w.push(vop1(0x01, 41, vgpr(36))); // raw cur_tri into v41!
+            }
+            Mode::TmaxMutatedViaMinF32 => {
+                w.push(vop2(0x0F, 3, vgpr(40), 28)); // v_min_f32 tmax, old_tmax, cand_t!
+            }
+        }
+        w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0))); // commit mask vcc_lo = (v0 != 0)
+        if mode != Mode::TmaxMutatedViaMinF32 {
+            w.push(vop2(0x01, 3, vgpr(40), 28)); // commit tmax
+        }
+        w.push(vop2(0x01, 33, vgpr(43), 36)); // commit hit_tri
+        let merge_word = w.len();
+        patch_branch_rel(&mut w, br_merge, 0x08, merge_word);
+        w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+
+        let miss_word = w.len();
+        patch_branch_rel(&mut w, br_miss, 0x08, miss_word);
+        w.push(sop1(0x03, 126, 17));
+        w.push(vop1(0x01, 14, vgpr(14)));
+        w.push(vop1(0x01, 15, vgpr(15)));
+        w.push(vop1(0x01, 13, vgpr(13)));
+        w.push(vop1(0x01, 3, vgpr(3)));
+        w.push(vop1(0x01, 33, vgpr(33)));
+        w.push(vop1(0x01, 41, vgpr(41)));
+        w.push(sop2(0x00, 20, 20, 128 + 1));
+        w.push(sopc(0x0A, 20, 128 + 2));
+        emit_branch_rel(&mut w, 0x05, loop_hdr_word);
+
+        w.extend(buffer_store_dword(3, 12));
+        w.extend(buffer_store_dword(33, 12));
+        w.extend(buffer_store_dword(41, 12));
+        w.push(0xBF81_0000);
+        let prog = NativeProgram { vgprs: 48, ..native(&w) };
+        let (dxil, rq) = lowered_native(&prog);
+        if expect_lift {
+            assert_eq!(rq.lifted, [1, 0], "{label} must lift, why={:?}", rq.why);
+            assert_dxil_valid(&dxil);
+        } else {
+            assert_eq!(rq.lifted, [0, 0], "{label} must bail, why={:?}", rq.why);
+            assert!(rq.why.is_some(), "{label} must report a skip reason");
+            assert!(!dxil.is_empty());
+        }
+    }
+}
+
+/// Phase 3 Pattern 3 (`val_has_explicit_read` & `read_old_dst_inactive`):
+/// - A dead staging VGPR header PHI overwritten under guard `g` post-loop and read ONLY
+///   under the exact same guard `g` before unconditional overwrite does not poison Pattern B,
+///   whereas an explicit read outside guard `g` still fails closed.
+/// - An inline same-guard scratch overwrite of a staged register before `v_cndmask_b32`
+///   still preserves opaque lanes, whereas a wider/unguarded scratch overwrite fails closed.
+#[test]
+fn dead_staging_header_phi_same_guard_overwrite_and_inline_inactive_old_dst() {
+    let _g = HwRt::on(true);
+
+    // Part A: Dead staging VGPR `v45` overwritten & read under same guard `g` post-loop vs unguarded read.
+    for (read_outside_guard, label) in [
+        (false, "dead staging v45 read only under same guard g post-loop"),
+        (true, "live staging v45 explicitly read after EXEC restore post-loop"),
+    ] {
+        let mut w = Vec::new();
+        push_bvh64_preheader(&mut w);
+        w.push(vop1(0x01, 45, c_int(0))); // pre-loop v45 init
+        w.push(s_mov_b32(20, 128));
+        let (loop_hdr_word, br_miss) = push_bvh64_loop_to_tri_hit(&mut w);
+
+        // Unconditionally overwrite staging v45 inside loop body before callback.
+        w.push(vop2(0x1B, 45, c_int(6), 13)); // v_and_b32 v45, 6, v13 (kills header PHI v45 in loop)
+        w.push(vop1(0x01, 40, vgpr(3)));
+        w.push(vop1(0x01, 43, vgpr(33)));
+        w.push(vop1(0x01, 45, vgpr(36))); // opaque stages cur_tri into v45
+        w.push(sop1(0x03, 18, 126));
+        w.push(vopc(0xD5, c_int(1), 34));
+        let br_merge = w.len();
+        w.push(sopp(0x08, 0));
+
+        // Callback commits via staging register `v45`.
+        w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0)));
+        w.push(vop2(0x01, 45, vgpr(43), 36)); // v_cndmask_b32 v45, old_hit_tri, cur_tri, vcc_lo
+        w.push(vop2(0x01, 3, vgpr(40), 28));
+        let merge_word = w.len();
+        patch_branch_rel(&mut w, br_merge, 0x08, merge_word);
+        w.push(sop1(0x03, 126, 18));
+        w.push(vop1(0x01, 33, vgpr(45))); // tri_merge_block copies staging v45 -> hit_tri v33
+
+        let miss_word = w.len();
+        patch_branch_rel(&mut w, br_miss, 0x08, miss_word);
+        w.push(sop1(0x03, 126, 17));
+        w.push(vop1(0x01, 14, vgpr(14)));
+        w.push(vop1(0x01, 15, vgpr(15)));
+        w.push(vop1(0x01, 13, vgpr(13)));
+        w.push(vop1(0x01, 3, vgpr(3)));
+        w.push(vop1(0x01, 33, vgpr(33)));
+        // No explicit read of `v45` in the latch: `v45` is kept as a header PHI solely
+        // via the post-loop guarded overwrite's implicit `old_dst` read (or explicit read).
+        w.push(sop2(0x00, 20, 20, 128 + 1));
+        w.push(sopc(0x0A, 20, 128 + 2));
+        emit_branch_rel(&mut w, 0x05, loop_hdr_word);
+
+        // Post-loop: overwrite `v45` under guard `g`, read `v45` under same guard `g`.
+        w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0)));
+        w.push(sop1(0x3C, 19, 106)); // s_and_saveexec_b32 s19, vcc_lo (guard g)
+        w.push(vop1(0x01, 45, vgpr(0))); // full 32-bit guarded write to v45
+        w.push(vop2(0x25, 44, vgpr(45), 33)); // explicit read of v45 under exact same guard g
+        w.push(sop1(0x03, 126, 19)); // restore EXEC
+        if read_outside_guard {
+            // Explicit read of v45 on inactive-g lanes observes the loop's v45 value!
+            w.extend(buffer_store_dword(45, 12));
+        } else {
+            w.push(vop1(0x01, 45, c_int(0))); // unconditional overwrite kills remaining inactive lanes
+            w.extend(buffer_store_dword(44, 12));
+        }
+        w.extend(buffer_store_dword(3, 12));
+        w.extend(buffer_store_dword(33, 12));
+        w.push(0xBF81_0000);
+
+        let prog = NativeProgram { vgprs: 48, ..native(&w) };
+        let (dxil, rq) = lowered_native(&prog);
+        if !read_outside_guard {
+            assert_eq!(rq.lifted, [1, 0], "{label} must lift, why={:?}", rq.why);
+            assert_dxil_valid(&dxil);
+        } else {
+            assert_eq!(rq.lifted, [0, 0], "{label} must bail, why={:?}", rq.why);
+            assert!(
+                rq.why
+                    .as_deref()
+                    .is_some_and(|s| s.contains("callback commit cndmask has mismatched attribute kind or invalid old value")),
+                "{label}: unexpected skip reason {:?}",
+                rq.why
+            );
+            assert!(!dxil.is_empty());
+        }
+    }
+
+    // Part B: Inline callback same-guard scratch overwrite before `v_cndmask_b32` vs wider-guard clobber.
+    for (wider_clobber, label) in [
+        (false, "inline same-guard scratch write before commit cndmask preserves opaque"),
+        (true, "inline pre-callback wider scratch write clobbers opaque lanes"),
+    ] {
+        let mut w = Vec::new();
+        push_bvh64_preheader(&mut w);
+        w.push(s_mov_b32(20, 128));
+        let (loop_hdr_word, br_miss) = push_bvh64_loop_to_tri_hit(&mut w);
+
+        w.push(vop1(0x01, 40, vgpr(3))); // old tmax
+        w.push(vop1(0x01, 43, vgpr(33))); // old hit_tri
+        w.push(vopc(0xC2, c_int(1), 34));
+        w.push(vop2(0x01, 3, vgpr(3), 28)); // opaque tmax
+        w.push(vop2(0x01, 33, vgpr(33), 36)); // opaque hit_tri
+        if wider_clobber {
+            // Clobber v33 on opaque lanes BEFORE entering the non-opaque callback!
+            w.push(vop1(0x01, 33, c_int(7)));
+        }
+        w.push(sop1(0x03, 18, 126));
+        w.push(vopc(0xD5, c_int(1), 34)); // inline callback entry guard
+        if !wider_clobber {
+            // Same-guard scratch write to v33 inside callback (inactive opaque lanes untouched!).
+            w.push(vop1(0x01, 33, c_int(7)));
+        }
+        w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0)));
+        w.push(vop2(0x01, 33, vgpr(43), 36)); // v_cndmask_b32 v33, old_hit_tri, cur_tri, vcc_lo
+        w.push(vop2(0x01, 3, vgpr(40), 28));
+        w.push(sop1(0x03, 126, 18));
+
+        push_bvh64_latch(&mut w, loop_hdr_word, br_miss);
+        w.extend(buffer_store_dword(3, 12));
+        w.extend(buffer_store_dword(33, 12));
+        w.push(0xBF81_0000);
+
+        let prog = NativeProgram { vgprs: 48, ..native(&w) };
+        let (dxil, rq) = lowered_native(&prog);
+        if !wider_clobber {
+            assert_eq!(rq.lifted, [1, 0], "{label} must lift, why={:?}", rq.why);
+            assert_dxil_valid(&dxil);
+        } else {
+            assert_eq!(rq.lifted, [0, 0], "{label} must bail, why={:?}", rq.why);
+            assert!(
+                rq.why
+                    .as_deref()
+                    .is_some_and(|s| s.contains("guarded callback commit cndmask does not preserve opaque committed value")),
+                "{label}: unexpected skip reason {:?}",
+                rq.why
+            );
+            assert!(!dxil.is_empty());
+        }
+    }
+}
+
+/// Phase 3 Pattern 4 & `find_callback_accumulator_next` soundness:
+/// - A `cur_tri` header PHI read inside the callback solely as a pre-bound candidate
+///   attribute is NOT misclassified as an accumulator.
+/// - A `merge_block` PHI modified on the non-callback (opaque) arm is never misclassified
+///   as a callback-only accumulator.
+#[test]
+fn callback_prebound_cand_phi_and_non_dominating_accumulator_enforcement() {
+    let _g = HwRt::on(true);
+
+    // 1. Positive: `v36` (`cur_tri`) carried as a header PHI and read inside callback only
+    //    as `cand_tris` lifts cleanly without hitting the non-dominating accumulator check.
+    {
+        let mut w = Vec::new();
+        push_bvh64_preheader(&mut w);
+        w.push(vop1(0x01, 36, c_int(0))); // pre-loop init so v36 is a header PHI
+        w.push(s_mov_b32(20, 128));
+        let (loop_hdr_word, br_miss) = push_bvh64_loop_to_tri_hit(&mut w);
+
+        w.push(vop1(0x01, 40, vgpr(3)));
+        w.push(vop1(0x01, 43, vgpr(33)));
+        w.push(vopc(0xC2, c_int(1), 34));
+        w.push(vop2(0x01, 3, vgpr(3), 28));
+        w.push(vop2(0x01, 33, vgpr(33), 36));
+        w.push(sop1(0x03, 18, 126));
+        w.push(vopc(0xD5, c_int(1), 34));
+        let br_merge = w.len();
+        w.push(sopp(0x08, 0));
+
+        w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0)));
+        w.push(vop2(0x01, 33, vgpr(43), 36)); // reads pre-bound cand_tri v36
+        w.push(vop2(0x01, 3, vgpr(40), 28));
+        let merge_word = w.len();
+        patch_branch_rel(&mut w, br_merge, 0x08, merge_word);
+        w.push(sop1(0x03, 126, 18));
+
+        let miss_word = w.len();
+        patch_branch_rel(&mut w, br_miss, 0x08, miss_word);
+        w.push(sop1(0x03, 126, 17));
+        w.push(vop1(0x01, 14, vgpr(14)));
+        w.push(vop1(0x01, 15, vgpr(15)));
+        w.push(vop1(0x01, 13, vgpr(13)));
+        w.push(vop1(0x01, 3, vgpr(3)));
+        w.push(vop1(0x01, 33, vgpr(33)));
+        w.push(vop1(0x01, 36, vgpr(36))); // back-edge keeps v36 as a header PHI
+        w.push(sop2(0x00, 20, 20, 128 + 1));
+        w.push(sopc(0x0A, 20, 128 + 2));
+        emit_branch_rel(&mut w, 0x05, loop_hdr_word);
+
+        w.extend(buffer_store_dword(3, 12));
+        w.extend(buffer_store_dword(33, 12));
+        w.push(0xBF81_0000);
+        let prog = NativeProgram { vgprs: 48, ..native(&w) };
+        let (dxil, rq) = lowered_native(&prog);
+        assert_eq!(rq.lifted, [1, 0], "pre-bound cur_tri PHI must lift, why={:?}", rq.why);
+        assert_dxil_valid(&dxil);
+    }
+
+    // 2. Negative: genuine user accumulator read in callback and modified on BOTH opaque arm
+    //    and callback arm of `tri_merge_block` PHI must NOT be misclassified as callback-only.
+    {
+        let mut w = Vec::new();
+        push_bvh64_preheader(&mut w);
+        w.push(vop1(0x01, 41, c_int(0))); // user counter v41
+        w.push(s_mov_b32(20, 128));
+        let (loop_hdr_word, br_miss) = push_bvh64_loop_to_tri_hit(&mut w);
+
+        w.push(vop1(0x01, 40, vgpr(3)));
+        w.push(vop1(0x01, 43, vgpr(33)));
+        w.push(vopc(0xC2, c_int(1), 34));
+        w.push(vop2(0x01, 3, vgpr(3), 28));
+        w.push(vop2(0x01, 33, vgpr(33), 36));
+        w.push(vop2(0x25, 41, c_int(2), 41)); // opaque path modifies v41 (+2)!
+        w.push(sop1(0x03, 18, 126));
+        w.push(vopc(0xD5, c_int(1), 34));
+        let br_merge = w.len();
+        w.push(sopp(0x08, 0));
+
+        w.push(vop2(0x25, 41, c_int(1), 41)); // callback path modifies v41 (+1)!
+        w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0)));
+        w.push(vop2(0x01, 33, vgpr(43), 36));
+        w.push(vop2(0x01, 3, vgpr(40), 28));
+        let merge_word = w.len();
+        patch_branch_rel(&mut w, br_merge, 0x08, merge_word);
+        w.push(sop1(0x03, 126, 18));
+
+        let miss_word = w.len();
+        patch_branch_rel(&mut w, br_miss, 0x08, miss_word);
+        w.push(sop1(0x03, 126, 17));
+        w.push(vop1(0x01, 14, vgpr(14)));
+        w.push(vop1(0x01, 15, vgpr(15)));
+        w.push(vop1(0x01, 13, vgpr(13)));
+        w.push(vop1(0x01, 3, vgpr(3)));
+        w.push(vop1(0x01, 33, vgpr(33)));
+        w.push(vop1(0x01, 41, vgpr(41)));
+        w.push(sop2(0x00, 20, 20, 128 + 1));
+        w.push(sopc(0x0A, 20, 128 + 2));
+        emit_branch_rel(&mut w, 0x05, loop_hdr_word);
+
+        w.extend(buffer_store_dword(3, 12));
+        w.extend(buffer_store_dword(33, 12));
+        w.extend(buffer_store_dword(41, 12));
+        w.push(0xBF81_0000);
+        let prog = NativeProgram { vgprs: 48, ..native(&w) };
+        let (dxil, rq) = lowered_native(&prog);
+        assert_eq!(
+            rq.lifted, [0, 0],
+            "opaque-modified merge PHI must not lift as callback-only accumulator, why={:?}",
+            rq.why
+        );
+        assert!(rq.why.is_some());
+        assert!(!dxil.is_empty());
+    }
+}
+
+/// Dynamic-opacity callback entry via `s_xor_b32(v_cmp_eq_u32(1, v_opaque), -1)` +
+/// `s_and_saveexec_b32` lifts cleanly, while inverting an unrelated compare fails closed.
+#[test]
+fn s_and_saveexec_inverted_opacity_callback_entry_lifts_and_rejects_unrelated() {
+    let _g = HwRt::on(true);
+
+    for (use_real_opacity, label) in [
+        (true, "s_and_saveexec_b32 on !(1 == v_and_or_b32(tri_dw12, 1, flags))"),
+        (false, "s_and_saveexec_b32 on unrelated !(1 == v0)"),
+    ] {
+        let mut w = Vec::new();
+        push_bvh64_preheader(&mut w);
+        w.push(vop1(0x01, 41, c_int(0))); // callback-only accumulator v41
+        w.push(s_mov_b32(20, 128));
+        let (loop_hdr_word, br_miss) = push_bvh64_loop_to_tri_hit(&mut w);
+
+        // Compute `v34 = v_and_or_b32(v24, 1, 0)` (tri opacity from `tri_dw12_vals`).
+        w.extend(vop3(0x371, 34, vgpr(24), c_int(1), c_int(0)));
+        if use_real_opacity {
+            w.push(vopc(0xC2, c_int(1), 34)); // v_cmp_eq_u32 vcc_lo, 1, v34
+        } else {
+            w.push(vopc(0xC2, c_int(1), 0)); // unrelated v_cmp_eq_u32 vcc_lo, 1, v0
+        }
+        w.push(vop1(0x01, 40, vgpr(3)));
+        w.push(vop1(0x01, 43, vgpr(33)));
+        w.push(vop2(0x01, 3, vgpr(3), 28)); // opaque commit tmax
+        w.push(vop2(0x01, 33, vgpr(33), 36)); // opaque commit hit_tri
+        w.push(sop2(0x12, 22, 106, 193)); // s_xor_b32 s22, vcc_lo, -1 (!is_opaque)
+        w.push(sop1(0x3C, 18, 22)); // s_and_saveexec_b32 s18, s22
+        let br_merge = w.len();
+        w.push(sopp(0x08, 0)); // s_cbranch_execz -> tri_merge_block
+
+        // Non-opaque callback commits on `v0 != 0`.
+        w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0)));
+        w.push(vop2(0x01, 3, vgpr(40), 28));
+        w.push(vop2(0x01, 33, vgpr(43), 36));
+        w.push(vop2(0x25, 41, c_int(1), 41)); // callback-only accumulator so no-cb path would bail
+        let merge_word = w.len();
+        patch_branch_rel(&mut w, br_merge, 0x08, merge_word);
+        w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+
+        let miss_word = w.len();
+        patch_branch_rel(&mut w, br_miss, 0x08, miss_word);
+        w.push(sop1(0x03, 126, 17));
+        w.push(vop1(0x01, 14, vgpr(14)));
+        w.push(vop1(0x01, 15, vgpr(15)));
+        w.push(vop1(0x01, 13, vgpr(13)));
+        w.push(vop1(0x01, 3, vgpr(3)));
+        w.push(vop1(0x01, 33, vgpr(33)));
+        w.push(vop1(0x01, 41, vgpr(41)));
+        w.push(sop2(0x00, 20, 20, 128 + 1));
+        w.push(sopc(0x0A, 20, 128 + 2));
+        emit_branch_rel(&mut w, 0x05, loop_hdr_word);
+
+        w.extend(buffer_store_dword(3, 12));
+        w.extend(buffer_store_dword(33, 12));
+        w.extend(buffer_store_dword(41, 12));
+        w.push(0xBF81_0000);
+        let prog = NativeProgram { vgprs: 48, ..native(&w) };
+        let (dxil, rq) = lowered_native(&prog);
+        if use_real_opacity {
+            assert_eq!(rq.lifted, [1, 0], "{label} must lift, why={:?}", rq.why);
+            assert_dxil_valid(&dxil);
+        } else {
+            assert_eq!(rq.lifted, [0, 0], "{label} must bail, why={:?}", rq.why);
+            assert!(rq.why.is_some());
+            assert!(!dxil.is_empty());
+        }
+    }
+}
