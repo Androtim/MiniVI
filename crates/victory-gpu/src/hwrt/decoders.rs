@@ -148,8 +148,52 @@ fn le_u32(bytes: &[u8], byte_off: usize) -> Option<u32> {
 
 pub(super) const MAX_DECODE_READ_BYTES: usize = 64 << 20;
 
+/// Maximum retained capacity of a per-thread decode/scan scratch buffer (4 MiB).
+const SCRATCH_KEEP_BYTES: usize = 4 << 20;
+
+thread_local! {
+    static DECODE_SCRATCH_A: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    static DECODE_SCRATCH_B: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn prepare_scratch(buf: &mut Vec<u8>, bytes: usize) -> Option<()> {
+    if bytes > MAX_DECODE_READ_BYTES {
+        return None;
+    }
+    if buf.len() < bytes {
+        buf.try_reserve(bytes - buf.len()).ok()?;
+        buf.resize(bytes, 0);
+    } else {
+        buf.truncate(bytes);
+    }
+    Some(())
+}
+
+fn trim_scratch(buf: &mut Vec<u8>) {
+    buf.clear();
+    if buf.capacity() > SCRATCH_KEEP_BYTES {
+        buf.shrink_to(SCRATCH_KEEP_BYTES);
+    }
+}
+
+/// Runs `f` on a bounded thread-local scratch slice of `bytes` length without per-call heap
+/// allocations or zero-fill overhead when warm.
+pub(super) fn with_scan_scratch<R>(bytes: usize, f: impl FnOnce(&mut [u8]) -> R) -> Option<R> {
+    if bytes > MAX_DECODE_READ_BYTES {
+        return None;
+    }
+    DECODE_SCRATCH_A.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        prepare_scratch(&mut buf, bytes)?;
+        let out = f(&mut buf[..bytes]);
+        trim_scratch(&mut buf);
+        Some(out)
+    })
+}
+
 /// Allocates `bytes` zero-initialized bytes when bounded and memory is available,
 /// returning `None` on oversized/untrusted counts instead of aborting on OOM.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn alloc_zeroed(bytes: usize) -> Option<Vec<u8>> {
     if bytes > MAX_DECODE_READ_BYTES {
         return None;
@@ -168,18 +212,16 @@ fn try_reserve_stage(stage: &mut Vec<u8>, extra: usize) -> Option<()> {
 }
 
 /// Copies the longest readable contiguous prefix up to `max_bytes` from `addr`
-/// via [`crate::host::read_into`] so later parsing runs on an owned buffer.
-fn read_prefix_into(addr: u64, max_bytes: usize) -> Vec<u8> {
-    if addr == 0 || max_bytes == 0 {
-        return Vec::new();
+/// into `out` via [`crate::host::read_into`] and returns the byte count read.
+fn read_prefix_into_slice(addr: u64, out: &mut [u8]) -> usize {
+    if addr == 0 || out.is_empty() {
+        return 0;
     }
-    let Some(mut out) = alloc_zeroed(max_bytes) else {
-        return Vec::new();
-    };
-    if crate::host::read_into(addr as *const u8, &mut out) {
-        return out;
+    if crate::host::read_into(addr as *const u8, out) {
+        return out.len();
     }
     const PAGE: usize = 4096;
+    let max_bytes = out.len();
     let mut done = 0usize;
     while done < max_bytes {
         let cur = (addr as usize).wrapping_add(done);
@@ -190,6 +232,20 @@ fn read_prefix_into(addr: u64, max_bytes: usize) -> Vec<u8> {
         }
         done += chunk;
     }
+    done
+}
+
+/// Copies the longest readable contiguous prefix up to `max_bytes` from `addr`
+/// via [`crate::host::read_into`] so later parsing runs on an owned buffer.
+#[cfg_attr(not(test), allow(dead_code))]
+fn read_prefix_into(addr: u64, max_bytes: usize) -> Vec<u8> {
+    if addr == 0 || max_bytes == 0 {
+        return Vec::new();
+    }
+    let Some(mut out) = alloc_zeroed(max_bytes) else {
+        return Vec::new();
+    };
+    let done = read_prefix_into_slice(addr, &mut out);
     out.truncate(done);
     out
 }
@@ -231,92 +287,161 @@ pub(super) fn decode_title_meshlet_ib(
     let packed_tris_off = 12usize.checked_add((num_meshlets as usize).checked_mul(16)?)?;
     let vertex_indices_off =
         packed_tris_off.checked_add((num_packed_tris as usize).checked_mul(4)?)?;
-    let mut header_and_tris = alloc_zeroed(vertex_indices_off)?;
-    if !crate::host::read_into(ib as *const u8, &mut header_and_tris) {
-        return None;
-    }
-
-    const MAX_VI_U16S: u32 = 0x1_FFFF + 0x7F + 1;
-    let mut needed_u16s = 0u32;
-    for t in 0..tris as usize {
-        let packed = le_u32(&header_and_tris, packed_tris_off + t * 4)?;
-        let max_loc = (packed & 0x7F)
-            .max((packed >> 7) & 0x7F)
-            .max((packed >> 14) & 0x7F);
-        let meshlet_id = (packed >> 21) & 0x7FF;
-        if meshlet_id >= num_meshlets {
-            continue;
-        }
-        let m_off = 12usize + (meshlet_id as usize) * 16;
-        let m0 = le_u32(&header_and_tris, m_off)?;
-        let m1 = le_u32(&header_and_tris, m_off + 4)?;
-        let base_vi = ((m0 << 2) & 0x1_0000) | (m1 & 0xFFFF);
-        let end = base_vi.saturating_add(max_loc).saturating_add(1).min(MAX_VI_U16S);
-        needed_u16s = needed_u16s.max(end);
-    }
-    let vi_addr = ib.checked_add(vertex_indices_off as u64)?;
-    let vi_bytes = read_prefix_into(vi_addr, (needed_u16s as usize).checked_mul(2)?);
-    let max_vi_u16s = (vi_bytes.len() / 2) as u32;
-    if max_vi_u16s == 0 {
-        return None;
-    }
-
     let stage_bytes = (tris as usize).checked_mul(6)?;
-    try_reserve_stage(stage, stage_bytes)?;
-    let stage_off = align_stage(stage);
-    let mut bad_tris = 0u32;
+    let vi_addr = ib.checked_add(vertex_indices_off as u64)?;
 
-    for t in 0..tris as usize {
-        let packed = le_u32(&header_and_tris, packed_tris_off + t * 4)?;
-        let i0_loc = packed & 0x7F;
-        let i1_loc = (packed >> 7) & 0x7F;
-        let i2_loc = (packed >> 14) & 0x7F;
-        let meshlet_id = (packed >> 21) & 0x7FF;
-        if meshlet_id >= num_meshlets {
-            bad_tris += 1;
-            stage.extend_from_slice(&[0u8; 6]);
-            continue;
+    with_scan_scratch(vertex_indices_off, |header_and_tris| {
+        if !crate::host::read_into(ib as *const u8, header_and_tris) {
+            return None;
         }
-        let m_off = 12usize + (meshlet_id as usize) * 16;
-        let m0 = le_u32(&header_and_tris, m_off)?;
-        let m1 = le_u32(&header_and_tris, m_off + 4)?;
-        let base_vi = ((m0 << 2) & 0x1_0000) | (m1 & 0xFFFF);
-        let max_loc = i0_loc.max(i1_loc).max(i2_loc);
-        if base_vi + max_loc >= max_vi_u16s {
-            bad_tris += 1;
-            stage.extend_from_slice(&[0u8; 6]);
-            continue;
+        const MAX_VI_U16S: u32 = 0x1_FFFF + 0x7F + 1;
+        let mut needed_u16s = 0u32;
+        for t in 0..tris as usize {
+            let packed = le_u32(header_and_tris, packed_tris_off + t * 4)?;
+            let max_loc = (packed & 0x7F)
+                .max((packed >> 7) & 0x7F)
+                .max((packed >> 14) & 0x7F);
+            let meshlet_id = (packed >> 21) & 0x7FF;
+            if meshlet_id >= num_meshlets {
+                continue;
+            }
+            let m_off = 12usize + (meshlet_id as usize) * 16;
+            let m0 = le_u32(header_and_tris, m_off)?;
+            let m1 = le_u32(header_and_tris, m_off + 4)?;
+            let base_vi = ((m0 << 2) & 0x1_0000) | (m1 & 0xFFFF);
+            let end = base_vi.saturating_add(max_loc).saturating_add(1).min(MAX_VI_U16S);
+            needed_u16s = needed_u16s.max(end);
         }
-        let mut v0 = le_u16(&vi_bytes, ((base_vi + i0_loc) as usize) * 2)?;
-        let v1 = le_u16(&vi_bytes, ((base_vi + i1_loc) as usize) * 2)?;
-        let mut v2 = le_u16(&vi_bytes, ((base_vi + i2_loc) as usize) * 2)?;
-        if flip_winding {
-            std::mem::swap(&mut v0, &mut v2);
+        let needed_bytes = (needed_u16s as usize).checked_mul(2)?;
+        DECODE_SCRATCH_B.with(|cell| {
+            let mut vi_buf = cell.borrow_mut();
+            prepare_scratch(&mut vi_buf, needed_bytes)?;
+            let read_len = read_prefix_into_slice(vi_addr, &mut vi_buf[..needed_bytes]);
+            let vi_bytes = &vi_buf[..read_len];
+            let max_vi_u16s = (vi_bytes.len() / 2) as u32;
+            if max_vi_u16s == 0 {
+                trim_scratch(&mut vi_buf);
+                return None;
+            }
+
+            if try_reserve_stage(stage, stage_bytes).is_none() {
+                trim_scratch(&mut vi_buf);
+                return None;
+            }
+            let stage_off = align_stage(stage);
+            let start = stage.len();
+            stage.resize(start + stage_bytes, 0);
+            let dst = &mut stage[start..start + stage_bytes];
+            let mut bad_tris = 0u32;
+
+            for (t, out_tri) in dst.chunks_exact_mut(6).enumerate() {
+                let Some(packed) = le_u32(header_and_tris, packed_tris_off + t * 4) else {
+                    stage.truncate(start);
+                    trim_scratch(&mut vi_buf);
+                    return None;
+                };
+                let i0_loc = packed & 0x7F;
+                let i1_loc = (packed >> 7) & 0x7F;
+                let i2_loc = (packed >> 14) & 0x7F;
+                let meshlet_id = (packed >> 21) & 0x7FF;
+                if meshlet_id >= num_meshlets {
+                    bad_tris += 1;
+                    continue;
+                }
+                let m_off = 12usize + (meshlet_id as usize) * 16;
+                let (Some(m0), Some(m1)) =
+                    (le_u32(header_and_tris, m_off), le_u32(header_and_tris, m_off + 4))
+                else {
+                    stage.truncate(start);
+                    trim_scratch(&mut vi_buf);
+                    return None;
+                };
+                let base_vi = ((m0 << 2) & 0x1_0000) | (m1 & 0xFFFF);
+                let max_loc = i0_loc.max(i1_loc).max(i2_loc);
+                if base_vi + max_loc >= max_vi_u16s {
+                    bad_tris += 1;
+                    continue;
+                }
+                let (Some(mut v0), Some(v1), Some(mut v2)) = (
+                    le_u16(vi_bytes, ((base_vi + i0_loc) as usize) * 2),
+                    le_u16(vi_bytes, ((base_vi + i1_loc) as usize) * 2),
+                    le_u16(vi_bytes, ((base_vi + i2_loc) as usize) * 2),
+                ) else {
+                    stage.truncate(start);
+                    trim_scratch(&mut vi_buf);
+                    return None;
+                };
+                if flip_winding {
+                    std::mem::swap(&mut v0, &mut v2);
+                }
+                let tri = [u32::from(v0), u32::from(v1), u32::from(v2)];
+                if sane_triangle(tri, vertex_count) != tri {
+                    bad_tris += 1;
+                    continue;
+                }
+                out_tri[0..2].copy_from_slice(&v0.to_le_bytes());
+                out_tri[2..4].copy_from_slice(&v1.to_le_bytes());
+                out_tri[4..6].copy_from_slice(&v2.to_le_bytes());
+            }
+            trim_scratch(&mut vi_buf);
+            if bad_tris > 0 {
+                static BAD_MESHLET: AtomicU64 = AtomicU64::new(0);
+                if BAD_MESHLET.fetch_add(1, Ordering::Relaxed) < 8 {
+                    tracing::warn!(
+                        ib = format_args!("{ib_va:#x}"),
+                        tris,
+                        bad_tris,
+                        num_meshlets,
+                        vertex_count,
+                        "hwrt: meshlet IB had out-of-range triangles (degenerated)"
+                    );
+                }
+            }
+            Some((stage_off, tris * 3))
+        })
+    })
+    .flatten()
+}
+
+#[inline(always)]
+fn decode_quant24_loop(
+    vb_bytes: &[u8],
+    stride_usize: usize,
+    bias: [f32; 3],
+    scale: [f32; 3],
+    dst: &mut [u8],
+    permute: impl Fn(f32, f32, f32) -> [f32; 3],
+) -> [f32; 3] {
+    let mut first_pos = [0.0f32; 3];
+    for (i, out_v) in dst.chunks_exact_mut(12).enumerate() {
+        let off = i * stride_usize;
+        let w0 = u32::from_le_bytes([
+            vb_bytes[off],
+            vb_bytes[off + 1],
+            vb_bytes[off + 2],
+            vb_bytes[off + 3],
+        ]);
+        let w1 = u32::from_le_bytes([
+            vb_bytes[off + 4],
+            vb_bytes[off + 5],
+            vb_bytes[off + 6],
+            vb_bytes[off + 7],
+        ]);
+        let q0 = w0 >> 8;
+        let q1 = ((w1 & 0xFFFF) << 8) | (w0 & 0xFF);
+        let q2 = w1 >> 16;
+        let a = scale[0].mul_add(q0 as f32, bias[0]);
+        let b = scale[1].mul_add(q1 as f32, bias[1]);
+        let c = scale[2].mul_add(q2 as f32, bias[2]);
+        let pos = sane_position(permute(a, b, c));
+        if i == 0 {
+            first_pos = pos;
         }
-        let tri = [u32::from(v0), u32::from(v1), u32::from(v2)];
-        if sane_triangle(tri, vertex_count) != tri {
-            bad_tris += 1;
-            stage.extend_from_slice(&[0u8; 6]);
-            continue;
-        }
-        stage.extend_from_slice(&v0.to_le_bytes());
-        stage.extend_from_slice(&v1.to_le_bytes());
-        stage.extend_from_slice(&v2.to_le_bytes());
+        out_v[0..4].copy_from_slice(&pos[0].to_le_bytes());
+        out_v[4..8].copy_from_slice(&pos[1].to_le_bytes());
+        out_v[8..12].copy_from_slice(&pos[2].to_le_bytes());
     }
-    if bad_tris > 0 {
-        static BAD_MESHLET: AtomicU64 = AtomicU64::new(0);
-        if BAD_MESHLET.fetch_add(1, Ordering::Relaxed) < 8 {
-            tracing::warn!(
-                ib = format_args!("{ib_va:#x}"),
-                tris,
-                bad_tris,
-                num_meshlets,
-                vertex_count,
-                "hwrt: meshlet IB had out-of-range triangles (degenerated)"
-            );
-        }
-    }
-    Some((stage_off, tris * 3))
+    first_pos
 }
 
 /// Decodes a console 24-24-16 quantized 3D vertex buffer (`VertexFormat == 16`,
@@ -342,12 +467,12 @@ pub(super) fn decode_title_quant24_vb(
             .checked_add(8)?,
     )
     .ok()?;
-    let mut hdr = [0u8; 32];
-    if !crate::host::read_into((vb_va - 0x20) as *const u8, &mut hdr) {
+    let stage_bytes = (vcount as usize).checked_mul(12)?;
+    if stage_bytes > MAX_DECODE_READ_BYTES {
         return None;
     }
-    let mut vb_bytes = alloc_zeroed(vbytes)?;
-    if !crate::host::read_into(vb_va as *const u8, &mut vb_bytes) {
+    let mut hdr = [0u8; 32];
+    if !crate::host::read_into((vb_va - 0x20) as *const u8, &mut hdr) {
         return None;
     }
     let bias = [
@@ -365,34 +490,24 @@ pub(super) fn decode_title_quant24_vb(
         return None;
     }
 
-    let stage_bytes = (vcount as usize).checked_mul(12)?;
-    try_reserve_stage(stage, stage_bytes)?;
-    let stage_off = align_stage(stage);
-    let mut first_pos = [0.0f32; 3];
     let stride_usize = actual_stride as usize;
-    for i in 0..vcount as usize {
-        let off = i * stride_usize;
-        let w0 = le_u32(&vb_bytes, off)?;
-        let w1 = le_u32(&vb_bytes, off + 4)?;
-        let q0 = w0 >> 8;
-        let q1 = ((w1 & 0xFFFF) << 8) | (w0 & 0xFF);
-        let q2 = w1 >> 16;
-        let a = scale[0].mul_add(q0 as f32, bias[0]);
-        let b = scale[1].mul_add(q1 as f32, bias[1]);
-        let c = scale[2].mul_add(q2 as f32, bias[2]);
-        let pos = sane_position(match swizzle {
-            0 => [c, b, a],
-            1 => [b, c, a],
-            _ => [a, b, c],
-        });
-        if i == 0 {
-            first_pos = pos;
+    with_scan_scratch(vbytes, |vb_bytes| {
+        if !crate::host::read_into(vb_va as *const u8, vb_bytes) {
+            return None;
         }
-        stage.extend_from_slice(&pos[0].to_le_bytes());
-        stage.extend_from_slice(&pos[1].to_le_bytes());
-        stage.extend_from_slice(&pos[2].to_le_bytes());
-    }
-    Some((stage_off, bias, scale, swizzle, first_pos))
+        try_reserve_stage(stage, stage_bytes)?;
+        let stage_off = align_stage(stage);
+        let start = stage.len();
+        stage.resize(start + stage_bytes, 0);
+        let dst = &mut stage[start..start + stage_bytes];
+        let first_pos = match swizzle {
+            0 => decode_quant24_loop(vb_bytes, stride_usize, bias, scale, dst, |a, b, c| [c, b, a]),
+            1 => decode_quant24_loop(vb_bytes, stride_usize, bias, scale, dst, |a, b, c| [b, c, a]),
+            _ => decode_quant24_loop(vb_bytes, stride_usize, bias, scale, dst, |a, b, c| [a, b, c]),
+        };
+        Some((stage_off, bias, scale, swizzle, first_pos))
+    })
+    .flatten()
 }
 
 #[cfg(test)]
@@ -494,6 +609,22 @@ mod tests {
         assert_eq!(scale, [1.0, 2.0, 4.0]);
         assert_eq!(swizzle, 2);
         assert_eq!(first, [11.0, 42.0, 123.0]);
+
+        // Verify hoisted swizzle 0 ([c, b, a]) and swizzle 1 ([b, c, a]) match exact permutations.
+        words[3] = 0;
+        let mut stage_s0 = Vec::new();
+        let (_, _, _, sw0, first_s0) =
+            decode_title_quant24_vb(vb_va, 1, 8, &mut stage_s0).unwrap();
+        assert_eq!(sw0, 0);
+        assert_eq!(first_s0, [123.0, 42.0, 11.0]);
+
+        words[3] = 1;
+        let mut stage_s1 = Vec::new();
+        let (_, _, _, sw1, first_s1) =
+            decode_title_quant24_vb(vb_va, 1, 8, &mut stage_s1).unwrap();
+        assert_eq!(sw1, 1);
+        assert_eq!(first_s1, [42.0, 123.0, 11.0]);
+        words[3] = 2;
 
         // Huge scale causes sane_position to replace coordinates with quiet NaN.
         words[4] = 1e10f32.to_bits();

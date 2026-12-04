@@ -33,9 +33,10 @@ use crate::object::{E_INVALIDARG, HRESULT, S_OK, This};
 
 use budget::{
     AsPool, BLAS_EVICT_DOWN_TO, BLAS_EVICT_PER_FRAME, BLAS_KEEP_FRAMES, BUDGET_LOOK_FRAMES,
-    BUILD_BYTES_PER_FRAME, BUILDS_PER_FRAME, Backlog, BlasJob, BlasLru, BlasMemory, Budget, CAPS,
-    CHUNK_BUILDS, CHUNK_BYTES, LeasePool, Ledger, LiveBlas, REFITS_PER_FRAME, REMAP_HLSL, chunks,
-    marked, parse_blas_budget_override, resolve_blas_budget, table_entries,
+    BUILD_BYTES_PER_FRAME, BUILDS_PER_FRAME, Backlog, BlasHashTable, BlasJob, BlasLru, BlasMemory,
+    Budget, CAPS, CHUNK_BUILDS, CHUNK_BYTES, LeasePool, Ledger, LiveBlas, PATCH_TABLE_HLSL,
+    REFITS_PER_FRAME, REMAP_HLSL, TLAS_POOL_SPARE, choose_table_cap, chunks, marked_chunked,
+    parse_blas_budget_override, resolve_blas_budget, should_read_stats, should_sample_feedback,
 };
 use decoders::{
     DecodedIb, MESHLET_CACHE_BYTES, MeshletCache, decode_title_meshlet_ib, decode_title_quant24_vb,
@@ -153,7 +154,7 @@ pub fn active() -> bool {
 }
 
 enum HwRtOp {
-    Build(Vec<OwnedBuild>),
+    Build(Vec<Arc<OwnedBuild>>),
     Copy { dest: u64, src: u64, mode: u32 },
 }
 
@@ -180,36 +181,52 @@ enum GeomKey {
     },
 }
 
+fn geom_key_from_desc(g: &D3D12_RAYTRACING_GEOMETRY_DESC, index_buffer: u64) -> GeomKey {
+    if g.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
+        // SAFETY: `Type == TRIANGLES`.
+        let tri = unsafe { &g.Anonymous.Triangles };
+        GeomKey::Triangles {
+            flags: g.Flags.0,
+            has_transform: tri.Transform3x4 != 0,
+            index_format: tri.IndexFormat.0,
+            vertex_format: tri.VertexFormat.0,
+            index_count: tri.IndexCount,
+            vertex_count: tri.VertexCount,
+            index_buffer,
+        }
+    } else {
+        // SAFETY: `Type == PROCEDURAL_PRIMITIVE_AABBS`.
+        let aabb = unsafe { &g.Anonymous.AABBs };
+        GeomKey::Aabbs {
+            flags: g.Flags.0,
+            count: aabb.AABBCount,
+        }
+    }
+}
+
+fn geom_keys_match(
+    keys: &[GeomKey],
+    geoms: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+    topology: &[u64],
+) -> bool {
+    keys.len() == geoms.len()
+        && geoms.len() == topology.len()
+        && keys
+            .iter()
+            .zip(geoms.iter().zip(topology))
+            .all(|(k, (g, &ib))| *k == geom_key_from_desc(g, ib))
+}
+
 fn geom_keys_from_descs(
     geoms: &[D3D12_RAYTRACING_GEOMETRY_DESC],
     topology: &[u64],
-) -> Vec<GeomKey> {
+) -> Arc<[GeomKey]> {
     geoms
         .iter()
         .zip(topology)
-        .map(|(g, &index_buffer)| {
-            if g.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
-                // SAFETY: `Type == TRIANGLES`.
-                let tri = unsafe { &g.Anonymous.Triangles };
-                GeomKey::Triangles {
-                    flags: g.Flags.0,
-                    has_transform: tri.Transform3x4 != 0,
-                    index_format: tri.IndexFormat.0,
-                    vertex_format: tri.VertexFormat.0,
-                    index_count: tri.IndexCount,
-                    vertex_count: tri.VertexCount,
-                    index_buffer,
-                }
-            } else {
-                // SAFETY: `Type == PROCEDURAL_PRIMITIVE_AABBS`.
-                let aabb = unsafe { &g.Anonymous.AABBs };
-                GeomKey::Aabbs {
-                    flags: g.Flags.0,
-                    count: aabb.AABBCount,
-                }
-            }
-        })
-        .collect()
+        .map(|(g, &index_buffer)| geom_key_from_desc(g, index_buffer))
+        .collect::<Vec<_>>()
+        .into()
 }
 
 struct PreparedBlas<'a> {
@@ -263,7 +280,7 @@ struct HostAs {
     allow_update: bool,
     base_flags: i32,
     update_scratch: u64,
-    geom_keys: Vec<GeomKey>,
+    geom_keys: Arc<[GeomKey]>,
     num_descs: u32,
     refs: Mutex<Option<Arc<BlasRefs>>>,
     memory: Option<Arc<BlasMemory>>,
@@ -275,6 +292,7 @@ unsafe impl Send for HostAs {}
 unsafe impl Sync for HostAs {}
 
 struct RetiredAs {
+    kind: AsKind,
     buffer: Option<ID3D12Resource>,
     size: u64,
     _memory: Option<Arc<BlasMemory>>,
@@ -299,13 +317,18 @@ impl Drop for RetiredAs {
         };
         if is_sole_com_owner(&buffer)
             && let Some(mgr) = manager()
-            && let Some(over) = mgr
-                .as_pool
+        {
+            let pool = match self.kind {
+                AsKind::Tlas => &mgr.tlas_pool,
+                AsKind::Blas => &mgr.as_pool,
+            };
+            if let Some(over) = pool
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .give(self.size, buffer)
-        {
-            drop(over);
+            {
+                drop(over);
+            }
         }
     }
 }
@@ -333,6 +356,7 @@ impl Drop for HostAs {
     fn drop(&mut self) {
         STATS[14].fetch_sub(self.size, Ordering::Relaxed);
         retire(RetiredAs {
+            kind: self.kind,
             buffer: Some(self.buffer.clone()),
             size: self.size,
             _memory: self.memory.take(),
@@ -343,14 +367,80 @@ impl Drop for HostAs {
     }
 }
 
-#[derive(Default)]
-struct BlasRefs {
+const REF_CHUNK_SHIFT: usize = 8;
+const REF_CHUNK_SIZE: usize = 1 << REF_CHUNK_SHIFT;
+
+/// One 256-slot CoW chunk of BLAS table pins and console VA keys.
+#[derive(Clone)]
+struct RefChunk<T> {
     #[allow(dead_code)]
-    held: Vec<Arc<HostAs>>,
-    slots: Vec<u64>,
+    held: Box<[Option<T>]>,
+    keys: Box<[u64]>,
 }
 
-// SAFETY: D3D12 resources are free-threaded.
+impl<T: Clone> RefChunk<T> {
+    fn empty() -> Self {
+        Self {
+            held: vec![None; REF_CHUNK_SIZE].into_boxed_slice(),
+            keys: vec![0u64; REF_CHUNK_SIZE].into_boxed_slice(),
+        }
+    }
+}
+
+/// Copy-on-write 256-slot chunked pin table keeping referenced host BLASes alive
+/// across in-flight TLAS builds without cloning all `N` `Arc<HostAs>` on incremental updates.
+#[derive(Clone)]
+struct ChunkedRefs<T> {
+    chunks: Vec<Arc<RefChunk<T>>>,
+    cap: usize,
+}
+
+impl<T> Default for ChunkedRefs<T> {
+    fn default() -> Self {
+        Self {
+            chunks: Vec::new(),
+            cap: 0,
+        }
+    }
+}
+
+impl<T: Clone> ChunkedRefs<T> {
+    fn new_empty(cap: u32) -> Self {
+        let cap = cap as usize;
+        let n_chunks = cap.div_ceil(REF_CHUNK_SIZE);
+        let empty = Arc::new(RefChunk::empty());
+        Self {
+            chunks: vec![empty; n_chunks],
+            cap,
+        }
+    }
+
+    fn set_slot(&mut self, slot: usize, key: u64, entry: Option<T>) {
+        let ci = slot >> REF_CHUNK_SHIFT;
+        let off = slot & (REF_CHUNK_SIZE - 1);
+        let chunk = Arc::make_mut(&mut self.chunks[ci]);
+        chunk.keys[off] = key;
+        chunk.held[off] = entry;
+    }
+
+    fn move_slot(&mut self, from: usize, to: usize) {
+        let (f_ci, f_off) = (from >> REF_CHUNK_SHIFT, from & (REF_CHUNK_SIZE - 1));
+        let (t_ci, t_off) = (to >> REF_CHUNK_SHIFT, to & (REF_CHUNK_SIZE - 1));
+        let key = self.chunks[f_ci].keys[f_off];
+        let held = self.chunks[f_ci].held[f_off].clone();
+        let dst = Arc::make_mut(&mut self.chunks[t_ci]);
+        dst.keys[t_off] = key;
+        dst.held[t_off] = held;
+    }
+
+    fn key_chunks(&self) -> impl Iterator<Item = &[u64]> {
+        self.chunks.iter().map(|c| c.keys.as_ref())
+    }
+}
+
+type BlasRefs = ChunkedRefs<Arc<HostAs>>;
+
+// SAFETY: `Arc<HostAs>` is `Send + Sync` (D3D12 resources are free-threaded).
 unsafe impl Send for BlasRefs {}
 // SAFETY: as above.
 unsafe impl Sync for BlasRefs {}
@@ -399,7 +489,7 @@ impl Drop for Feedback {
         let table = self.table.lock().unwrap_or_else(|e| e.into_inner()).take();
         let mut used = Vec::new();
         if let (Some(rb), Some(table)) = (&self.readback, &table) {
-            let n = (self.cap as usize).min(table.slots.len());
+            let n = (self.cap as usize).min(table.cap);
             let mut ptr = std::ptr::null_mut();
             let range = D3D12_RANGE {
                 Begin: 0,
@@ -409,7 +499,7 @@ impl Drop for Feedback {
             if unsafe { rb.Map(0, Some(&range), Some(&mut ptr)) }.is_ok() && !ptr.is_null() {
                 // SAFETY: mapped readback range of `n` u32 words.
                 let marks = unsafe { std::slice::from_raw_parts(ptr.cast::<u32>(), n) };
-                used = marked(marks, self.stamp, &table.slots);
+                used = marked_chunked(marks, self.stamp, table.key_chunks());
                 // SAFETY: mapped above, zero written.
                 unsafe { rb.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 })) };
                 LRU[5].fetch_add(1, Ordering::Relaxed);
@@ -450,17 +540,280 @@ struct ScratchPool {
 // SAFETY: D3D12 resources and persistently mapped readback pointer are thread-safe behind Mutex.
 unsafe impl Send for ScratchPool {}
 
-#[derive(Default)]
-struct CachedBlasTable {
-    version: u64,
+/// Persistent GPU-resident `DEFAULT` heap buffer backing `g_table` for `REMAP_HLSL`.
+/// Rests in `D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE`; each TLAS transitions it
+/// `SRV -> UAV` for `patch_table` and back `UAV -> SRV` before `remap`.
+struct GpuBlasTable {
     cap: u32,
-    entries: Vec<[u64; 2]>,
-    refs: Option<Arc<BlasRefs>>,
+    generation: u64,
+    buffer: ID3D12Resource,
+    gpu_va: u64,
+}
+
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for GpuBlasTable {}
+// SAFETY: as above.
+unsafe impl Sync for GpuBlasTable {}
+
+impl Drop for GpuBlasTable {
+    fn drop(&mut self) {
+        retire_resource(self.buffer.clone());
+    }
+}
+
+const MAX_DIRTY_KEYS: usize = 4096;
+
+/// Leaf-locked set of console BLAS keys mutated in `shown`, `queue.waiting`, or
+/// `lru.evicted` since the last `CachedBlasTable` sync.
+#[derive(Default)]
+struct DirtyBlas {
+    full_rebuild: bool,
+    keys: Vec<u64>,
+}
+
+impl DirtyBlas {
+    fn mark_key(&mut self, key: u64) {
+        if key == 0 || self.full_rebuild {
+            return;
+        }
+        if self.keys.len() >= MAX_DIRTY_KEYS {
+            self.full_rebuild = true;
+            self.keys.clear();
+        } else {
+            self.keys.push(key);
+        }
+    }
+
+    fn mark_keys(&mut self, keys: impl IntoIterator<Item = u64>) {
+        if self.full_rebuild {
+            return;
+        }
+        for key in keys {
+            self.mark_key(key);
+            if self.full_rebuild {
+                break;
+            }
+        }
+    }
+
+    fn mark_full(&mut self) {
+        self.full_rebuild = true;
+        self.keys.clear();
+    }
+
+    fn take(&mut self) -> (bool, Vec<u64>) {
+        let full = std::mem::take(&mut self.full_rebuild);
+        let keys = std::mem::take(&mut self.keys);
+        (full, keys)
+    }
+}
+
+/// Desired state of one console BLAS VA inside the remap table.
+enum DesiredBlas<T> {
+    Absent,
+    NotReady,
+    Live { host_va: u64, entry: T },
+}
+
+/// CPU mirror of the persistent GPU-resident BLAS remap table with incremental
+/// slot-level dirty tracking and CoW chunked `ChunkedRefs`.
+struct CachedBlasTableGeneric<T> {
+    version: u64,
+    table: BlasHashTable,
+    refs: Option<Arc<ChunkedRefs<T>>>,
+    gpu_gen: u64,
+    gpu_dirty: Vec<u32>,
+    gpu_needs_full: bool,
+    remove_moves: Vec<(u32, u32)>,
+}
+
+impl<T> Default for CachedBlasTableGeneric<T> {
+    fn default() -> Self {
+        Self {
+            version: 0,
+            table: BlasHashTable::default(),
+            refs: None,
+            gpu_gen: 0,
+            gpu_dirty: Vec::new(),
+            gpu_needs_full: true,
+            remove_moves: Vec::new(),
+        }
+    }
+}
+
+impl<T: Clone> CachedBlasTableGeneric<T> {
+    fn rebuild(
+        &mut self,
+        cap: u32,
+        live: impl IntoIterator<Item = (u64, u64, T)>,
+        waiting: &HashSet<u64>,
+    ) -> Option<Arc<ChunkedRefs<T>>> {
+        self.table.clear(cap);
+        let mut refs = ChunkedRefs::new_empty(cap);
+        for (key, host_va, entry) in live {
+            if key == 0 {
+                continue;
+            }
+            if waiting.contains(&key) {
+                if let Some(res) = self.table.upsert(key, 0) {
+                    refs.set_slot(res.slot as usize, key, None);
+                }
+            } else if let Some(res) = self.table.upsert(key, host_va) {
+                refs.set_slot(res.slot as usize, key, Some(entry));
+            }
+        }
+        for &key in waiting {
+            if key != 0
+                && let Some(res) = self.table.upsert(key, 0)
+            {
+                refs.set_slot(res.slot as usize, key, None);
+            }
+        }
+        self.gpu_dirty.clear();
+        self.gpu_needs_full = true;
+        self.refs.replace(Arc::new(refs))
+    }
+
+    fn apply_dirty(&mut self, updates: impl IntoIterator<Item = (u64, DesiredBlas<T>)>) {
+        let Some(refs_arc) = self.refs.as_mut() else {
+            return;
+        };
+        let refs = Arc::make_mut(refs_arc);
+        for (key, desired) in updates {
+            if key == 0 {
+                continue;
+            }
+            match desired {
+                DesiredBlas::Absent => {
+                    self.remove_moves.clear();
+                    if let Some(cleared) = self.table.remove(key, &mut self.remove_moves) {
+                        for &(from, to) in &self.remove_moves {
+                            refs.move_slot(from as usize, to as usize);
+                            if !self.gpu_needs_full {
+                                self.gpu_dirty.push(to);
+                            }
+                        }
+                        refs.set_slot(cleared as usize, 0, None);
+                        if !self.gpu_needs_full {
+                            self.gpu_dirty.push(cleared);
+                        }
+                    }
+                }
+                DesiredBlas::NotReady => {
+                    if let Some(res) = self.table.upsert(key, 0) {
+                        refs.set_slot(res.slot as usize, key, None);
+                        if res.entry_changed && !self.gpu_needs_full {
+                            self.gpu_dirty.push(res.slot);
+                        }
+                    }
+                }
+                DesiredBlas::Live { host_va, entry } => {
+                    if let Some(res) = self.table.upsert(key, host_va) {
+                        refs.set_slot(res.slot as usize, key, Some(entry));
+                        if res.entry_changed && !self.gpu_needs_full {
+                            self.gpu_dirty.push(res.slot);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Encodes either `mode = 0` (no-op, 16 bytes), `mode = 1` (scatter-patch, `16 + N * 20`
+    /// bytes), or `mode = 2` (full copy, `16 + cap * 16` bytes) into `dst_bytes`.
+    fn write_patch(&mut self, cap: u32, gpu_gen: u64, dst_bytes: &mut [u8]) -> u32 {
+        debug_assert!(dst_bytes.len() >= 16 + (cap as usize) * 16);
+        if self.gpu_gen != gpu_gen {
+            self.gpu_gen = gpu_gen;
+            self.gpu_needs_full = true;
+            self.gpu_dirty.clear();
+        }
+        let max_scatter = ((cap as usize) * 16 / 20).min((cap as usize) / 4);
+        if !self.gpu_needs_full && self.gpu_dirty.len() > max_scatter {
+            self.gpu_needs_full = true;
+        }
+        if self.gpu_needs_full {
+            dst_bytes[0..4].copy_from_slice(&2u32.to_le_bytes());
+            dst_bytes[4..8].copy_from_slice(&cap.to_le_bytes());
+            dst_bytes[8..16].fill(0);
+            let payload_len = (cap as usize) * 16;
+            // SAFETY: `[u64; 2]` is 16 bytes with no padding; `entries.len() == cap as usize`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    self.table.entries.as_ptr().cast::<u8>(),
+                    dst_bytes.as_mut_ptr().add(16),
+                    payload_len,
+                );
+            }
+            self.gpu_needs_full = false;
+            self.gpu_dirty.clear();
+            return 2;
+        }
+        if self.gpu_dirty.is_empty() {
+            dst_bytes[0..16].fill(0);
+            return 0;
+        }
+        self.gpu_dirty.sort_unstable();
+        self.gpu_dirty.dedup();
+        let count = self.gpu_dirty.len();
+        dst_bytes[0..4].copy_from_slice(&1u32.to_le_bytes());
+        dst_bytes[4..8].copy_from_slice(&(count as u32).to_le_bytes());
+        dst_bytes[8..16].fill(0);
+        for (i, &slot) in self.gpu_dirty.iter().enumerate() {
+            let [k, h] = self.table.entries[slot as usize];
+            let off = 16 + i * 20;
+            dst_bytes[off..off + 4].copy_from_slice(&slot.to_le_bytes());
+            dst_bytes[off + 4..off + 12].copy_from_slice(&k.to_le_bytes());
+            dst_bytes[off + 12..off + 20].copy_from_slice(&h.to_le_bytes());
+        }
+        self.gpu_dirty.clear();
+        1
+    }
+}
+
+type CachedBlasTable = CachedBlasTableGeneric<Arc<HostAs>>;
+
+/// Cached maximum index found in a standard (`R16_UINT` / `R32_UINT`) index buffer,
+/// gated on shadow identity and write-watch journal epoch so modified IBs are never stale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ValidatedIb {
+    max_idx: u32,
+    shadow_id: u64,
+    /// Write-watch journal epoch when scanned, or `0` if memory was unwatched/unguarded.
+    watch_epoch: u64,
+}
+
+const VALIDATED_IB_MAX_ENTRIES: usize = 65_536;
+
+/// Whether a cached [`ValidatedIb`] entry is still valid for the current build/refit.
+fn validated_ib_hit(
+    entry: ValidatedIb,
+    shadow_id: u64,
+    gpu_written: bool,
+    was_update_req: bool,
+    watch_clean: impl FnOnce(u64) -> bool,
+) -> Option<u32> {
+    if entry.shadow_id != shadow_id || gpu_written {
+        return None;
+    }
+    if entry.watch_epoch != 0 {
+        return watch_clean(entry.watch_epoch).then_some(entry.max_idx);
+    }
+    // Unwatched memory cannot detect CPU writes on fresh builds; only refits assume
+    // invariant topology per DXR spec.
+    was_update_req.then_some(entry.max_idx)
+}
+
+/// Whether `clamp_ib` + `work` allocation can be skipped for a standard index buffer.
+/// Both initial builds and refits skip clamping when every scanned index is in bounds
+/// and the shadow has never been written by GPU shaders.
+fn should_skip_clamp_ib(scanned_max: Option<u32>, eff_vc: u32, gpu_written: bool) -> bool {
+    !gpu_written && scanned_max.is_some_and(|m| m < eff_vc)
 }
 
 struct BlasQueue {
     budget: Budget,
-    waiting: Backlog<OwnedBuild>,
+    waiting: Backlog<Arc<OwnedBuild>>,
 }
 
 /// Core counters (0 builds, 1 refits, 2 TLAS builds, 3 rehydrates, 4 copies,
@@ -479,6 +832,8 @@ static LEDGER: Ledger = Ledger {
 struct HwRtManager {
     device: ID3D12Device,
     device5: ID3D12Device5,
+    patch_table_root: ID3D12RootSignature,
+    patch_table_pso: ID3D12PipelineState,
     remap_root: ID3D12RootSignature,
     remap_pso: ID3D12PipelineState,
     sanitize_root: ID3D12RootSignature,
@@ -487,16 +842,21 @@ struct HwRtManager {
     postbuild_root: ID3D12RootSignature,
     postbuild_pso: ID3D12PipelineState,
     inactive: ID3D12Resource,
+    dummy_used: ID3D12Resource,
     leases: Mutex<LeasePool<ID3D12Resource>>,
     as_pool: Mutex<AsPool<ID3D12Resource>>,
+    tlas_pool: Mutex<AsPool<ID3D12Resource>>,
     empty_tlas: Arc<HostAs>,
     as_map: RwLock<HashMap<u64, Arc<HostAs>>>,
     as_map_version: AtomicU64,
     shown: RwLock<HashMap<u64, Shown>>,
     recording_tlas: Mutex<HashMap<(usize, u64), Arc<HostAs>>>,
+    dirty_blas: Mutex<DirtyBlas>,
+    gpu_table: Mutex<Option<Arc<GpuBlasTable>>>,
+    gpu_table_gen: AtomicU64,
     blas_table: Mutex<CachedBlasTable>,
     decoded_ibs: RwLock<MeshletCache<Arc<DecodedIb>>>,
-    validated_ibs: RwLock<HashMap<(u64, u32, i32), u32>>,
+    validated_ibs: RwLock<HashMap<(u64, u32, i32), ValidatedIb>>,
     pool: Mutex<ScratchPool>,
     queue: Mutex<BlasQueue>,
     lru: Mutex<BlasLru>,
@@ -550,6 +910,22 @@ fn create_default_buffer(
 impl HwRtManager {
     fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
         let device5: ID3D12Device5 = device.cast()?;
+        let patch_code =
+            crate::host::compile(PATCH_TABLE_HLSL, s!("patch_table"), s!("cs_5_1"))?;
+        // SAFETY: compiled shader carries its own root signature.
+        let (patch_table_root, patch_table_pso) = unsafe {
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, &patch_code)?;
+            let pso: ID3D12PipelineState =
+                device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: patch_code.as_ptr().cast(),
+                        BytecodeLength: patch_code.len(),
+                    },
+                    ..Default::default()
+                })?;
+            (root, pso)
+        };
         let code = crate::host::compile(REMAP_HLSL, s!("remap"), s!("cs_5_1"))?;
         // SAFETY: compiled shader carries its own root signature.
         let (remap_root, remap_pso) = unsafe {
@@ -636,6 +1012,13 @@ impl HwRtManager {
         };
 
         let empty_tlas = Self::build_empty_tlas(device, &device5)?;
+        let dummy_used = create_default_buffer(
+            device,
+            256,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        )?;
+        crate::host::name(&dummy_used, || "hwrt dummy feedback UAV".to_owned());
         let postbuild = create_default_buffer(
             device,
             4096,
@@ -707,6 +1090,8 @@ impl HwRtManager {
         Ok(Self {
             device: device.clone(),
             device5,
+            patch_table_root,
+            patch_table_pso,
             remap_root,
             remap_pso,
             sanitize_root,
@@ -715,13 +1100,18 @@ impl HwRtManager {
             postbuild_root,
             postbuild_pso,
             inactive,
+            dummy_used,
             leases: Mutex::new(LeasePool::new()),
             as_pool: Mutex::new(AsPool::new()),
+            tlas_pool: Mutex::new(AsPool::with_cap(TLAS_POOL_SPARE)),
             empty_tlas,
             as_map: RwLock::new(HashMap::new()),
             as_map_version: AtomicU64::new(1),
             shown: RwLock::new(HashMap::new()),
             recording_tlas: Mutex::new(HashMap::new()),
+            dirty_blas: Mutex::new(DirtyBlas::default()),
+            gpu_table: Mutex::new(None),
+            gpu_table_gen: AtomicU64::new(1),
             blas_table: Mutex::new(CachedBlasTable::default()),
             decoded_ibs: RwLock::new(MeshletCache::new(MESHLET_CACHE_BYTES)),
             validated_ibs: RwLock::new(HashMap::new()),
@@ -810,7 +1200,7 @@ impl HwRtManager {
             allow_update: false,
             base_flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0,
             update_scratch: 0,
-            geom_keys: Vec::new(),
+            geom_keys: Arc::from([]),
             num_descs: 0,
             refs: Mutex::new(None),
             memory: None,
@@ -960,7 +1350,7 @@ impl HwRtManager {
         let keys: HashSet<u64> = victim_keys.into_iter().collect();
         self.hide(|k| keys.contains(&k));
         drop(lru);
-        self.as_map_version.fetch_add(1, Ordering::Release);
+        self.mark_dirty_keys(keys);
         drop(gone);
     }
 
@@ -1052,6 +1442,68 @@ impl HwRtManager {
         }
     }
 
+    fn mark_dirty_key(&self, key: u64) {
+        if key == 0 {
+            return;
+        }
+        self.dirty_blas
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mark_key(key);
+        self.as_map_version.fetch_add(1, Ordering::Release);
+    }
+
+    fn mark_dirty_keys(&self, keys: impl IntoIterator<Item = u64>) {
+        let mut iter = keys.into_iter().filter(|&k| k != 0).peekable();
+        if iter.peek().is_none() {
+            return;
+        }
+        self.dirty_blas
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mark_keys(iter);
+        self.as_map_version.fetch_add(1, Ordering::Release);
+    }
+
+    fn mark_dirty_full(&self) {
+        self.dirty_blas
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mark_full();
+        self.as_map_version.fetch_add(1, Ordering::Release);
+    }
+
+    fn get_or_create_gpu_table(&self, approx_blas: usize) -> Option<Arc<GpuBlasTable>> {
+        let mut slot = self.gpu_table.lock().unwrap_or_else(|e| e.into_inner());
+        let cur_cap = slot.as_ref().map_or(0, |t| t.cap);
+        let cap = choose_table_cap(approx_blas, cur_cap);
+        if let Some(existing) = slot.as_ref()
+            && existing.cap == cap
+        {
+            return Some(Arc::clone(existing));
+        }
+        let table_bytes = u64::from(cap) * 16;
+        let buffer = create_default_buffer(
+            &self.device,
+            table_bytes,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        )
+        .ok()?;
+        crate::host::name(&buffer, || format!("hwrt GPU BLAS remap table ({cap} slots)"));
+        // SAFETY: live default heap buffer.
+        let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
+        let generation = self.gpu_table_gen.fetch_add(1, Ordering::Relaxed);
+        let made = Arc::new(GpuBlasTable {
+            cap,
+            generation,
+            buffer,
+            gpu_va,
+        });
+        *slot = Some(Arc::clone(&made));
+        Some(made)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn alloc_or_reuse_as(
         &self,
@@ -1061,7 +1513,7 @@ impl HwRtManager {
         allow_update: bool,
         base_flags: i32,
         update_scratch: u64,
-        geom_keys: Vec<GeomKey>,
+        geom_keys: Arc<[GeomKey]>,
         num_descs: u32,
     ) -> Option<Arc<HostAs>> {
         let need = result_size.max(256).next_multiple_of(256);
@@ -1070,8 +1522,11 @@ impl HwRtManager {
         } else {
             need
         };
-        let pooled = self
-            .as_pool
+        let pool = match kind {
+            AsKind::Tlas => &self.tlas_pool,
+            AsKind::Blas => &self.as_pool,
+        };
+        let pooled = pool
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take_fit(target_size);
@@ -1111,59 +1566,93 @@ impl HwRtManager {
             map.insert(console_va, entry.clone())
         };
         drop(replaced);
-        if kind == AsKind::Blas {
-            self.as_map_version.fetch_add(1, Ordering::Release);
-        }
         Some(entry)
     }
 
-    fn fill_blas_table(&self, cap: u32, dst_ptr: *mut [u64; 2]) -> Arc<BlasRefs> {
+    fn rebuild_blas_table_locked(&self, cached: &mut CachedBlasTable, cap: u32) {
+        let queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let mut waiting: HashSet<u64> = queue.waiting.keys().collect();
+        waiting.extend(
+            self.lru
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .evicted
+                .keys()
+                .copied(),
+        );
+        drop(queue);
+        let live: Vec<(u64, u64, Arc<HostAs>)> = {
+            let map = self.shown.read().unwrap_or_else(|e| e.into_inner());
+            map.iter()
+                .filter(|&(&c_va, shown)| c_va != 0 && shown.entry.kind == AsKind::Blas)
+                .map(|(&c_va, shown)| (c_va, shown.entry.gpu_va, shown.entry.clone()))
+                .collect()
+        };
+        if let Some(old) = cached.rebuild(cap, live, &waiting) {
+            retire(old);
+        }
+    }
+
+    fn fill_blas_table_patch(
+        &self,
+        cap: u32,
+        gpu_gen: u64,
+        dst_ptr: *mut u8,
+        dst_len: usize,
+    ) -> Arc<BlasRefs> {
         let ver = self.as_map_version.load(Ordering::Acquire);
         let mut cached = self.blas_table.lock().unwrap_or_else(|e| e.into_inner());
-        if cached.version != ver
-            || cached.cap != cap
-            || cached.entries.len() != cap as usize
-            || cached.refs.is_none()
-        {
-            let queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-            let mut waiting: HashSet<u64> = queue.waiting.keys().collect();
-            waiting.extend(
-                self.lru
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .evicted
-                    .keys()
-                    .copied(),
-            );
-            drop(queue);
-            let map = self.shown.read().unwrap_or_else(|e| e.into_inner());
-            let mut live = Vec::new();
-            let mut entries_of: Vec<Arc<HostAs>> = Vec::new();
-            for (&c_va, shown) in map.iter() {
-                if c_va != 0 && shown.entry.kind == AsKind::Blas {
-                    live.push((c_va, shown.entry.gpu_va));
-                    entries_of.push(shown.entry.clone());
-                }
-            }
-            drop(map);
-            let (entries, named) = table_entries(cap, &live, &waiting);
-            let mut held = Vec::with_capacity(named.len());
-            for i in named {
-                held.push(entries_of[i].clone());
-            }
-            drop(entries_of);
-            let slots = entries.iter().map(|e| e[0]).collect();
-            cached.entries = entries;
+        let needs_init = cached.table.cap != cap
+            || cached.table.entries.len() != cap as usize
+            || cached.refs.is_none();
+        if needs_init {
+            // Drain any pending dirty keys before reading the full snapshot.
+            let _ = self.dirty_blas.lock().unwrap_or_else(|e| e.into_inner()).take();
+            self.rebuild_blas_table_locked(&mut cached, cap);
             cached.version = ver;
-            cached.cap = cap;
-            if let Some(old) = cached.refs.replace(Arc::new(BlasRefs { held, slots })) {
-                retire(old);
+        } else if cached.version != ver {
+            let (full, mut dirty_keys) =
+                self.dirty_blas.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if full {
+                self.rebuild_blas_table_locked(&mut cached, cap);
+            } else if !dirty_keys.is_empty() {
+                dirty_keys.sort_unstable();
+                dirty_keys.dedup();
+                let mut waiting_flags = Vec::with_capacity(dirty_keys.len());
+                {
+                    let queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    let lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
+                    for &k in &dirty_keys {
+                        waiting_flags
+                            .push(queue.waiting.contains(k) || lru.evicted.contains_key(&k));
+                    }
+                }
+                let mut updates = Vec::with_capacity(dirty_keys.len());
+                {
+                    let shown = self.shown.read().unwrap_or_else(|e| e.into_inner());
+                    for (&k, &is_waiting) in dirty_keys.iter().zip(&waiting_flags) {
+                        let desired = if is_waiting {
+                            DesiredBlas::NotReady
+                        } else if let Some(s) = shown.get(&k)
+                            && s.entry.kind == AsKind::Blas
+                        {
+                            DesiredBlas::Live {
+                                host_va: s.entry.gpu_va,
+                                entry: s.entry.clone(),
+                            }
+                        } else {
+                            DesiredBlas::Absent
+                        };
+                        updates.push((k, desired));
+                    }
+                }
+                cached.apply_dirty(updates);
             }
+            cached.version = ver;
         }
-        // SAFETY: `dst_ptr` points to `cap` writable `[u64; 2]` slots from `plane_upload`.
-        unsafe {
-            std::ptr::copy_nonoverlapping(cached.entries.as_ptr(), dst_ptr, cap as usize);
-        }
+        // SAFETY: `dst_ptr` points to `dst_len` writable bytes allocated by `plane_upload`.
+        let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst_ptr, dst_len) };
+        let _mode = cached.write_patch(cap, gpu_gen, dst_slice);
         cached.refs.clone().unwrap_or_default()
     }
 
@@ -1201,30 +1690,38 @@ impl HwRtManager {
                 }
             }
             let mut old = Vec::new();
-            let mut changed = false;
+            let mut dirty_blas_keys = Vec::new();
             let mut tlas_changed = false;
             {
                 let mut shown = mgr.shown.write().unwrap_or_else(|e| e.into_inner());
                 for (va, entry) in &items {
                     let is_tlas = entry.kind == AsKind::Tlas;
-                    if shown.get(va).is_some_and(|s| s.entry.gpu_va == entry.gpu_va) {
+                    if shown.get(va).is_some_and(|s| {
+                        s.entry.gpu_va == entry.gpu_va && Arc::ptr_eq(&s.entry, entry)
+                    }) {
                         continue;
                     }
-                    changed = true;
                     tlas_changed |= is_tlas;
-                    if let Some(prev) = shown.insert(
+                    let prev = shown.insert(
                         *va,
                         Shown {
                             entry: entry.clone(),
                         },
-                    ) {
+                    );
+                    let prev_was_blas = prev
+                        .as_ref()
+                        .is_some_and(|p| p.entry.kind == AsKind::Blas);
+                    if let Some(prev) = prev {
                         tlas_changed |= prev.entry.kind == AsKind::Tlas;
                         old.push(prev);
                     }
+                    if !is_tlas || prev_was_blas {
+                        dirty_blas_keys.push(*va);
+                    }
                 }
             }
-            if changed {
-                mgr.as_map_version.fetch_add(1, Ordering::Release);
+            if !dirty_blas_keys.is_empty() {
+                mgr.mark_dirty_keys(dirty_blas_keys);
             }
             if tlas_changed {
                 TLAS_GENERATION.fetch_add(1, Ordering::Release);
@@ -1255,15 +1752,18 @@ impl HwRtManager {
             }
             if shown
                 .get(&dest)
-                .is_some_and(|s| s.entry.gpu_va == new.entry.gpu_va)
+                .is_some_and(|s| s.entry.gpu_va == new.entry.gpu_va && Arc::ptr_eq(&s.entry, &new.entry))
             {
                 return;
             }
             let is_tlas = new.entry.kind == AsKind::Tlas;
             let old = shown.insert(dest, new);
             let old_is_tlas = old.as_ref().is_some_and(|o| o.entry.kind == AsKind::Tlas);
+            let old_was_blas = old.as_ref().is_some_and(|o| o.entry.kind == AsKind::Blas);
             drop(shown);
-            mgr.as_map_version.fetch_add(1, Ordering::Release);
+            if !is_tlas || old_was_blas {
+                mgr.mark_dirty_key(dest);
+            }
             if is_tlas || old_is_tlas {
                 TLAS_GENERATION.fetch_add(1, Ordering::Release);
             }
@@ -1273,17 +1773,32 @@ impl HwRtManager {
         });
     }
 
-    fn hide(&self, gone: impl Fn(u64) -> bool) {
+    /// Removes matching entries from `shown`. Returns `true` if any removed entry was a BLAS.
+    fn hide(&self, gone: impl Fn(u64) -> bool) -> bool {
         let mut shown = self.shown.write().unwrap_or_else(|e| e.into_inner());
         let keys: Vec<u64> = shown.keys().copied().filter(|&k| gone(k)).collect();
-        let old: Vec<Shown> = keys.iter().filter_map(|k| shown.remove(k)).collect();
+        let mut blas_keys = Vec::new();
+        let mut old = Vec::with_capacity(keys.len());
+        for k in keys {
+            if let Some(prev) = shown.remove(&k) {
+                if prev.entry.kind == AsKind::Blas {
+                    blas_keys.push(k);
+                }
+                old.push(prev);
+            }
+        }
         drop(shown);
+        let blas_removed = !blas_keys.is_empty();
+        if blas_removed {
+            self.mark_dirty_keys(blas_keys);
+        }
         if old.iter().any(|s| s.entry.kind == AsKind::Tlas) {
             TLAS_GENERATION.fetch_add(1, Ordering::Release);
         }
         if !old.is_empty() {
             retire(old);
         }
+        blas_removed
     }
 
     fn cached_meshlet_ib(
@@ -1509,20 +2024,19 @@ impl HwRtManager {
         prepared: &mut Vec<PreparedBlas<'_>>,
     ) {
         let stage_base = if !stage.is_empty() {
-            let bytes = std::mem::take(stage);
-            let len = bytes.len() as u64;
-            let Some(buf) = list.plane_upload(len, (0, 0), move |dst| {
-                // SAFETY: `plane_upload` provides `len` writable bytes.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst as *mut u8, bytes.len());
-                }
-            }) else {
+            let len = stage.len() as u64;
+            let Some((buf, gpu_va, dst)) = list.scratch_held(len) else {
+                stage.clear();
                 prepared.clear();
                 return;
             };
+            // SAFETY: `scratch_held` returns `len` (256-byte rounded) writable upload bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(stage.as_ptr(), dst, stage.len());
+            }
+            stage.clear();
             list.keep(&buf);
-            // SAFETY: live upload buffer kept on `list`.
-            unsafe { buf.GetGPUVirtualAddress() }
+            gpu_va
         } else {
             0
         };
@@ -1560,7 +2074,6 @@ impl HwRtManager {
                     }
                 }
             }
-            let geom_keys = geom_keys_from_descs(&host_geoms, &pb.topology);
             let mut cur_base_flags = pb.flags.0 & !PERFORM_UPDATE;
             if pb.was_update_req {
                 cur_base_flags |= ALLOW_UPDATE;
@@ -1582,7 +2095,7 @@ impl HwRtManager {
                                     && s.update_scratch > 0
                                     && (cur_base_flags & !ALLOW_COMPACT)
                                         == (s.base_flags & !ALLOW_COMPACT)
-                                    && s.geom_keys == geom_keys
+                                    && geom_keys_match(&s.geom_keys, &host_geoms, &pb.topology)
                             })
                             .cloned()
                     };
@@ -1596,7 +2109,7 @@ impl HwRtManager {
                             src_as.allow_update,
                             src_as.base_flags,
                             src_as.update_scratch,
-                            src_as.geom_keys.clone(),
+                            Arc::clone(&src_as.geom_keys),
                             src_as.num_descs,
                         )
                         .map(|dest_as| {
@@ -1621,6 +2134,7 @@ impl HwRtManager {
                         true,
                     )
                 } else {
+                    let geom_keys = geom_keys_from_descs(&host_geoms, &pb.topology);
                     let build_flags =
                         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(cur_base_flags);
                     let allow_update = (cur_base_flags & ALLOW_UPDATE) != 0;
@@ -1715,13 +2229,13 @@ impl HwRtManager {
         BlasJob::Build
     }
 
-    fn blas_work(&self, list: &HostList, bound: &mut bool, new: Vec<OwnedBuild>) {
-        let mut go: Vec<(OwnedBuild, BlasJob, u64)> = Vec::new();
+    fn blas_work(&self, list: &HostList, bound: &mut bool, new: Vec<Arc<OwnedBuild>>) {
+        let mut go: Vec<(Arc<OwnedBuild>, BlasJob, u64)> = Vec::new();
         let frame = crate::frame::current();
-        let moved = {
+        let dirty_keys = {
             let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             let BlasQueue { budget, waiting } = &mut *q;
-            let mut moved = false;
+            let mut dirty_keys = Vec::new();
             if let Some((given, deferred)) = budget.roll(frame) {
                 BUDGET[6].fetch_max(u64::from(given), Ordering::Relaxed);
                 BUDGET[7].fetch_max(u64::from(deferred), Ordering::Relaxed);
@@ -1736,14 +2250,16 @@ impl HwRtManager {
                 for (key, recipe) in wanted {
                     LRU[3].fetch_add(1, Ordering::Relaxed);
                     let (job, bytes) = (self.job_of(&recipe), input_bytes(&recipe));
-                    moved |= waiting.push(key, recipe, job, bytes);
+                    if waiting.push(key, recipe, job, bytes) {
+                        dirty_keys.push(key);
+                    }
                 }
                 let held: HashSet<u64> = waiting.keys().collect();
                 self.evict_over_budget(frame, &held);
             }
             let mut taken: HashMap<u64, usize> = HashMap::new();
             for (key, b, job) in waiting.take(budget) {
-                moved = true;
+                dirty_keys.push(key);
                 taken.insert(key, go.len());
                 let bytes = input_bytes(&b);
                 go.push((b, job, bytes));
@@ -1751,7 +2267,9 @@ impl HwRtManager {
             {
                 let mut lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
                 for b in new.iter().filter(|b| b.dest_va != 0 && !b.is_tlas) {
-                    lru.asked(b, frame);
+                    if lru.asked(b, frame) {
+                        dirty_keys.push(b.dest_va);
+                    }
                 }
             }
             for b in new {
@@ -1770,7 +2288,7 @@ impl HwRtManager {
                         continue;
                     }
                     waiting.remove(key);
-                    moved = true;
+                    dirty_keys.push(key);
                 }
                 if !b.postbuild.is_empty() {
                     budget.force(job, bytes);
@@ -1786,7 +2304,9 @@ impl HwRtManager {
                     };
                     BUDGET[i].fetch_add(1, Ordering::Relaxed);
                     budget.deferred += 1;
-                    moved |= waiting.push(key, b, job, bytes);
+                    if waiting.push(key, b, job, bytes) {
+                        dirty_keys.push(key);
+                    }
                 }
             }
             BUDGET[8].fetch_max(waiting.len() as u64, Ordering::Relaxed);
@@ -1800,10 +2320,10 @@ impl HwRtManager {
                     }
                 }
             }
-            moved
+            dirty_keys
         };
-        if moved {
-            self.as_map_version.fetch_add(1, Ordering::Release);
+        if !dirty_keys.is_empty() {
+            self.mark_dirty_keys(dirty_keys);
         }
         if go.is_empty() {
             return;
@@ -1813,7 +2333,7 @@ impl HwRtManager {
         let count = parts.len();
         let mut go = go.into_iter();
         for (k, r) in parts.into_iter().enumerate() {
-            let chunk: Vec<(OwnedBuild, BlasJob, u64)> = go.by_ref().take(r.len()).collect();
+            let chunk: Vec<(Arc<OwnedBuild>, BlasJob, u64)> = go.by_ref().take(r.len()).collect();
             BUDGET[4].fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             {
@@ -1831,12 +2351,13 @@ impl HwRtManager {
             }
             #[cfg(not(feature = "diagnostics"))]
             let _ = (k, count);
-            let builds: Vec<OwnedBuild> = chunk.into_iter().map(|c| c.0).collect();
+            let builds: Vec<Arc<OwnedBuild>> = chunk.into_iter().map(|c| c.0).collect();
             self.execute_blas_batch(list, bound, &builds);
         }
     }
 
     fn copy_waiting(&self, list: &HostList, bound: &mut bool, dest: u64, src: u64) {
+        let mut dirty_keys = Vec::new();
         let (mut from, dropped) = {
             let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             let from = q.waiting.remove(src);
@@ -1846,7 +2367,12 @@ impl HwRtManager {
             }
             (from, q.waiting.remove(dest).is_some())
         };
-        let mut rebuilt_evicted = false;
+        if from.is_some() {
+            dirty_keys.push(src);
+        }
+        if dropped {
+            dirty_keys.push(dest);
+        }
         if from.is_none()
             && !self
                 .as_map
@@ -1856,10 +2382,8 @@ impl HwRtManager {
         {
             let evicted_recipe = {
                 let mut lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
-                let r = lru.evicted.remove(&src);
-                if let Some(ref recipe) = r {
-                    lru.recipes.insert(src, recipe.clone());
-                    lru.rebuilding.remove(&src);
+                let r = lru.take_evicted(src);
+                if r.is_some() {
                     LRU[3].fetch_add(1, Ordering::Relaxed);
                     LRU[2].fetch_add(1, Ordering::Relaxed);
                 }
@@ -1874,11 +2398,11 @@ impl HwRtManager {
                     .force(job, bytes);
                 BUDGET[5].fetch_add(1, Ordering::Relaxed);
                 from = Some((recipe, job, bytes));
-                rebuilt_evicted = true;
+                dirty_keys.push(src);
             }
         }
-        if from.is_some() || dropped || rebuilt_evicted {
-            self.as_map_version.fetch_add(1, Ordering::Release);
+        if !dirty_keys.is_empty() {
+            self.mark_dirty_keys(dirty_keys);
         }
         if let Some((b, _, _)) = from {
             BUDGET[4].fetch_add(1, Ordering::Relaxed);
@@ -1888,7 +2412,7 @@ impl HwRtManager {
         }
     }
 
-    fn execute_blas_batch(&self, list: &HostList, bound: &mut bool, builds: &[OwnedBuild]) {
+    fn execute_blas_batch(&self, list: &HostList, bound: &mut bool, builds: &[Arc<OwnedBuild>]) {
         let _span = crate::timeline::span("hwrt: BLAS batch");
         let Ok(list4) = list.list.cast::<ID3D12GraphicsCommandList4>() else {
             return;
@@ -2141,29 +2665,13 @@ impl HwRtManager {
             if index_buffer == 0 || index_count < 3 {
                 return None;
             }
-            let decoded = if !b.is_rehydrate {
-                self.cached_meshlet_ib(
-                    list,
-                    index_buffer,
-                    index_count,
-                    vertex_count,
-                    flip_winding,
-                )
-            } else {
-                decode_title_meshlet_ib(
-                    index_buffer,
-                    index_count,
-                    vertex_count,
-                    flip_winding,
-                    stage,
-                )
-                .map(|(off, n)| {
-                    STATS[9].fetch_add(1, Ordering::Relaxed);
-                    STATS[15].fetch_add(u64::from(n) * 2, Ordering::Relaxed);
-                    staged |= 2;
-                    (off, n)
-                })
-            };
+            let decoded = self.cached_meshlet_ib(
+                list,
+                index_buffer,
+                index_count,
+                vertex_count,
+                flip_winding,
+            );
             let Some((ib, decoded_icount)) = decoded else {
                 static BAD_MIB: AtomicU64 = AtomicU64::new(0);
                 if BAD_MIB.fetch_add(1, Ordering::Relaxed) < 16 {
@@ -2199,22 +2707,50 @@ impl HwRtManager {
                     return None;
                 }
                 let mut eff_vc = vertex_count;
+                let ib_start = index_buffer as usize;
+                let ib_end = ib_start.saturating_add(ibytes as usize);
+                let shadow_id = sh_ib.id();
+                let gpu_written = sh_ib.written() || sh_ib.writes_pending_in(ib_start, ib_end);
+                let unwatched = sh_ib.unwatched();
                 let ib_key = (index_buffer, icount, ifmt.0);
-                let cached_max = if was_update_req {
-                    self.validated_ibs
-                        .read()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get(&ib_key)
-                        .copied()
-                } else {
-                    None
-                };
+                let cached_entry = self
+                    .validated_ibs
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&ib_key)
+                    .copied();
+                let mut checked_epoch: Option<u64> = None;
+                let cached_max = cached_entry.and_then(|entry| {
+                    validated_ib_hit(entry, shadow_id, gpu_written, was_update_req, |since| {
+                        if unwatched {
+                            return false;
+                        }
+                        match crate::watch::writes_since(ib_start, ib_end, true, since) {
+                            Some((epoch, dirty)) => {
+                                checked_epoch = Some(epoch);
+                                !dirty
+                            }
+                            None => false,
+                        }
+                    })
+                });
                 let scanned_max = if let Some(m) = cached_max {
                     Some(m)
-                } else if let Ok(raw_len) = usize::try_from(ibytes)
-                    && let Some(mut ib_bytes) = decoders::alloc_zeroed(raw_len)
-                {
-                    if crate::host::read_into(index_buffer as *const u8, &mut ib_bytes) {
+                } else if let Ok(raw_len) = usize::try_from(ibytes) {
+                    // Record write-watch epoch BEFORE reading title memory so concurrent writes
+                    // advance the journal past `scan_epoch` (TOCTOU-free).
+                    let scan_epoch = if let Some(epoch) = checked_epoch {
+                        epoch
+                    } else if !unwatched && !gpu_written {
+                        crate::watch::writes_since(ib_start, ib_end, true, 0)
+                            .map_or(0, |(epoch, _)| epoch)
+                    } else {
+                        0
+                    };
+                    let scanned = decoders::with_scan_scratch(raw_len, |ib_bytes| {
+                        if !crate::host::read_into(index_buffer as *const u8, ib_bytes) {
+                            return None;
+                        }
                         let m: u32 = if ifmt == DXGI_FORMAT_R16_UINT {
                             ib_bytes
                                 .chunks_exact(2)
@@ -2230,16 +2766,30 @@ impl HwRtManager {
                                 .max()
                                 .unwrap_or(0)
                         };
-                        if !b.is_rehydrate {
-                            self.validated_ibs
-                                .write()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .insert(ib_key, m);
-                        }
                         Some(m)
-                    } else {
-                        None
+                    })
+                    .flatten();
+                    if let Some(m) = scanned
+                        && !gpu_written
+                        && (scan_epoch != 0 || !b.is_rehydrate)
+                    {
+                        let mut vibs = self
+                            .validated_ibs
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if vibs.len() >= VALIDATED_IB_MAX_ENTRIES {
+                            vibs.clear();
+                        }
+                        vibs.insert(
+                            ib_key,
+                            ValidatedIb {
+                                max_idx: m,
+                                shadow_id,
+                                watch_epoch: scan_epoch,
+                            },
+                        );
                     }
+                    scanned
                 } else {
                     None
                 };
@@ -2273,26 +2823,30 @@ impl HwRtManager {
                         }
                     }
                 }
-                let tris = icount / 3;
-                let dst_bytes = u64::from(tris).checked_mul(12)?;
-                let dst = self.work(list, work, dst_bytes)?;
-                #[cfg(feature = "diagnostics")]
-                list.note_op(|| {
-                    format!("hardware RT: index clamp, {tris} triangles, {eff_vc} vertices")
-                });
-                self.sanitize(
-                    list4,
-                    &self.clamp_ib_pso,
-                    host_ib,
-                    dst,
-                    tris,
-                    eff_vc,
-                    u32::from(isize == 4),
-                    3 * isize,
-                );
-                *bound = true;
-                SANITY[0].fetch_add(1, Ordering::Relaxed);
-                (dst, icount, DXGI_FORMAT_R32_UINT, eff_vc)
+                if should_skip_clamp_ib(scanned_max, eff_vc, gpu_written) {
+                    (host_ib, icount, ifmt, eff_vc)
+                } else {
+                    let tris = icount / 3;
+                    let dst_bytes = u64::from(tris).checked_mul(12)?;
+                    let dst = self.work(list, work, dst_bytes)?;
+                    #[cfg(feature = "diagnostics")]
+                    list.note_op(|| {
+                        format!("hardware RT: index clamp, {tris} triangles, {eff_vc} vertices")
+                    });
+                    self.sanitize(
+                        list4,
+                        &self.clamp_ib_pso,
+                        host_ib,
+                        dst,
+                        tris,
+                        eff_vc,
+                        u32::from(isize == 4),
+                        3 * isize,
+                    );
+                    *bound = true;
+                    SANITY[0].fetch_add(1, Ordering::Relaxed);
+                    (dst, icount, DXGI_FORMAT_R32_UINT, eff_vc)
+                }
             } else {
                 let vc = (vertex_count / 3) * 3;
                 if vc < 3 {
@@ -2389,7 +2943,7 @@ impl HwRtManager {
         ))
     }
 
-    fn execute_build(&self, list: &HostList, bound: &mut bool, b: &OwnedBuild) {
+    fn execute_build(&self, list: &HostList, bound: &mut bool, b: &Arc<OwnedBuild>) {
         if !b.is_tlas {
             self.execute_blas_batch(list, bound, std::slice::from_ref(b));
             return;
@@ -2446,27 +3000,88 @@ impl HwRtManager {
             return;
         };
 
+        struct FeedbackPlan {
+            used_buf: ID3D12Resource,
+            used_va: u64,
+            given: Arc<Mutex<Option<Arc<BlasRefs>>>>,
+            readback: ID3D12Resource,
+            rb_bucket: u64,
+        }
+        struct RemapPlan {
+            src_shadow: Arc<crate::shadow::Shadow>,
+            ibytes: u64,
+            dst_inst_buf: ID3D12Resource,
+            gpu_table: Arc<GpuBlasTable>,
+            patch_buf: ID3D12Resource,
+            feedback: Option<FeedbackPlan>,
+        }
+
+        let frame = crate::frame::current();
         let target_tlas: Arc<Mutex<Option<Arc<HostAs>>>> = Arc::new(Mutex::new(None));
         let remap_plan = if let Some((src_shadow, ibytes)) = remap_src {
             let Some((dst_inst_buf, _)) = self.lease(list, ibytes) else {
                 return;
             };
-            let approx_blas = self.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.len()
-                + self.lru.lock().unwrap_or_else(|e| e.into_inner()).evicted.len()
+            let waiting_len = self
+                .queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .waiting
+                .len();
+            let evicted_len = self
+                .lru
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .evicted
+                .len();
+            let approx_blas = waiting_len
+                + evicted_len
                 + self.as_map.read().unwrap_or_else(|e| e.into_inner()).len();
-            let cap = ((approx_blas + 1024) * 2).next_power_of_two().max(4096) as u32;
-            let table_bytes = u64::from(cap) * 16;
-            let Some((used_buf, used_va)) = self.lease(list, u64::from(cap) * 4) else {
+            let Some(gpu_table) = self.get_or_create_gpu_table(approx_blas) else {
                 return;
             };
-            let given: Arc<Mutex<Option<Arc<BlasRefs>>>> = Arc::new(Mutex::new(None));
-            let given_fill = given.clone();
+            let cap = gpu_table.cap;
+            let gpu_gen = gpu_table.generation;
+            let patch_bytes = 256 + u64::from(cap) * 16;
+
+            let sample_feedback = should_sample_feedback(
+                frame,
+                LRU[4].load(Ordering::Relaxed),
+                LEDGER.alive.load(Ordering::Relaxed),
+                evicted_len > 0,
+            );
+            let feedback = if sample_feedback {
+                let Some((used_buf, used_va)) = self.lease(list, u64::from(cap) * 4) else {
+                    return;
+                };
+                let Some((readback, rb_bucket)) = self.readback(u64::from(cap) * 4) else {
+                    return;
+                };
+                Some(FeedbackPlan {
+                    used_buf,
+                    used_va,
+                    given: Arc::new(Mutex::new(None)),
+                    readback,
+                    rb_bucket,
+                })
+            } else {
+                None
+            };
+
+            let given_fill = feedback.as_ref().map(|f| f.given.clone());
             let target_fill = target_tlas.clone();
-            let Some(table_buf) = list.plane_upload(table_bytes, (0, 0), move |dst_ptr| {
+            let Some(patch_buf) = list.plane_upload(patch_bytes, (0, 0), move |dst_ptr| {
                 let Some(mgr) = manager() else { return };
                 let t0 = std::time::Instant::now();
-                let refs = mgr.fill_blas_table(cap, dst_ptr as *mut [u64; 2]);
-                *given_fill.lock().unwrap_or_else(|e| e.into_inner()) = Some(refs.clone());
+                let refs = mgr.fill_blas_table_patch(
+                    cap,
+                    gpu_gen,
+                    dst_ptr as *mut u8,
+                    patch_bytes as usize,
+                );
+                if let Some(ref g) = given_fill {
+                    *g.lock().unwrap_or_else(|e| e.into_inner()) = Some(refs.clone());
+                }
                 let tlas = target_fill.lock().unwrap_or_else(|e| e.into_inner()).take();
                 let old = match tlas {
                     Some(tlas) => tlas
@@ -2481,23 +3096,25 @@ impl HwRtManager {
                 }
                 STATS[13].fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
             }) else {
+                if let Some(fb) = feedback
+                    && let Some(over) = self
+                        .readbacks
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .give(fb.rb_bucket, fb.readback)
+                {
+                    retire_resource(over);
+                }
                 return;
             };
-            let Some((readback, rb_bucket)) = self.readback(u64::from(cap) * 4) else {
-                return;
-            };
-            Some((
+            Some(RemapPlan {
                 src_shadow,
                 ibytes,
                 dst_inst_buf,
-                cap,
-                used_buf,
-                used_va,
-                given,
-                table_buf,
-                readback,
-                rb_bucket,
-            ))
+                gpu_table,
+                patch_buf,
+                feedback,
+            })
         } else {
             None
         };
@@ -2509,15 +3126,17 @@ impl HwRtManager {
             allow_update,
             flags.0,
             0,
-            Vec::new(),
+            Arc::from([]),
             eff_n,
         ) else {
-            if let Some((_, _, _, _, _, _, _, _, readback, rb_bucket)) = remap_plan
+            if let Some(RemapPlan {
+                feedback: Some(fb), ..
+            }) = remap_plan
                 && let Some(over) = self
                     .readbacks
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .give(rb_bucket, readback)
+                    .give(fb.rb_bucket, fb.readback)
             {
                 retire_resource(over);
             }
@@ -2525,43 +3144,54 @@ impl HwRtManager {
         };
         *target_tlas.lock().unwrap_or_else(|e| e.into_inner()) = Some(dest_as.clone());
 
-        let (host_inst_va, dst_inst_used) = if let Some((
+        let (host_inst_va, dst_inst_used) = if let Some(RemapPlan {
             src_shadow,
             ibytes,
             dst_inst_buf,
-            cap,
-            used_buf,
-            used_va,
-            given,
-            table_buf,
-            readback,
-            rb_bucket,
-        )) = remap_plan
+            gpu_table,
+            patch_buf,
+            feedback,
+        }) = remap_plan
         {
+            let cap = gpu_table.cap;
             src_shadow.refresh(list, b.instance_descs_va, ibytes);
             list.keep(&src_shadow.buffer);
             let src_gpu = src_shadow.gpu(b.instance_descs_va);
             let src_bias = (src_gpu & 15) as u32;
             let src_aligned = src_gpu & !15;
-            list.keep(&table_buf);
-            let stamp = self
-                .lru
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .submit(crate::frame::current());
-            list.keep(&readback);
-            list.hold(Box::new(Feedback {
-                stamp,
-                cap,
-                readback: Some(readback.clone()),
-                bucket: rb_bucket,
-                table: given,
-            }));
+            list.keep(&patch_buf);
+            list.keep(&gpu_table.buffer);
+            list.hold(Box::new(Arc::clone(&gpu_table)));
+
+            let (stamp, used_va, feedback_copy) = if let Some(fb) = feedback {
+                let stamp = self
+                    .lru
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .submit(frame);
+                list.keep(&fb.readback);
+                list.hold(Box::new(Feedback {
+                    stamp,
+                    cap,
+                    readback: Some(fb.readback.clone()),
+                    bucket: fb.rb_bucket,
+                    table: fb.given,
+                }));
+                (stamp, fb.used_va, Some((fb.used_buf, fb.readback)))
+            } else {
+                list.keep(&self.dummy_used);
+                // SAFETY: live internal dummy UAV buffer.
+                let dummy_va = unsafe { self.dummy_used.GetGPUVirtualAddress() };
+                (0u32, dummy_va, None)
+            };
+
             let stats_buf = {
                 let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
                 list.keep(&pool.stats);
                 pool.stats.clone()
             };
+            let patch_groups = (cap / 64).clamp(1, 256);
+            let patch_params: [u32; 4] = [cap, patch_groups * 64, 0, 0];
             let params: [u32; 4] = [n, cap - 1, src_bias, stamp];
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("hardware RT: instance remap, {n} instances (table {cap})"));
@@ -2572,30 +3202,53 @@ impl HwRtManager {
             );
             // SAFETY: open list, live resources kept/held on `list`.
             let inst_va = unsafe {
-                list4.ResourceBarrier(&[uav_barrier()]);
+                list4.ResourceBarrier(&[crate::host::transition(
+                    &gpu_table.buffer,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
+                list4.SetComputeRootSignature(&self.patch_table_root);
+                list4.SetPipelineState(&self.patch_table_pso);
+                list4.SetComputeRoot32BitConstants(0, 4, patch_params.as_ptr().cast(), 0);
+                list4.SetComputeRootShaderResourceView(1, patch_buf.GetGPUVirtualAddress());
+                list4.SetComputeRootUnorderedAccessView(2, gpu_table.gpu_va);
+                list4.Dispatch(patch_groups, 1, 1);
+                list4.ResourceBarrier(&[
+                    uav_barrier(),
+                    crate::host::transition(
+                        &gpu_table.buffer,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    ),
+                ]);
+
                 list4.SetComputeRootSignature(&self.remap_root);
                 list4.SetPipelineState(&self.remap_pso);
                 list4.SetComputeRoot32BitConstants(0, 4, params.as_ptr().cast(), 0);
                 list4.SetComputeRootShaderResourceView(1, src_aligned);
-                list4.SetComputeRootShaderResourceView(2, table_buf.GetGPUVirtualAddress());
+                list4.SetComputeRootShaderResourceView(2, gpu_table.gpu_va);
                 list4.SetComputeRootUnorderedAccessView(3, dst_inst_buf.GetGPUVirtualAddress());
                 list4.SetComputeRootUnorderedAccessView(4, stats_buf.GetGPUVirtualAddress());
                 list4.SetComputeRootUnorderedAccessView(5, used_va);
                 list4.Dispatch(n.div_ceil(64), 1, 1);
-                list4.ResourceBarrier(&[
-                    inst_to_read,
-                    crate::host::transition(
+                if let Some((used_buf, readback)) = feedback_copy {
+                    list4.ResourceBarrier(&[
+                        inst_to_read,
+                        crate::host::transition(
+                            &used_buf,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        ),
+                    ]);
+                    list4.CopyBufferRegion(&readback, 0, &used_buf, 0, u64::from(cap) * 4);
+                    list4.ResourceBarrier(&[crate::host::transition(
                         &used_buf,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                         D3D12_RESOURCE_STATE_COPY_SOURCE,
-                    ),
-                ]);
-                list4.CopyBufferRegion(&readback, 0, &used_buf, 0, u64::from(cap) * 4);
-                list4.ResourceBarrier(&[crate::host::transition(
-                    &used_buf,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                )]);
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    )]);
+                } else {
+                    list4.ResourceBarrier(&[inst_to_read]);
+                }
                 dst_inst_buf.GetGPUVirtualAddress()
             };
             *bound = true;
@@ -2652,6 +3305,9 @@ impl HwRtManager {
         );
         STATS[13].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         let tlas_n = STATS[2].fetch_add(1, Ordering::Relaxed) + 1;
+        if !should_read_stats(tlas_n) {
+            return;
+        }
 
         let (remap_matched, remap_missed, first_missed_blas) = {
             let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -2686,9 +3342,6 @@ impl HwRtManager {
                 (0, 0, 0)
             }
         };
-        if !(tlas_n <= 5 || tlas_n.is_multiple_of(600)) {
-            return;
-        }
         let live = self.as_map.read().unwrap_or_else(|e| e.into_inner()).len();
         tracing::info!(
             tlas_builds = tlas_n,
@@ -2835,11 +3488,14 @@ impl HwRtManager {
                 self.show_copy(list, dest, src);
             } else {
                 self.show_copy(list, dest, src);
-                self.as_map_version.fetch_add(1, Ordering::Release);
-                self.lru
+                let evicted_changed = self
+                    .lru
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .copied(dest, src, frame, true);
+                if evicted_changed {
+                    self.mark_dirty_key(dest);
+                }
             }
             return;
         }
@@ -2848,7 +3504,7 @@ impl HwRtManager {
             lru.recipes.contains_key(&src) || lru.evicted.contains_key(&src)
         };
         if known_in_lru {
-            let removed = self
+            let _removed = self
                 .as_map
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
@@ -2858,13 +3514,14 @@ impl HwRtManager {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .retain(|&(_, va), _| va != dest);
-            if removed.is_some() {
-                self.as_map_version.fetch_add(1, Ordering::Release);
-            }
-            self.lru
+            let evicted_changed = self
+                .lru
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .copied(dest, src, frame, false);
+            if evicted_changed {
+                self.mark_dirty_key(dest);
+            }
         }
     }
 }
@@ -2872,7 +3529,7 @@ impl HwRtManager {
 static MGR: OnceLock<Option<HwRtManager>> = OnceLock::new();
 
 /// Releases idle HW-RT spare pools (`readbacks`, and under critical commit
-/// VRAM `leases` and `as_pool`) off-thread when host RAM is pressured.
+/// VRAM `leases`, `as_pool`, and `tlas_pool`) off-thread when host RAM is pressured.
 /// Never initializes `HwRtManager` or `Host` if HW-RT has not yet started.
 pub(crate) fn trim_on_pressure(critical: bool) {
     let Some(mgr) = MGR.get().and_then(Option::as_ref) else {
@@ -2882,6 +3539,7 @@ pub(crate) fn trim_on_pressure(critical: bool) {
     if critical {
         dropped.extend(mgr.leases.lock().unwrap_or_else(|e| e.into_inner()).drain_all());
         dropped.extend(mgr.as_pool.lock().unwrap_or_else(|e| e.into_inner()).drain());
+        dropped.extend(mgr.tlas_pool.lock().unwrap_or_else(|e| e.into_inner()).drain());
     }
     if !dropped.is_empty() {
         crate::host::drop_aside(dropped);
@@ -3074,7 +3732,7 @@ fn build_batched_entries(list: This, entries: &[XboxBatchedBuildDesc2]) {
         {
             postbuild.extend(pbs.into_iter().map(|p| (p.dest_buffer, p.info_type)));
         }
-        builds.push(OwnedBuild {
+        builds.push(Arc::new(OwnedBuild {
             dest_va: d.desc.dest_va,
             source_va: d.desc.source_va,
             is_tlas,
@@ -3084,7 +3742,7 @@ fn build_batched_entries(list: This, entries: &[XboxBatchedBuildDesc2]) {
             instance_descs_va: if is_tlas { d.desc.inputs.descs } else { 0 },
             geometries,
             postbuild,
-        });
+        }));
     }
     record_hwrt(list, HwRtOp::Build(builds));
 }
@@ -3142,7 +3800,7 @@ pub fn rehydrate_batched2(
     let mut builds = Vec::with_capacity(entries.len());
     for d in entries {
         let geometries = read_geometries(&d.inputs);
-        builds.push(OwnedBuild {
+        builds.push(Arc::new(OwnedBuild {
             dest_va: d.dest_va,
             source_va: 0,
             is_tlas: false,
@@ -3152,7 +3810,7 @@ pub fn rehydrate_batched2(
             instance_descs_va: 0,
             geometries,
             postbuild: Vec::new(),
-        });
+        }));
     }
     STATS[3].fetch_add(u64::from(num_descs), Ordering::Relaxed);
     record_hwrt(list, HwRtOp::Build(builds));
@@ -3347,14 +4005,16 @@ pub(crate) fn title_memory_freed_many(ranges: &[(u64, u64)]) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .retain(|&(_, va), _| !gone(va));
-    mgr.hide(gone);
-    removed += mgr
+    let blas_hidden = mgr.hide(gone);
+    let waiting_removed = mgr
         .queue
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .waiting
         .retain(|va| !gone(va));
-    mgr.lru
+    removed += waiting_removed;
+    let evicted_removed = mgr
+        .lru
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .forget(gone);
@@ -3367,8 +4027,10 @@ pub(crate) fn title_memory_freed_many(ranges: &[(u64, u64)]) {
         let mut vibs = mgr.validated_ibs.write().unwrap_or_else(|e| e.into_inner());
         vibs.retain(|&(ib_va, ..), _| !gone(ib_va));
     }
+    if blas_hidden || waiting_removed > 0 || evicted_removed {
+        mgr.mark_dirty_full();
+    }
     if removed > 0 {
-        mgr.as_map_version.fetch_add(1, Ordering::Release);
         STATS[5].fetch_add(removed as u64, Ordering::Relaxed);
     }
 }
@@ -4000,5 +4662,206 @@ mod tests {
         assert!(super::freed_gathered_value(None));
         assert!(super::freed_gathered_value(Some(std::ffi::OsStr::new("1"))));
         assert!(!super::freed_gathered_value(Some(std::ffi::OsStr::new("0"))));
+    }
+
+    #[test]
+    fn cached_blas_table_incremental_patches_and_cow_refs_stay_bit_exact() {
+        fn apply_patch_cpu(patch: &[u8], gpu_table: &mut [[u64; 2]]) -> u32 {
+            let mode = u32::from_le_bytes(patch[0..4].try_into().unwrap());
+            let count = u32::from_le_bytes(patch[4..8].try_into().unwrap()) as usize;
+            match mode {
+                0 => {}
+                1 => {
+                    for i in 0..count {
+                        let off = 16 + i * 20;
+                        let slot = u32::from_le_bytes(patch[off..off + 4].try_into().unwrap())
+                            as usize;
+                        let key = u64::from_le_bytes(patch[off + 4..off + 12].try_into().unwrap());
+                        let host =
+                            u64::from_le_bytes(patch[off + 12..off + 20].try_into().unwrap());
+                        gpu_table[slot] = [key, host];
+                    }
+                }
+                2 => {
+                    for (i, slot) in gpu_table.iter_mut().enumerate().take(count) {
+                        let off = 16 + i * 16;
+                        let key = u64::from_le_bytes(patch[off..off + 8].try_into().unwrap());
+                        let host =
+                            u64::from_le_bytes(patch[off + 8..off + 16].try_into().unwrap());
+                        *slot = [key, host];
+                    }
+                }
+                other => panic!("unexpected patch mode {other}"),
+            }
+            mode
+        }
+
+        let cap: u32 = 1024;
+        let mut cached: CachedBlasTableGeneric<u64> = CachedBlasTableGeneric::default();
+        let mut patch_buf = vec![0u8; 256 + (cap as usize) * 16];
+        let mut gpu_mirror = vec![[0u64, 0u64]; cap as usize];
+
+        let waiting: HashSet<u64> = [0x3000].into_iter().collect();
+        cached.rebuild(cap, [(0x1000, 0xA000, 1), (0x2000, 0xB000, 2)], &waiting);
+        // Initial upload must emit mode 2 (full copy).
+        assert_eq!(cached.write_patch(cap, 1, &mut patch_buf), 2);
+        assert_eq!(apply_patch_cpu(&patch_buf, &mut gpu_mirror), 2);
+        assert_eq!(gpu_mirror, cached.table.entries);
+
+        // Unchanged table on same gpu_gen emits mode 0 (no-op 16-byte header).
+        assert_eq!(cached.write_patch(cap, 1, &mut patch_buf), 0);
+        assert_eq!(apply_patch_cpu(&patch_buf, &mut gpu_mirror), 0);
+
+        // Pin snapshot of `refs` (simulating an in-flight TLAS) before an incremental update.
+        let snap1 = cached.refs.clone().unwrap();
+        cached.apply_dirty([
+            (
+                0x2000,
+                DesiredBlas::Live {
+                    host_va: 0xB100,
+                    entry: 20,
+                },
+            ),
+            (0x3000, DesiredBlas::Absent),
+            (
+                0x4000,
+                DesiredBlas::Live {
+                    host_va: 0xC000,
+                    entry: 4,
+                },
+            ),
+        ]);
+        let snap2 = cached.refs.clone().unwrap();
+
+        // Untouched 256-slot CoW chunks are shared by pointer identity across TLAS snapshots.
+        let shared_chunks = snap1
+            .chunks
+            .iter()
+            .zip(&snap2.chunks)
+            .filter(|(a, b)| Arc::ptr_eq(a, b))
+            .count();
+        assert!(
+            shared_chunks >= 1,
+            "expected untouched chunks to stay CoW-shared (got {shared_chunks})"
+        );
+
+        // Incremental update emits mode 1 (scatter patch) and keeps GPU mirror bit-exact.
+        assert_eq!(cached.write_patch(cap, 1, &mut patch_buf), 1);
+        assert_eq!(apply_patch_cpu(&patch_buf, &mut gpu_mirror), 1);
+        assert_eq!(gpu_mirror, cached.table.entries);
+
+        // Every slot in `snap2` matches `cached.table.entries` in key and presence.
+        for (slot, &[k, h]) in cached.table.entries.iter().enumerate() {
+            let ci = slot >> REF_CHUNK_SHIFT;
+            let off = slot & (REF_CHUNK_SIZE - 1);
+            assert_eq!(snap2.chunks[ci].keys[off], k);
+            assert_eq!(snap2.chunks[ci].held[off].is_some(), k != 0 && h != 0);
+        }
+
+        // Switching to a new GPU buffer generation forces mode 2 (full copy) cleanly.
+        let mut gpu_mirror_2 = vec![[0xDEAD_BEEFu64, 0xCAFE_BABEu64]; cap as usize];
+        assert_eq!(cached.write_patch(cap, 2, &mut patch_buf), 2);
+        assert_eq!(apply_patch_cpu(&patch_buf, &mut gpu_mirror_2), 2);
+        assert_eq!(gpu_mirror_2, cached.table.entries);
+    }
+
+    #[test]
+    fn dirty_blas_ignores_zero_and_promotes_huge_bursts_to_full_rebuild() {
+        let mut d = DirtyBlas::default();
+        d.mark_key(0);
+        assert_eq!(d.take(), (false, Vec::new()));
+
+        d.mark_keys([0x100, 0x200, 0]);
+        assert_eq!(d.take(), (false, vec![0x100, 0x200]));
+
+        for i in 1..=(MAX_DIRTY_KEYS as u64 + 10) {
+            d.mark_key(i << 8);
+        }
+        let (full, keys) = d.take();
+        assert!(full);
+        assert!(keys.is_empty());
+        assert_eq!(d.take(), (false, Vec::new()));
+    }
+
+    #[test]
+    fn validated_ib_cache_gates_on_shadow_id_gpu_writes_and_watch_epoch() {
+        let watched = ValidatedIb {
+            max_idx: 42,
+            shadow_id: 7,
+            watch_epoch: 100,
+        };
+        // Clean watch epoch hits on BOTH fresh builds and refits.
+        assert_eq!(validated_ib_hit(watched, 7, false, false, |e| e == 100), Some(42));
+        assert_eq!(validated_ib_hit(watched, 7, false, true, |e| e == 100), Some(42));
+        // Dirty watch epoch invalidates even on refits.
+        assert_eq!(validated_ib_hit(watched, 7, false, true, |_| false), None);
+        // Different shadow id or GPU-written shadow invalidates.
+        assert_eq!(validated_ib_hit(watched, 8, false, true, |_| true), None);
+        assert_eq!(validated_ib_hit(watched, 7, true, true, |_| true), None);
+
+        // Unwatched entry (`watch_epoch == 0`) hits only on refits, never on fresh builds.
+        let unwatched = ValidatedIb {
+            max_idx: 42,
+            shadow_id: 7,
+            watch_epoch: 0,
+        };
+        assert_eq!(validated_ib_hit(unwatched, 7, false, false, |_| true), None);
+        assert_eq!(validated_ib_hit(unwatched, 7, false, true, |_| false), Some(42));
+        assert_eq!(validated_ib_hit(unwatched, 7, true, true, |_| true), None);
+
+        // `should_skip_clamp_ib` skips only when scanned max is strictly in-bounds & not GPU-written.
+        assert!(should_skip_clamp_ib(Some(42), 43, false));
+        assert!(!should_skip_clamp_ib(Some(42), 42, false));
+        assert!(!should_skip_clamp_ib(Some(42), 43, true));
+        assert!(!should_skip_clamp_ib(None, 43, false));
+    }
+
+    #[test]
+    fn geom_keys_match_avoids_allocation_and_detects_mismatches() {
+        let tri = D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                    Transform3x4: 0x1000,
+                    IndexFormat: DXGI_FORMAT_R16_UINT,
+                    VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                    IndexCount: 30,
+                    VertexCount: 20,
+                    IndexBuffer: 0x2000,
+                    VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                        StartAddress: 0x3000,
+                        StrideInBytes: 12,
+                    },
+                },
+            },
+        };
+        let aabb = D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS,
+            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_NONE,
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                AABBs: D3D12_RAYTRACING_GEOMETRY_AABBS_DESC {
+                    AABBCount: 4,
+                    AABBs: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                        StartAddress: 0x4000,
+                        StrideInBytes: 24,
+                    },
+                },
+            },
+        };
+        let descs = [tri, aabb];
+        let topo = [0x9000u64, 0];
+        let keys = geom_keys_from_descs(&descs, &topo);
+        assert!(geom_keys_match(&keys, &descs, &topo));
+        // Different VB address still matches (refit animates vertices).
+        let mut moved_vb = descs;
+        moved_vb[0].Anonymous.Triangles.VertexBuffer.StartAddress = 0x5000;
+        assert!(geom_keys_match(&keys, &moved_vb, &topo));
+        // Different index buffer topology or index format fails match.
+        assert!(!geom_keys_match(&keys, &descs, &[0x9010, 0]));
+        let mut diff_fmt = descs;
+        diff_fmt[0].Anonymous.Triangles.IndexFormat = DXGI_FORMAT_R32_UINT;
+        assert!(!geom_keys_match(&keys, &diff_fmt, &topo));
+        assert!(!geom_keys_match(&keys, &descs[..1], &topo[..1]));
     }
 }

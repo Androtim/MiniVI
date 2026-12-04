@@ -4,6 +4,7 @@
 //! References: `TrustNo1-Coder/Darner` (`crates/darner-gpu/src/hwrt.rs`, GPL-3.0).
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
@@ -16,8 +17,23 @@ pub(super) const LEASE_MIN: u64 = 64 << 10;
 /// Maximum spare pooled bytes kept between command-list resets (256 MiB).
 pub(super) const LEASE_SPARE: u64 = 256 << 20;
 
-/// Maximum fence-retired AS buffer bytes pooled for TLAS/BLAS rebuild reuse (128 MiB).
+/// Maximum fence-retired BLAS buffer bytes pooled for rebuild reuse (128 MiB).
 pub(super) const AS_POOL_SPARE: u64 = 128 << 20;
+
+/// Maximum fence-retired TLAS buffer bytes pooled separately so BLAS eviction
+/// does not wipe warm TLAS buffers (32 MiB).
+pub(super) const TLAS_POOL_SPARE: u64 = 32 << 20;
+
+/// TLAS LRU feedback sampling cadence when at/above 70% VRAM budget or when
+/// evicted BLASes exist (15 samples per 120-frame keep window).
+pub(super) const FEEDBACK_ACTIVE_INTERVAL: u64 = 8;
+
+/// TLAS LRU feedback sampling cadence when comfortably below 70% VRAM budget
+/// with zero evicted BLASes (7-8 samples per 120-frame keep window).
+pub(super) const FEEDBACK_IDLE_INTERVAL: u64 = 16;
+
+/// Cadence (in TLAS builds) for copying GPU remap stats to the readback buffer.
+pub(super) const STATS_READBACK_INTERVAL: u64 = 600;
 
 /// Pool of device-local scratch/instance/work buffers keyed by power-of-two size.
 /// A leased piece belongs exclusively to one list until `HostList::reset` returns it.
@@ -69,13 +85,19 @@ impl<T> LeasePool<T> {
 pub(super) struct AsPool<T> {
     free: Vec<(u64, T)>,
     pub(super) free_bytes: u64,
+    cap: u64,
 }
 
 impl<T> AsPool<T> {
     pub(super) const fn new() -> Self {
+        Self::with_cap(AS_POOL_SPARE)
+    }
+
+    pub(super) const fn with_cap(cap: u64) -> Self {
         Self {
             free: Vec::new(),
             free_bytes: 0,
+            cap,
         }
     }
 
@@ -94,11 +116,10 @@ impl<T> AsPool<T> {
         Some((b, piece))
     }
 
-    /// Stores a fence-retired buffer up to `AS_POOL_SPARE`, returning `Some(piece)`
+    /// Stores a fence-retired buffer up to `self.cap`, returning `Some(piece)`
     /// to drop immediately if over the cap.
     pub(super) fn give(&mut self, size: u64, piece: T) -> Option<T> {
-        if size == 0 || size > AS_POOL_SPARE || self.free_bytes.saturating_add(size) > AS_POOL_SPARE
-        {
+        if size == 0 || size > self.cap || self.free_bytes.saturating_add(size) > self.cap {
             return Some(piece);
         }
         self.free_bytes += size;
@@ -227,15 +248,36 @@ pub(super) struct LiveBlas {
     pub(super) bytes: u64,
 }
 
+/// Normalizes a cached recipe into a standalone full-build `Arc<OwnedBuild>` for `key`,
+/// stripping `PERFORM_UPDATE`, `source_va`, and `postbuild`. When the recipe is already
+/// normalized, reuses the existing `Arc` without cloning.
+fn normalize_recipe(key: u64, recipe: Arc<OwnedBuild>) -> Arc<OwnedBuild> {
+    let update_flag =
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
+    if recipe.dest_va == key
+        && (recipe.flags & update_flag) == 0
+        && recipe.source_va == 0
+        && recipe.postbuild.is_empty()
+    {
+        return recipe;
+    }
+    let mut owned = (*recipe).clone();
+    owned.dest_va = key;
+    owned.flags &= !update_flag;
+    owned.source_va = 0;
+    owned.postbuild.clear();
+    Arc::new(owned)
+}
+
 /// LRU tracker and rebuild-recipe store for host BLAS eviction & re-streaming.
 pub(super) struct BlasLru {
     keep: u64,
     last: HashMap<u64, u64>,
-    pub(super) recipes: HashMap<u64, OwnedBuild>,
-    pub(super) evicted: HashMap<u64, OwnedBuild>,
+    pub(super) recipes: HashMap<u64, Arc<OwnedBuild>>,
+    pub(super) evicted: HashMap<u64, Arc<OwnedBuild>>,
     in_flight: BTreeMap<u32, u64>,
     stamp: u32,
-    wanted: Vec<u64>,
+    wanted: HashSet<u64>,
     pub(super) rebuilding: HashSet<u64>,
 }
 
@@ -248,55 +290,57 @@ impl BlasLru {
             evicted: HashMap::new(),
             in_flight: BTreeMap::new(),
             stamp: 0,
-            wanted: Vec::new(),
+            wanted: HashSet::new(),
             rebuilding: HashSet::new(),
         }
     }
 
-    /// Records the title's latest full build recipe for `b` at `frame`.
-    pub(super) fn asked(&mut self, b: &OwnedBuild, frame: u64) {
+    /// Records the title's latest build recipe for `b` at `frame` via cheap `Arc::clone`.
+    /// Returns `true` if `b.dest_va` was previously in `evicted` (now removed).
+    pub(super) fn asked(&mut self, b: &Arc<OwnedBuild>, frame: u64) -> bool {
         let key = b.dest_va;
         self.last.insert(key, frame);
-        self.evicted.remove(&key);
-        let mut recipe = b.clone();
-        recipe.flags &=
-            !(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32);
-        recipe.source_va = 0;
-        recipe.postbuild = Vec::new();
-        self.recipes.insert(key, recipe);
+        let was_evicted = self.evicted.remove(&key).is_some();
+        self.recipes.insert(key, Arc::clone(b));
+        was_evicted
     }
 
-    /// Records `dest` as a copy of `src` at `frame`, inheriting its rebuild recipe.
+    /// Records `dest` as a copy of `src` at `frame`, sharing its rebuild recipe via `Arc`.
     /// When `resident` is `false` (for example, copying from an evicted source), the
     /// recipe is placed in `evicted` so TLAS feedback schedules a rebuild.
-    pub(super) fn copied(&mut self, dest: u64, src: u64, frame: u64, resident: bool) {
+    /// Returns `true` if `self.evicted` membership for `dest` changed.
+    pub(super) fn copied(&mut self, dest: u64, src: u64, frame: u64, resident: bool) -> bool {
         let recipe = self
             .recipes
             .get(&src)
             .or_else(|| self.evicted.get(&src))
             .cloned();
-        self.evicted.remove(&dest);
+        let removed_evicted = self.evicted.remove(&dest).is_some();
         self.recipes.remove(&dest);
-        if let Some(mut r) = recipe {
-            r.dest_va = dest;
-            r.source_va = 0;
-            r.postbuild = Vec::new();
+        let mut inserted_evicted = false;
+        if let Some(r) = recipe {
             if resident {
                 self.recipes.insert(dest, r);
             } else {
                 self.evicted.insert(dest, r);
+                inserted_evicted = true;
             }
         }
         self.last.insert(dest, frame);
+        removed_evicted || inserted_evicted
     }
 
     /// Drops tracking for console VAs whose title memory was freed.
-    pub(super) fn forget(&mut self, gone: impl Fn(u64) -> bool) {
+    /// Returns `true` if any key was removed from `self.evicted`.
+    pub(super) fn forget(&mut self, gone: impl Fn(u64) -> bool) -> bool {
         self.last.retain(|&k, _| !gone(k));
         self.recipes.retain(|&k, _| !gone(k));
+        let before = self.evicted.len();
         self.evicted.retain(|&k, _| !gone(k));
+        let evicted_changed = self.evicted.len() != before;
         self.rebuilding.retain(|&k| !gone(k));
         self.wanted.retain(|&k| !gone(k));
+        evicted_changed
     }
 
     /// Allocates a non-zero feedback stamp for a TLAS build submitted at `frame`.
@@ -322,11 +366,8 @@ impl BlasLru {
             }
             let last = self.last.entry(key).or_insert(frame);
             *last = (*last).max(frame);
-            if self.evicted.contains_key(&key)
-                && !self.rebuilding.contains(&key)
-                && !self.wanted.contains(&key)
-            {
-                self.wanted.push(key);
+            if self.evicted.contains_key(&key) && !self.rebuilding.contains(&key) {
+                self.wanted.insert(key);
             }
         }
     }
@@ -386,14 +427,24 @@ impl BlasLru {
         }
     }
 
+    /// Removes `key` from `evicted`, normalizes its recipe for a full rebuild, and restores
+    /// it to `recipes` (used when a copy targets an evicted source).
+    pub(super) fn take_evicted(&mut self, key: u64) -> Option<Arc<OwnedBuild>> {
+        let recipe = normalize_recipe(key, self.evicted.remove(&key)?);
+        self.recipes.insert(key, Arc::clone(&recipe));
+        self.rebuilding.remove(&key);
+        Some(recipe)
+    }
+
     /// Drains evicted BLAS keys referenced by recent TLAS builds.
-    pub(super) fn take_wanted(&mut self) -> Vec<(u64, OwnedBuild)> {
+    pub(super) fn take_wanted(&mut self) -> Vec<(u64, Arc<OwnedBuild>)> {
         let wanted = std::mem::take(&mut self.wanted);
         let mut out = Vec::with_capacity(wanted.len());
         for key in wanted {
-            if let Some(recipe) = self.evicted.remove(&key) {
+            if let Some(raw) = self.evicted.remove(&key) {
+                let recipe = normalize_recipe(key, raw);
                 self.rebuilding.insert(key);
-                self.recipes.insert(key, recipe.clone());
+                self.recipes.insert(key, Arc::clone(&recipe));
                 out.push((key, recipe));
             }
         }
@@ -401,7 +452,34 @@ impl BlasLru {
     }
 }
 
+/// Whether a TLAS build on `frame` should allocate & read back an LRU feedback
+/// buffer (`g_used`), throttled to keep 7-15 samples per 120-frame keep window
+/// without stalling `HostList::reset()` on every single TLAS build.
+pub(super) fn should_sample_feedback(
+    frame: u64,
+    budget: u64,
+    alive_bytes: u64,
+    has_evicted: bool,
+) -> bool {
+    if budget == 0 {
+        return false;
+    }
+    let interval = if has_evicted || alive_bytes.saturating_mul(10) >= budget.saturating_mul(7) {
+        FEEDBACK_ACTIVE_INTERVAL
+    } else {
+        FEEDBACK_IDLE_INTERVAL
+    };
+    frame.is_multiple_of(interval)
+}
+
+/// Whether TLAS build `tlas_n` (1-based) should copy remap counters from GPU
+/// `pool.stats` into `stats_rb` and emit a periodic info log.
+pub(super) fn should_read_stats(tlas_n: u64) -> bool {
+    tlas_n <= 5 || tlas_n.is_multiple_of(STATS_READBACK_INTERVAL)
+}
+
 /// Extracts console BLAS keys whose remap slot equals `stamp`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn marked(marks: &[u32], stamp: u32, slots: &[u64]) -> Vec<u64> {
     marks
         .iter()
@@ -409,6 +487,29 @@ pub(super) fn marked(marks: &[u32], stamp: u32, slots: &[u64]) -> Vec<u64> {
         .filter(|&(&m, &k)| m == stamp && k != 0)
         .map(|(_, &k)| k)
         .collect()
+}
+
+/// Extracts console BLAS keys whose remap slot equals `stamp` from chunked key slices.
+pub(super) fn marked_chunked<'a>(
+    marks: &[u32],
+    stamp: u32,
+    chunks: impl Iterator<Item = &'a [u64]>,
+) -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut base = 0usize;
+    for keys in chunks {
+        if base >= marks.len() {
+            break;
+        }
+        let n = keys.len().min(marks.len() - base);
+        for (&m, &k) in marks[base..base + n].iter().zip(&keys[..n]) {
+            if m == stamp && k != 0 {
+                out.push(k);
+            }
+        }
+        base += keys.len();
+    }
+    out
 }
 
 pub(super) const BUILDS_PER_FRAME: u32 = 256;
@@ -620,53 +721,217 @@ pub(super) fn hash_u64(va: u64) -> u32 {
     h
 }
 
+/// Chooses a power-of-two remap table capacity with hysteresis around `current_cap`
+/// so steady-state BLAS counts near a power-of-two boundary do not repeatedly resize
+/// and invalidate the GPU-resident table.
+pub(super) fn choose_table_cap(approx_blas: usize, current_cap: u32) -> u32 {
+    let min_cap = ((approx_blas + 1024) * 2).next_power_of_two().max(4096) as u32;
+    if current_cap >= 4096 && current_cap.is_power_of_two() {
+        let fits_current = approx_blas + 1024 <= (current_cap as usize * 5) / 8;
+        let not_too_sparse = current_cap <= 4096 || approx_blas >= (current_cap as usize) / 8;
+        if fits_current && not_too_sparse {
+            return current_cap;
+        }
+    }
+    min_cap
+}
+
+/// Outcome of [`BlasHashTable::upsert`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct UpsertResult {
+    pub(super) slot: u32,
+    /// `true` when the `[console_va, host_va]` bytes in `entries[slot]` changed.
+    pub(super) entry_changed: bool,
+}
+
+/// Incremental linear-probing remap table matching [`REMAP_HLSL`]'s 64-step probe loop.
+/// Supports O(1) in-place updates and backshift deletion without tombstones.
+#[derive(Default)]
+pub(super) struct BlasHashTable {
+    pub(super) cap: u32,
+    pub(super) entries: Vec<[u64; 2]>,
+    pub(super) count: usize,
+}
+
+impl BlasHashTable {
+    pub(super) fn new(cap: u32) -> Self {
+        debug_assert!(cap >= 64 && cap.is_power_of_two());
+        Self {
+            cap,
+            entries: vec![[0u64, 0u64]; cap as usize],
+            count: 0,
+        }
+    }
+
+    pub(super) fn clear(&mut self, cap: u32) {
+        debug_assert!(cap >= 64 && cap.is_power_of_two());
+        self.cap = cap;
+        self.count = 0;
+        if self.entries.len() == cap as usize {
+            self.entries.fill([0u64, 0u64]);
+        } else {
+            self.entries = vec![[0u64, 0u64]; cap as usize];
+        }
+    }
+
+    #[inline]
+    fn limit(&self) -> usize {
+        (self.cap as usize * 3) / 4
+    }
+
+    /// Inserts or updates `(key, host)` within 64 linear-probe steps.
+    /// Returns `None` if `key == 0` or the table is at load limit / probe chain saturated.
+    pub(super) fn upsert(&mut self, key: u64, host: u64) -> Option<UpsertResult> {
+        if key == 0 || self.cap == 0 {
+            return None;
+        }
+        let mask = (self.cap - 1) as usize;
+        let limit = self.limit();
+        let mut slot = (hash_u64(key) as usize) & mask;
+        for _ in 0..64 {
+            let cur_key = self.entries[slot][0];
+            if cur_key == key {
+                let entry_changed = self.entries[slot][1] != host;
+                self.entries[slot][1] = host;
+                return Some(UpsertResult {
+                    slot: slot as u32,
+                    entry_changed,
+                });
+            }
+            if cur_key == 0 {
+                if self.count >= limit {
+                    return None;
+                }
+                self.entries[slot] = [key, host];
+                self.count += 1;
+                return Some(UpsertResult {
+                    slot: slot as u32,
+                    entry_changed: true,
+                });
+            }
+            slot = (slot + 1) & mask;
+        }
+        None
+    }
+
+    /// Removes `key` via circular backshift deletion so probe chains stay contiguous
+    /// and probe distances only decrease (`< 64` invariant preserved).
+    /// Appends `(from_slot, to_slot)` moves in order to `moves` and returns the final
+    /// cleared slot index if `key` was present.
+    pub(super) fn remove(&mut self, key: u64, moves: &mut Vec<(u32, u32)>) -> Option<u32> {
+        if key == 0 || self.cap == 0 {
+            return None;
+        }
+        let mask = (self.cap - 1) as usize;
+        let mut slot = (hash_u64(key) as usize) & mask;
+        let mut found = None;
+        for _ in 0..64 {
+            let cur_key = self.entries[slot][0];
+            if cur_key == 0 {
+                return None;
+            }
+            if cur_key == key {
+                found = Some(slot);
+                break;
+            }
+            slot = (slot + 1) & mask;
+        }
+        let mut hole = found?;
+        let mut cur = (hole + 1) & mask;
+        loop {
+            let cur_entry = self.entries[cur];
+            if cur_entry[0] == 0 {
+                self.entries[hole] = [0, 0];
+                self.count -= 1;
+                return Some(hole as u32);
+            }
+            let home = (hash_u64(cur_entry[0]) as usize) & mask;
+            let dist_cur = cur.wrapping_sub(home) & mask;
+            let dist_hole = hole.wrapping_sub(home) & mask;
+            if dist_hole < dist_cur {
+                self.entries[hole] = cur_entry;
+                moves.push((cur as u32, hole as u32));
+                hole = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
+    }
+}
+
 /// Builds a linear-probing remap table (`[console_va, host_va]`) of `cap` power-of-two slots.
 /// Entries in `waiting` emit `host_va = 0` so [`REMAP_HLSL`] zeroes `InstanceMask`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn table_entries(
     cap: u32,
     live: &[(u64, u64)],
     waiting: &HashSet<u64>,
 ) -> (Vec<[u64; 2]>, Vec<usize>) {
-    let mut entries = vec![[0u64, 0u64]; cap as usize];
-    let mask = (cap - 1) as usize;
-    let limit = (cap as usize * 3) / 4;
-    let mut inserted = 0usize;
+    let mut table = BlasHashTable::new(cap);
     let mut named = Vec::new();
-    let mut put = |entries: &mut Vec<[u64; 2]>, key: u64, host: u64| -> bool {
-        if inserted >= limit {
-            return false;
-        }
-        let mut slot = (hash_u64(key) as usize) & mask;
-        for _ in 0..64 {
-            if entries[slot][0] == 0 {
-                entries[slot] = [key, host];
-                inserted += 1;
-                return true;
-            }
-            slot = (slot + 1) & mask;
-        }
-        false
-    };
     for (i, &(key, host)) in live.iter().enumerate() {
         if key == 0 {
             continue;
         }
         if waiting.contains(&key) {
-            put(&mut entries, key, 0);
-        } else if put(&mut entries, key, host) {
+            table.upsert(key, 0);
+        } else if table.upsert(key, host).is_some() {
             named.push(i);
         }
     }
-    if !waiting.is_empty() {
-        let known: HashSet<u64> = live.iter().map(|&(k, _)| k).collect();
-        for &key in waiting {
-            if key != 0 && !known.contains(&key) {
-                put(&mut entries, key, 0);
-            }
+    for &key in waiting {
+        if key != 0 {
+            // `upsert` is a no-op if `key` was already inserted above as `[key, 0]`,
+            // eliminating the duplicate `known: HashSet<u64>` allocation.
+            table.upsert(key, 0);
         }
     }
-    (entries, named)
+    (table.entries, named)
 }
+
+/// GPU compute shader that incrementally scatter-patches (`mode == 1`) or full-copies
+/// (`mode == 2`) the persistent GPU-resident BLAS remap table from a small upload patch buffer.
+/// `mode == 0` exits immediately so unchanged TLAS builds write only a 16-byte header on CPU.
+pub(super) const PATCH_TABLE_HLSL: &str = r#"
+#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), UAV(u0)"
+
+cbuffer Params : register(b0) {
+    uint cap;
+    uint stride;
+    uint _pad0;
+    uint _pad1;
+};
+ByteAddressBuffer g_patch : register(t0);
+RWByteAddressBuffer g_table : register(u0);
+
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void patch_table(uint3 tid : SV_DispatchThreadID) {
+    uint2 hdr = g_patch.Load2(0);
+    uint mode = hdr.x;
+    uint count = hdr.y;
+    if (mode == 0u || count == 0u) {
+        return;
+    }
+    if (mode == 1u) {
+        [loop]
+        for (uint i = tid.x; i < count; i += stride) {
+            uint off = 16u + i * 20u;
+            uint slot = g_patch.Load(off);
+            if (slot < cap) {
+                uint4 kv = g_patch.Load4(off + 4u);
+                g_table.Store4(slot * 16u, kv);
+            }
+        }
+    } else {
+        uint limit = min(count, cap);
+        [loop]
+        for (uint i = tid.x; i < limit; i += stride) {
+            uint4 kv = g_patch.Load4(16u + i * 16u);
+            g_table.Store4(i * 16u, kv);
+        }
+    }
+}
+"#;
 
 /// GPU compute shader that rewrites `D3D12_RAYTRACING_INSTANCE_DESC::AccelerationStructure`
 /// (`+0x38`) from console BLAS GPU VA to host DXR BLAS GPU VA and masks missing/waiting BLASes.
@@ -677,7 +942,7 @@ cbuffer Params : register(b0) {
     uint num_instances;
     uint table_mask;
     uint src_bias;
-    // Stamp (non-zero) written into `g_used` per table slot referenced by a TLAS instance.
+    // Stamp (non-zero when sampling LRU feedback; 0 skips `g_used` writes).
     uint stamp;
 };
 ByteAddressBuffer g_src : register(t0);
@@ -733,7 +998,9 @@ void remap(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex) {
                     break;
                 }
                 if (entry.x == c_lo && entry.y == c_hi) {
-                    g_used.Store(at * 4, stamp);
+                    if (stamp != 0u) {
+                        g_used.Store(at * 4, stamp);
+                    }
                     h_lo = entry.z;
                     h_hi = entry.w;
                     found = (h_lo | h_hi) != 0;
@@ -820,8 +1087,8 @@ mod tests {
         taken.into_iter().map(|(k, _, _)| k).collect()
     }
 
-    fn blas(dest: u64, flags: u32) -> OwnedBuild {
-        OwnedBuild {
+    fn blas(dest: u64, flags: u32) -> Arc<OwnedBuild> {
+        Arc::new(OwnedBuild {
             dest_va: dest,
             source_va: dest,
             is_tlas: false,
@@ -836,7 +1103,7 @@ mod tests {
                 stride: 24,
             }],
             postbuild: vec![(0x2000, 0)],
-        }
+        })
     }
 
     fn live(keys: &[u64]) -> Vec<LiveBlas> {
@@ -1121,15 +1388,18 @@ mod tests {
     fn an_evicted_blas_named_again_is_built_again_from_the_titles_last_request() {
         let update = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
         let mut lru = BlasLru::new(10);
-        lru.asked(&blas(0xA, 0), 1);
-        let mut refit = blas(0xA, update | 4);
+        assert!(!lru.asked(&blas(0xA, 0), 1));
+        let mut refit = (*blas(0xA, update | 4)).clone();
         refit.geometries = vec![OwnedGeometry::Aabbs {
             flags: 0,
             count: 2,
             start_address: 0x3000,
             stride: 24,
         }];
-        lru.asked(&refit, 2);
+        let refit = Arc::new(refit);
+        assert!(!lru.asked(&refit, 2));
+        // `asked` shares the caller's `Arc` without deep-cloning.
+        assert!(Arc::ptr_eq(lru.recipes.get(&0xA).unwrap(), &refit));
         lru.evict(0xA);
         assert!(lru.take_wanted().is_empty());
         let slots = [0, 0xA, 0xB, 0];
@@ -1157,12 +1427,13 @@ mod tests {
         budget.roll(51);
         assert_eq!(backlog.take(&mut budget).len(), 1);
         lru.evict(0xA);
-        lru.asked(&blas(0xA, 0), 60);
+        assert!(lru.asked(&blas(0xA, 0), 60));
         let s = lru.submit(61);
         lru.complete(s, [0xA]);
         assert!(lru.take_wanted().is_empty());
         lru.evict(0xA);
-        lru.forget(|k| k == 0xA);
+        assert!(lru.forget(|k| k == 0xA));
+        assert!(!lru.forget(|k| k == 0xA));
         let s = lru.submit(70);
         lru.complete(s, [0xA]);
         assert!(lru.take_wanted().is_empty());
@@ -1214,5 +1485,166 @@ mod tests {
         assert_eq!(pool.give(1024, 5), None);
         assert_eq!(pool.drain(), vec![5]);
         assert_eq!(pool.free_bytes, 0);
+    }
+
+    #[test]
+    fn patch_table_hlsl_compiles_and_remap_guards_zero_stamp() {
+        assert!(REMAP_HLSL.contains("if (stamp != 0u)"));
+        let code = crate::host::compile(
+            PATCH_TABLE_HLSL,
+            windows::core::s!("patch_table"),
+            windows::core::s!("cs_5_1"),
+        );
+        assert!(code.is_ok_and(|c| !c.is_empty()), "PATCH_TABLE_HLSL compiles");
+    }
+
+    #[test]
+    fn choose_table_cap_applies_hysteresis_without_oscillating() {
+        // Initial sizing from 0 chooses the minimum power-of-two cap >= 4096.
+        assert_eq!(choose_table_cap(0, 0), 4096);
+        assert_eq!(choose_table_cap(15_000, 0), 32_768);
+        // Crossing 15_360 from 0 grows to 65_536, but staying at 32_768 holds up to 5/8 load.
+        assert_eq!(choose_table_cap(15_500, 32_768), 32_768);
+        assert_eq!(choose_table_cap(19_456, 32_768), 32_768);
+        assert_eq!(choose_table_cap(19_457, 32_768), 65_536);
+        // Once at 65_536, dipping back below 15_360 keeps 65_536 until < 1/8 load (8_192).
+        assert_eq!(choose_table_cap(15_000, 65_536), 65_536);
+        assert_eq!(choose_table_cap(8_192, 65_536), 65_536);
+        assert_eq!(choose_table_cap(8_191, 65_536), 32_768);
+        // Never shrinks below 4096.
+        assert_eq!(choose_table_cap(10, 4096), 4096);
+    }
+
+    #[test]
+    fn blas_hash_table_backshift_delete_matches_reference_across_wraparound_and_fuzz() {
+        // Small cap (64) stresses cluster collisions and wrap-around at slot 63 -> 0.
+        let mut table = BlasHashTable::new(64);
+        let mut mirror: HashMap<u64, u64> = HashMap::new();
+        let mut moves = Vec::new();
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        // Track keys in a parallel shadow slot array to verify `moves` + cleared slot match `entries`.
+        let mut shadow_keys = vec![0u64; 64];
+        let mut shadow_vals = vec![0u64; 64];
+
+        for step in 0..4000u32 {
+            let key = ((next_u64() % 45) + 1) << 8;
+            let op = step % 5;
+            if op == 0 || op == 1 || op == 2 {
+                let host = if op == 2 { 0 } else { (next_u64() | 0x100) & !0xFF };
+                if let Some(res) = table.upsert(key, host) {
+                    let s = res.slot as usize;
+                    let prev_same = shadow_keys[s] == key && shadow_vals[s] == host;
+                    assert_eq!(res.entry_changed, !prev_same);
+                    shadow_keys[s] = key;
+                    shadow_vals[s] = host;
+                    mirror.insert(key, host);
+                }
+            } else {
+                moves.clear();
+                if let Some(cleared) = table.remove(key, &mut moves) {
+                    for &(from, to) in &moves {
+                        shadow_keys[to as usize] = shadow_keys[from as usize];
+                        shadow_vals[to as usize] = shadow_vals[from as usize];
+                    }
+                    shadow_keys[cleared as usize] = 0;
+                    shadow_vals[cleared as usize] = 0;
+                    assert!(mirror.remove(&key).is_some());
+                } else {
+                    assert!(!mirror.contains_key(&key));
+                }
+            }
+
+            // Every slot in `shadow` must stay bit-exact with `table.entries`.
+            assert_eq!(table.count, mirror.len());
+            for s in 0..64 {
+                assert_eq!(table.entries[s], [shadow_keys[s], shadow_vals[s]]);
+            }
+            // Every key in `mirror` must be found by `REMAP_HLSL`'s exact lookup rule.
+            for (&k, &v) in &mirror {
+                let expected = if v != 0 {
+                    Remap::Host(v)
+                } else {
+                    Remap::NotReady
+                };
+                assert_eq!(remap_lookup(&table.entries, k), expected);
+            }
+            // Deleted / absent keys must return Missing.
+            for probe_i in 1..=48u64 {
+                let k = probe_i << 8;
+                if !mirror.contains_key(&k) {
+                    assert_eq!(remap_lookup(&table.entries, k), Remap::Missing);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn feedback_and_stats_throttling_policies_cover_idle_active_and_disabled_modes() {
+        // Budget == 0 disables eviction -> never sample feedback.
+        for f in 0..32 {
+            assert!(!should_sample_feedback(f, 0, 500 << 20, false));
+            assert!(!should_sample_feedback(f, 0, 500 << 20, true));
+        }
+        // Below 70% budget and no evicted BLASes -> idle interval (every 16 frames).
+        let budget = 1000 << 20;
+        let idle_sampled: Vec<u64> = (0..120)
+            .filter(|&f| should_sample_feedback(f, budget, 699 << 20, false))
+            .collect();
+        assert_eq!(idle_sampled, vec![0, 16, 32, 48, 64, 80, 96, 112]);
+        // At/above 70% budget or with evicted BLASes -> active interval (every 8 frames = 15/120).
+        let active_sampled: Vec<u64> = (0..120)
+            .filter(|&f| should_sample_feedback(f, budget, 700 << 20, false))
+            .collect();
+        assert_eq!(active_sampled.len(), 15);
+        assert!(should_sample_feedback(8, budget, 100 << 20, true));
+        assert!(!should_sample_feedback(7, budget, 900 << 20, true));
+
+        // Stats readback runs for the first 5 TLAS builds and every 600th thereafter.
+        for n in 1..=5 {
+            assert!(should_read_stats(n));
+        }
+        assert!(!should_read_stats(6));
+        assert!(!should_read_stats(599));
+        assert!(should_read_stats(600));
+        assert!(!should_read_stats(601));
+        assert!(should_read_stats(1200));
+    }
+
+    #[test]
+    fn marked_chunked_matches_flat_marked_and_lru_dedups_wanted() {
+        let marks = [0u32, 7, 3, 7, 7, 0];
+        let c0 = [0x10u64, 0x20, 0x30];
+        let c1 = [0x40u64, 0, 0x50];
+        let flat = [0x10u64, 0x20, 0x30, 0x40, 0, 0x50];
+        assert_eq!(
+            marked_chunked(&marks, 7, [c0.as_slice(), c1.as_slice()].into_iter()),
+            marked(&marks, 7, &flat)
+        );
+
+        let mut lru = BlasLru::new(10);
+        lru.asked(&blas(0xA, 0), 1);
+        lru.evict(0xA);
+        let s = lru.submit(2);
+        // Duplicate mentions in a single TLAS feedback batch are deduplicated in O(1).
+        lru.complete(s, [0xA, 0xA, 0xA]);
+        let wanted = lru.take_wanted();
+        assert_eq!(wanted.len(), 1);
+        assert_eq!(wanted[0].0, 0xA);
+
+        // `take_evicted` normalizes flags/source/postbuild and restores into `recipes`.
+        lru.evict(0xA);
+        let taken = lru.take_evicted(0xA).expect("evicted recipe");
+        assert_eq!(taken.dest_va, 0xA);
+        assert_eq!(taken.source_va, 0);
+        assert!(taken.postbuild.is_empty());
+        assert!(lru.recipes.contains_key(&0xA));
+        assert!(!lru.evicted.contains_key(&0xA));
     }
 }
