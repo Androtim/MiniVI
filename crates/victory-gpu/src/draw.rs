@@ -2244,6 +2244,10 @@ impl State {
             let mut all_resolved = true;
             for &t in &self.targets {
                 all_resolved &= crate::list::ensure_state(list, t as This, RENDER_TARGET);
+                // Ported from `ReTerryDavis/ReVIctory` `fdc4843` (GPL-3.0).
+                if crate::resource::is_linear_2d_capture_rt(t as This) {
+                    list.texture_written(t as This);
+                }
             }
             if self.depth != 0 {
                 // A depth texture shaders also write: what they wrote, first.
