@@ -4489,8 +4489,11 @@ impl State {
             crate::ambient::note_miss(MissNote::Water);
             return false;
         }
-        let Some(heap) = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This).host()).flatten()
+        let Some(title_heap) = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This))
         else {
+            return false;
+        };
+        let Some(heap) = title_heap.host() else {
             return false;
         };
         let found_views: std::cell::RefCell<Vec<(u64, usize)>> = std::cell::RefCell::default();
@@ -4781,23 +4784,29 @@ impl State {
         // stencil-aware `place_stencil`/`gather_stencil` passes (`Role::Resolve`).
         // Adapted from `ReTerryDavis/ReVIctory` (`cac3d3c`, GPL-3.0).
         let stencil = if role == Role::Resolve {
+            let resolve_stencil_at = |(slot, offset): (u8, u32)| {
+                let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                    return false;
+                };
+                is_resolve_stencil_view(crate::descriptor::view(table + u64::from(offset) * 4).as_ref())
+            };
             let from_used = t
                 .used
                 .iter()
                 .filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table)
-                .filter(|u| stencil_at((u.slot, u.table_offset_dwords)))
+                .filter(|u| resolve_stencil_at((u.slot, u.table_offset_dwords)))
                 .filter_map(|u| entry(ResourceType::Srv, (u.slot, u.table_offset_dwords)))
-                .find(|(d, _)| d.Width == seen.Width && d.Height == seen.Height)
+                .find(|(d, _)| is_resolve_stencil_resource(d, seen.Width, seen.Height))
                 .map(|(_, h)| h);
             let found = from_used.or_else(|| {
                 let Some(Root::Table(table)) = self.roots_ref(true).first() else { return None };
-                let start = match self.ambient_tables.iter().find(|m| m.0 == 0) {
-                    Some(m) => m.1,
-                    None => self.user_value(true, 0, RootType::Table, 0),
-                };
                 for offset in (0..1600u32).step_by(8) {
-                    let Some(view) = crate::descriptor::view(table + u64::from(offset) * 4) else { continue };
-                    if !stencil_view(Some(view.clone())) {
+                    let slot_handle = table + u64::from(offset) * 4;
+                    let Some(index) = title_heap.index(slot_handle).filter(|&i| i < heap.count()) else {
+                        continue;
+                    };
+                    let Some(view) = crate::descriptor::view(slot_handle) else { continue };
+                    if !is_resolve_stencil_view(Some(&view)) {
                         continue;
                     }
                     let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
@@ -4805,14 +4814,20 @@ impl State {
                     let Some(host) = crate::resource::host_resource(resource as This) else { continue };
                     // SAFETY: a live resource.
                     let d = unsafe { host.GetDesc() };
-                    if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-                        && d.Width == seen.Width
-                        && d.Height == seen.Height
-                    {
-                        let handle = heap.gpu_handle((start + offset * 4) / 32);
-                        found_views.borrow_mut().push((handle.ptr, resource));
-                        return Some(handle);
+                    if !is_resolve_stencil_resource(&d, seen.Width, seen.Height) {
+                        continue;
                     }
+                    // Explicitly mirror the slot into the host heap and verify it is
+                    // non-null before returning its GPU descriptor handle.
+                    if heap.mirror_for_table_with(index, slot_handle, |_| ()).is_none() {
+                        continue;
+                    }
+                    let handle = heap.gpu_handle(index);
+                    if handle.ptr == 0 {
+                        continue;
+                    }
+                    found_views.borrow_mut().push((handle.ptr, resource));
+                    return Some(handle);
                 }
                 None
             });
@@ -7087,6 +7102,40 @@ fn should_snapshot_uav_table(has_uav: bool, indexed_empty: bool, max_dword: u32,
     enabled && has_uav && indexed_empty && max_dword / 8 < UAV_SNAPSHOT_MOST
 }
 
+/// Strict inclusion predicate for `Role::Resolve` scene stencil SRVs
+/// (`Texture2D<uint2>`): requires a 2D texture SRV (`ViewDimension == TEXTURE2D`)
+/// whose PC format is a stencil-plane format (`X32_TYPELESS_G8X24_UINT` = 22 or
+/// `X24_TYPELESS_G8_UINT` = 47).
+fn is_resolve_stencil_view(view: Option<&View>) -> bool {
+    let resolved = view.map(|v| crate::descriptor::host::placed_texture(v).unwrap_or_else(|| v.clone()));
+    match resolved {
+        Some(View::Shader(_, Some(d))) => {
+            d[1] == 4 && matches!(crate::resource::pc_format(d[0]), 22 | 47)
+        }
+        _ => false,
+    }
+}
+
+/// Strict host-resource predicate for `Role::Resolve` scene stencil targets:
+/// non-MSAA 2D depth-stencil texture matching the depth buffer's dimensions.
+fn is_resolve_stencil_resource(d: &D3D12_RESOURCE_DESC, width: u64, height: u32) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+        DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS,
+    };
+    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && d.SampleDesc.Count == 1
+        && d.Width == width
+        && d.Height == height
+        && matches!(
+            d.Format,
+            DXGI_FORMAT_R32G8X24_TYPELESS
+                | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+                | DXGI_FORMAT_R24G8_TYPELESS
+                | DXGI_FORMAT_D24_UNORM_S8_UINT
+        )
+}
+
 #[cfg(test)]
 mod sample_mask_tests {
     use super::*;
@@ -7132,5 +7181,77 @@ mod sample_mask_tests {
         assert!(!should_snapshot_uav_table(true, false, 16, true));
         assert!(!should_snapshot_uav_table(false, true, 16, true));
         assert!(!should_snapshot_uav_table(true, true, 16, false));
+    }
+
+    #[test]
+    fn resolve_stencil_view_and_resource_predicates_are_strict() {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+            DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS,
+            DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
+
+        // Valid TEXTURE2D stencil SRVs: X32_TYPELESS_G8X24_UINT (22), X24_TYPELESS_G8_UINT (47),
+        // and console format 120 (maps to 47 via pc_format).
+        for fmt in [22u32, 47, 120] {
+            let mut d = [0u32; 10];
+            d[0] = fmt;
+            d[1] = 4; // D3D12_SRV_DIMENSION_TEXTURE2D
+            assert!(is_resolve_stencil_view(Some(&View::Shader(0x1000, Some(d)))));
+        }
+
+        // Plane 1 on a non-stencil 2D view (e.g. planar colour/chroma) must be rejected.
+        let mut plane1_non_stencil = [0u32; 10];
+        plane1_non_stencil[0] = 28; // R8G8B8A8_UNORM
+        plane1_non_stencil[1] = 4; // TEXTURE2D
+        plane1_non_stencil[6] = 1; // PlaneSlice = 1
+        assert!(!is_resolve_stencil_view(Some(&View::Shader(0x1000, Some(plane1_non_stencil)))));
+
+        // Non-TEXTURE2D dimensions (e.g. TEXTURE2DARRAY = 5, TEXTURE2DMS = 6) must be rejected.
+        for dim in [1u32, 2, 3, 5, 6, 8] {
+            let mut d = [0u32; 10];
+            d[0] = 22;
+            d[1] = dim;
+            assert!(!is_resolve_stencil_view(Some(&View::Shader(0x1000, Some(d)))));
+        }
+
+        // Missing desc, UAV, or None must be rejected.
+        assert!(!is_resolve_stencil_view(Some(&View::Shader(0x1000, None))));
+        assert!(!is_resolve_stencil_view(Some(&View::Unordered(0x1000, 0, None))));
+        assert!(!is_resolve_stencil_view(None));
+
+        // Resource predicate: accept matching non-MSAA 2D depth-stencil formats only.
+        let make_desc = |dim, width, height, samples, format| D3D12_RESOURCE_DESC {
+            Dimension: dim,
+            Width: width,
+            Height: height,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: samples, Quality: 0 },
+            Format: format,
+            ..Default::default()
+        };
+        for fmt in [
+            DXGI_FORMAT_R32G8X24_TYPELESS,
+            DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+            DXGI_FORMAT_R24G8_TYPELESS,
+            DXGI_FORMAT_D24_UNORM_S8_UINT,
+        ] {
+            let ok = make_desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1920, 1080, 1, fmt);
+            assert!(is_resolve_stencil_resource(&ok, 1920, 1080));
+        }
+
+        // Reject MSAA, mismatched size, non-2D, and depth-only / colour formats.
+        let msaa = make_desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1920, 1080, 4, DXGI_FORMAT_R32G8X24_TYPELESS);
+        assert!(!is_resolve_stencil_resource(&msaa, 1920, 1080));
+
+        let wrong_size = make_desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 960, 540, 1, DXGI_FORMAT_R32G8X24_TYPELESS);
+        assert!(!is_resolve_stencil_resource(&wrong_size, 1920, 1080));
+
+        let tex3d = make_desc(D3D12_RESOURCE_DIMENSION_TEXTURE3D, 1920, 1080, 1, DXGI_FORMAT_R32G8X24_TYPELESS);
+        assert!(!is_resolve_stencil_resource(&tex3d, 1920, 1080));
+
+        for bad_fmt in [DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM] {
+            let bad = make_desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1920, 1080, 1, bad_fmt);
+            assert!(!is_resolve_stencil_resource(&bad, 1920, 1080));
+        }
     }
 }

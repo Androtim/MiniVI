@@ -102,17 +102,25 @@ fn register_at(ranges: &[(usize, usize)], since: u64) -> Option<PendingWrite> {
         }
         PENDING_N.store(pending.len(), Ordering::Release);
     }
-    let seq = WRITE_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
-    let mut recent = RECENT_WRITES.lock().unwrap_or_else(|e| e.into_inner());
-    for &(start, len) in ranges {
-        if len == 0 {
-            continue;
+    {
+        let mut recent = RECENT_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+        let base = WRITE_SEQ.load(Ordering::Relaxed);
+        let mut written = 0u64;
+        for &(start, len) in ranges {
+            if len == 0 {
+                continue;
+            }
+            let start = start as u64;
+            let end = start.saturating_add(len as u64);
+            let slot = recent.1;
+            let seq = base + 1 + written;
+            recent.0[slot] = (start, end, seq);
+            recent.1 = (slot + 1) & 63;
+            written += 1;
         }
-        let start = start as u64;
-        let end = start.saturating_add(len as u64);
-        let slot = recent.1;
-        recent.0[slot] = (start, end, seq);
-        recent.1 = (slot + 1) & 63;
+        if written != 0 {
+            WRITE_SEQ.store(base + written, Ordering::Release);
+        }
     }
     Some(PendingWrite { id })
 }
@@ -162,6 +170,9 @@ fn active_or_raced_since_at(start: u64, end: u64, before: u64, now: u64) -> bool
         return true;
     }
     let recent = RECENT_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    if WRITE_SEQ.load(Ordering::Relaxed).saturating_sub(before) > 64 {
+        return true;
+    }
     recent.0.iter().any(|&(s, e, seq)| seq > before && s < end && start < e)
 }
 
@@ -291,6 +302,35 @@ mod tests {
         assert!(
             active_or_raced_since_at(base as u64, (base + len) as u64, before_burst, 100),
             "ring overflow must conservatively defer"
+        );
+    }
+
+    #[test]
+    fn multi_range_register_advances_seq_per_non_empty_range_and_detects_ring_overflow() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let target = 0x8_0000_0000usize;
+        let unrelated = 0x8_1000_0000usize;
+        let len = 4096usize;
+
+        let before = write_seq();
+        // Mix empty (len == 0) and non-empty ranges; only the 3 non-empty ranges advance WRITE_SEQ.
+        let p = register_at(&[(target, len), (unrelated, 0), (unrelated + len, len), (unrelated + 2 * len, len)], 100)
+            .expect("registered");
+        drop(p);
+        assert_eq!(write_seq() - before, 3);
+        assert!(active_or_raced_since_at(target as u64, (target + len) as u64, before, 100));
+
+        // Now overwrite all 64 ring slots with only 2 multi-range calls of 32 non-empty ranges each.
+        // Without per-range sequence advancement, WRITE_SEQ would only advance by 3 (< 64) and
+        // miss that `target` was evicted from the 64-entry ring.
+        let batch1: Vec<(usize, usize)> = (0..32).map(|i| (unrelated + (i + 10) * len, len)).collect();
+        let batch2: Vec<(usize, usize)> = (32..64).map(|i| (unrelated + (i + 10) * len, len)).collect();
+        drop(register_at(&batch1, 100).expect("batch1 registered"));
+        drop(register_at(&batch2, 100).expect("batch2 registered"));
+        assert_eq!(write_seq() - before, 67);
+        assert!(
+            active_or_raced_since_at(target as u64, (target + len) as u64, before, 100),
+            "multi-range ring overflow must conservatively defer"
         );
     }
 }

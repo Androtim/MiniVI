@@ -1457,6 +1457,8 @@ pub(crate) fn levels_waiting(start: u64) {
 /// that is shown and cannot be read would be uploaded again every frame.
 static SHORT: Mutex<(std::collections::BTreeSet<u64>, std::collections::BTreeMap<u64, u32>)> =
     Mutex::new((std::collections::BTreeSet::new(), std::collections::BTreeMap::new()));
+/// Lock-free count of entries in `SHORT.1` so `read_all` takes no lock on the common path.
+static SHORT_TRACKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Fillings in a row of one texture that got less than was mapped, after
 /// which its slots wait for the next notice of its memory.
@@ -1470,13 +1472,18 @@ pub(crate) fn read_short(start: u64) {
     if *times <= SHORT_IN_A_ROW {
         short.0.insert(start);
     }
+    SHORT_TRACKED.store(short.1.len(), std::sync::atomic::Ordering::Release);
 }
 
 /// The placed texture at `start` was filled with all that was mapped.
 pub(crate) fn read_all(start: u64) {
+    if SHORT_TRACKED.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
     let mut short = SHORT.lock().unwrap_or_else(|e| e.into_inner());
-    if !short.1.is_empty() {
-        short.1.remove(&start);
+    if short.1.remove(&start).is_some() {
+        short.0.remove(&start);
+        SHORT_TRACKED.store(short.1.len(), std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -13259,5 +13266,52 @@ mod chunk_tests {
         empty_desc[4] = 0;
         let empty_view = View::Placed(true, res, empty_desc);
         assert_eq!(placed_width(&empty_view), 0);
+    }
+
+    #[test]
+    fn read_short_caps_at_short_in_a_row_and_read_all_resets_tracking() {
+        use super::{SHORT, SHORT_IN_A_ROW, SHORT_TRACKED, read_all, read_short};
+        use std::sync::atomic::Ordering::Acquire;
+
+        // Use a unique synthetic address so parallel tests cannot collide.
+        let addr = 0x7FFF_DEAD_BEEF_0000u64;
+        read_all(addr);
+
+        for i in 1..=SHORT_IN_A_ROW {
+            read_short(addr);
+            let short = SHORT.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(short.1.get(&addr).copied(), Some(i));
+            assert!(short.0.contains(&addr));
+            assert!(SHORT_TRACKED.load(Acquire) >= 1);
+        }
+        // Drain pending set and verify the (SHORT_IN_A_ROW + 1)th short read stops re-queuing.
+        {
+            let mut short = SHORT.lock().unwrap_or_else(|e| e.into_inner());
+            short.0.remove(&addr);
+        }
+        read_short(addr);
+        {
+            let short = SHORT.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(short.1.get(&addr).copied(), Some(SHORT_IN_A_ROW + 1));
+            assert!(!short.0.contains(&addr), "must stop re-queuing past SHORT_IN_A_ROW");
+        }
+
+        // A normal successful refresh resets the streak and clears the entry.
+        read_all(addr);
+        {
+            let short = SHORT.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!short.1.contains_key(&addr));
+            assert!(!short.0.contains(&addr));
+            assert_eq!(SHORT_TRACKED.load(Acquire), short.1.len());
+        }
+
+        // Subsequent short read starts fresh at 1 and re-queues.
+        read_short(addr);
+        {
+            let short = SHORT.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(short.1.get(&addr).copied(), Some(1));
+            assert!(short.0.contains(&addr));
+        }
+        read_all(addr);
     }
 }

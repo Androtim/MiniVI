@@ -1970,13 +1970,20 @@ impl Staging {
     /// Detiles the texture memory into the staging buffer if it changed
     /// since the last time (and is mapped at all).
     pub(crate) fn refresh(&self) {
+        let _ = self.refresh_noted_short();
+    }
+
+    /// Like [`Staging::refresh`], returning `true` when the refresh already
+    /// queued a [`crate::descriptor::host::read_short`] retry.
+    pub(crate) fn refresh_noted_short(&self) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         let started = std::time::Instant::now();
         let _texture = crate::timeline::span("a texture's refresh");
-        let read = self.refresh_now();
+        let (read, short_noted) = self.refresh_now();
         let preparing = &crate::host::PREPARING;
         preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
         preparing[3].fetch_add(read as u64, Relaxed);
+        short_noted
     }
 
     fn movie_plane(&self) -> bool {
@@ -2011,15 +2018,16 @@ impl Staging {
         last.commit_plane_uploaded(frame, sample);
     }
 
-    /// Returns the bytes of title memory read.
-    fn refresh_now(&self) -> usize {
+    /// Returns `(bytes_read, short_noted)` where `short_noted` is `true` if
+    /// [`crate::descriptor::host::read_short`] was already called for this refresh.
+    fn refresh_now(&self) -> (usize, bool) {
         let whole = std::time::Instant::now();
-        let read = self.refresh_timed();
+        let (read, short_noted) = self.refresh_timed();
         REFRESH_WAITS[3].fetch_add(whole.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
-        read
+        (read, short_noted)
     }
 
-    fn refresh_timed(&self) -> usize {
+    fn refresh_timed(&self) -> (usize, bool) {
         let size = self.read;
         let start = self.memory as usize;
         let end = start.saturating_add(size);
@@ -2037,7 +2045,7 @@ impl Staging {
             crate::ds_hold::RACES_DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             last.asked = 0;
             crate::descriptor::host::read_short(start as u64);
-            return 0;
+            return (0, true);
         }
         let coming_before = crate::ds_hold::write_seq();
         let exact = self.exact.swap(false, std::sync::atomic::Ordering::Relaxed);
@@ -2056,11 +2064,11 @@ impl Staging {
         };
         let alone = self.once.load(std::sync::atomic::Ordering::Relaxed);
         if alone && !exact && last.hash.is_some() {
-            return 0;
+            return (0, false);
         }
         if !alone && let Some((now, changed)) = waited(1, || crate::watch::writes_since(start, start + size, false, last.asked)) {
             if !exact && last.asked != 0 && !changed {
-                return 0;
+                return (0, false);
             }
             last.asked = now;
             // Read through the copy, which stands unmapped pages: memory of
@@ -2077,11 +2085,12 @@ impl Staging {
                 }
             });
             if raced {
-                return 0;
+                return (0, true);
             }
+            crate::descriptor::host::read_all(start as u64);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
-            return size;
+            return (size, false);
         }
         // View memory has no write-watch, and a texture there was hashed
         // whole at every check: 229 MB and 51 ms a frame in a gameplay view
@@ -2113,7 +2122,7 @@ impl Staging {
             }
             let hot = hot_textures() && frame < last.hot_until;
             if !exact && unwritten && !turn && !hot {
-                return 0;
+                return (0, false);
             }
             blind = unwritten;
         }
@@ -2143,13 +2152,14 @@ impl Staging {
             match crate::watch::title_memory_reading_now() {
                 Some(mapped) => mapped,
                 None => match self.refresh_exact_unlocked(last, size, coming_before) {
-                    Some(read) => {
-                        if read {
+                    ExactUnlocked::Read { changed } => {
+                        if changed {
                             found_blind(last);
                         }
-                        return size;
+                        return (size, false);
                     }
-                    None => waited(2, crate::watch::title_memory_reading),
+                    ExactUnlocked::Raced => return (0, true),
+                    ExactUnlocked::Missing => waited(2, crate::watch::title_memory_reading),
                 },
             }
         } else {
@@ -2165,12 +2175,13 @@ impl Staging {
             // arrive): a mip that streams in shows up to 30 frames late.
             let frame = crate::frame::current();
             if !exact && last.partial.is_some_and(|at| frame < at + 30) {
-                return 0;
+                return (0, false);
             }
             last.partial = Some(frame);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let mut raced = false;
+            let mut all_zero = false;
             let changed = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
                 if raced_coming(last) {
@@ -2184,6 +2195,7 @@ impl Staging {
                 }
                 last.hash = Some(hash);
                 if read.iter().all(|&b| b == 0) {
+                    all_zero = true;
                     return false;
                 }
                 if let Some(cpu_id) = self.detile(read) {
@@ -2192,7 +2204,10 @@ impl Staging {
                 true
             });
             if raced {
-                return 0;
+                return (0, true);
+            }
+            if !all_zero {
+                crate::descriptor::host::read_all(start as u64);
             }
             #[cfg(feature = "diagnostics")]
             if changed {
@@ -2201,7 +2216,7 @@ impl Staging {
             if changed {
                 found_blind(last);
             }
-            return size;
+            return (size, false);
         }
         // (A texture with pages in views the runtime keeps in its books
         // alone, `VICTORY_SOFT_VIEWS`, has no memory to read in place: its
@@ -2210,22 +2225,24 @@ impl Staging {
         if through_copy() || !crate::watch::soft_runs(start, size).is_empty() {
             return with_title(self.memory, size, |tiled| {
                 if raced_coming(last) {
-                    return 0;
+                    return (0, true);
                 }
                 let hash = digest(tiled);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
                 if last.hash == Some(hash) {
-                    return size;
+                    crate::descriptor::host::read_all(start as u64);
+                    return (size, false);
                 }
                 last.hash = Some(hash);
                 found_blind(last);
                 if let Some(cpu_id) = self.detile(tiled) {
                     last.cpu_id = cpu_id;
                 }
+                crate::descriptor::host::read_all(start as u64);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
-                size
+                (size, false)
             });
         }
         // SAFETY: committed memory of the texture's layout size, and it
@@ -2233,21 +2250,31 @@ impl Staging {
         let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
         let hash = digest(tiled);
         if raced_coming(last) {
-            return 0;
+            return (0, true);
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
         if last.hash == Some(hash) {
-            return size;
+            crate::descriptor::host::read_all(start as u64);
+            return (size, false);
+        }
+        let cpu_id = self.detile(tiled);
+        if raced_coming(last) {
+            last.hash = None;
+            if let Some(cpu) = self.current_cpu() {
+                cpu.populated.store(false, std::sync::atomic::Ordering::Release);
+            }
+            return (0, true);
         }
         last.hash = Some(hash);
         found_blind(last);
-        if let Some(cpu_id) = self.detile(tiled) {
+        if let Some(cpu_id) = cpu_id {
             last.cpu_id = cpu_id;
         }
+        crate::descriptor::host::read_all(start as u64);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
-        size
+        (size, false)
     }
 
     /// A refresh while the runtime is remapping title memory ([`no_wait`]):
@@ -2256,8 +2283,8 @@ impl Staging {
     /// before keeps what it holds and the texture is looked at again at its
     /// next refresh (what was learnt about writes to it is forgotten, so
     /// that it is not passed over as unwritten); one never filled takes the
-    /// pages that are there ([`Staging::fill`]). Returns the bytes read.
-    fn refresh_unlocked(&self, last: &mut Last, size: usize, coming_before: u64) -> usize {
+    /// pages that are there ([`Staging::fill`]). Returns `(bytes_read, short_noted)`.
+    fn refresh_unlocked(&self, last: &mut Last, size: usize, coming_before: u64) -> (usize, bool) {
         use std::sync::atomic::Ordering::{Acquire, Relaxed};
         let start = self.memory as usize;
         let end = start.saturating_add(size);
@@ -2283,17 +2310,18 @@ impl Staging {
         if raced {
             last.asked = 0;
             crate::descriptor::host::read_short(start as u64);
-            return 0;
+            return (0, true);
         }
         if read {
             UNLOCKED[0].fetch_add(1, Relaxed);
-            size
+            crate::descriptor::host::read_all(start as u64);
+            (size, false)
         } else if last.hash.is_none() && !self.uploaded.load(Acquire) && fill_unlocked() {
             self.fill(last, size, coming_before)
         } else {
             UNLOCKED[1].fetch_add(1, Relaxed);
             last.asked = 0;
-            0
+            (0, false)
         }
     }
 
@@ -2301,10 +2329,8 @@ impl Staging {
     /// title memory ([`exact_unlocked`]): the texture is read whole through
     /// the kernel, which needs no lock and fails if a page of it is not
     /// there; read, it is what title memory holds now, as a read under the
-    /// lock would be. `Some(changed)` if read (and detiled if it changed),
-    /// `None` if a page was missing: then the refresh waits for the lock
-    /// as before.
-    fn refresh_exact_unlocked(&self, last: &mut Last, size: usize, coming_before: u64) -> Option<bool> {
+    /// lock would be.
+    fn refresh_exact_unlocked(&self, last: &mut Last, size: usize, coming_before: u64) -> ExactUnlocked {
         use std::sync::atomic::Ordering::Relaxed;
         let start = self.memory as usize;
         let end = start.saturating_add(size);
@@ -2333,10 +2359,15 @@ impl Staging {
             last.asked = 0;
             self.exact.store(true, Relaxed);
             crate::descriptor::host::read_short(start as u64);
-            return Some(false);
+            return ExactUnlocked::Raced;
         }
         EXACT_UNLOCKED[usize::from(!read)].fetch_add(1, Relaxed);
-        read.then_some(changed)
+        if read {
+            crate::descriptor::host::read_all(start as u64);
+            ExactUnlocked::Read { changed }
+        } else {
+            ExactUnlocked::Missing
+        }
     }
 
     /// The first filling of the staging buffer while the runtime is
@@ -2347,7 +2378,7 @@ impl Staging {
     /// change one page of it) are read when that change is over. If less
     /// was read than was mapped when the upload was recorded, or is mapped
     /// now, the texture's slots are looked at again.
-    fn fill(&self, last: &mut Last, size: usize, coming_before: u64) -> usize {
+    fn fill(&self, last: &mut Last, size: usize, coming_before: u64) -> (usize, bool) {
         use std::sync::atomic::Ordering::Relaxed;
         let start = self.memory as u64;
         let end = (self.memory as usize).saturating_add(size);
@@ -2379,7 +2410,7 @@ impl Staging {
         if raced {
             last.asked = 0;
             crate::descriptor::host::read_short(start);
-            return 0;
+            return (0, true);
         }
         last.partial = Some(crate::frame::current());
         UNLOCKED[2].fetch_add(1, Relaxed);
@@ -2387,10 +2418,11 @@ impl Staging {
             UNLOCKED[3].fetch_add(1, Relaxed);
             last.asked = 0;
             crate::descriptor::host::read_short(start);
+            (size, true)
         } else {
             crate::descriptor::host::read_all(start);
+            (size, false)
         }
-        size
     }
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
@@ -2539,8 +2571,8 @@ impl Staging {
     }
 
     /// Acquires and ensures a populated [`CpuStaging`] for a submission prelude
-    /// upload, aborting without clearing `dirty` if an already-uploaded texture's
-    /// re-acquired buffer could not be populated.
+    /// upload, aborting without clearing `dirty` or claiming upload whenever
+    /// `refresh()` leaves the buffer unpopulated.
     pub(crate) fn prepare_prelude_upload(
         self: &Arc<Self>,
         make: impl FnOnce() -> Option<CpuStaging>,
@@ -2554,7 +2586,7 @@ impl Staging {
         if !guard.cpu().is_populated() {
             self.refresh();
         }
-        if self.uploaded.load(Acquire) && !guard.cpu().is_populated() {
+        if !guard.cpu().is_populated() {
             drop(guard);
             return None;
         }
@@ -2749,6 +2781,12 @@ impl Staging {
 #[cfg(test)]
 #[path = "texture_detile_tests.rs"]
 mod detile_fallback_tests;
+
+enum ExactUnlocked {
+    Read { changed: bool },
+    Raced,
+    Missing,
+}
 
 enum DirectUpload {
     Ready(UploadGuard),
