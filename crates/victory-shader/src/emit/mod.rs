@@ -127,6 +127,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
+pub use lower::{PixelMask, with_pixel_mask};
 pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
 pub use rect::rect_list_gs;
@@ -134,9 +135,17 @@ pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_CODE_TABLE, SLOT_FAULTS,
     SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
     SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS,
-    USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_PIXEL_MASK, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS,
+    USER_VIEW_BIAS, quad_pixels, quad_place, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
+
+/// Output row used for `SV_Position` by the stage preceding a masked pixel shader.
+///
+/// Ported from `ReTerryDavis/ReVIctory` PR `#31` (`4a783e4`, GPL-3.0).
+pub fn position_row(dxil: &[u8]) -> Option<u32> {
+    let c = Container::parse(dxil).ok()?;
+    signature(c.part(FourCC::OSG1)?.data).ok()?.into_iter().find(|e| e.kind == 3)?.row
+}
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -3894,6 +3903,135 @@ mod tests {
             );
         }
     }
+
+    /// A pixel program translated for the console's sample mask ([`with_pixel_mask`]) draws only
+    /// the pixels of each 2x2 quad whose bit the host's dword sets ([`USER_PIXEL_MASK`]), under a
+    /// mesh program as the title draws its fading levels of detail: with `SV_Position` in its
+    /// signature and without (the translation then adds one). Complementary masks cover every
+    /// pixel once. On the card and on WARP, where they have mesh shaders.
+    ///
+    /// Ported from `ReTerryDavis/ReVIctory` PR `#31` (`4a783e4`, GPL-3.0).
+    #[test]
+    #[cfg(windows)]
+    fn a_pixel_mask_draws_only_its_pixels_of_each_quad() {
+        use super::host::{Draw, Host, Root};
+        use windows::Win32::Graphics::Direct3D12::{D3D12_SHADER_VISIBILITY_MESH, D3D12_SHADER_VISIBILITY_PIXEL};
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let sig = |name: &str, kind: u8, interp: u8, usage: u8| SigElement {
+            name: name.into(),
+            index: 0,
+            kind,
+            comp: 9,
+            interp,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage,
+            half: false,
+        };
+        let out = sig("SV_Target", 16, 0, 15);
+        let position = sig("SV_Position", 3, 4, 3);
+        // White: v0..v3 = 1.0, exported to mrt0.
+        let words = [
+            0x7E00_02F2u32, // v_mov_b32 v0, 1.0
+            0x7E02_02F2,    // v_mov_b32 v1, 1.0
+            0x7E04_02F2,    // v_mov_b32 v2, 1.0
+            0x7E06_02F2,    // v_mov_b32 v3, 1.0
+            0xF800_180F,
+            0x0302_0100, // exp mrt0 v0, v1, v2, v3 done vm
+            0xBF81_0000,
+        ];
+        let ms = triangle_mesh(TRIANGLE).unwrap();
+        // (Where the mesh program writes the position, as the host asks for it.)
+        let form = PixelMask { position_row: position_row(&ms.dxil) };
+        assert!(form.position_row.is_some());
+        let translate = |inputs: &[SigElement], input_addr: u32, masked: bool| {
+            let native = emit_native(&words, input_addr);
+            let isg1 = container::signature(inputs, true);
+            let osg1 = container::signature(std::slice::from_ref(&out), false);
+            let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
+            let c = Container::parse(&bytes).unwrap();
+            let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            let run = || emit(&c, &native, &p, &st, &io, &res);
+            let ps = if masked { with_pixel_mask(form, run) } else { run() }.unwrap();
+            if let Some(path) = super::validator::Validator::default_path() {
+                let mut v = super::validator::Validator::load(Some(&path)).unwrap();
+                v.validate(&mut ps.dxil.clone()).unwrap();
+            }
+            ps
+        };
+        let mut ran = false;
+        let mut hardware_draws = 0;
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(host) = Host::new(warp) else {
+                continue;
+            };
+            for (signature, inputs, input_addr) in [
+                ("with SV_Position", vec![position.clone()], 1 << 1 | 1 << 8 | 1 << 9),
+                ("without SV_Position", vec![], 1 << 1),
+            ] {
+                let mut lit_by_mask = Vec::new();
+                for (mask, masked) in [(0xf, false), (0b0110, true), (0b1001, true), (0b0001, true), (0b1110, true), (0, true)] {
+                    let ps = translate(&inputs, input_addr, masked);
+                    let word = ps.user_data.iter().find(|u| u.root == RootType::Other(USER_PIXEL_MASK));
+                    assert_eq!(word.is_some(), masked, "{label} {signature}: the mask's dword");
+                    let mut data = vec![0; ps.user_data_dwords().max(1) as usize];
+                    if let Some(u) = word {
+                        data[u.index as usize] = mask;
+                    }
+                    let Ok(root) = host.root_signature_for(&[(&ms, D3D12_SHADER_VISIBILITY_MESH), (&ps, D3D12_SHADER_VISIBILITY_PIXEL)])
+                    else {
+                        continue;
+                    };
+                    let Ok(pso) = host.mesh_pipeline_with(&root, &ms.dxil, &ps.dxil) else {
+                        eprintln!("no mesh pipeline on {label}; skipped");
+                        continue;
+                    };
+                    let texels = host
+                        .draw(
+                            &root,
+                            &pso,
+                            &Draw {
+                                roots: vec![(0, Root::Constants(vec![0])), (1, Root::Constants(data))],
+                                textures: &[],
+                                samplers: &[],
+                                vertices: &[],
+                                stride: 0,
+                                size: (16, 16),
+                                mesh_groups: 1,
+                            },
+                        )
+                        .unwrap_or_else(|e| panic!("{label}: draw: {e}"));
+                    let lit: Vec<bool> = texels.iter().map(|t| t[0] != 0.0).collect();
+                    for (n, &on) in lit.iter().enumerate() {
+                        let (x, y) = (n % 16, n / 16);
+                        let want = mask >> quad_place(x as f32 + 0.5, y as f32 + 0.5) & 1 == 1;
+                        assert_eq!(on, want, "{label} {signature} mask {mask:#06b}: pixel ({x}, {y})");
+                    }
+                    lit_by_mask.push((mask, lit));
+                    ran = true;
+                    if !warp { hardware_draws += 1; }
+                }
+                // Complementary pairs cover every pixel exactly once.
+                for pair in [[0b0110, 0b1001], [0b0001, 0b1110]] {
+                    let found = pair.map(|m| lit_by_mask.iter().find(|l| l.0 == m).map(|l| &l.1));
+                    if let [Some(a), Some(b)] = found {
+                        assert!(a.iter().zip(b).all(|(a, b)| a != b), "{label} {signature}: {pair:?}");
+                    }
+                }
+            }
+        }
+        if std::env::var_os("VICTORY_REQUIRE_GPU_TEST").is_some() {
+            assert_eq!(hardware_draws, 12, "Every masked/unmasked mesh case must execute on hardware");
+        }
+        if !ran {
+            assert!(std::env::var_os("VICTORY_REQUIRE_GPU_TEST").is_none(), "No device executed the masked mesh draw");
+            eprintln!("no device with mesh shaders; skipped");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4749,5 +4887,308 @@ mod barycentric_tests {
             out_off.dxil.windows(b"SV_Barycentrics".len()).any(|w| w == b"SV_Barycentrics"),
             "fallback Weighted interpolation should emit SV_Barycentrics"
         );
+    }
+
+    /// A pixel program translated for the console's sample mask ([`with_pixel_mask`]) reads one
+    /// dword the host sets ([`USER_PIXEL_MASK`]), has `SV_Position` in its input signature
+    /// (given one where [`PixelMask::position_row`] says, after its other rows without one, when
+    /// it had none; its own kept when it had one) and loses the early depth test the switch gave
+    /// it (a discarded pixel must not write depth); the plain translation has none of that, and is
+    /// the same after a masked one (the thread's choice goes back). dxil.dll, where there is one,
+    /// takes every translation.
+    ///
+    /// Ported from `ReTerryDavis/ReVIctory` PR `#31` (`4a783e4`, GPL-3.0).
+    #[test]
+    fn a_masked_pixel_program_reads_the_mask_and_loses_early_depth() {
+        struct EarlyDepthGuard;
+        impl Drop for EarlyDepthGuard {
+            fn drop(&mut self) {
+                EARLY_DEPTH_FOR_TESTS.with(|c| c.set(None));
+            }
+        }
+        EARLY_DEPTH_FOR_TESTS.with(|c| c.set(Some(true)));
+        let _guard = EarlyDepthGuard;
+
+        let el = |name: &str, kind: u8, row: u32, interp: u8| SigElement { interp, usage: 15, ..element(name, kind, row) };
+        let translate = |inputs: &[SigElement], input_addr: u32, mask: Option<PixelMask>| {
+            assert!(early_depth(), "Test requires early depth enabled");
+            // TEXCOORD0.x, interpolated (attr 0, row 0), exported to mrt0.
+            let words = [0xC808_0000u32, 0xC809_0001, 0xF800_180F, 0x0202_0202, 0xBF81_0000];
+            let native = NativeProgram {
+                stage: HwStage::Ps,
+                wave64: false,
+                vgprs: 4,
+                layout: vec![],
+                used: vec![],
+                io: StageIo::Ps {
+                    inputs: vec![PsInput {
+                        usage: Usage::Generic,
+                        row: 0,
+                        mask: 0b1111,
+                        attr: 0,
+                        flat: false,
+                        fp16: false,
+                        pack2: false,
+                        row2: 0,
+                    }],
+                    input_addr,
+                    db_shader_control: 0x1450,
+                    patches: vec![],
+                },
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let isg1 = container::signature(inputs, true);
+            let osg1 = container::signature(&[el("SV_Target", 16, 0, 0)], false);
+            let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
+            let c = Container::parse(&bytes).unwrap();
+            let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            let run = || {
+                let parts = lower::Parts {
+                    native: &native,
+                    p: &p,
+                    st: &st,
+                    io: &io,
+                    res: &res,
+                    inputs: signature(c.part(FourCC::ISG1).unwrap().data).unwrap(),
+                    outputs: signature(c.part(FourCC::OSG1).unwrap().data).unwrap(),
+                    prims: vec![],
+                    mesh_stride: 0,
+                };
+                let early = lower::lower(&parts).unwrap().early_depth;
+                (early, emit(&c, &native, &p, &st, &io, &res).unwrap())
+            };
+            let (early, ps) = match mask {
+                Some(mask) => with_pixel_mask(mask, run),
+                None => run(),
+            };
+            assert!(!lower::pixel_mask_form(), "the thread's choice goes back");
+            #[cfg(windows)]
+            if let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
+                v.validate(&mut ps.dxil.clone()).unwrap();
+            }
+            let out = Container::parse(&ps.dxil).unwrap();
+            let read = signature(out.part(FourCC::ISG1).unwrap().data).unwrap();
+            (early, ps, read)
+        };
+        let attribute = el("TEXCOORD", 0, 0, 2);
+        let position = el("SV_Position", 3, 1, 4);
+        // (Input address: the perspective centre's barycentrics; POS_X and POS_Y as well.)
+        let without = (vec![attribute.clone()], PERSP_CENTER);
+        let with = (vec![attribute.clone(), position], PERSP_CENTER | 1 << 8 | 1 << 9);
+        // (inputs, the row asked for, the row the position is read from)
+        for ((inputs, input_addr), asked, read) in
+            [(&without, None, 1), (&without, Some(3), 3), (&with, None, 1), (&with, Some(3), 1)]
+        {
+            let had = inputs.iter().any(|e| e.kind == 3);
+            let what = format!("had SV_Position {had}, row {asked:?}");
+            let (early, plain, plain_inputs) = translate(inputs, *input_addr, None);
+            assert!(early, "the plain translation keeps the early test");
+            assert!(plain.user_data.iter().all(|u| u.root != RootType::Other(USER_PIXEL_MASK)));
+            assert_eq!(plain_inputs.iter().any(|e| e.kind == 3), had);
+            let (early, masked, masked_inputs) = translate(inputs, *input_addr, Some(PixelMask { position_row: asked }));
+            assert!(!early, "{what}: no early depth test in the masked form");
+            let words: Vec<_> = masked.user_data.iter().filter(|u| u.root == RootType::Other(USER_PIXEL_MASK)).collect();
+            assert_eq!(words.len(), 1, "{what}: one mask dword");
+            assert_eq!((words[0].slot, words[0].dword), (0, 0));
+            assert!(masked.user_data_dwords() > words[0].index, "the root constants cover the mask");
+            let positions: Vec<_> = masked_inputs.iter().filter(|e| e.kind == 3).collect();
+            assert_eq!(positions.len(), 1, "{what}: one position");
+            let attribute_row = masked_inputs.iter().find(|e| e.kind == 0).and_then(|e| e.row);
+            assert_eq!(attribute_row, Some(0), "{what}: the attribute keeps its row");
+            assert_eq!(positions[0].row, Some(read), "{what}: the position's row");
+            assert_ne!(masked.dxil, plain.dxil);
+            // The plain translation again: as before the masked one.
+            assert_eq!(translate(inputs, *input_addr, None).1, plain);
+        }
+    }
+
+    /// A masked pixel program given the `SV_Position` its console signature lacks links to a
+    /// vertex program that writes the position before its attribute (row 0) or after it (row 2),
+    /// reading it from the row the vertex program writes it in ([`position_row`]), and draws the
+    /// attribute in the pixels of each quad the mask keeps. On the card and on WARP.
+    ///
+    /// Ported from `ReTerryDavis/ReVIctory` PR `#31` (`4a783e4`, GPL-3.0).
+    #[test]
+    #[cfg(windows)]
+    fn a_masked_pixel_program_reads_the_position_where_the_vertex_program_writes_it() {
+        use super::bitcode::{Attr, Term};
+        use super::host::{Draw, Host, Root};
+        use super::shader::Shader;
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        // The vertex program: POSITION and TEXCOORD in; SV_Position (in row `at`) and TEXCOORD
+        // (row 1) out.
+        let vertex = |at: u32| {
+            let mut s = Shader::new(false);
+            s.inputs = vec![element("POSITION", 0, 0), element("TEXCOORD", 0, 1)];
+            for e in &mut s.inputs {
+                e.usage = 15;
+            }
+            s.outputs = vec![element("SV_Position", 3, at), element("TEXCOORD", 0, 1)];
+            for (i, e) in s.outputs.iter_mut().enumerate() {
+                e.usage = 15;
+                e.interp = if i == 0 { 4 } else { 2 };
+            }
+            for id in 0..2 {
+                for col in 0..4 {
+                    let args = [s.m.i32(id), s.m.i32(0), s.m.i8(col), s.m.undef(s.t.i32)];
+                    let v = s.op(s.entry, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &args);
+                    let args = [s.m.i32(id), s.m.i32(0), s.m.i8(col), v];
+                    s.op(s.entry, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &args);
+                }
+            }
+            s.m.terminate(s.entry, Term::Ret);
+            let vs = HostShader {
+                stage: HwStage::Vs,
+                dxil: s.finish(),
+                user_data: Vec::new(),
+                samplers: Vec::new(),
+                static_samplers: Vec::new(),
+                root_cbvs: Vec::new(),
+                root_srvs: Vec::new(),
+                root_uavs: Vec::new(),
+                root_indexed_views: Vec::new(),
+                code_table: Vec::new(),
+                ray_queries: RayQueries::default(),
+            };
+            assert_eq!(position_row(&vs.dxil), Some(at));
+            vs
+        };
+        // The pixel program: TEXCOORD0.x (attr 0, in row 1 of its signature) to mrt0.
+        let words = [0xC808_0000u32, 0xC809_0001, 0xF800_180F, 0x0202_0202, S_ENDPGM];
+        let translate = |mask: Option<PixelMask>| {
+            let native = NativeProgram {
+                stage: HwStage::Ps,
+                wave64: false,
+                vgprs: 4,
+                layout: vec![],
+                used: vec![],
+                io: StageIo::Ps {
+                    inputs: vec![PsInput {
+                        usage: Usage::Generic,
+                        row: 1,
+                        mask: 0b1111,
+                        attr: 0,
+                        flat: false,
+                        fp16: false,
+                        pack2: false,
+                        row2: 0,
+                    }],
+                    input_addr: PERSP_CENTER,
+                    db_shader_control: 0,
+                    patches: vec![],
+                },
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let target = SigElement { usage: 15, ..element("SV_Target", 16, 0) };
+            let isg1 = container::signature(&[element("TEXCOORD", 0, 1)], true);
+            let osg1 = container::signature(&[target], false);
+            let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
+            let c = Container::parse(&bytes).unwrap();
+            let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            let run = || emit(&c, &native, &p, &st, &io, &res);
+            let ps = match mask {
+                Some(mask) => with_pixel_mask(mask, run),
+                None => run(),
+            };
+            if let Ok(ps) = &ps {
+                validate(ps);
+            }
+            ps
+        };
+        // Where the attribute is, the position is not looked for: that form is refused.
+        assert!(translate(Some(PixelMask { position_row: Some(1) })).is_err());
+        // One triangle covers an 8x8 target, with attribute values 2, 6, 10.
+        let vertices = [
+            -1.0, 1.0, 0.5, 1.0, 2.0, 0.0, 0.0, 0.0, -1.0, -3.0, 0.5, 1.0, 6.0, 0.0, 0.0, 0.0, 3.0, 1.0, 0.5, 1.0, 10.0, 0.0,
+            0.0, 0.0,
+        ];
+        let mut ran = 0;
+        let mut hardware_draws = 0;
+        for (backend, warp) in [("hardware", false), ("WARP", true)] {
+            let Ok(host) = Host::new(warp) else { continue };
+            for at in [0, 2] {
+                let vs = vertex(at);
+                let form = PixelMask { position_row: position_row(&vs.dxil) };
+                for (mask, masked) in [(0xf, false), (0b0110, true), (0b1001, true)] {
+                    let ps = translate(masked.then_some(form)).unwrap();
+                    let mut data = vec![0; ps.user_data_dwords().max(1) as usize];
+                    if let Some(u) = ps.user_data.iter().find(|u| u.root == RootType::Other(USER_PIXEL_MASK)) {
+                        data[u.index as usize] = mask;
+                    }
+                    let what = format!("{backend}, position in row {at}, mask {mask:#06b}");
+                    let (root, pso) = host.pipeline(&vs, &ps).unwrap_or_else(|e| panic!("{what}: the pipeline links: {e}"));
+                    let out = host
+                        .draw(
+                            &root,
+                            &pso,
+                            &Draw {
+                                roots: vec![(1, Root::Constants(data))],
+                                textures: &[],
+                                samplers: &[],
+                                vertices: &vertices,
+                                stride: 32,
+                                size: (8, 8),
+                                mesh_groups: 0,
+                            },
+                        )
+                        .unwrap_or_else(|e| panic!("{what}: draw: {e}"));
+                    for (n, texel) in out.iter().enumerate() {
+                        let (x, y) = (n % 8, n / 8);
+                        let kept = mask >> quad_place(x as f32 + 0.5, y as f32 + 0.5) & 1 == 1;
+                        // (The attribute runs from 2 to 6 down the target: never 0 where drawn.)
+                        assert_eq!(texel[0] != 0.0, kept, "{what}: pixel ({x}, {y}) {texel:?}");
+                    }
+                    if !warp { hardware_draws += 1; }
+                }
+            }
+            ran += 1;
+        }
+        if std::env::var_os("VICTORY_REQUIRE_GPU_TEST").is_some() {
+            assert_eq!(hardware_draws, 6, "Every masked/unmasked vertex case must execute on hardware");
+        }
+        if ran == 0 {
+            assert!(std::env::var_os("VICTORY_REQUIRE_GPU_TEST").is_none(), "GPU test could not run");
+            eprintln!("no D3D12 device; skipped");
+        }
+    }
+
+    /// The place in its quad the masked program computes from a pixel's centre, and the pixels
+    /// of the console's sample masks the host gives it: complementary masks keep complementary
+    /// pixels, a mask that keeps every pixel's sample 0 is none.
+    ///
+    /// Ported from `ReTerryDavis/ReVIctory` PR `#31` (`4a783e4`, GPL-3.0).
+    #[test]
+    fn the_sample_mask_keeps_pixels_by_their_place_in_the_quad() {
+        assert_eq!(quad_place(0.5, 0.5), 0);
+        assert_eq!(quad_place(1.5, 0.5), 1);
+        assert_eq!(quad_place(2.5, 1.5), 2);
+        assert_eq!(quad_place(1919.5, 1079.5), 3);
+        assert_eq!(quad_pixels(u64::MAX), None);
+        // Sample 0 of each pixel is what counts.
+        assert_eq!(quad_pixels(0x0001_0001_0001_0001), None);
+        assert_eq!(quad_pixels(0), Some(0));
+        assert_eq!(quad_pixels(0x0000_0000_0000_ffff), Some(0b0001));
+        assert_eq!(quad_pixels(0xffff_ffff_ffff_0000), Some(0b1110));
+        assert_eq!(quad_pixels(0x0000_ffff_ffff_0000), Some(0b0110));
+        assert_eq!(quad_pixels(0xffff_0000_0000_ffff), Some(0b1001));
+        assert_eq!(quad_pixels(0xfffe_fffe_fffe_fffe), Some(0));
+        for mask in [0x0000_ffff_ffff_0000u64, 0x0000_0000_0000_ffff, 0x0f0f_f0f0_00ff_ff00] {
+            let (a, b) = (quad_pixels(mask).unwrap(), quad_pixels(!mask).unwrap());
+            assert_eq!(a ^ b, 0xf, "{mask:#018x}");
+        }
+        // Every pixel of a 4x4 block is kept by exactly one of two complementary masks.
+        let (a, b) = (quad_pixels(0x0000_ffff_ffff_0000).unwrap(), quad_pixels(0xffff_0000_0000_ffff).unwrap());
+        for y in 0..4 {
+            for x in 0..4 {
+                let place = quad_place(x as f32 + 0.5, y as f32 + 0.5);
+                assert_ne!(a >> place & 1, b >> place & 1, "({x}, {y})");
+            }
+        }
     }
 }
