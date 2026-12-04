@@ -922,16 +922,27 @@ fn preload_cuda() {
     CUDA_PRELOADED.store(ok, Relaxed);
 }
 
+fn should_run_device_made(initialized: bool, shutting_down: bool) -> bool {
+    initialized && !shutting_down
+}
+
 /// The host device is made: Streamline is given it (`slSetD3DDevice`), the
 /// feature functions are fetched, and, for frame generation, the direct
 /// queue is made through Streamline's device proxy. The native queue to use
 /// for everything, if it was made here.
 pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
-    if SHUTTING_DOWN.load(Acquire) || !SL_INITIALIZED.load(Acquire) {
+    if !should_run_device_made(SL_INITIALIZED.load(Acquire), SHUTTING_DOWN.load(Acquire)) {
         return None;
     }
     let plan = PLAN.get()?;
     let sl = SL.get()?;
+    // Serialize with `shutdown_once()` so `slShutdown()` cannot run
+    // concurrently with `slSetD3DDevice()`, `slGetFeatureFunction()`, or
+    // `slUpgradeInterface()` if process exit triggers during startup.
+    let _calls = calls();
+    if !should_run_device_made(SL_INITIALIZED.load(Acquire), SHUTTING_DOWN.load(Acquire)) {
+        return None;
+    }
     // DLSS starts here, and with it CUDA, which would otherwise reserve 52 GB
     // inside [4 GiB, 2^37): hold the window unless CUDA already initialized
     // before the title started (`preload_cuda`).
@@ -2231,33 +2242,39 @@ fn should_run_shutdown(initialized: bool, enabled: bool, already_shutting_down: 
 /// alive, preventing `DLL_PROCESS_DETACH` static-destruction order crashes
 /// (`0xc0000005` in `DLSSGInstanceManager::ReleaseInstance`).
 fn shutdown_once(enabled: bool) -> Option<i32> {
-    let sl = SL.get();
     if !should_run_shutdown(SL_INITIALIZED.load(Acquire), enabled, SHUTTING_DOWN.load(Acquire)) {
         return None;
     }
+    let sl = SL.get()?;
     if SHUTTING_DOWN.swap(true, AcqRel) {
         return None;
     }
-    let sl = sl?;
     // Disable DLSS-G while holding `host.presenter` (preserving the
     // `presenter -> CALLS` lock order) and while the proxied swap chain is
-    // still alive, then settle in-flight GPU work (when the device is healthy)
-    // and drop the swap chain before `slShutdown`.
+    // still alive, then settle in-flight GPU work (when the device is healthy),
+    // retire FSR 3 Frame Generation (if active) while the swap chain and
+    // hudless textures are still alive, and drop the swap chain before
+    // `slShutdown`.
     if let Some(host) = crate::host::host_made() {
         // SAFETY: plain D3D12 device status query.
         let healthy = unsafe { host.device.GetDeviceRemovedReason() }.is_ok();
-        host.drop_presenter_before_shutdown(healthy, || {
-            if healthy {
-                disable_framegen_for_shutdown();
-            }
-        });
+        host.drop_presenter_before_shutdown(
+            healthy,
+            || {
+                if healthy {
+                    disable_framegen_for_shutdown();
+                }
+            },
+            fsr::resizing,
+        );
     }
+    // Hold `calls()` so any concurrent Streamline call (including startup
+    // `device_made()`) completes before ready flags are cleared and
+    // `slShutdown()` runs, and subsequent callers observe `SHUTTING_DOWN == true`.
+    let _calls = calls();
     for ready in [&FG_READY, &DLSS_READY, &SWAP_CHAIN_PROXIED, &PRESENT_HOOKED, &HUDLESS_WANTED] {
         ready.store(false, Release);
     }
-    // Hold `calls()` so any concurrent Streamline call completes before
-    // `slShutdown()` and subsequent callers observe `SHUTTING_DOWN == true`.
-    let _calls = calls();
     *lock(&SUBMITTED) = None;
     pending().clear();
     lock(&HUD_SUBMITTED).clear();
@@ -2690,7 +2707,16 @@ mod tests {
         assert!(!SL_INITIALIZED.load(Acquire));
         assert_eq!(shutdown_once(true), None);
         assert!(!SHUTTING_DOWN.load(Acquire));
-        // `resizing` is also a safe no-op when uninitialized or shutting down.
+        // `resizing` and `fsr::resizing` are also safe no-ops when uninitialized or shutting down.
         resizing();
+        fsr::resizing();
+    }
+
+    #[test]
+    fn device_made_gating_requires_initialized_and_not_shutting_down() {
+        assert!(should_run_device_made(true, false));
+        assert!(!should_run_device_made(false, false));
+        assert!(!should_run_device_made(true, true));
+        assert!(!should_run_device_made(false, true));
     }
 }

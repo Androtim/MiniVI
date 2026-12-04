@@ -12932,10 +12932,16 @@ impl Host {
             }
         }
         if (p.width, p.height, p.format) != (width, height, format) {
+            if crate::ending::is_ending() {
+                return None;
+            }
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             crate::streamline::resizing();
             crate::streamline::fsr::resizing();
+            if crate::ending::is_ending() {
+                return None;
+            }
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
@@ -13239,23 +13245,31 @@ impl Host {
     /// removed). Acquires `self.presenter` first so `before_drop` runs while no
     /// `Present` or `ResizeBuffers` is in flight and while the swap chain is
     /// still alive (preserving the `self.presenter` -> Streamline `CALLS` lock
-    /// order), then drains GPU work without holding `CALLS`, and finally drops
-    /// the presenter. Used before Streamline is shut down; nothing presents
-    /// afterwards.
-    pub(crate) fn drop_presenter_before_shutdown(&self, settle: bool, before_drop: impl FnOnce()) {
+    /// order), then drains GPU work without holding `CALLS`, runs `after_settle`
+    /// while the swap chain is still alive (e.g. retiring FSR 3 Frame
+    /// Generation), and finally drops the presenter. Used before Streamline is
+    /// shut down; nothing presents afterwards.
+    pub(crate) fn drop_presenter_before_shutdown(
+        &self,
+        settle: bool,
+        before_drop: impl FnOnce(),
+        after_settle: impl FnOnce(),
+    ) {
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
-        before_drop();
-        if settle {
-            settle_now(WHY_SYNC);
-        }
-        *presenter = None;
+        run_presenter_shutdown_sequence(
+            &mut *presenter,
+            settle,
+            before_drop,
+            || settle_now(WHY_SYNC),
+            after_settle,
+        );
     }
 
     /// Lets the swap chain and what presents with it go, once everything
     /// sent has run (`victory upscaler-check`: before Streamline is shut
     /// down; nothing presents afterwards).
     pub(crate) fn drop_presenter(&self) {
-        self.drop_presenter_before_shutdown(true, || {});
+        self.drop_presenter_before_shutdown(true, || {}, crate::streamline::fsr::resizing);
     }
 
     fn presenter(
@@ -14181,6 +14195,70 @@ mod spare {
         assert_eq!(gone.iter().map(|g| g.0).collect::<Vec<_>>(), vec![1, 2], "the oldest go");
         assert_eq!(spare.bytes, 4);
         assert_eq!(spare.take(4), Some(3));
+    }
+}
+
+fn run_presenter_shutdown_sequence<T>(
+    slot: &mut Option<T>,
+    settle: bool,
+    before_drop: impl FnOnce(),
+    do_settle: impl FnOnce(),
+    after_settle: impl FnOnce(),
+) {
+    before_drop();
+    if settle {
+        do_settle();
+        after_settle();
+    }
+    *slot = None;
+}
+
+#[cfg(test)]
+mod presenter_shutdown_tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use super::run_presenter_shutdown_sequence;
+
+    struct TrackedDrop(Rc<RefCell<Vec<&'static str>>>);
+
+    impl Drop for TrackedDrop {
+        fn drop(&mut self) {
+            self.0.borrow_mut().push("drop_presenter");
+        }
+    }
+
+    #[test]
+    fn healthy_shutdown_orders_before_drop_settle_after_settle_then_drop() {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let mut slot = Some(TrackedDrop(Rc::clone(&log)));
+        run_presenter_shutdown_sequence(
+            &mut slot,
+            true,
+            || log.borrow_mut().push("before_drop"),
+            || log.borrow_mut().push("settle"),
+            || log.borrow_mut().push("after_settle"),
+        );
+        assert!(slot.is_none());
+        assert_eq!(
+            *log.borrow(),
+            vec!["before_drop", "settle", "after_settle", "drop_presenter"]
+        );
+    }
+
+    #[test]
+    fn unhealthy_shutdown_skips_settle_and_after_settle_before_drop() {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let mut slot = Some(TrackedDrop(Rc::clone(&log)));
+        run_presenter_shutdown_sequence(
+            &mut slot,
+            false,
+            || log.borrow_mut().push("before_drop"),
+            || log.borrow_mut().push("settle"),
+            || log.borrow_mut().push("after_settle"),
+        );
+        assert!(slot.is_none());
+        assert_eq!(*log.borrow(), vec!["before_drop", "drop_presenter"]);
     }
 }
 
