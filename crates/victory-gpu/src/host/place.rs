@@ -672,14 +672,18 @@ pub(super) fn enhanced_barriers(host: &Host) -> bool {
 }
 
 /// Builds the scoped `D3D12_GLOBAL_BARRIER` for [`copy_barrier`]: synchronizes
-/// shaders, indirect argument fetch, index input, and copies with
+/// shaders, indirect argument fetch, index input, copies, and (when
+/// `raytracing` is active) raytracing acceleration-structure builds with
 /// `CopyBufferRegion` without draining `RENDER_TARGET` or `DEPTH_STENCIL`
 /// pipelines (`ReTerryDavis/ReVIctory`, commit `1ee967b`, GPL-3.0).
-fn copy_barrier_desc(before: bool) -> D3D12_GLOBAL_BARRIER {
-    let shader_sync = D3D12_BARRIER_SYNC_ALL_SHADING
+fn copy_barrier_desc(before: bool, raytracing: bool) -> D3D12_GLOBAL_BARRIER {
+    let mut shader_sync = D3D12_BARRIER_SYNC_ALL_SHADING
         | D3D12_BARRIER_SYNC_COPY
         | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT
         | D3D12_BARRIER_SYNC_INDEX_INPUT;
+    if raytracing {
+        shader_sync |= D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
+    }
     let buffer_access = D3D12_BARRIER_ACCESS_VERTEX_BUFFER
         | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER
         | D3D12_BARRIER_ACCESS_INDEX_BUFFER
@@ -718,7 +722,7 @@ unsafe fn copy_barrier(host: &Host, rec: &super::rec::Rec, before: bool) {
     if enhanced_barriers(host)
         && let Ok(list7) = rec.cast::<ID3D12GraphicsCommandList7>()
     {
-        let barrier = [copy_barrier_desc(before)];
+        let barrier = [copy_barrier_desc(before, crate::hwrt::active())];
         // SAFETY: caller's open list; `rec.cast()` flushed any buffered
         // barriers via `Deref`; `barrier` has valid D3D12 sync/access scopes.
         unsafe {
@@ -1103,20 +1107,31 @@ mod tests {
     #[test]
     fn copy_barrier_desc_excludes_render_and_depth_targets() {
         use windows::Win32::Graphics::Direct3D12::*;
-        let before = super::copy_barrier_desc(true);
-        let after = super::copy_barrier_desc(false);
-        assert_eq!(before.SyncAfter, D3D12_BARRIER_SYNC_COPY);
-        assert_eq!(after.SyncBefore, D3D12_BARRIER_SYNC_COPY);
-        assert_eq!(before.SyncBefore, after.SyncAfter);
-        assert_eq!(before.AccessBefore, after.AccessAfter);
         let forbidden_sync = D3D12_BARRIER_SYNC_RENDER_TARGET.0 | D3D12_BARRIER_SYNC_DEPTH_STENCIL.0;
         let forbidden_access = D3D12_BARRIER_ACCESS_RENDER_TARGET.0
             | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0
             | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0;
-        assert_eq!(before.SyncBefore.0 & forbidden_sync, 0);
-        assert_eq!(after.SyncAfter.0 & forbidden_sync, 0);
-        assert_eq!(before.AccessBefore.0 & forbidden_access, 0);
-        assert_eq!(after.AccessAfter.0 & forbidden_access, 0);
+        let rt_sync = D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0;
+
+        for raytracing in [false, true] {
+            let before = super::copy_barrier_desc(true, raytracing);
+            let after = super::copy_barrier_desc(false, raytracing);
+            assert_eq!(before.SyncAfter, D3D12_BARRIER_SYNC_COPY);
+            assert_eq!(after.SyncBefore, D3D12_BARRIER_SYNC_COPY);
+            assert_eq!(before.SyncBefore, after.SyncAfter);
+            assert_eq!(before.AccessBefore, after.AccessAfter);
+            assert_eq!(before.SyncBefore.0 & forbidden_sync, 0);
+            assert_eq!(after.SyncAfter.0 & forbidden_sync, 0);
+            assert_eq!(before.AccessBefore.0 & forbidden_access, 0);
+            assert_eq!(after.AccessAfter.0 & forbidden_access, 0);
+            if raytracing {
+                assert_ne!(before.SyncBefore.0 & rt_sync, 0);
+                assert_ne!(after.SyncAfter.0 & rt_sync, 0);
+            } else {
+                assert_eq!(before.SyncBefore.0 & rt_sync, 0);
+                assert_eq!(after.SyncAfter.0 & rt_sync, 0);
+            }
+        }
     }
 
     /// What copies with two sides cost to make (ignored: a measurement for
