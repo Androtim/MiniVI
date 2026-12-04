@@ -31,11 +31,136 @@ fn cpu_sets() -> Vec<(u32, u8)> {
     sets
 }
 
+/// The bytes of the last-level cache each processor set of group 0 shares,
+/// by set id (none known: empty).
+///
+/// Ported from `ReTerryDavis/ReVIctory` (`cores.rs`, commit `1ee967b`, GPL-3.0).
+fn l3_of_sets() -> Vec<(u32, u32)> {
+    use windows_sys::Win32::System::SystemInformation::{
+        GetLogicalProcessorInformationEx, GetSystemCpuSetInformation, RelationCache, SYSTEM_CPU_SET_INFORMATION,
+        SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut by_processor = [0u32; 64];
+    let mut bytes = 0u32;
+    // SAFETY: a size query, then the call into a buffer of that size.
+    unsafe { GetLogicalProcessorInformationEx(RelationCache, std::ptr::null_mut(), &mut bytes) };
+    let mut buffer = vec![0u64; (bytes as usize).div_ceil(8).max(1)];
+    // SAFETY: as above; the buffer holds `bytes` bytes, aligned for the records.
+    let ok = unsafe { GetLogicalProcessorInformationEx(RelationCache, buffer.as_mut_ptr().cast(), &mut bytes) };
+    let mut at = 0usize;
+    while ok != 0 && at + size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>() <= bytes as usize {
+        // SAFETY: a record inside the buffer; each says its own size.
+        let info = unsafe { &*(buffer.as_ptr().cast::<u8>().add(at).cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>()) };
+        if info.Size == 0 {
+            break;
+        }
+        if info.Relationship == RelationCache {
+            // SAFETY: a cache record (asked for), with at least its first group mask.
+            let cache = unsafe { &info.Anonymous.Cache };
+            let mask = unsafe { cache.Anonymous.GroupMask };
+            if mask.Group == 0 {
+                for (p, size) in by_processor.iter_mut().enumerate() {
+                    if mask.Mask >> p & 1 != 0 {
+                        *size = (*size).max(cache.CacheSize);
+                    }
+                }
+            }
+        }
+        at += info.Size as usize;
+    }
+    let mut bytes = 0u32;
+    // SAFETY: as for `cpu_sets`.
+    unsafe { GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut bytes, GetCurrentProcess(), 0) };
+    let mut buffer = vec![0u64; (bytes as usize).div_ceil(8).max(1)];
+    // SAFETY: as above.
+    let ok = unsafe { GetSystemCpuSetInformation(buffer.as_mut_ptr().cast(), bytes, &mut bytes, GetCurrentProcess(), 0) };
+    let mut sizes = Vec::new();
+    let mut at = 0usize;
+    while ok != 0 && at + size_of::<SYSTEM_CPU_SET_INFORMATION>() <= bytes as usize {
+        // SAFETY: a record inside the buffer; each says its own size.
+        let info = unsafe { &*(buffer.as_ptr().cast::<u8>().add(at).cast::<SYSTEM_CPU_SET_INFORMATION>()) };
+        if info.Size == 0 {
+            break;
+        }
+        // SAFETY: the record's type is CpuSet (the only one there is).
+        let set = unsafe { &info.Anonymous.CpuSet };
+        if set.Group == 0
+            && let Some(&size) = by_processor.get(set.LogicalProcessorIndex as usize)
+        {
+            sizes.push((set.Id, size));
+        }
+        at += info.Size as usize;
+    }
+    sizes
+}
+
+/// Whether the cores of the largest last-level cache count as the fast ones
+/// where all cores are of one efficiency class (`VICTORY_CACHE_CORES=0`: not).
+/// On dual-CCD processors with stacked cache on one CCD (e.g. Ryzen X3D),
+/// every core reports the same efficiency class, so L3 cache size identifies
+/// the cache-backed CCD.
+fn cache_cores() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CACHE_CORES").is_none_or(|v| v != "0"))
+}
+
 /// The sets of the fastest class, if there are slower ones too.
 fn fast_of(sets: &[(u32, u8)]) -> Vec<u32> {
     let best = sets.iter().map(|c| c.1).max().unwrap_or(0);
     let fast: Vec<u32> = sets.iter().filter(|c| c.1 == best).map(|c| c.0).collect();
     if fast.len() == sets.len() { Vec::new() } else { fast }
+}
+
+/// The sets on the largest last-level cache (`l3`: bytes by set id), if
+/// another one is smaller and the largest serves at least eight sets.
+fn fast_by_cache(sets: &[(u32, u8)], l3: &[(u32, u32)]) -> Vec<u32> {
+    let size = |id: u32| l3.iter().find(|s| s.0 == id).map_or(0, |s| s.1);
+    let sizes: Vec<u32> = sets.iter().map(|s| size(s.0)).collect();
+    let (Some(&most), Some(&least)) = (sizes.iter().max(), sizes.iter().min()) else {
+        return Vec::new();
+    };
+    if least == 0 || least == most {
+        return Vec::new();
+    }
+    let fast: Vec<u32> = sets.iter().filter(|s| size(s.0) == most).map(|s| s.0).collect();
+    if fast.len() < 8 { Vec::new() } else { fast }
+}
+
+/// Whether list translator threads prefer the non-fast processor sets (e.g.
+/// the second CCD on dual-CCD X3D CPUs or E-cores on hybrid CPUs) so they stay
+/// out of the way of the submitting lane and its helpers
+/// (`VICTORY_LIST_OTHER=0`: off, any processor).
+///
+/// Ported from `ReTerryDavis/ReVIctory` (commit `1ee967b`, GPL-3.0).
+fn list_other() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_OTHER").is_none_or(|v| v != "0"))
+}
+
+/// The processor sets a list translator is told (empty: any).
+fn list_sets(sets: &[(u32, u8)], fast: &[u32], other: bool, stage: u32) -> Vec<u32> {
+    match other {
+        true if !fast.is_empty() => sets.iter().map(|s| s.0).filter(|id| !fast.contains(id)).collect(),
+        _ if stage >= 3 => fast.to_vec(),
+        _ => Vec::new(),
+    }
+}
+
+/// Places a list translator thread on its preferred processor sets
+/// ([`list_other`], [`stage`]).
+///
+/// Ported from `ReTerryDavis/ReVIctory` (commit `1ee967b`, GPL-3.0).
+pub(crate) fn translates() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
+    if !(list_other() || stage() >= 3) {
+        return;
+    }
+    let (sets, fast) = all_and_fast_cpu_sets();
+    let own = list_sets(sets, fast, list_other(), stage());
+    let (at, count) = selected_cpu_sets_arg(&own);
+    // SAFETY: current thread handle and valid system CPU set ids (or null/0).
+    unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), at, count) };
 }
 
 /// `VICTORY_FAST_CORES`: 0: no thread asks; 1: the threads a frame waits for
@@ -124,13 +249,27 @@ fn effective_priority(part: Part, raised: bool, explicit: Option<i32>) -> Option
     }
 }
 
-/// Cached fastest CPU-set ids and total group-0 CPU-set count.
-fn fast_cpu_sets() -> &'static (Vec<u32>, usize) {
-    static FAST: std::sync::OnceLock<(Vec<u32>, usize)> = std::sync::OnceLock::new();
-    FAST.get_or_init(|| {
+/// Cached group-0 CPU sets and fastest CPU-set ids (by efficiency class, or
+/// by largest last-level cache on dual-CCD X3D CPUs when [`cache_cores`] is
+/// enabled).
+fn all_and_fast_cpu_sets() -> &'static (Vec<(u32, u8)>, Vec<u32>) {
+    static SETS: std::sync::OnceLock<(Vec<(u32, u8)>, Vec<u32>)> = std::sync::OnceLock::new();
+    SETS.get_or_init(|| {
         let sets = cpu_sets();
-        (fast_of(&sets), sets.len())
+        let by_class = fast_of(&sets);
+        let fast = if !by_class.is_empty() || !cache_cores() {
+            by_class
+        } else {
+            fast_by_cache(&sets, &l3_of_sets())
+        };
+        (sets, fast)
     })
+}
+
+/// Cached fastest CPU-set ids and total group-0 CPU-set count.
+fn fast_cpu_sets() -> (&'static [u32], usize) {
+    let (sets, fast) = all_and_fast_cpu_sets();
+    (fast.as_slice(), sets.len())
 }
 
 /// Pointer and count to pass to `SetThreadSelectedCpuSets`: a null pointer
@@ -372,5 +511,30 @@ mod tests {
             priority_of(Part::Lane, lane_priority()),
             "Part::Lane priority must reflect VICTORY_LANE_PRIORITY regardless of VICTORY_HELPER_PRIORITY"
         );
+    }
+
+    #[test]
+    fn dual_ccd_cache_detection_and_list_other_placement() {
+        // Dual-CCD X3D layout: 16 logical processors on 96 MiB L3 (CCD0), 16 on 32 MiB L3 (CCD1),
+        // all reporting the same efficiency class.
+        let sets: Vec<(u32, u8)> = (0..32).map(|i| (256 + i, 0)).collect();
+        let l3: Vec<(u32, u32)> = (0..32)
+            .map(|i| (256 + i, if i < 16 { 96 << 20 } else { 32 << 20 }))
+            .collect();
+        assert!(fast_of(&sets).is_empty());
+        let fast = fast_by_cache(&sets, &l3);
+        let expected_fast: Vec<u32> = (256..272).collect();
+        let expected_other: Vec<u32> = (272..288).collect();
+        assert_eq!(fast, expected_fast);
+
+        // With `list_other` enabled, list translators land on the non-fast CCD.
+        assert_eq!(list_sets(&sets, &fast, true, 2), expected_other);
+        // With `list_other` disabled, stage < 3 leaves them unconstrained, stage >= 3 puts them on fast.
+        assert!(list_sets(&sets, &fast, false, 2).is_empty());
+        assert_eq!(list_sets(&sets, &fast, false, 3), expected_fast);
+        // Uniform-cache single-CCD CPUs return empty for both `fast_by_cache` and `list_sets`.
+        let uniform_l3: Vec<(u32, u32)> = (0..16).map(|i| (256 + i, 96 << 20)).collect();
+        assert!(fast_by_cache(&sets[..16], &uniform_l3).is_empty());
+        assert!(list_sets(&sets[..16], &[], true, 2).is_empty());
     }
 }
