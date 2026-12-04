@@ -171,6 +171,11 @@ pub(crate) fn translation() -> [u8; 32] {
     build()
 }
 
+/// The build-time fingerprint of the shader translator (`env!("VICTORY_TRANSLATOR")`).
+pub(crate) fn translator_id() -> &'static str {
+    env!("VICTORY_TRANSLATOR")
+}
+
 /// Puts the translation of `container` into the cache before any title asks
 /// for it (`victory shaders`): whether it was there already, or why it does
 /// not translate. The host is opened first, as a run does: what the card

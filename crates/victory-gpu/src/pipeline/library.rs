@@ -572,16 +572,53 @@ const LIBRARY_FILE: &str = "host-pipelines.bin";
 const NEXT_FILE: &str = "host-pipelines.next";
 /// Held locked by the run writing the library ([`writer`]).
 const LOCK_FILE: &str = "host-pipelines.lock";
+/// The translator ([`crate::shader_cache::translator_id`]) of the build that
+/// wrote [`LIBRARY_FILE`] beside it, written with every replacement.
+/// Ported from `TrustNo1/Darner` commit `34b0ba7` (#188, GPL-3.0).
+const TRANSLATOR_FILE: &str = "host-pipelines.translator";
 const EARLY_FILE: &str = "early-pipelines.txt";
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 100_000;
+
+/// Whether the library in `dir` was written by another build's translator (or
+/// by a build before [`TRANSLATOR_FILE`]): its pipelines of changed shaders
+/// are never asked for again, but stay in it and slow every load from it
+/// (stale libraries can stretch preloads to ~80 minutes vs ~10 from empty).
+/// `VICTORY_LIBRARY_KEEP_OLD=1` keeps loading it, as before.
+/// Ported from `TrustNo1/Darner` commit `34b0ba7` (#188, GPL-3.0).
+fn made_by_another_build(dir: &std::path::Path) -> bool {
+    let keep_old = std::env::var_os("VICTORY_LIBRARY_KEEP_OLD").is_some_and(|v| v == "1");
+    made_by_another_build_with(dir, keep_old, crate::shader_cache::translator_id())
+}
+
+fn made_by_another_build_with(dir: &std::path::Path, keep_old: bool, ours: &str) -> bool {
+    if keep_old {
+        return false;
+    }
+    if !dir.join(LIBRARY_FILE).exists() && !dir.join(NEXT_FILE).exists() {
+        return false;
+    }
+    let theirs = std::fs::read_to_string(dir.join(TRANSLATOR_FILE)).unwrap_or_default();
+    theirs.trim() != ours.trim()
+}
 
 fn library() -> Option<&'static Library> {
     static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
     LIBRARY
         .get_or_init(|| {
             let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
-            let blob = library_dir().map_or(Blob::None, |d| Blob::of(&d));
+            let blob = library_dir().map_or(Blob::None, |d| {
+                if made_by_another_build(&d) {
+                    // Not read, and so not mapped: the first save replaces it.
+                    tracing::info!(
+                        path = %d.display(),
+                        "host pipeline library made by another build's translator: starting an empty one (VICTORY_LIBRARY_KEEP_OLD=1 keeps it)"
+                    );
+                    Blob::None
+                } else {
+                    Blob::of(&d)
+                }
+            });
             let library = open(&device, blob);
             if library.is_none() {
                 tracing::warn!("no host pipeline library: pipelines are not kept");
@@ -860,7 +897,20 @@ fn zeroed(n: usize) -> Option<Vec<u8>> {
 /// stay: the rest read as zeros). Where a system refuses, the new library
 /// is left beside it as [`NEXT_FILE`] for the next start.
 fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Result<()> {
-    std::fs::rename(tmp, dir.join(LIBRARY_FILE)).or_else(|_| std::fs::rename(tmp, dir.join(NEXT_FILE)))
+    let next = dir.join(NEXT_FILE);
+    // An existing pending save would take precedence over the primary file.
+    if !next.try_exists()? && std::fs::rename(tmp, dir.join(LIBRARY_FILE)).is_ok() {
+        // Replaced in place.
+    } else {
+        std::fs::rename(tmp, &next)?;
+    }
+    // Which translator wrote it ([`made_by_another_build`]); a failure only
+    // costs the next start an empty library.
+    let _ = write_atomically(
+        &dir.join(TRANSLATOR_FILE),
+        crate::shader_cache::translator_id().as_bytes(),
+    );
+    Ok(())
 }
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
@@ -1178,5 +1228,48 @@ mod tests {
         assert_eq!(super::not_loaded(&cold), "new: not in the library yet");
         let err = windows::core::Error::from(E_FAIL);
         assert!(super::not_loaded(&err).starts_with("the library did not load it: "));
+    }
+
+    #[test]
+    fn a_library_from_another_builds_translator_is_not_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let ours = crate::shader_cache::translator_id();
+        // No library: nothing to leave out.
+        assert!(!made_by_another_build_with(dir.path(), false, ours));
+        // A library from a build before the translator file.
+        std::fs::write(dir.path().join(LIBRARY_FILE), b"old").unwrap();
+        assert!(made_by_another_build_with(dir.path(), false, ours));
+        // Opting in with VICTORY_LIBRARY_KEEP_OLD=1 keeps loading it.
+        assert!(!made_by_another_build_with(dir.path(), true, ours));
+        // Another translator.
+        std::fs::write(dir.path().join(TRANSLATOR_FILE), b"another 1").unwrap();
+        assert!(made_by_another_build_with(dir.path(), false, ours));
+        // A replacement writes ours beside it.
+        let tmp = dir.path().join("test.tmp");
+        std::fs::write(&tmp, b"new").unwrap();
+        replace_library(dir.path(), &tmp).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(TRANSLATOR_FILE)).unwrap(),
+            ours
+        );
+        assert!(!made_by_another_build_with(dir.path(), false, ours));
+    }
+
+    #[test]
+    fn a_pending_library_from_another_build_is_also_detected_and_superseded() {
+        let dir = tempfile::tempdir().unwrap();
+        let ours = crate::shader_cache::translator_id();
+        std::fs::write(dir.path().join(NEXT_FILE), b"pending-old").unwrap();
+        assert!(made_by_another_build_with(dir.path(), false, ours));
+        let tmp = dir.path().join("test.tmp");
+        std::fs::write(&tmp, b"pending-new").unwrap();
+        replace_library(dir.path(), &tmp).unwrap();
+        assert_eq!(std::fs::read(dir.path().join(NEXT_FILE)).unwrap(), b"pending-new");
+        assert!(!dir.path().join(LIBRARY_FILE).exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(TRANSLATOR_FILE)).unwrap(),
+            ours
+        );
+        assert!(!made_by_another_build_with(dir.path(), false, ours));
     }
 }
