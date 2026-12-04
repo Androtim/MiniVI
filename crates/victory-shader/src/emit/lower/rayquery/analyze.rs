@@ -5865,6 +5865,30 @@ fn find_triangle_hit_info(
                 continue;
             }
             let in_cb = cb_site_set.contains(&site);
+            let g = st.guards[site.0][site.1];
+            let old_dst_not_validated = !read_old_dst(inst, w).is_some_and(|ov| {
+                let sov_c = strip_cand_mov(ov);
+                let sov_p = strip_plain_mov(ir, st, ov);
+                handled_state_writes.contains(&ov)
+                    || handled_state_writes.contains(&sov_c)
+                    || handled_state_writes.contains(&sov_p)
+                    || pattern_b_state_cndmasks.contains(&ov)
+                    || pattern_b_state_cndmasks.contains(&sov_c)
+                    || pattern_b_state_cndmasks.contains(&sov_p)
+                    || validated_state_merge_phis.contains(&ov)
+                    || validated_state_merge_phis.contains(&sov_c)
+                    || validated_state_merge_phis.contains(&sov_p)
+            });
+            let preserves_old_state_ok = match g {
+                None if in_cb && is_blocks_cb => true,
+                None => read_old_dst(inst, w)
+                    .is_some_and(|ov| plain_const_val(ir, st, ov) == Some(3) || is_old_state_val(ov)),
+                Some(_) if in_cb && is_cb_entry_guard(site, inst, g) => {
+                    read_old_dst(inst, w).is_some_and(is_valid_opaque_state)
+                }
+                Some(_) => read_old_dst(inst, w)
+                    .is_some_and(|ov| plain_const_val(ir, st, ov) == Some(3) || is_old_state_val(ov)),
+            };
             let preserves_state = (const_u32(&v.src[0]) == Some(3)
                 || read_op(inst, &v.src[0]).is_some_and(|sv| {
                     let is_c3 = if in_cb {
@@ -5874,17 +5898,8 @@ fn find_triangle_hit_info(
                     };
                     is_c3 || is_old_state_val(sv)
                 }))
-                && (st.guards[site.0][site.1].is_none()
-                    || read_old_dst(inst, w).is_some_and(is_valid_opaque_state))
-                && !read_old_dst(inst, w).is_some_and(|ov| {
-                    let sov = strip_cand_mov(ov);
-                    handled_state_writes.contains(&ov)
-                        || handled_state_writes.contains(&sov)
-                        || pattern_b_state_cndmasks.contains(&ov)
-                        || pattern_b_state_cndmasks.contains(&sov)
-                        || validated_state_merge_phis.contains(&ov)
-                        || validated_state_merge_phis.contains(&sov)
-                });
+                && preserves_old_state_ok
+                && old_dst_not_validated;
             let exec_ok = if in_cb {
                 is_cb_entry_guard(site, inst, st.guards[site.0][site.1])
             } else {
@@ -6069,7 +6084,8 @@ fn find_triangle_hit_info(
                                 || is_validated_attr_val(sov_p, k, hp)
                         });
                         let preserves_old_dst_ok = match g {
-                            None => true,
+                            None if in_cb && is_blocks_cb => true,
+                            None => read_old_dst(inst, w).is_some_and(|ov| is_old_val(ov, hp, k)),
                             Some(_) if in_cb && is_cb_entry_guard(site, inst, g) => {
                                 read_old_dst(inst, w)
                                     .is_some_and(|ov| is_valid_opaque_hit_old(ov, hp, k))
