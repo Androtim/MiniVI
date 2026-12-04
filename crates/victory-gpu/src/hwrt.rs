@@ -21,7 +21,7 @@ mod decoders;
 mod sanitize;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -34,9 +34,10 @@ use crate::object::{E_INVALIDARG, HRESULT, S_OK, This};
 use budget::{
     AsPool, BLAS_EVICT_DOWN_TO, BLAS_EVICT_PER_FRAME, BLAS_KEEP_FRAMES, BUDGET_LOOK_FRAMES,
     BUILD_BYTES_PER_FRAME, BUILDS_PER_FRAME, Backlog, BlasHashTable, BlasJob, BlasLru, BlasMemory,
-    Budget, CAPS, CHUNK_BUILDS, CHUNK_BYTES, LeasePool, Ledger, LiveBlas, PATCH_TABLE_HLSL,
-    REFITS_PER_FRAME, REMAP_HLSL, TLAS_POOL_SPARE, choose_table_cap, chunks, marked_chunked,
-    parse_blas_budget_override, resolve_blas_budget, should_read_stats, should_sample_feedback,
+    Budget, CAPS, CHUNK_BUILDS, CHUNK_BYTES, LeasePool, Ledger, LiveBlas, NO_FEEDBACK_FRAME,
+    PATCH_TABLE_HLSL, REFITS_PER_FRAME, REMAP_HLSL, TLAS_POOL_SPARE, choose_table_cap, chunks,
+    marked_chunked, parse_blas_budget_override, record_feedback_frame, resolve_blas_budget,
+    should_read_stats, should_sample_feedback,
 };
 use decoders::{
     DecodedIb, MESHLET_CACHE_BYTES, MeshletCache, decode_title_meshlet_ib, decode_title_quant24_vb,
@@ -641,15 +642,25 @@ impl<T> Default for CachedBlasTableGeneric<T> {
     }
 }
 
+/// Writes a `mode = 0` no-op patch header without mutating [`CachedBlasTableGeneric`].
+fn write_noop_patch(dst_bytes: &mut [u8]) -> u32 {
+    debug_assert!(dst_bytes.len() >= 16);
+    dst_bytes[0..16].fill(0);
+    0
+}
+
 impl<T: Clone> CachedBlasTableGeneric<T> {
+    /// Rebuilds the remap table from scratch. Returns `(previous_refs, overflowed)` where
+    /// `overflowed` is `true` if any live or waiting key failed to insert into `cap`.
     fn rebuild(
         &mut self,
         cap: u32,
         live: impl IntoIterator<Item = (u64, u64, T)>,
         waiting: &HashSet<u64>,
-    ) -> Option<Arc<ChunkedRefs<T>>> {
+    ) -> (Option<Arc<ChunkedRefs<T>>>, bool) {
         self.table.clear(cap);
         let mut refs = ChunkedRefs::new_empty(cap);
+        let mut overflowed = false;
         for (key, host_va, entry) in live {
             if key == 0 {
                 continue;
@@ -657,28 +668,38 @@ impl<T: Clone> CachedBlasTableGeneric<T> {
             if waiting.contains(&key) {
                 if let Some(res) = self.table.upsert(key, 0) {
                     refs.set_slot(res.slot as usize, key, None);
+                } else {
+                    overflowed = true;
                 }
             } else if let Some(res) = self.table.upsert(key, host_va) {
                 refs.set_slot(res.slot as usize, key, Some(entry));
+            } else {
+                overflowed = true;
             }
         }
         for &key in waiting {
-            if key != 0
-                && let Some(res) = self.table.upsert(key, 0)
-            {
-                refs.set_slot(res.slot as usize, key, None);
+            if key != 0 {
+                if let Some(res) = self.table.upsert(key, 0) {
+                    refs.set_slot(res.slot as usize, key, None);
+                } else {
+                    overflowed = true;
+                }
             }
         }
         self.gpu_dirty.clear();
         self.gpu_needs_full = true;
-        self.refs.replace(Arc::new(refs))
+        (self.refs.replace(Arc::new(refs)), overflowed)
     }
 
-    fn apply_dirty(&mut self, updates: impl IntoIterator<Item = (u64, DesiredBlas<T>)>) {
+    /// Applies incremental dirty BLAS updates. Returns `true` (`overflowed`) if `refs` is
+    /// uninitialized or any `upsert` failed (load limit or 64-step probe chain saturated),
+    /// signaling the caller to trigger a full rebuild so no entries are silently dropped.
+    fn apply_dirty(&mut self, updates: impl IntoIterator<Item = (u64, DesiredBlas<T>)>) -> bool {
         let Some(refs_arc) = self.refs.as_mut() else {
-            return;
+            return true;
         };
         let refs = Arc::make_mut(refs_arc);
+        let mut overflowed = false;
         for (key, desired) in updates {
             if key == 0 {
                 continue;
@@ -705,6 +726,8 @@ impl<T: Clone> CachedBlasTableGeneric<T> {
                         if res.entry_changed && !self.gpu_needs_full {
                             self.gpu_dirty.push(res.slot);
                         }
+                    } else {
+                        overflowed = true;
                     }
                 }
                 DesiredBlas::Live { host_va, entry } => {
@@ -713,10 +736,13 @@ impl<T: Clone> CachedBlasTableGeneric<T> {
                         if res.entry_changed && !self.gpu_needs_full {
                             self.gpu_dirty.push(res.slot);
                         }
+                    } else {
+                        overflowed = true;
                     }
                 }
             }
         }
+        overflowed
     }
 
     /// Encodes either `mode = 0` (no-op, 16 bytes), `mode = 1` (scatter-patch, `16 + N * 20`
@@ -750,8 +776,7 @@ impl<T: Clone> CachedBlasTableGeneric<T> {
             return 2;
         }
         if self.gpu_dirty.is_empty() {
-            dst_bytes[0..16].fill(0);
-            return 0;
+            return write_noop_patch(dst_bytes);
         }
         self.gpu_dirty.sort_unstable();
         self.gpu_dirty.dedup();
@@ -769,15 +794,36 @@ impl<T: Clone> CachedBlasTableGeneric<T> {
         self.gpu_dirty.clear();
         1
     }
+
+    /// Guarded wrapper over [`Self::write_patch`]: when `armed` is `false` (i.e. the
+    /// corresponding GPU `patch_table` dispatch was never recorded), writes a `mode = 0`
+    /// no-op without mutating `self`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn write_patch_guarded(
+        &mut self,
+        armed: bool,
+        cap: u32,
+        gpu_gen: u64,
+        dst_bytes: &mut [u8],
+    ) -> u32 {
+        if !armed {
+            return write_noop_patch(dst_bytes);
+        }
+        self.write_patch(cap, gpu_gen, dst_bytes)
+    }
 }
 
 type CachedBlasTable = CachedBlasTableGeneric<Arc<HostAs>>;
 
 /// Cached maximum index found in a standard (`R16_UINT` / `R32_UINT`) index buffer,
 /// gated on shadow identity and write-watch journal epoch so modified IBs are never stale.
+///
+/// Used strictly as a CPU scan skip for `eff_vc` expansion; GPU `clamp_ib` still runs on
+/// mutable `Shadow`-backed index buffers so late CPU/GPU writes cannot read OOB vertices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ValidatedIb {
     max_idx: u32,
+    ibytes: u64,
     shadow_id: u64,
     /// Write-watch journal epoch when scanned, or `0` if memory was unwatched/unguarded.
     watch_epoch: u64,
@@ -785,7 +831,8 @@ struct ValidatedIb {
 
 const VALIDATED_IB_MAX_ENTRIES: usize = 65_536;
 
-/// Whether a cached [`ValidatedIb`] entry is still valid for the current build/refit.
+/// Whether a cached [`ValidatedIb`] entry is still valid to skip the CPU `max_idx` scan
+/// for `eff_vc` expansion on the current build/refit.
 fn validated_ib_hit(
     entry: ValidatedIb,
     shadow_id: u64,
@@ -802,13 +849,6 @@ fn validated_ib_hit(
     // Unwatched memory cannot detect CPU writes on fresh builds; only refits assume
     // invariant topology per DXR spec.
     was_update_req.then_some(entry.max_idx)
-}
-
-/// Whether `clamp_ib` + `work` allocation can be skipped for a standard index buffer.
-/// Both initial builds and refits skip clamping when every scanned index is in bounds
-/// and the shadow has never been written by GPU shaders.
-fn should_skip_clamp_ib(scanned_max: Option<u32>, eff_vc: u32, gpu_written: bool) -> bool {
-    !gpu_written && scanned_max.is_some_and(|m| m < eff_vc)
 }
 
 struct BlasQueue {
@@ -860,6 +900,7 @@ struct HwRtManager {
     pool: Mutex<ScratchPool>,
     queue: Mutex<BlasQueue>,
     lru: Mutex<BlasLru>,
+    last_feedback_frame: AtomicU64,
     readbacks: Mutex<LeasePool<ID3D12Resource>>,
     blas_budget: Mutex<(u64, u64)>,
 }
@@ -1125,6 +1166,7 @@ impl HwRtManager {
                 waiting: Backlog::new(),
             }),
             lru: Mutex::new(BlasLru::new(BLAS_KEEP_FRAMES)),
+            last_feedback_frame: AtomicU64::new(NO_FEEDBACK_FRAME),
             readbacks: Mutex::new(LeasePool::new()),
             blas_budget: Mutex::new((initial_budget, u64::MAX)),
         })
@@ -1569,7 +1611,7 @@ impl HwRtManager {
         Some(entry)
     }
 
-    fn rebuild_blas_table_locked(&self, cached: &mut CachedBlasTable, cap: u32) {
+    fn rebuild_blas_table_locked(&self, cached: &mut CachedBlasTable, cap: u32) -> bool {
         let queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         let mut waiting: HashSet<u64> = queue.waiting.keys().collect();
         waiting.extend(
@@ -1588,9 +1630,11 @@ impl HwRtManager {
                 .map(|(&c_va, shown)| (c_va, shown.entry.gpu_va, shown.entry.clone()))
                 .collect()
         };
-        if let Some(old) = cached.rebuild(cap, live, &waiting) {
+        let (old, overflowed) = cached.rebuild(cap, live, &waiting);
+        if let Some(old) = old {
             retire(old);
         }
+        overflowed
     }
 
     fn fill_blas_table_patch(
@@ -1605,16 +1649,17 @@ impl HwRtManager {
         let needs_init = cached.table.cap != cap
             || cached.table.entries.len() != cap as usize
             || cached.refs.is_none();
+        let mut overflowed = false;
         if needs_init {
             // Drain any pending dirty keys before reading the full snapshot.
             let _ = self.dirty_blas.lock().unwrap_or_else(|e| e.into_inner()).take();
-            self.rebuild_blas_table_locked(&mut cached, cap);
+            overflowed = self.rebuild_blas_table_locked(&mut cached, cap);
             cached.version = ver;
         } else if cached.version != ver {
             let (full, mut dirty_keys) =
                 self.dirty_blas.lock().unwrap_or_else(|e| e.into_inner()).take();
             if full {
-                self.rebuild_blas_table_locked(&mut cached, cap);
+                overflowed = self.rebuild_blas_table_locked(&mut cached, cap);
             } else if !dirty_keys.is_empty() {
                 dirty_keys.sort_unstable();
                 dirty_keys.dedup();
@@ -1646,9 +1691,14 @@ impl HwRtManager {
                         updates.push((k, desired));
                     }
                 }
-                cached.apply_dirty(updates);
+                if cached.apply_dirty(updates) {
+                    overflowed = self.rebuild_blas_table_locked(&mut cached, cap);
+                }
             }
             cached.version = ver;
+        }
+        if overflowed {
+            self.mark_dirty_full();
         }
         // SAFETY: `dst_ptr` points to `dst_len` writable bytes allocated by `plane_upload`.
         let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst_ptr, dst_len) };
@@ -2784,6 +2834,7 @@ impl HwRtManager {
                             ib_key,
                             ValidatedIb {
                                 max_idx: m,
+                                ibytes,
                                 shadow_id,
                                 watch_epoch: scan_epoch,
                             },
@@ -2823,30 +2874,28 @@ impl HwRtManager {
                         }
                     }
                 }
-                if should_skip_clamp_ib(scanned_max, eff_vc, gpu_written) {
-                    (host_ib, icount, ifmt, eff_vc)
-                } else {
-                    let tris = icount / 3;
-                    let dst_bytes = u64::from(tris).checked_mul(12)?;
-                    let dst = self.work(list, work, dst_bytes)?;
-                    #[cfg(feature = "diagnostics")]
-                    list.note_op(|| {
-                        format!("hardware RT: index clamp, {tris} triangles, {eff_vc} vertices")
-                    });
-                    self.sanitize(
-                        list4,
-                        &self.clamp_ib_pso,
-                        host_ib,
-                        dst,
-                        tris,
-                        eff_vc,
-                        u32::from(isize == 4),
-                        3 * isize,
-                    );
-                    *bound = true;
-                    SANITY[0].fetch_add(1, Ordering::Relaxed);
-                    (dst, icount, DXGI_FORMAT_R32_UINT, eff_vc)
-                }
+                // Always run GPU `clamp_ib` on mutable `Shadow`-backed index buffers so late
+                // CPU/GPU writes after record time cannot cause unchecked OOB vertex reads.
+                let tris = icount / 3;
+                let dst_bytes = u64::from(tris).checked_mul(12)?;
+                let dst = self.work(list, work, dst_bytes)?;
+                #[cfg(feature = "diagnostics")]
+                list.note_op(|| {
+                    format!("hardware RT: index clamp, {tris} triangles, {eff_vc} vertices")
+                });
+                self.sanitize(
+                    list4,
+                    &self.clamp_ib_pso,
+                    host_ib,
+                    dst,
+                    tris,
+                    eff_vc,
+                    u32::from(isize == 4),
+                    3 * isize,
+                );
+                *bound = true;
+                SANITY[0].fetch_add(1, Ordering::Relaxed);
+                (dst, icount, DXGI_FORMAT_R32_UINT, eff_vc)
             } else {
                 let vc = (vertex_count / 3) * 3;
                 if vc < 3 {
@@ -3007,18 +3056,16 @@ impl HwRtManager {
             readback: ID3D12Resource,
             rb_bucket: u64,
         }
-        struct RemapPlan {
+        struct RemapPrep {
             src_shadow: Arc<crate::shadow::Shadow>,
             ibytes: u64,
             dst_inst_buf: ID3D12Resource,
             gpu_table: Arc<GpuBlasTable>,
-            patch_buf: ID3D12Resource,
             feedback: Option<FeedbackPlan>,
         }
 
         let frame = crate::frame::current();
-        let target_tlas: Arc<Mutex<Option<Arc<HostAs>>>> = Arc::new(Mutex::new(None));
-        let remap_plan = if let Some((src_shadow, ibytes)) = remap_src {
+        let remap_prep = if let Some((src_shadow, ibytes)) = remap_src {
             let Some((dst_inst_buf, _)) = self.lease(list, ibytes) else {
                 return;
             };
@@ -3041,11 +3088,10 @@ impl HwRtManager {
                 return;
             };
             let cap = gpu_table.cap;
-            let gpu_gen = gpu_table.generation;
-            let patch_bytes = 256 + u64::from(cap) * 16;
 
             let sample_feedback = should_sample_feedback(
                 frame,
+                self.last_feedback_frame.load(Ordering::Relaxed),
                 LRU[4].load(Ordering::Relaxed),
                 LEDGER.alive.load(Ordering::Relaxed),
                 evicted_len > 0,
@@ -3067,10 +3113,73 @@ impl HwRtManager {
             } else {
                 None
             };
+            Some(RemapPrep {
+                src_shadow,
+                ibytes,
+                dst_inst_buf,
+                gpu_table,
+                feedback,
+            })
+        } else {
+            None
+        };
 
+        let return_feedback_readback = |fb: FeedbackPlan| {
+            if let Some(over) = self
+                .readbacks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .give(fb.rb_bucket, fb.readback)
+            {
+                retire_resource(over);
+            }
+        };
+
+        // Allocate the destination TLAS BEFORE registering `list.plane_upload` so an AS
+        // allocation failure can never leave an unrecorded `patch_table` dispatch mutating
+        // `CachedBlasTable` at submit time.
+        let Some(dest_as) = self.alloc_or_reuse_as(
+            b.dest_va,
+            AsKind::Tlas,
+            info.ResultDataMaxSizeInBytes,
+            allow_update,
+            flags.0,
+            0,
+            Arc::from([]),
+            eff_n,
+        ) else {
+            if let Some(RemapPrep {
+                feedback: Some(fb), ..
+            }) = remap_prep
+            {
+                return_feedback_readback(fb);
+            }
+            return;
+        };
+
+        let (host_inst_va, dst_inst_used) = if let Some(RemapPrep {
+            src_shadow,
+            ibytes,
+            dst_inst_buf,
+            gpu_table,
+            feedback,
+        }) = remap_prep
+        {
+            let cap = gpu_table.cap;
+            let gpu_gen = gpu_table.generation;
+            let patch_bytes = 256 + u64::from(cap) * 16;
             let given_fill = feedback.as_ref().map(|f| f.given.clone());
-            let target_fill = target_tlas.clone();
+            let target_fill = Arc::clone(&dest_as);
+            let dispatch_armed = Arc::new(AtomicBool::new(false));
+            let armed_fill = Arc::clone(&dispatch_armed);
             let Some(patch_buf) = list.plane_upload(patch_bytes, (0, 0), move |dst_ptr| {
+                if !armed_fill.load(Ordering::Acquire) {
+                    // SAFETY: `dst_ptr` points to `patch_bytes >= 256` writable bytes; emit a
+                    // `mode = 0` no-op without mutating `CachedBlasTable` if Dispatch was skipped.
+                    let hdr = unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut u8, 16) };
+                    write_noop_patch(hdr);
+                    return;
+                }
                 let Some(mgr) = manager() else { return };
                 let t0 = std::time::Instant::now();
                 let refs = mgr.fill_blas_table_patch(
@@ -3082,78 +3191,30 @@ impl HwRtManager {
                 if let Some(ref g) = given_fill {
                     *g.lock().unwrap_or_else(|e| e.into_inner()) = Some(refs.clone());
                 }
-                let tlas = target_fill.lock().unwrap_or_else(|e| e.into_inner()).take();
-                let old = match tlas {
-                    Some(tlas) => tlas
-                        .refs
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .replace(refs),
-                    None => Some(refs),
-                };
+                let old = target_fill
+                    .refs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .replace(refs);
                 if let Some(old) = old {
                     retire(old);
                 }
                 STATS[13].fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
             }) else {
-                if let Some(fb) = feedback
-                    && let Some(over) = self
-                        .readbacks
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .give(fb.rb_bucket, fb.readback)
                 {
-                    retire_resource(over);
+                    let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
+                    if map.get(&b.dest_va).is_some_and(|e| Arc::ptr_eq(e, &dest_as)) {
+                        map.remove(&b.dest_va);
+                    }
+                }
+                if let Some(fb) = feedback {
+                    return_feedback_readback(fb);
                 }
                 return;
             };
-            Some(RemapPlan {
-                src_shadow,
-                ibytes,
-                dst_inst_buf,
-                gpu_table,
-                patch_buf,
-                feedback,
-            })
-        } else {
-            None
-        };
 
-        let Some(dest_as) = self.alloc_or_reuse_as(
-            b.dest_va,
-            AsKind::Tlas,
-            info.ResultDataMaxSizeInBytes,
-            allow_update,
-            flags.0,
-            0,
-            Arc::from([]),
-            eff_n,
-        ) else {
-            if let Some(RemapPlan {
-                feedback: Some(fb), ..
-            }) = remap_plan
-                && let Some(over) = self
-                    .readbacks
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .give(fb.rb_bucket, fb.readback)
-            {
-                retire_resource(over);
-            }
-            return;
-        };
-        *target_tlas.lock().unwrap_or_else(|e| e.into_inner()) = Some(dest_as.clone());
-
-        let (host_inst_va, dst_inst_used) = if let Some(RemapPlan {
-            src_shadow,
-            ibytes,
-            dst_inst_buf,
-            gpu_table,
-            patch_buf,
-            feedback,
-        }) = remap_plan
-        {
-            let cap = gpu_table.cap;
+            // Invariant: NO fallible early return between `list.plane_upload` above and
+            // `list4.Dispatch(patch_groups, 1, 1)` + `dispatch_armed.store(true)` below.
             src_shadow.refresh(list, b.instance_descs_va, ibytes);
             list.keep(&src_shadow.buffer);
             let src_gpu = src_shadow.gpu(b.instance_descs_va);
@@ -3164,6 +3225,7 @@ impl HwRtManager {
             list.hold(Box::new(Arc::clone(&gpu_table)));
 
             let (stamp, used_va, feedback_copy) = if let Some(fb) = feedback {
+                record_feedback_frame(&self.last_feedback_frame, frame);
                 let stamp = self
                     .lru
                     .lock()
@@ -3213,6 +3275,7 @@ impl HwRtManager {
                 list4.SetComputeRootShaderResourceView(1, patch_buf.GetGPUVirtualAddress());
                 list4.SetComputeRootUnorderedAccessView(2, gpu_table.gpu_va);
                 list4.Dispatch(patch_groups, 1, 1);
+                dispatch_armed.store(true, Ordering::Release);
                 list4.ResourceBarrier(&[
                     uav_barrier(),
                     crate::host::transition(
@@ -3980,6 +4043,26 @@ fn in_spans(spans: &[(u64, u64)], va: u64) -> bool {
     spans.get(i).is_some_and(|s| s.0 <= va)
 }
 
+/// Whether `[lo, hi)` overlaps any interval in `spans` (sorted, joined `[s.0, s.1)` intervals).
+fn overlaps_spans(spans: &[(u64, u64)], lo: u64, hi: u64) -> bool {
+    if lo >= hi {
+        return false;
+    }
+    let i = spans.partition_point(|s| s.1 <= lo);
+    spans.get(i).is_some_and(|s| s.0 < hi)
+}
+
+/// Evicts cached [`ValidatedIb`] entries whose byte range `[ib_va, ib_va + ibytes)`
+/// overlaps any freed span in `spans`.
+fn evict_validated_ibs(
+    vibs: &mut HashMap<(u64, u32, i32), ValidatedIb>,
+    spans: &[(u64, u64)],
+) {
+    vibs.retain(|&(ib_va, ..), entry| {
+        !overlaps_spans(spans, ib_va, ib_va.saturating_add(entry.ibytes))
+    });
+}
+
 /// [`title_memory_freed`] for many ranges: each RT table is walked once for all.
 ///
 /// Ported from `TrustNo1/Darner` (`GPL-3.0`, `https://git.gtahub.st/TrustNo1/Darner`),
@@ -4025,7 +4108,7 @@ pub(crate) fn title_memory_freed_many(ranges: &[(u64, u64)]) {
     drop(stale);
     {
         let mut vibs = mgr.validated_ibs.write().unwrap_or_else(|e| e.into_inner());
-        vibs.retain(|&(ib_va, ..), _| !gone(ib_va));
+        evict_validated_ibs(&mut vibs, &spans);
     }
     if blas_hidden || waiting_removed > 0 || evicted_removed {
         mgr.mark_dirty_full();
@@ -4702,19 +4785,31 @@ mod tests {
         let mut gpu_mirror = vec![[0u64, 0u64]; cap as usize];
 
         let waiting: HashSet<u64> = [0x3000].into_iter().collect();
-        cached.rebuild(cap, [(0x1000, 0xA000, 1), (0x2000, 0xB000, 2)], &waiting);
-        // Initial upload must emit mode 2 (full copy).
-        assert_eq!(cached.write_patch(cap, 1, &mut patch_buf), 2);
+        let (prev, overflowed) =
+            cached.rebuild(cap, [(0x1000, 0xA000, 1), (0x2000, 0xB000, 2)], &waiting);
+        assert!(prev.is_none());
+        assert!(!overflowed);
+
+        // An unarmed patch write (simulating an aborted TLAS record before Dispatch) emits
+        // a `mode = 0` no-op and MUST NOT clear `gpu_needs_full` or advance `gpu_gen`.
+        patch_buf[0..16].fill(0xFF);
+        assert_eq!(cached.write_patch_guarded(false, cap, 1, &mut patch_buf), 0);
+        assert_eq!(&patch_buf[0..16], &[0u8; 16]);
+        assert!(cached.gpu_needs_full);
+        assert_eq!(cached.gpu_gen, 0);
+
+        // Subsequent armed upload still emits mode 2 (full copy) cleanly.
+        assert_eq!(cached.write_patch_guarded(true, cap, 1, &mut patch_buf), 2);
         assert_eq!(apply_patch_cpu(&patch_buf, &mut gpu_mirror), 2);
         assert_eq!(gpu_mirror, cached.table.entries);
 
         // Unchanged table on same gpu_gen emits mode 0 (no-op 16-byte header).
-        assert_eq!(cached.write_patch(cap, 1, &mut patch_buf), 0);
+        assert_eq!(cached.write_patch_guarded(true, cap, 1, &mut patch_buf), 0);
         assert_eq!(apply_patch_cpu(&patch_buf, &mut gpu_mirror), 0);
 
         // Pin snapshot of `refs` (simulating an in-flight TLAS) before an incremental update.
         let snap1 = cached.refs.clone().unwrap();
-        cached.apply_dirty([
+        assert!(!cached.apply_dirty([
             (
                 0x2000,
                 DesiredBlas::Live {
@@ -4730,7 +4825,7 @@ mod tests {
                     entry: 4,
                 },
             ),
-        ]);
+        ]));
         let snap2 = cached.refs.clone().unwrap();
 
         // Untouched 256-slot CoW chunks are shared by pointer identity across TLAS snapshots.
@@ -4745,8 +4840,14 @@ mod tests {
             "expected untouched chunks to stay CoW-shared (got {shared_chunks})"
         );
 
-        // Incremental update emits mode 1 (scatter patch) and keeps GPU mirror bit-exact.
-        assert_eq!(cached.write_patch(cap, 1, &mut patch_buf), 1);
+        // Unarmed patch write during incremental dirty state must preserve `gpu_dirty`.
+        let dirty_before = cached.gpu_dirty.clone();
+        assert!(!dirty_before.is_empty());
+        assert_eq!(cached.write_patch_guarded(false, cap, 1, &mut patch_buf), 0);
+        assert_eq!(cached.gpu_dirty, dirty_before);
+
+        // Armed incremental update emits mode 1 (scatter patch) and keeps GPU mirror bit-exact.
+        assert_eq!(cached.write_patch_guarded(true, cap, 1, &mut patch_buf), 1);
         assert_eq!(apply_patch_cpu(&patch_buf, &mut gpu_mirror), 1);
         assert_eq!(gpu_mirror, cached.table.entries);
 
@@ -4760,9 +4861,62 @@ mod tests {
 
         // Switching to a new GPU buffer generation forces mode 2 (full copy) cleanly.
         let mut gpu_mirror_2 = vec![[0xDEAD_BEEFu64, 0xCAFE_BABEu64]; cap as usize];
-        assert_eq!(cached.write_patch(cap, 2, &mut patch_buf), 2);
+        assert_eq!(cached.write_patch_guarded(true, cap, 2, &mut patch_buf), 2);
         assert_eq!(apply_patch_cpu(&patch_buf, &mut gpu_mirror_2), 2);
         assert_eq!(gpu_mirror_2, cached.table.entries);
+    }
+
+    #[test]
+    fn cached_blas_table_apply_dirty_overflow_signals_full_recovery() {
+        let cap: u32 = 64; // load limit = (64 * 3) / 4 = 48
+        let mut cached: CachedBlasTableGeneric<u64> = CachedBlasTableGeneric::default();
+
+        // Fill table right up to its 75% load limit (48 entries).
+        let initial: Vec<(u64, u64, u64)> = (1..=48u64)
+            .map(|i| (i << 12, 0x10_0000 + (i << 8), i))
+            .collect();
+        let (_, overflowed) = cached.rebuild(cap, initial.clone(), &HashSet::new());
+        assert!(!overflowed);
+        assert_eq!(cached.table.count, 48);
+
+        let mut patch_buf = vec![0u8; 256 + (cap as usize) * 16];
+        assert_eq!(cached.write_patch(cap, 1, &mut patch_buf), 2);
+
+        // Inserting a 49th entry via `apply_dirty` overflows `cap = 64` and MUST return `true`.
+        let extra_key = 49u64 << 12;
+        let extra_host = 0x10_0000 + (49u64 << 8);
+        assert!(cached.apply_dirty([(
+            extra_key,
+            DesiredBlas::Live {
+                host_va: extra_host,
+                entry: 49,
+            },
+        )]));
+
+        // Trying to rebuild all 49 entries into the still-saturated `cap = 64` also reports overflow.
+        let mut all_49 = initial.clone();
+        all_49.push((extra_key, extra_host, 49));
+        let (_, still_overflowed) = cached.rebuild(cap, all_49.clone(), &HashSet::new());
+        assert!(still_overflowed);
+
+        // Once the next TLAS sync grows `cap` to 128, full rebuild succeeds with zero overflow
+        // and recovers every entry cleanly (emitting `mode = 2` full copy).
+        let grown_cap: u32 = 128;
+        let (_, grown_overflowed) = cached.rebuild(grown_cap, all_49.clone(), &HashSet::new());
+        assert!(!grown_overflowed);
+        assert_eq!(cached.table.count, 49);
+        let mut grown_patch = vec![0u8; 256 + (grown_cap as usize) * 16];
+        assert_eq!(cached.write_patch(grown_cap, 2, &mut grown_patch), 2);
+        for &(k, h, _) in &all_49 {
+            assert!(
+                cached.table.entries.contains(&[k, h]),
+                "missing recovered entry {k:#x}"
+            );
+        }
+
+        // `apply_dirty` on an uninitialized table also signals overflow so callers rebuild.
+        let mut uninit: CachedBlasTableGeneric<u64> = CachedBlasTableGeneric::default();
+        assert!(uninit.apply_dirty([(0x1000, DesiredBlas::NotReady)]));
     }
 
     #[test]
@@ -4787,10 +4941,11 @@ mod tests {
     fn validated_ib_cache_gates_on_shadow_id_gpu_writes_and_watch_epoch() {
         let watched = ValidatedIb {
             max_idx: 42,
+            ibytes: 256,
             shadow_id: 7,
             watch_epoch: 100,
         };
-        // Clean watch epoch hits on BOTH fresh builds and refits.
+        // Clean watch epoch hits on BOTH fresh builds and refits (for CPU scan skip only).
         assert_eq!(validated_ib_hit(watched, 7, false, false, |e| e == 100), Some(42));
         assert_eq!(validated_ib_hit(watched, 7, false, true, |e| e == 100), Some(42));
         // Dirty watch epoch invalidates even on refits.
@@ -4802,18 +4957,60 @@ mod tests {
         // Unwatched entry (`watch_epoch == 0`) hits only on refits, never on fresh builds.
         let unwatched = ValidatedIb {
             max_idx: 42,
+            ibytes: 256,
             shadow_id: 7,
             watch_epoch: 0,
         };
         assert_eq!(validated_ib_hit(unwatched, 7, false, false, |_| true), None);
         assert_eq!(validated_ib_hit(unwatched, 7, false, true, |_| false), Some(42));
         assert_eq!(validated_ib_hit(unwatched, 7, true, true, |_| true), None);
+    }
 
-        // `should_skip_clamp_ib` skips only when scanned max is strictly in-bounds & not GPU-written.
-        assert!(should_skip_clamp_ib(Some(42), 43, false));
-        assert!(!should_skip_clamp_ib(Some(42), 42, false));
-        assert!(!should_skip_clamp_ib(Some(42), 43, true));
-        assert!(!should_skip_clamp_ib(None, 43, false));
+    #[test]
+    fn validated_ib_eviction_uses_range_overlap() {
+        let spans = super::joined_spans(&[(0x2000, 0x1000), (0x6000, 0x1000)]);
+        assert_eq!(spans, vec![(0x2000, 0x3000), (0x6000, 0x7000)]);
+
+        let entry = |ibytes: u64| ValidatedIb {
+            max_idx: 10,
+            ibytes,
+            shadow_id: 1,
+            watch_epoch: 5,
+        };
+        let mut vibs: HashMap<(u64, u32, i32), ValidatedIb> = HashMap::new();
+        // Adjacent before [0x2000, 0x3000): [0x1000, 0x2000) -> KEEP
+        vibs.insert((0x1000, 100, 1), entry(0x1000));
+        // Tail overlaps [0x2000, 0x3000): [0x1800, 0x2004) -> EVICT (point-only check missed this!)
+        vibs.insert((0x1800, 100, 1), entry(0x804));
+        // Fully encloses [0x2000, 0x3000): [0x1800, 0x4000) -> EVICT
+        vibs.insert((0x1800, 200, 1), entry(0x2800));
+        // Completely inside [0x2000, 0x3000): [0x2200, 0x2400) -> EVICT
+        vibs.insert((0x2200, 100, 1), entry(0x200));
+        // Head overlaps [0x2000, 0x3000): [0x2f00, 0x3400) -> EVICT
+        vibs.insert((0x2f00, 100, 1), entry(0x500));
+        // Strictly in the gap between spans: [0x3000, 0x6000) -> KEEP
+        vibs.insert((0x3000, 100, 1), entry(0x3000));
+        // Tail touches second span [0x6000, 0x7000): [0x3000, 0x6004) -> EVICT
+        vibs.insert((0x3000, 200, 1), entry(0x3004));
+        // Adjacent after second span: [0x7000, 0x7200) -> KEEP
+        vibs.insert((0x7000, 100, 1), entry(0x200));
+
+        super::evict_validated_ibs(&mut vibs, &spans);
+
+        assert!(vibs.contains_key(&(0x1000, 100, 1)));
+        assert!(!vibs.contains_key(&(0x1800, 100, 1)));
+        assert!(!vibs.contains_key(&(0x1800, 200, 1)));
+        assert!(!vibs.contains_key(&(0x2200, 100, 1)));
+        assert!(!vibs.contains_key(&(0x2f00, 100, 1)));
+        assert!(vibs.contains_key(&(0x3000, 100, 1)));
+        assert!(!vibs.contains_key(&(0x3000, 200, 1)));
+        assert!(vibs.contains_key(&(0x7000, 100, 1)));
+
+        // Saturating addition near u64::MAX must not wrap.
+        let top = super::joined_spans(&[(u64::MAX - 32, 64)]);
+        assert!(super::overlaps_spans(&top, u64::MAX - 64, u64::MAX));
+        assert!(!super::overlaps_spans(&top, u64::MAX - 64, u64::MAX - 32));
+        assert!(!super::overlaps_spans(&top, 0x1000, 0x1000));
     }
 
     #[test]

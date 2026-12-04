@@ -24,13 +24,16 @@ pub(super) const AS_POOL_SPARE: u64 = 128 << 20;
 /// does not wipe warm TLAS buffers (32 MiB).
 pub(super) const TLAS_POOL_SPARE: u64 = 32 << 20;
 
+/// Sentinel value for `last_feedback_frame` before any LRU feedback has been sampled.
+pub(super) const NO_FEEDBACK_FRAME: u64 = u64::MAX;
+
 /// TLAS LRU feedback sampling cadence when at/above 70% VRAM budget or when
-/// evicted BLASes exist (15 samples per 120-frame keep window).
-pub(super) const FEEDBACK_ACTIVE_INTERVAL: u64 = 8;
+/// evicted BLASes exist (prime/odd, coprime to 2/3/4/6; ~17 samples per 120-frame keep window).
+pub(super) const FEEDBACK_ACTIVE_INTERVAL: u64 = 7;
 
 /// TLAS LRU feedback sampling cadence when comfortably below 70% VRAM budget
-/// with zero evicted BLASes (7-8 samples per 120-frame keep window).
-pub(super) const FEEDBACK_IDLE_INTERVAL: u64 = 16;
+/// with zero evicted BLASes (prime/odd, coprime to 2/3/4/6; ~9 samples per 120-frame keep window).
+pub(super) const FEEDBACK_IDLE_INTERVAL: u64 = 13;
 
 /// Cadence (in TLAS builds) for copying GPU remap stats to the readback buffer.
 pub(super) const STATS_READBACK_INTERVAL: u64 = 600;
@@ -453,10 +456,12 @@ impl BlasLru {
 }
 
 /// Whether a TLAS build on `frame` should allocate & read back an LRU feedback
-/// buffer (`g_used`), throttled to keep 7-15 samples per 120-frame keep window
-/// without stalling `HostList::reset()` on every single TLAS build.
+/// buffer (`g_used`), throttled by elapsed frames since `last_feedback_frame`
+/// with prime/odd intervals (coprime to 2/3/4/6) so alternating-frame TLASes
+/// cannot phase-lock while all TLASes built on the same sampled frame still report.
 pub(super) fn should_sample_feedback(
     frame: u64,
+    last_feedback_frame: u64,
     budget: u64,
     alive_bytes: u64,
     has_evicted: bool,
@@ -464,12 +469,34 @@ pub(super) fn should_sample_feedback(
     if budget == 0 {
         return false;
     }
+    if last_feedback_frame == NO_FEEDBACK_FRAME || frame == last_feedback_frame {
+        return true;
+    }
     let interval = if has_evicted || alive_bytes.saturating_mul(10) >= budget.saturating_mul(7) {
         FEEDBACK_ACTIVE_INTERVAL
     } else {
         FEEDBACK_IDLE_INTERVAL
     };
-    frame.is_multiple_of(interval)
+    frame.saturating_sub(last_feedback_frame) >= interval
+}
+
+/// Monotonically records `frame` as the most recent LRU feedback sample frame.
+pub(super) fn record_feedback_frame(last_feedback_frame: &AtomicU64, frame: u64) {
+    let mut cur = last_feedback_frame.load(Ordering::Relaxed);
+    loop {
+        if cur != NO_FEEDBACK_FRAME && cur >= frame {
+            return;
+        }
+        match last_feedback_frame.compare_exchange_weak(
+            cur,
+            frame,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return,
+            Err(actual) => cur = actual,
+        }
+    }
 }
 
 /// Whether TLAS build `tlas_n` (1-based) should copy remap counters from GPU
@@ -1589,22 +1616,114 @@ mod tests {
     fn feedback_and_stats_throttling_policies_cover_idle_active_and_disabled_modes() {
         // Budget == 0 disables eviction -> never sample feedback.
         for f in 0..32 {
-            assert!(!should_sample_feedback(f, 0, 500 << 20, false));
-            assert!(!should_sample_feedback(f, 0, 500 << 20, true));
+            assert!(!should_sample_feedback(f, NO_FEEDBACK_FRAME, 0, 500 << 20, false));
+            assert!(!should_sample_feedback(f, NO_FEEDBACK_FRAME, 0, 500 << 20, true));
+            assert!(!should_sample_feedback(f, 0, 0, 500 << 20, true));
         }
-        // Below 70% budget and no evicted BLASes -> idle interval (every 16 frames).
         let budget = 1000 << 20;
-        let idle_sampled: Vec<u64> = (0..120)
-            .filter(|&f| should_sample_feedback(f, budget, 699 << 20, false))
-            .collect();
-        assert_eq!(idle_sampled, vec![0, 16, 32, 48, 64, 80, 96, 112]);
-        // At/above 70% budget or with evicted BLASes -> active interval (every 8 frames = 15/120).
-        let active_sampled: Vec<u64> = (0..120)
-            .filter(|&f| should_sample_feedback(f, budget, 700 << 20, false))
-            .collect();
-        assert_eq!(active_sampled.len(), 15);
-        assert!(should_sample_feedback(8, budget, 100 << 20, true));
-        assert!(!should_sample_feedback(7, budget, 900 << 20, true));
+
+        // Below 70% budget and no evicted BLASes -> idle interval (every 13 frames).
+        let last_idle = AtomicU64::new(NO_FEEDBACK_FRAME);
+        let mut idle_sampled = Vec::new();
+        for f in 0..120u64 {
+            if should_sample_feedback(
+                f,
+                last_idle.load(Ordering::Relaxed),
+                budget,
+                699 << 20,
+                false,
+            ) {
+                record_feedback_frame(&last_idle, f);
+                idle_sampled.push(f);
+            }
+        }
+        assert_eq!(idle_sampled, vec![0, 13, 26, 39, 52, 65, 78, 91, 104, 117]);
+
+        // Multiple TLAS builds on the same sampled frame all sample feedback so secondary
+        // TLASes are never starved, while frame + 1 skips until `interval` elapses.
+        assert!(should_sample_feedback(117, 117, budget, 699 << 20, false));
+        assert!(!should_sample_feedback(118, 117, budget, 699 << 20, false));
+
+        // At/above 70% budget or with evicted BLASes -> active interval (every 7 frames).
+        let last_active = AtomicU64::new(NO_FEEDBACK_FRAME);
+        let mut active_sampled = Vec::new();
+        for f in 0..120u64 {
+            if should_sample_feedback(
+                f,
+                last_active.load(Ordering::Relaxed),
+                budget,
+                700 << 20,
+                false,
+            ) {
+                record_feedback_frame(&last_active, f);
+                active_sampled.push(f);
+            }
+        }
+        assert_eq!(active_sampled.len(), 18);
+        assert!(should_sample_feedback(7, 0, budget, 100 << 20, true));
+        assert!(!should_sample_feedback(6, 0, budget, 900 << 20, true));
+
+        // Alternating-frame TLASes (even/odd, 3-frame, 4-frame, 6-frame, and offset odd-only
+        // or period==interval streams) never phase-lock.
+        for (period, offset, active) in [
+            (2u64, 1u64, false),
+            (2, 1, true),
+            (3, 1, false),
+            (4, 3, false),
+            (6, 5, true),
+            (7, 1, true),
+            (13, 1, false),
+        ] {
+            let last = AtomicU64::new(NO_FEEDBACK_FRAME);
+            let mut hits = Vec::new();
+            for f in (offset..120).step_by(period as usize) {
+                if should_sample_feedback(
+                    f,
+                    last.load(Ordering::Relaxed),
+                    budget,
+                    100 << 20,
+                    active,
+                ) {
+                    record_feedback_frame(&last, f);
+                    hits.push(f);
+                }
+            }
+            assert!(
+                hits.len() >= 8,
+                "period={period} offset={offset} active={active} starved: {hits:?}"
+            );
+        }
+
+        // Two alternating TLASes (even frames vs odd frames) both receive feedback samples.
+        let last_alt = AtomicU64::new(NO_FEEDBACK_FRAME);
+        let mut even_hits = 0usize;
+        let mut odd_hits = 0usize;
+        for f in 0..120u64 {
+            if should_sample_feedback(
+                f,
+                last_alt.load(Ordering::Relaxed),
+                budget,
+                100 << 20,
+                false,
+            ) {
+                record_feedback_frame(&last_alt, f);
+                if f % 2 == 0 {
+                    even_hits += 1;
+                } else {
+                    odd_hits += 1;
+                }
+            }
+        }
+        assert!(even_hits >= 4 && odd_hits >= 4, "even={even_hits} odd={odd_hits}");
+
+        // `record_feedback_frame` never regresses on out-of-order smaller frames.
+        let mono = AtomicU64::new(NO_FEEDBACK_FRAME);
+        record_feedback_frame(&mono, 20);
+        assert_eq!(mono.load(Ordering::Relaxed), 20);
+        record_feedback_frame(&mono, 15);
+        assert_eq!(mono.load(Ordering::Relaxed), 20);
+        record_feedback_frame(&mono, 33);
+        assert_eq!(mono.load(Ordering::Relaxed), 33);
 
         // Stats readback runs for the first 5 TLAS builds and every 600th thereafter.
         for n in 1..=5 {
