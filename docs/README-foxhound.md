@@ -1,12 +1,12 @@
 # foxhound
 
-A fork of `VIctory` (`Marvisak/VIctory`), a compatibility layer that runs an Xbox Series title
-natively on Windows from files **you** supply. foxhound is tuned for **NVIDIA RTX** GPUs: DLSS Super Resolution and
+A fork of `VIctory` (`Marvisak/VIctory`), an Xbox Series (GDK) compatibility layer for Windows.
+foxhound is tuned for **NVIDIA RTX** GPUs: DLSS Super Resolution and
 DLSS Frame Generation in place of the title's own upscaling, the Series X profile at a native 2560x1440, and fewer
 stalls at scene cuts.
 
-> **This repository contains no game files, code or assets.** You need your own legally obtained copy of the
-> title. foxhound is not affiliated with or endorsed by the title's developer or publisher, nor by NVIDIA.
+> **Zero executables, asset archives, keys, or binary artifacts are included.** foxhound is not affiliated
+> with or endorsed by any title developer or publisher, nor by NVIDIA.
 > See [docs/asset-policy.md](docs/asset-policy.md).
 
 ## Where it stands
@@ -42,7 +42,7 @@ What is known to be wrong:
 - An NVIDIA GeForce RTX GPU with a recent driver for DLSS (RTX 40 or later for Frame Generation, with
   hardware-accelerated GPU scheduling on). Any Direct3D 12 GPU with shader model 6.6 and mesh shaders runs the
   layer without DLSS.
-- **Your own dump** of the title's supported Xbox Series retail build (the GDK title folder containing `MicrosoftGame.config`).
+- A local Xbox Series GDK title directory (the folder containing `MicrosoftGame.config`) for a supported retail build.
   Other builds may start, but the image patches (1440p output, FidelityFX path, frame rate) check every byte
   they change and leave a differing build alone.
 - [Rust](https://rustup.rs) (the toolchain is pinned in `rust-toolchain.toml`; rustup fetches it), and the
@@ -62,12 +62,12 @@ The diagnostics build (frame timelines, captures, GPU timing) is optional:
 
 ## Set up
 
-1. **Point it at your copy.** Copy `victory.example.toml` to `victory.toml` (git-ignored) and set `game_dir` to
-   your dump's folder. Keep your files **outside** this repository; the tools refuse otherwise.
+1. **Configure the title directory.** Copy `victory.example.toml` to `victory.toml` (git-ignored) and set `game_dir` to
+   the local GDK title directory. Keep runtime directories **outside** this repository; the tools refuse otherwise.
 
    ```toml
    [paths]
-   game_dir = 'D:\Games\MyDump'
+   game_dir = 'D:\Path\To\GDKTitle'
    ```
 
 2. **DLSS (optional, recommended on RTX).** Download the Streamline SDK release from
@@ -92,7 +92,7 @@ The diagnostics build (frame timelines, captures, GPU timing) is optional:
 ## Run
 
 ```powershell
-.\scripts\play-foxhound.ps1 -Exe 'D:\Games\MyDump\title.exe'
+.\scripts\play-foxhound.ps1 -Exe 'D:\Path\To\GDKTitle\title.exe'
 ```
 
 | Option | What |
@@ -177,7 +177,7 @@ commit and its author.
   (with Spexivus, joroyt and tightfall), Joshua Odom, **Geckomacabre** and **cxy0072019-sketch**.
 - **XCL** (`ivall/xcl`, GPL-2.0-only) was read for how the same title behaves under another
   layer; no code of it is here.
-- NVIDIA Streamline, DLSS and Reflex are NVIDIA's; they are loaded at run time from a folder you supply.
+- NVIDIA Streamline, DLSS and Reflex are NVIDIA's; they are loaded at run time from a local SDK directory.
 - Much of this fork's code was written with [Claude Code](https://claude.com/claude-code).
 
 ## License

@@ -1,10 +1,10 @@
-# Copy to `victory.toml` (git-ignored) and point it at YOUR files.
+# Copy to `victory.toml` (git-ignored) and configure local runtime paths.
 # Every path must be OUTSIDE the repository; the tools refuse otherwise.
 # Environment variables (shown below) take precedence over this file.
 # VICTORY_CONFIG selects a different config file.
 
 [paths]
-# Your own dump of the title.     env: VICTORY_GAME_DIR
+# Local GDK title directory.      env: VICTORY_GAME_DIR
 game_dir = 'D:\victory-data\game'
 
 # Derived data. Default: %LOCALAPPDATA%\victory\cache.   env: VICTORY_CACHE_DIR

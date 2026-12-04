@@ -2,7 +2,7 @@
 
 **MiniVI** (`MiniVI.exe`) is an experimental **Xbox Series** (**Scarlett** / **GDK**) Windows compatibility layer tuned for **8 GB VRAM** GPUs and **16–32 GB system RAM** hosts. Rebased onto upstream `VIctory` / `foxhound` / `VIctory-NVIDIA` (`64d4931`), MiniVI combines CPU/texqueue speedups, NVIDIA DLSS Super Resolution, 2x–6x DLSS / FSR 3 Frame Generation, water lighting (`VICTORY_LOOPS_WAVE`), Audio DSP mono convolutions, DualSense + DualShock 4 rumble, the `F1` instant-save settings menu, and the `F3` stats overlay with strict DXGI VRAM governance, level-by-level reserved mip streaming, title hang-watchdog disarmament, and BVH traversal fixes.
 
-> **Strictly Clean-Room / Source-Only Repository:** Zero game executables, asset archives, keys, screenshots, or binary artifacts are stored here. Users supply their own legally owned runtime executable and data directory locally. Automated `cargo xtask policy` checks block leaked binaries or prohibited strings on every commit. See [docs/asset-policy.md](docs/asset-policy.md).
+> **Strictly Clean-Room / Source-Only Repository:** Zero executables, asset archives, keys, screenshots, or binary artifacts are included. All runtime title directories and optional third-party SDKs reside locally outside this repository. Automated `cargo xtask policy` checks block leaked binaries or prohibited strings on every commit. See [docs/asset-policy.md](docs/asset-policy.md).
 
 ---
 
@@ -36,7 +36,7 @@ Download `MiniVI.exe` from [Releases](https://github.com/Androtim/MiniVI/release
 # Optional offline shader cache pre-warm:
 $env:VICTORY_EARLY_DEPTH = '1'
 $env:VICTORY_NAN_SCRUB = '1'
-.\MiniVI.exe shaders D:\Path\To\YourDump
+.\MiniVI.exe shaders D:\Path\To\GDKTitle
 ```
 
 ### Build from Source
@@ -46,7 +46,7 @@ cargo build --locked --release --bin MiniVI
 cargo build --locked --profile diag --features diagnostics --bin MiniVI
 
 # Optional PowerShell launcher wrapper (720p Series S + DLSS Quality):
-.\scripts\play-minivi.ps1 -Exe 'D:\Path\To\YourDump\title.exe' -Preset balanced-720p -Dlss quality
+.\scripts\play-minivi.ps1 -Exe 'D:\Path\To\GDKTitle\title.exe' -Preset balanced-720p -Dlss quality
 ```
 
 - Press **`F1`** in-game for `MINIVI SETTINGS` (changes save immediately to `victory-settings.txt` in `VICTORY_HOME` or `%LOCALAPPDATA%\victory`).

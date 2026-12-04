@@ -1,8 +1,8 @@
 # Asset policy (rule #1)
 
-**Nothing from the game is ever stored in this repository.** Everything is
-built on the user's machine from files the user supplies. The same applies
-to other titles used for testing, and to any other proprietary material.
+**Zero executables, asset archives, keys, or binary artifacts are included in this repository.**
+Derived runtime artifacts are generated locally on the host machine outside the repository.
+The same applies to any other titles used for testing and to any other proprietary material.
 
 ## Not allowed
 
@@ -39,7 +39,7 @@ accepted.
 ## Where data lives
 
 Outside the repository, configured in `victory.toml`: `game_dir` (the
-user's dump), `test_titles`, and `cache_dir` for everything derived
+local runtime directory), `test_titles`, and `cache_dir` for everything derived
 (default `%LOCALAPPDATA%\victory\cache`).
 
 ## Enforcement
