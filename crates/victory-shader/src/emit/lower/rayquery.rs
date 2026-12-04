@@ -86,7 +86,7 @@ pub(in crate::emit) enum TlasSource {
 
 /// How an `Atom::Lane(v)` defined inside the skipped BVH traversal before a
 /// non-opaque candidate callback is materialized inside the callback.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::emit) enum PreboundLane {
     Const(bool),
     CandFrontFace,
@@ -132,6 +132,8 @@ pub(in crate::emit) struct Callback {
     /// `blocks[0]` and merging at `merge_block`, or an inline guarded slice
     /// `(inline_block, start_inst..end_inst)` inside a single block.
     pub kind: CallbackKind,
+    /// Structured lane boolean for the callback entry `EXEC` mask at `ni`.
+    pub entry_exec: Bool,
     /// SSA value of `v_t` (candidate ray T) read inside the callback.
     pub cand_t: Value,
     /// SSA value of `v_inv_d = rcp(denom)` (if read inside the callback).
