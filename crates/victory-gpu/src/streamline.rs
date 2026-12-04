@@ -278,6 +278,9 @@ static PROXIES: OnceLock<Proxies> = OnceLock::new();
 static SWAP_CHAIN_PROXIED: AtomicBool = AtomicBool::new(false);
 /// Our swap chain is Streamline's proxy of it ([`present_hooked`]).
 static PRESENT_HOOKED: AtomicBool = AtomicBool::new(false);
+/// Set once [`shutdown_once`] begins so Streamline is shut down at most once
+/// and no concurrent thread invokes Streamline APIs during or after `slShutdown`.
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
 /// Library calls that are not thread safe, and what the upscaling keeps
 /// between frames, one caller at a time.
@@ -1424,6 +1427,9 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     // Streamline with the upscaling.)
     let began = plan.framegen.then(std::time::Instant::now);
     let mut calls = calls();
+    if SHUTTING_DOWN.load(Acquire) || !DLSS_READY.load(Acquire) {
+        return Err("Streamline is shutting down".into());
+    }
     if let Some(began) = began {
         spent(T_UPSCALE_LOCK, began);
     }
@@ -1538,6 +1544,9 @@ pub fn upscaler_destroyed(context: usize) {
     crate::external::finish_submitted();
     let viewport = abi::ViewportHandle::new(VIEWPORT_DLSS);
     let mut calls = calls();
+    if SHUTTING_DOWN.load(Acquire) || !DLSS_READY.load(Acquire) {
+        return;
+    }
     // SAFETY: our viewport; nothing that names it is in flight.
     let code = unsafe { (sl.free_resources)(abi::FEATURE_DLSS, &viewport) };
     calls.last = None;
@@ -1782,7 +1791,7 @@ fn dlssg_inputs_ready(constants_result: i32, tag_result: i32) -> bool {
 /// frame generation runs on it (it does when an upscaling was submitted
 /// since the last present).
 pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presenting> {
-    if !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
+    if SHUTTING_DOWN.load(Acquire) || !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
         return None;
     }
     // The tagged textures' states are those the submissions before this
@@ -1807,6 +1816,9 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         spent(T_MARKERS, began);
     };
     let mut calls = calls();
+    if SHUTTING_DOWN.load(Acquire) || !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
+        return None;
+    }
     if calls.simulating != Some(frame) {
         mark(abi::SIMULATION_START);
     }
@@ -2097,12 +2109,18 @@ pub(crate) fn shown_per_frame() -> u32 {
 /// frame's first, and what frame generation reports.
 pub(crate) fn present_ends(presenting: Option<Presenting>) {
     let Some(Presenting { token, frame }) = presenting else { return };
+    if SHUTTING_DOWN.load(Acquire) {
+        return;
+    }
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
     let (Some(marker), Some(get_state)) = (functions.pcl_set_marker, functions.dlssg_get_state) else { return };
     let began = std::time::Instant::now();
+    let mut calls = calls();
+    if SHUTTING_DOWN.load(Acquire) {
+        return;
+    }
     // SAFETY: a marker for this frame's token.
     unsafe { marker(abi::PRESENT_END, token) };
-    let mut calls = calls();
     if let Some(next) = frame_token(sl, frame.wrapping_add(1)) {
         // SAFETY: as above, for the next frame.
         unsafe { marker(abi::SIMULATION_START, next) };
@@ -2169,6 +2187,66 @@ pub fn check(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
 /// The host device was made for [`check`].
 static CHECK_DEVICE: AtomicBool = AtomicBool::new(false);
 
+fn parse_teardown_enabled(raw: Option<&str>) -> bool {
+    raw.is_none_or(|v| v.trim() != "0")
+}
+
+fn should_run_shutdown(initialized: bool, enabled: bool, already_shutting_down: bool) -> bool {
+    initialized && enabled && !already_shutting_down
+}
+
+/// Tears down Streamline at most once before process exit: disables DLSS Frame
+/// Generation, clears all ready flags, drains GPU work (when the device is
+/// healthy) and drops Streamline's proxied swap chain, clears retained resource
+/// handles, and invokes `slShutdown()` under the Streamline call lock.
+///
+/// Calling `slShutdown()` before `ExitProcess` ensures `sl.dlss_g.dll` releases
+/// its NGX feature handle while `nvngx_dlssg.dll`'s instance manager is still
+/// alive, preventing `DLL_PROCESS_DETACH` static-destruction order crashes
+/// (`0xc0000005` in `DLSSGInstanceManager::ReleaseInstance`).
+fn shutdown_once(enabled: bool) -> Option<i32> {
+    let sl = SL.get();
+    if !should_run_shutdown(sl.is_some(), enabled, SHUTTING_DOWN.load(Acquire)) {
+        return None;
+    }
+    if SHUTTING_DOWN.swap(true, AcqRel) {
+        return None;
+    }
+    let sl = sl?;
+    // Disable DLSS-G while its proxy swap chain is still alive.
+    resizing();
+    for ready in [&FG_READY, &DLSS_READY, &SWAP_CHAIN_PROXIED, &PRESENT_HOOKED, &HUDLESS_WANTED] {
+        ready.store(false, Release);
+    }
+    // Drop the proxied swap chain before `slShutdown`, draining in-flight GPU
+    // work first unless the device is already removed.
+    if let Some(host) = crate::host::host() {
+        // SAFETY: plain D3D12 device status query.
+        let healthy = unsafe { host.device.GetDeviceRemovedReason() }.is_ok();
+        host.drop_presenter_with_settle(healthy);
+    }
+    // Hold `calls()` so any concurrent Streamline call completes before
+    // `slShutdown()` and subsequent callers observe `SHUTTING_DOWN == true`.
+    let _calls = calls();
+    *lock(&SUBMITTED) = None;
+    pending().clear();
+    lock(&HUD_SUBMITTED).clear();
+    lock(&HUD_PENDING).clear();
+    *lock(&HUD_TEXTURES) = None;
+    // SAFETY: Streamline was initialised; swap chain is dropped and no other
+    // thread can call into Streamline while `_calls` is held or afterward.
+    let code = unsafe { (sl.shutdown)() };
+    tracing::info!(code, result = abi::result_name(code), "Streamline shut down before process exit");
+    Some(code)
+}
+
+/// Cleanly shuts down Streamline prior to `ExitProcess` in [`crate::ending::end_process`].
+/// `VICTORY_STREAMLINE_TEARDOWN=0` disables this hook as an escape hatch.
+pub(crate) fn shutdown_for_exit() {
+    let enabled = parse_teardown_enabled(std::env::var("VICTORY_STREAMLINE_TEARDOWN").ok().as_deref());
+    let _ = shutdown_once(enabled);
+}
+
 /// The end of [`check`] with a device: frame generation off, our swap chain
 /// let go, Streamline shut down (`slShutdown`), before the process ends.
 /// Streamline's guide asks for the shutdown before the devices go. Without
@@ -2178,19 +2256,11 @@ static CHECK_DEVICE: AtomicBool = AtomicBool::new(false);
 /// 2.14.16). Nothing of Streamline is called afterwards.
 /// `VICTORY_CHECK_TEARDOWN=0`: left out.
 fn shut_down() -> Option<String> {
-    if !CHECK_DEVICE.load(Relaxed) || std::env::var("VICTORY_CHECK_TEARDOWN").is_ok_and(|v| v.trim() == "0") {
+    if !CHECK_DEVICE.load(Relaxed) {
         return None;
     }
-    let (sl, host) = (SL.get()?, crate::host::host()?);
-    resizing();
-    host.drop_presenter();
-    for ready in [&FG_READY, &DLSS_READY, &SWAP_CHAIN_PROXIED, &HUDLESS_WANTED] {
-        ready.store(false, Release);
-    }
-    *lock(&SUBMITTED) = None;
-    lock(&HUD_SUBMITTED).clear();
-    // SAFETY: initialised; nothing of it is in use or called from here on.
-    let code = unsafe { (sl.shutdown)() };
+    let enabled = parse_teardown_enabled(std::env::var("VICTORY_CHECK_TEARDOWN").ok().as_deref());
+    let code = shutdown_once(enabled)?;
     Some(format!("Streamline shut down: {} ({code})", abi::result_name(code)))
 }
 
@@ -2566,5 +2636,25 @@ mod tests {
         assert_eq!(ordered.camera_far, 10_000.0);
         // Must produce a finite reverse-Z projection row `[2][2] != 0`, not the infinite fallback.
         assert!(ordered.camera_view_to_clip[2][2].abs() > 1e-6);
+    }
+
+    #[test]
+    fn teardown_parser_defaults_on_and_disables_only_when_zero() {
+        assert!(parse_teardown_enabled(None));
+        assert!(parse_teardown_enabled(Some("1")));
+        assert!(parse_teardown_enabled(Some("true")));
+        assert!(parse_teardown_enabled(Some("")));
+        assert!(!parse_teardown_enabled(Some("0")));
+        assert!(!parse_teardown_enabled(Some(" 0 ")));
+    }
+
+    #[test]
+    fn shutdown_gating_is_idempotent_and_requires_init_and_enabled() {
+        assert!(should_run_shutdown(true, true, false));
+        assert!(!should_run_shutdown(false, true, false));
+        assert!(!should_run_shutdown(true, false, false));
+        assert!(!should_run_shutdown(true, true, true));
+        // Without Streamline initialized, `shutdown_once` is a clean no-op.
+        assert_eq!(shutdown_once(true), None);
     }
 }

@@ -12907,6 +12907,9 @@ impl Host {
         };
         let (width, height) = (desc.Width as u32, desc.Height);
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        if crate::ending::is_ending() {
+            return None;
+        }
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
                 Ok(p) => Some(p),
@@ -13215,9 +13218,15 @@ impl Host {
             crate::streamline::present_ends(presenting);
             showing.next("the frame meter");
             p.panel.frame(p.meter.line_due());
-            p.menu.frame();
+            let exit_code = p.menu.frame();
             p.meter.frame(p.hwnd);
             showing.end();
+            if let Some(code) = exit_code {
+                // Release the presenter lock before process teardown so Streamline
+                // shutdown can drop the proxied swap chain without deadlocking.
+                drop(presenter);
+                crate::ending::end_process(code, true);
+            }
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]
@@ -13225,12 +13234,21 @@ impl Host {
         }
     }
 
+    /// Lets the swap chain and what presents with it go, optionally waiting for
+    /// in-flight GPU work first (`settle = false` when the device is already
+    /// removed). Used before Streamline is shut down; nothing presents afterwards.
+    pub(crate) fn drop_presenter_with_settle(&self, settle: bool) {
+        if settle {
+            settle_now(WHY_SYNC);
+        }
+        *self.presenter.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     /// Lets the swap chain and what presents with it go, once everything
     /// sent has run (`victory upscaler-check`: before Streamline is shut
     /// down; nothing presents afterwards).
     pub(crate) fn drop_presenter(&self) {
-        settle_now(WHY_SYNC);
-        *self.presenter.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.drop_presenter_with_settle(true);
     }
 
     fn presenter(

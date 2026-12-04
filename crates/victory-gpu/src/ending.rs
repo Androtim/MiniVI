@@ -11,12 +11,24 @@
 //! exits flush driver caches promptly, while stalled teardowns are reaped after
 //! `VICTORY_EXIT_WAIT_MS` (default 15 s; `0` = immediate `TerminateProcess`).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CreateProcessW, DETACHED_PROCESS, ExitProcess, GetCurrentProcess, GetCurrentProcessId,
     OpenProcess, PROCESS_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, STARTUPINFOW, TerminateProcess,
     WaitForSingleObject,
 };
+
+/// Set once [`end_process`] begins so background threads (such as the
+/// presenting thread) stop recreating swap chains or calling into Streamline.
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+/// Whether process teardown via [`end_process`] has begun.
+#[inline]
+pub(crate) fn is_ending() -> bool {
+    ENDING.load(Ordering::Acquire)
+}
 
 /// Parses `VICTORY_EXIT_WAIT_MS` (default `15_000`; `0` disables the reaper and
 /// exits immediately via `TerminateProcess`).
@@ -71,14 +83,19 @@ fn start_reaper(ms: u32) -> bool {
 
 /// Ends this process with `code`, letting the host driver flush its shader cache:
 /// starts a detached reaper watcher first (unless `VICTORY_EXIT_WAIT_MS=0`), saves
-/// the pipeline library if `save` is set, and runs `ExitProcess(code)`.
+/// the pipeline library if `save` is set, shuts down Streamline cleanly (turning off
+/// frame generation, dropping the proxied swap chain, and calling `slShutdown`) so
+/// `DLL_PROCESS_DETACH` never releases NGX features against an already-destroyed
+/// DLSS-G instance manager, and runs `ExitProcess(code)`.
 pub fn end_process(code: u32, save: bool) -> ! {
+    ENDING.store(true, Ordering::Release);
     let ms = exit_wait_ms();
     let reaped = ms > 0 && start_reaper(ms);
     if save {
         crate::pipeline::save_pipeline_cache();
     }
     if reaped {
+        crate::streamline::shutdown_for_exit();
         tracing::info!(code, ms, "ending process with bounded driver teardown");
         // SAFETY: terminates this process cleanly while the external reaper enforces `ms`.
         unsafe { ExitProcess(code) }
@@ -112,7 +129,12 @@ pub fn reap_from_args() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_exit_wait_ms, parse_reap_args};
+    use super::{is_ending, parse_exit_wait_ms, parse_reap_args};
+
+    #[test]
+    fn is_ending_starts_false() {
+        assert!(!is_ending());
+    }
 
     #[test]
     fn exit_wait_ms_parser_handles_default_zero_and_invalid() {
