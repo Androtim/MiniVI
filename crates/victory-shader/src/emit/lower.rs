@@ -368,6 +368,9 @@ struct Lower<'a> {
     edges: HashMap<(usize, usize), usize>,
     /// Per IR block: a `done` export is behind every lane entering it.
     exported: Vec<bool>,
+    /// Edges `(from, to)` into a pixel kill block turned into `dx.op.discard`
+    /// (`super::kill_continue`): no longer CFG edges in the DXIL, so joins skip them.
+    killed: HashSet<(usize, usize)>,
     /// Reverse-postorder index per IR block.
     rpo: Vec<usize>,
     /// DXIL block each IR block ends in (guarded stores split blocks).
@@ -534,8 +537,13 @@ enum MaskData {
     /// Pixel and vertex programs: ballots over the host's wave, whatever its
     /// size. Only uses that mean the same on any wave are allowed: counts,
     /// the first lane, the count below a lane, equality (the HLSL wave
-    /// operations the console compiler expands). Lane numbers stay host
-    /// lanes throughout (`v_mbcnt`, `v_readlane` at a computed lane).
+    /// operations the console compiler expands). A wave32 program's masks are
+    /// one dword, its ballots two all the same ([`Lower::wide_ballot`]): the
+    /// host may run it in waves of 64 (AMD RDNA drivers run wave32 pixel
+    /// shaders in Wave64, and neither pixel nor vertex programs can declare
+    /// their wave size). Lanes taken out of a mask are host lanes (`s_ff1`,
+    /// then `v_readlane`); the lane's own number (`v_mbcnt` of all lanes)
+    /// stays in the console's wave (0..31).
     Host,
     /// Mesh programs: their lanes and waves (LDS per console wave) are the
     /// console's but no host wave size can be declared.
@@ -2372,6 +2380,7 @@ impl<'a> Lower<'a> {
             strides: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
+            killed: HashSet::new(),
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
             writes_uavs,
@@ -3151,6 +3160,41 @@ impl<'a> Lower<'a> {
             user_data,
             samplers: self.samplers,
         })
+    }
+
+    /// Whether the branch from `b` to `to` kills the lanes taking it
+    /// (`super::kill_continue`): a pixel program's block that only ends the
+    /// program, with no non-null export on the way and with EXEC provably
+    /// cleared (`Some(Bool::FALSE)`) at any `done` null export so live
+    /// depth-only / UAV-only `exp null done` exits are not misclassified as
+    /// kills. The console's kill block restores EXEC and signals termination
+    /// with a null export (`s_and_b64 exec`, `s_mov_b64 exec`, `exp null ...
+    /// done`, `s_endpgm`): scalar ALU, program-control instructions, and null
+    /// exports are allowed; nothing that stores, sends a message, or exports
+    /// data.
+    ///
+    /// Ported from `lobomfz/VIctory-xmem` (GPL-3.0, commit
+    /// `837007cfcfc602866f6bb06852f9408c1dc9ce89`, merge
+    /// `f7bc339d8a6d7de8b148c20727e622cbc80c0bb0`).
+    fn kill_end(&self, b: usize, to: usize) -> bool {
+        let block = &self.x.p.blocks[to];
+        let quiet = |i: usize, inst: &crate::ir::Inst| match self.exports.get(&(to, i)) {
+            Some(e) => {
+                e.target == Target::Null
+                    && (!e.done || self.x.st.guards[to][i] == Some(Bool::FALSE))
+            }
+            None => {
+                let n = inst.name();
+                matches!(inst.fields, Fields::Sop { .. } | Fields::Sopp { .. })
+                    && !n.contains("sendmsg")
+                    && !n.contains("store")
+                    && !n.contains("atomic")
+            }
+        };
+        self.s.pixel
+            && matches!(self.x.st.exits[to], LaneExit::End)
+            && block.insts.iter().enumerate().all(|(i, inst)| quiet(i, inst))
+            && !self.exported_out(b)
     }
 
     fn exported_out(&self, b: usize) -> bool {
@@ -4799,6 +4843,78 @@ impl<'a> Lower<'a> {
             }
         };
         Ok(if high { y } else { x })
+    }
+
+    /// The mask `op` reads, if the program is wave32 and takes it as a ballot
+    /// of the host's wave ([`MaskData::Host`]): lanes 32 and up of a host wave
+    /// of 64 are in a second dword the console's wave32 mask does not have
+    /// ([`Self::upper_lanes`]).
+    ///
+    /// Ported from `lobomfz/VIctory-xmem` (GPL-3.0, commit
+    /// `e5243e48bfeca53a017e276749c1febd56eddc5a`, merge
+    /// `1152b9c24898c87f3274e888582ad5ddbf27d112`).
+    fn wide_ballot(&self, inst: &Inst, op: &Operand) -> Option<Value> {
+        let &Operand::Scalar { code, .. } = op else {
+            return None;
+        };
+        if self.mask_data != MaskData::Host || self.x.native.wave64 || !self.mask_ok {
+            return None;
+        }
+        // Match `get`: a mask some path holds as a number is read as a number.
+        let v = inst.read(Reg::S(code))?;
+        let number = matches!(self.vals.get(&v), Some(Val::I32(_) | Val::Bit(_)));
+        (self.x.st.masks.contains_key(&v) && !number).then_some(v)
+    }
+
+    /// Lanes 32 and up of a ballot ([`Self::wide_ballot`]); zero where the
+    /// host's waves have 32 lanes.
+    fn upper_lanes(&mut self, mask: Value) -> Result<V, Why> {
+        self.mask_dword(mask)?;
+        Ok(self.ballots[&mask].1)
+    }
+
+    /// What lanes 32 and up of a ballot are compared with: those of `op`, if
+    /// it is a ballot too. Of numbers, 0 is "no lane" and all-ones is "every
+    /// lane" of a wave of any size, so in a 64-lane host wave its upper half
+    /// is compared with them too. Any other number names lanes of the
+    /// console's 32 and is compared with the lower half alone (the upper half
+    /// is compared against `against`'s own upper lanes). In a 32-lane host
+    /// wave there is no upper half, and its dword is 0.
+    fn upper_compared(
+        &mut self,
+        inst: &Inst,
+        op: &Operand,
+        against: Option<&Operand>,
+    ) -> Result<V, Why> {
+        if let Some(mask) = self.wide_ballot(inst, op) {
+            return self.upper_lanes(mask);
+        }
+        let x = self.operand(inst, op)?;
+        let z = self.s.m.i32(0);
+        if x == z {
+            return Ok(z);
+        }
+        let ones = self.s.m.i32(u32::MAX);
+        let mut whole = x;
+        if x != ones {
+            let other = against
+                .and_then(|op| self.wide_ballot(inst, op))
+                .ok_or(LANE_MASK)?;
+            let upper = self.upper_lanes(other)?;
+            let c = self.cur;
+            let none = self.s.m.cmp(c, pred::EQ, x, z);
+            let every = self.s.m.cmp(c, pred::EQ, x, ones);
+            let rest = self.s.m.select(c, every, x, upper);
+            whole = self.s.m.select(c, none, x, rest);
+        }
+        let (c, i32t) = (self.cur, self.s.t.i32);
+        let lanes = self
+            .s
+            .op(c, "waveGetLaneCount", Attr::ReadNone, i32t, 112, &[]);
+        self.s.flags |= flags::WAVE_OPS;
+        let k32 = self.s.m.i32(32);
+        let two = self.s.m.cmp(c, pred::IUGT, lanes, k32);
+        Ok(self.s.m.select(c, two, whole, z))
     }
 
     // ---- operands ----
@@ -7282,7 +7398,17 @@ impl<'a> Lower<'a> {
         let Fields::Sop { dst, src, imm } = &inst.fields else {
             unreachable!()
         };
-        let name = inst.name();
+        // A wave32 host-wave ballot takes the 64-bit form of operations that read it
+        // (ported from `lobomfz/VIctory-xmem`, GPL-3.0, commit `e5243e48bfeca53a017e276749c1febd56eddc5a`).
+        let wide_form = match inst.name() {
+            "s_bcnt1_i32_b32" => Some("s_bcnt1_i32_b64"),
+            "s_ff1_i32_b32" => Some("s_ff1_i32_b64"),
+            "s_cmp_eq_u32" => Some("s_cmp_eq_u64"),
+            "s_cmp_lg_u32" => Some("s_cmp_lg_u64"),
+            _ => None,
+        }
+        .filter(|_| src.iter().any(|op| self.wide_ballot(inst, op).is_some()));
+        let name = wide_form.unwrap_or(inst.name());
         let scc = inst.write(Reg::Scc);
         let dst_code = match dst {
             Some(Operand::Scalar { code, .. }) => Some(*code),
@@ -7328,6 +7454,9 @@ impl<'a> Lower<'a> {
         // Dword `h` of 64-bit source `k` (inline constants sign-extend).
         let half = |l: &mut Self, k: usize, h: u8| -> Result<V, Why> {
             match src.get(k) {
+                Some(op) if h == 1 && wide_form.is_some() => {
+                    l.upper_compared(inst, op, src.get(k ^ 1))
+                }
                 Some(&Operand::Scalar { code, .. }) if code != NULL => {
                     let v = inst.read(Reg::S(code + h)).ok_or("an unread operand")?;
                     l.i32_of(v)
@@ -11947,51 +12076,80 @@ impl<'a> Lower<'a> {
             }
             "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32" => {
                 // Bits of the mask's low (high) half below this lane, plus src1:
-                // with an all-ones mask, the lane index.
+                // with an all-ones mask, the lane index. A wave32 program's lanes
+                // are all in the low half, whatever its stage: the high one adds
+                // nothing. Ported from `lobomfz/VIctory-xmem` (GPL-3.0, commit
+                // `e5243e48bfeca53a017e276749c1febd56eddc5a`).
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
+                let wave64 = self.x.native.wave64;
+                if name == "v_mbcnt_hi_u32_b32" && !wave64 {
+                    return Ok(b);
+                }
                 // Mesh lanes are the console's by construction; pixel and
                 // vertex lanes are the host's, as their masks are.
-                if self.mask_data == MaskData::Host {
+                let host = self.mask_data == MaskData::Host;
+                let mut ballot = None;
+                if host {
                     // Host lanes: the mask must be one (a ballot) or all lanes.
                     let Fields::Valu(v) = &inst.fields else {
                         unreachable!()
                     };
-                    let host = match v.src.first() {
+                    let known = match v.src.first() {
                         Some(&Operand::Const(193)) => true,
-                        Some(&Operand::Scalar { code, .. }) => {
+                        Some(op @ &Operand::Scalar { code, .. }) => {
+                            ballot = self.wide_ballot(inst, op);
                             inst.read(Reg::S(code)).is_some_and(|m| {
                                 self.x.st.masks.contains_key(&m) || self.x.st.highs.contains_key(&m)
                             })
                         }
                         _ => false,
                     };
-                    if !host {
+                    if !known {
                         return Err("v_mbcnt of a mask that is no ballot (console lane layout)");
                     }
                     self.s.flags |= flags::WAVE_OPS;
                 } else if self.s.mesh.is_none() {
                     self.cross_lane(false)?;
                 }
-                let lane = self.console_lane();
+                let mut lane = self.console_lane();
+                if host && !wave64 && ballot.is_none() {
+                    // Keep the lane's own index in 0..31 for wave32 pixel/vertex
+                    // programs running in 64-lane host waves (e.g. AMD RDNA Wave64)
+                    // so per-pixel dither patterns do not saturate at 32 in the
+                    // upper half of the wave.
+                    lane = m31(self, lane);
+                }
+                // The set bits of `word` below bit `below`, all ones from 32 on.
+                let count = |l: &mut Self, word: V, below: V| {
+                    let (one, k32, ones) = (k(l, 1), k(l, 32), k(l, u32::MAX));
+                    let sh = m31(l, below);
+                    let m = l.s.m.bin(c, Bin::Shl, one, sh);
+                    let m = l.s.m.bin(c, Bin::Sub, m, one);
+                    let full = l.s.m.cmp(c, pred::IUGE, below, k32);
+                    let m = l.s.m.select(c, full, ones, m);
+                    let x = l.s.m.bin(c, Bin::And, word, m);
+                    l.s.op(c, "unaryBits.i32", Attr::ReadNone, l.s.t.i32, 31, &[x])
+                };
+                // This lane's place past the low half, 0 in that half.
+                let past_low = |l: &mut Self| {
+                    let (k32, z) = (k(l, 32), k(l, 0));
+                    let t = l.s.m.bin(c, Bin::Sub, lane, k32);
+                    let low = l.s.m.cmp(c, pred::IULT, lane, k32);
+                    l.s.m.select(c, low, z, t)
+                };
                 let below = if name == "v_mbcnt_lo_u32_b32" {
                     lane
                 } else {
-                    let (k32, z) = (k(self, 32), k(self, 0));
-                    let t = self.s.m.bin(c, Bin::Sub, lane, k32);
-                    let low = self.s.m.cmp(c, pred::IULT, lane, k32);
-                    self.s.m.select(c, low, z, t)
+                    past_low(self)
                 };
-                // (1 << below) - 1, all ones from 32 on.
-                let (one, k32, ones) = (k(self, 1), k(self, 32), k(self, u32::MAX));
-                let sh = m31(self, below);
-                let m = self.s.m.bin(c, Bin::Shl, one, sh);
-                let m = self.s.m.bin(c, Bin::Sub, m, one);
-                let full = self.s.m.cmp(c, pred::IUGE, below, k32);
-                let m = self.s.m.select(c, full, ones, m);
-                let x = self.s.m.bin(c, Bin::And, a, m);
-                let n = self
-                    .s
-                    .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, 31, &[x]);
+                let mut n = count(self, a, below);
+                if let Some(mask) = ballot {
+                    // Counted over the host's wave, as the ballot is.
+                    let upper = self.upper_lanes(mask)?;
+                    let below = past_low(self);
+                    let m = count(self, upper, below);
+                    n = self.s.m.bin(c, Bin::Add, n, m);
+                }
                 self.s.m.bin(c, Bin::Add, n, b)
             }
             _ => return Err(name),
@@ -14375,6 +14533,43 @@ impl<'a> Lower<'a> {
                 // A back edge is taken only below the iteration limit.
                 let back =
                     |l: &Self, to: usize| l.counters.contains_key(&to) && l.rpo[to] <= l.rpo[b];
+                // `super::kill_continue`: one side kills the lanes taking it; demote
+                // them with `dx.op.discard` and branch every lane to the live side so
+                // 2x2 quad helpers keep running (ported from `lobomfz/VIctory-xmem`,
+                // GPL-3.0, commit `837007cfcfc602866f6bb06852f9408c1dc9ce89`).
+                if super::kill_continue() {
+                    let live_ok =
+                        |l: &Self, live: usize| !l.counters.contains_key(&live) && !l.kill_end(b, live);
+                    let kills = (self.kill_end(b, taken) && live_ok(self, not_taken))
+                        || (self.kill_end(b, not_taken) && live_ok(self, taken));
+                    // A kill is per lane. In a block that branches wave-wide (`wide`),
+                    // `cond` is the wave's; recompute the lane's own condition from `when`.
+                    let cond = if kills && self.x.st.wide.contains(&b) {
+                        self.boolean(when, self.cur)
+                            .map_err(|w| unsupported(offset, w))?
+                    } else {
+                        cond
+                    };
+                    let side = if self.kill_end(b, taken) && live_ok(self, not_taken) {
+                        Some((cond, not_taken))
+                    } else if self.kill_end(b, not_taken) && live_ok(self, taken) {
+                        let t = self.s.m.bool(true);
+                        Some((self.s.m.bin(self.cur, Bin::Xor, cond, t), taken))
+                    } else {
+                        None
+                    };
+                    if let Some((kill, live)) = side {
+                        self.killed
+                            .insert((b, if live == taken { not_taken } else { taken }));
+                        self.s
+                            .op(self.cur, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
+                        self.enter_loop(b, live, self.cur);
+                        self.tail[b] = Some(self.cur);
+                        let term = Term::Br(self.block[live].expect("reachable"));
+                        self.s.m.terminate(self.cur, term);
+                        return Ok(());
+                    }
+                }
                 // (No `xor` of a compare: a loop exit testing one hung the
                 // AMD driver.)
                 let cond = if back(self, taken) {
@@ -14526,6 +14721,9 @@ impl<'a> Lower<'a> {
                     continue;
                 }
                 let Some(qb) = self.tail[q] else { continue };
+                if self.killed.contains(&(q, b)) {
+                    continue;
+                }
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                 let x = self.boolean(args[n], qb).map_err(|w| unsupported(offset, w))?;
                 incoming.push((x, qb));
@@ -14585,6 +14783,9 @@ impl<'a> Lower<'a> {
                     continue;
                 }
                 let Some(qb) = self.tail[q] else { continue };
+                if self.killed.contains(&(q, b)) {
+                    continue;
+                }
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                 let arg = phi.args[n];
                 if self.read_phis.contains(&phi.value) && !self.vals.contains_key(&arg) {
@@ -14668,6 +14869,9 @@ impl<'a> Lower<'a> {
             let mut incoming = Vec::new();
             for (n, &q) in p.blocks[mq.merge_block].preds.iter().enumerate() {
                 let Some(qb) = self.tail[q] else { continue };
+                if self.killed.contains(&(q, mq.merge_block)) {
+                    continue;
+                }
                 let qb = self.edges.get(&(q, mq.merge_block)).copied().unwrap_or(qb);
                 let tag = mq.pred_query[n].map_or(u32::MAX, |qi| qi as u32);
                 incoming.push((self.s.m.i32(tag), qb));
