@@ -568,6 +568,31 @@ enum Ask {
     Lists(Recordings),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ValueJoin {
+    Reject,
+    AlreadyMet,
+    WaitOnGpu,
+    MetAhead,
+}
+
+fn classify_value_join(
+    met: bool,
+    local: impl FnOnce() -> bool,
+    ahead: impl FnOnce() -> bool,
+) -> ValueJoin {
+    if met {
+        return ValueJoin::AlreadyMet;
+    }
+    if local() {
+        return ValueJoin::WaitOnGpu;
+    }
+    if ahead() {
+        return ValueJoin::MetAhead;
+    }
+    ValueJoin::Reject
+}
+
 impl Work for Job {
     type Ask = Ask;
 
@@ -670,18 +695,21 @@ impl Work for Job {
         let mut wait_on_gpu = false;
         match &next {
             Job::Value(_, wait) => {
-                let met = wait.met();
-                let ahead = !met && crate::host::late_met_known(wait) == Some(true);
-                if !met && !ahead {
-                    if !hosts().any(|list| crate::host::will_meet(list, wait)) {
-                        return Err(next);
+                match classify_value_join(
+                    wait.met(),
+                    || hosts().any(|list| crate::host::will_meet(list, wait)),
+                    || crate::host::late_met_known(wait) == Some(true),
+                ) {
+                    ValueJoin::Reject => return Err(next),
+                    ValueJoin::AlreadyMet => {}
+                    ValueJoin::WaitOnGpu => wait_on_gpu = true,
+                    ValueJoin::MetAhead => {
+                        // Met by a flight in the air: on a queue of its own the
+                        // submission would wait for it.
+                        if crate::host::two_queues::on() {
+                            crate::host::two_queues::value_passed(queue, wait);
+                        }
                     }
-                    wait_on_gpu = true;
-                }
-                // Met by a flight in the air: on a queue of its own the
-                // submission would wait for it.
-                if ahead && crate::host::two_queues::on() && !hosts().any(|list| crate::host::will_meet(list, wait)) {
-                    crate::host::two_queues::value_passed(queue, wait);
                 }
             }
             &Job::Wait(fence, value) => {
@@ -1629,5 +1657,47 @@ mod tests {
         assert!(pending_sizes(true, 1, 1, 0, 1));
         // Sync disabled ignores counters.
         assert!(!pending_sizes(false, 0, 1, 0, 1));
+    }
+
+    #[test]
+    fn value_join_prefers_local_gpu_wait_over_ahead_flight() {
+        // Already met on CPU: skip both local and ahead checks.
+        let mut ahead_called = false;
+        assert_eq!(
+            classify_value_join(
+                true,
+                || panic!("local should not be checked when already met"),
+                || {
+                    ahead_called = true;
+                    true
+                }
+            ),
+            ValueJoin::AlreadyMet
+        );
+        assert!(!ahead_called);
+
+        // Reused memory-wait slot where both an earlier in-flight submission
+        // (`ahead == true`) and a list in the current joined submission
+        // (`local == true`) write the awaited value: MUST require a GPU cut
+        // (`WaitOnGpu`) rather than dropping `wait_on_gpu`!
+        let mut ahead_called = false;
+        assert_eq!(
+            classify_value_join(
+                false,
+                || true,
+                || {
+                    ahead_called = true;
+                    true
+                }
+            ),
+            ValueJoin::WaitOnGpu
+        );
+        assert!(!ahead_called, "local match should short-circuit ahead check");
+
+        // Satisfied only by an earlier in-flight submission: MetAhead.
+        assert_eq!(classify_value_join(false, || false, || true), ValueJoin::MetAhead);
+
+        // Neither met, local, nor ahead: Reject.
+        assert_eq!(classify_value_join(false, || false, || false), ValueJoin::Reject);
     }
 }

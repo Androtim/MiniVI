@@ -72,16 +72,62 @@ fn uav_covered(held: &[D3D12_RESOURCE_BARRIER], b: &D3D12_RESOURCE_BARRIER) -> b
     })
 }
 
-/// The resource a transition or aliasing barrier names (its raw COM pointer).
-fn named(b: &D3D12_RESOURCE_BARRIER) -> Option<usize> {
+/// Whether `b` is an aliasing barrier.
+fn is_aliasing(b: &D3D12_RESOURCE_BARRIER) -> bool {
+    b.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING
+}
+
+/// The resource a transition barrier names (its raw COM pointer).
+fn transition_resource(b: &D3D12_RESOURCE_BARRIER) -> Option<usize> {
+    if b.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION {
+        return None;
+    }
+    // SAFETY: `Type` checked above; pointer read only.
+    unsafe { b.Anonymous.Transition.pResource.as_ref() }
+        .map(|r| windows::core::Interface::as_raw(r) as usize)
+}
+
+/// The specific resource a transition or per-resource UAV barrier names.
+/// Returns `None` for null UAV barriers and aliasing barriers.
+fn barrier_resource(b: &D3D12_RESOURCE_BARRIER) -> Option<usize> {
     // SAFETY: union variant matches `b.Type`; pointer read only.
     unsafe {
         let p: Option<&ID3D12Resource> = match b.Type {
             D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => b.Anonymous.Transition.pResource.as_ref(),
-            D3D12_RESOURCE_BARRIER_TYPE_ALIASING => b.Anonymous.Aliasing.pResourceAfter.as_ref(),
+            D3D12_RESOURCE_BARRIER_TYPE_UAV => b.Anonymous.UAV.pResource.as_ref(),
             _ => None,
         };
         p.map(|r| windows::core::Interface::as_raw(r) as usize)
+    }
+}
+
+/// Whether an intervening barrier `b` prevents folding a later transition on
+/// `resource` into an earlier held transition.
+fn blocks_transition_fold(b: &D3D12_RESOURCE_BARRIER, resource: usize) -> bool {
+    match b.Type {
+        D3D12_RESOURCE_BARRIER_TYPE_ALIASING => true,
+        D3D12_RESOURCE_BARRIER_TYPE_UAV => {
+            // SAFETY: `Type` checked above; pointer read only.
+            unsafe { b.Anonymous.UAV.pResource.as_ref() }
+                .is_none_or(|r| windows::core::Interface::as_raw(r) as usize == resource)
+        }
+        D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => transition_resource(b) == Some(resource),
+        _ => false,
+    }
+}
+
+/// Whether `a` and `b` conflict on the same named resource and cannot be merged
+/// into a single `ResourceBarrier` call:
+/// - two transitions on the same resource, or
+/// - a transition and a per-resource UAV barrier on the same resource.
+fn conflicts(a: &D3D12_RESOURCE_BARRIER, b: &D3D12_RESOURCE_BARRIER) -> bool {
+    match (a.Type, b.Type) {
+        (D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
+        | (D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_TYPE_UAV)
+        | (D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) => {
+            barrier_resource(a).is_some_and(|ra| barrier_resource(b) == Some(ra))
+        }
+        _ => false,
     }
 }
 
@@ -123,12 +169,15 @@ fn fold(held: &mut Vec<D3D12_RESOURCE_BARRIER>, b: &D3D12_RESOURCE_BARRIER) -> b
     if b.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || b.Flags != D3D12_RESOURCE_BARRIER_FLAG_NONE {
         return false;
     }
-    let Some(resource) = named(b) else {
+    if held.iter().any(is_aliasing) {
+        return false;
+    }
+    let Some(resource) = transition_resource(b) else {
         return false;
     };
     let mut found = None;
     for (i, h) in held.iter().enumerate() {
-        if named(h) == Some(resource) {
+        if transition_resource(h) == Some(resource) {
             if found.is_some() {
                 return false;
             }
@@ -138,6 +187,9 @@ fn fold(held: &mut Vec<D3D12_RESOURCE_BARRIER>, b: &D3D12_RESOURCE_BARRIER) -> b
     let Some(i) = found else {
         return false;
     };
+    if held[i + 1..].iter().any(|h| blocks_transition_fold(h, resource)) {
+        return false;
+    }
     let h = &held[i];
     if h.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || h.Flags != D3D12_RESOURCE_BARRIER_FLAG_NONE {
         return false;
@@ -195,10 +247,35 @@ fn enqueue_barriers(
 ) -> (u64, u64) {
     let mut folded = 0u64;
     let mut emitted = 0u64;
+    // Aliasing barriers act as hard ordering boundaries (their `pResourceBefore`
+    // and/or `pResourceAfter` may be specific or null/global wildcards): flush
+    // any held barriers first and never fold or merge across them.
+    let incoming_aliasing = barriers.iter().any(is_aliasing);
+    if incoming_aliasing || held.iter().any(is_aliasing) {
+        if !held.is_empty() {
+            emit(held);
+            emitted += 1;
+            held.clear();
+        }
+        if incoming_aliasing {
+            for b in barriers {
+                // SAFETY: plain copy of borrowed `ManuallyDrop` descriptors.
+                held.push(unsafe { std::ptr::read(b) });
+            }
+            return (0, emitted);
+        }
+    }
     if barriers.len() <= 64 {
         let mut keep = 0u64;
         for (i, b) in barriers.iter().enumerate() {
-            if uav_covered(held, b) || (allow_fold && fold(held, b)) {
+            let blocked = keep != 0
+                && transition_resource(b).is_some_and(|r| {
+                    barriers[..i]
+                        .iter()
+                        .enumerate()
+                        .any(|(j, prev)| keep & (1u64 << j) != 0 && blocks_transition_fold(prev, r))
+                });
+            if uav_covered(held, b) || (allow_fold && !blocked && fold(held, b)) {
                 folded += 1;
             } else {
                 keep |= 1u64 << i;
@@ -207,8 +284,7 @@ fn enqueue_barriers(
         if keep != 0 {
             let conflict = !held.is_empty()
                 && barriers.iter().enumerate().any(|(i, b)| {
-                    keep & (1u64 << i) != 0
-                        && named(b).is_some_and(|r| held.iter().filter_map(named).any(|h| h == r))
+                    keep & (1u64 << i) != 0 && held.iter().any(|h| conflicts(h, b))
                 });
             if conflict {
                 emit(held);
@@ -223,20 +299,20 @@ fn enqueue_barriers(
             }
         }
     } else {
-        let mut rest: Vec<&D3D12_RESOURCE_BARRIER> = barriers.iter().collect();
-        let before = rest.len();
-        rest.retain(|b| !uav_covered(held, b) && !(allow_fold && fold(held, b)));
-        folded += (before - rest.len()) as u64;
-        if rest
-            .iter()
-            .filter_map(|b| named(b))
-            .any(|r| held.iter().filter_map(named).any(|h| h == r))
-        {
-            if !held.is_empty() {
-                emit(held);
-                emitted += 1;
-                held.clear();
+        let mut rest: Vec<&D3D12_RESOURCE_BARRIER> = Vec::with_capacity(barriers.len());
+        for b in barriers {
+            let blocked = transition_resource(b)
+                .is_some_and(|r| rest.iter().any(|prev| blocks_transition_fold(prev, r)));
+            if uav_covered(held, b) || (allow_fold && !blocked && fold(held, b)) {
+                folded += 1;
+            } else {
+                rest.push(b);
             }
+        }
+        if !held.is_empty() && rest.iter().any(|b| held.iter().any(|h| conflicts(h, b))) {
+            emit(held);
+            emitted += 1;
+            held.clear();
         }
         for b in rest {
             if !uav_covered(held, b) {
@@ -375,6 +451,28 @@ mod tests {
         }
     }
 
+    fn fake_aliasing(before: Option<usize>, after: Option<usize>) -> D3D12_RESOURCE_BARRIER {
+        // SAFETY: `ManuallyDrop` ensures no COM AddRef/Release on synthetic pointer tags.
+        let before_ptr: Option<ID3D12Resource> = match before {
+            Some(t) => unsafe { std::mem::transmute(t) },
+            None => None,
+        };
+        let after_ptr: Option<ID3D12Resource> = match after {
+            Some(t) => unsafe { std::mem::transmute(t) },
+            None => None,
+        };
+        D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                    pResourceBefore: std::mem::ManuallyDrop::new(before_ptr),
+                    pResourceAfter: std::mem::ManuallyDrop::new(after_ptr),
+                }),
+            },
+        }
+    }
+
     fn snapshot(barriers: &[D3D12_RESOURCE_BARRIER]) -> Vec<(i32, Option<usize>, i32, i32)> {
         barriers
             .iter()
@@ -399,6 +497,18 @@ mod tests {
                         0,
                         0,
                     ),
+                    D3D12_RESOURCE_BARRIER_TYPE_ALIASING => {
+                        let a = &b.Anonymous.Aliasing;
+                        let before = a
+                            .pResourceBefore
+                            .as_ref()
+                            .map(|r| windows::core::Interface::as_raw(r) as usize);
+                        let after = a
+                            .pResourceAfter
+                            .as_ref()
+                            .map(|r| windows::core::Interface::as_raw(r) as usize);
+                        (b.Type.0, before, after.unwrap_or(0) as i32, 0)
+                    }
                     _ => (b.Type.0, None, 0, 0),
                 }
             })
@@ -452,7 +562,7 @@ mod tests {
         ];
         assert!(fold(&mut held, &fake_transition(0x1000, srv, depth, all)));
         assert_eq!(held.len(), 1);
-        assert_eq!(named(&held[0]), Some(0x2000));
+        assert_eq!(transition_resource(&held[0]), Some(0x2000));
 
         // UAV -> SRV -> UAV folds into a per-resource UAV barrier.
         let mut held = vec![fake_transition(0x1000, uav, srv, all)];
@@ -520,5 +630,202 @@ mod tests {
             |_| emitted += 1,
         );
         assert_eq!((f1, f2, emitted, held.len()), (0, 2, 0, 1));
+    }
+
+    #[test]
+    fn uav_barrier_prevents_folding_and_flushes_conflicting_transitions() {
+        let common = D3D12_RESOURCE_STATE_COMMON;
+        let srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        let all = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        let t_ty = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION.0;
+        let u_ty = D3D12_RESOURCE_BARRIER_TYPE_UAV.0;
+
+        // Repro 1a: T(R1, SRV -> UAV) -> UAV(R1) -> T(R1, UAV -> SRV)
+        // Must flush at each transition/UAV boundary and never leave UAV(R1) on SRV state.
+        let mut held = Vec::new();
+        let mut emitted = Vec::new();
+        let (f1, e1) = enqueue_barriers(&mut held, &[fake_transition(0x1000, srv, uav, all)], true, |b| {
+            emitted.push(snapshot(b))
+        });
+        let (f2, e2) = enqueue_barriers(&mut held, &[fake_uav(Some(0x1000))], true, |b| {
+            emitted.push(snapshot(b))
+        });
+        let (f3, e3) = enqueue_barriers(&mut held, &[fake_transition(0x1000, uav, srv, all)], true, |b| {
+            emitted.push(snapshot(b))
+        });
+        assert_eq!((f1, e1, f2, e2, f3, e3), (0, 0, 0, 1, 0, 1));
+        assert_eq!(
+            emitted,
+            vec![
+                vec![(t_ty, Some(0x1000), srv.0, uav.0)],
+                vec![(u_ty, Some(0x1000), 0, 0)],
+            ]
+        );
+        assert_eq!(snapshot(&held), vec![(t_ty, Some(0x1000), uav.0, srv.0)]);
+
+        // Repro 1b: T(R1, COMMON -> UAV) -> UAV(R1) -> T(R1, UAV -> SRV)
+        // Must NOT fold into [T(R1, COMMON -> SRV), UAV(R1)].
+        let mut held = Vec::new();
+        let mut emitted = Vec::new();
+        enqueue_barriers(&mut held, &[fake_transition(0x1000, common, uav, all)], true, |b| {
+            emitted.push(snapshot(b))
+        });
+        enqueue_barriers(&mut held, &[fake_uav(Some(0x1000))], true, |b| {
+            emitted.push(snapshot(b))
+        });
+        enqueue_barriers(&mut held, &[fake_transition(0x1000, uav, srv, all)], true, |b| {
+            emitted.push(snapshot(b))
+        });
+        assert_eq!(
+            emitted,
+            vec![
+                vec![(t_ty, Some(0x1000), common.0, uav.0)],
+                vec![(u_ty, Some(0x1000), 0, 0)],
+            ]
+        );
+        assert_eq!(snapshot(&held), vec![(t_ty, Some(0x1000), uav.0, srv.0)]);
+
+        // Direct fold() guard: never fold across a held UAV barrier for the same resource or null.
+        let mut held = vec![fake_transition(0x1000, srv, uav, all), fake_uav(Some(0x1000))];
+        assert!(!fold(&mut held, &fake_transition(0x1000, uav, srv, all)));
+        assert_eq!(held.len(), 2);
+
+        let mut held = vec![fake_transition(0x1000, common, uav, all), fake_uav(Some(0x1000))];
+        assert!(!fold(&mut held, &fake_transition(0x1000, uav, srv, all)));
+        assert_eq!(
+            snapshot(&held),
+            vec![
+                (t_ty, Some(0x1000), common.0, uav.0),
+                (u_ty, Some(0x1000), 0, 0),
+            ]
+        );
+
+        let mut held = vec![fake_transition(0x1000, srv, uav, all), fake_uav(None)];
+        assert!(!fold(&mut held, &fake_transition(0x1000, uav, srv, all)));
+        assert_eq!(held.len(), 2);
+
+        // Single-batch intra-slice guard: [UAV(R1), T(R1, UAV -> SRV)] after held T(R1, SRV -> UAV)
+        // must NOT fold T(R1, UAV -> SRV) across UAV(R1).
+        let mut held = vec![fake_transition(0x1000, srv, uav, all)];
+        let mut emitted = Vec::new();
+        let (folded, em) = enqueue_barriers(
+            &mut held,
+            &[fake_uav(Some(0x1000)), fake_transition(0x1000, uav, srv, all)],
+            true,
+            |b| emitted.push(snapshot(b)),
+        );
+        assert_eq!((folded, em), (0, 1));
+        assert_eq!(emitted, vec![vec![(t_ty, Some(0x1000), srv.0, uav.0)]]);
+        assert_eq!(
+            snapshot(&held),
+            vec![
+                (u_ty, Some(0x1000), 0, 0),
+                (t_ty, Some(0x1000), uav.0, srv.0),
+            ]
+        );
+
+        // > 64 barriers branch: UAV(R1) still conflicts with held T(R1) and flushes held first.
+        let mut held = vec![fake_transition(0x1000, srv, uav, all)];
+        let mut emitted = Vec::new();
+        let mut big_batch: Vec<D3D12_RESOURCE_BARRIER> = (0..64)
+            .map(|i| fake_transition(0x10000 + i * 0x100, common, srv, all))
+            .collect();
+        big_batch.push(fake_uav(Some(0x1000)));
+        let (folded, em) = enqueue_barriers(&mut held, &big_batch, true, |b| emitted.push(snapshot(b)));
+        assert_eq!((folded, em), (0, 1));
+        assert_eq!(emitted, vec![vec![(t_ty, Some(0x1000), srv.0, uav.0)]]);
+        assert_eq!(held.len(), 65);
+
+        // Disjoint resources: T(R1) + UAV(R2) still coalesce without flushing.
+        let mut held = vec![fake_transition(0x1000, srv, uav, all)];
+        let mut emitted = 0usize;
+        let (f, e) = enqueue_barriers(&mut held, &[fake_uav(Some(0x2000))], true, |_| emitted += 1);
+        assert_eq!((f, e, emitted, held.len()), (0, 0, 0, 2));
+    }
+
+    #[test]
+    fn aliasing_barriers_act_as_hard_boundaries_and_block_folding() {
+        let rt = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        let srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        let dest = D3D12_RESOURCE_STATE_COPY_DEST;
+        let all = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        let t_ty = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION.0;
+        let a_ty = D3D12_RESOURCE_BARRIER_TYPE_ALIASING.0;
+
+        // Repro 2a: pResourceBefore (R1) in Aliasing(R1, R2) must flush T(R1) before aliasing
+        // and block folding T(R1, SRV -> COPY_DEST) across the aliasing boundary.
+        let mut held = Vec::new();
+        let mut emitted = Vec::new();
+        enqueue_barriers(&mut held, &[fake_transition(0x1000, rt, srv, all)], true, |b| {
+            emitted.push(snapshot(b))
+        });
+        enqueue_barriers(&mut held, &[fake_aliasing(Some(0x1000), Some(0x2000))], true, |b| {
+            emitted.push(snapshot(b))
+        });
+        enqueue_barriers(&mut held, &[fake_transition(0x1000, srv, dest, all)], true, |b| {
+            emitted.push(snapshot(b))
+        });
+        assert_eq!(
+            emitted,
+            vec![
+                vec![(t_ty, Some(0x1000), rt.0, srv.0)],
+                vec![(a_ty, Some(0x1000), 0x2000, 0)],
+            ]
+        );
+        assert_eq!(snapshot(&held), vec![(t_ty, Some(0x1000), srv.0, dest.0)]);
+
+        // Repro 2b: Global wildcard Aliasing(NULL, NULL) must flush prior transitions
+        // and prevent round-trip folding (RT -> SRV -> RT) across it.
+        let mut held = Vec::new();
+        let mut emitted = Vec::new();
+        enqueue_barriers(&mut held, &[fake_transition(0x1000, rt, srv, all)], true, |b| {
+            emitted.push(snapshot(b))
+        });
+        enqueue_barriers(&mut held, &[fake_aliasing(None, None)], true, |b| {
+            emitted.push(snapshot(b))
+        });
+        enqueue_barriers(&mut held, &[fake_transition(0x1000, srv, rt, all)], true, |b| {
+            emitted.push(snapshot(b))
+        });
+        assert_eq!(
+            emitted,
+            vec![
+                vec![(t_ty, Some(0x1000), rt.0, srv.0)],
+                vec![(a_ty, None, 0, 0)],
+            ]
+        );
+        assert_eq!(snapshot(&held), vec![(t_ty, Some(0x1000), srv.0, rt.0)]);
+
+        // Repro 2c: Half-null Aliasing(R1, NULL) and single-batch [Aliasing, Transition].
+        let mut held = vec![fake_transition(0x1000, rt, srv, all)];
+        let mut emitted = Vec::new();
+        let (folded, em) = enqueue_barriers(
+            &mut held,
+            &[fake_aliasing(Some(0x1000), None), fake_transition(0x1000, srv, rt, all)],
+            true,
+            |b| emitted.push(snapshot(b)),
+        );
+        assert_eq!((folded, em), (0, 1));
+        assert_eq!(emitted, vec![vec![(t_ty, Some(0x1000), rt.0, srv.0)]]);
+        assert_eq!(
+            snapshot(&held),
+            vec![
+                (a_ty, Some(0x1000), 0, 0),
+                (t_ty, Some(0x1000), srv.0, rt.0),
+            ]
+        );
+
+        // Direct fold() guard: never fold when held contains any aliasing barrier.
+        let mut held = vec![fake_transition(0x1000, rt, srv, all), fake_aliasing(None, None)];
+        assert!(!fold(&mut held, &fake_transition(0x1000, srv, rt, all)));
+        assert_eq!(held.len(), 2);
+
+        let mut held = vec![
+            fake_transition(0x1000, rt, srv, all),
+            fake_aliasing(Some(0x1000), Some(0x2000)),
+        ];
+        assert!(!fold(&mut held, &fake_transition(0x1000, srv, dest, all)));
+        assert_eq!(held.len(), 2);
     }
 }
