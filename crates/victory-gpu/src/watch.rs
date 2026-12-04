@@ -4188,6 +4188,74 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     open_range_with(at, end, false, |set| title_memory_changed_in_set(set, at, len));
 }
 
+/// Runs `f`, a page-mapping copy of the runtime's (`CopyPageMappingsBatchX`):
+/// the ranges [`title_memory_unmapping`] is told in it leave the ray tracing
+/// tables once, at its end, before the call returns to the title
+/// (`crate::hwrt::freed_gathered`).
+///
+/// Ported from `TrustNo1/Darner` (`GPL-3.0`, `https://git.gtahub.st/TrustNo1/Darner`),
+/// commit `775a0c7` (PR #92).
+pub fn title_memory_freed_gathered<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(windows)]
+    let _freed = FreedGathered::begin();
+    f()
+}
+
+#[cfg(windows)]
+thread_local! {
+    /// While [`title_memory_freed_gathered`] runs on this thread (nesting depth),
+    /// the ranges [`title_memory_unmapping`] was told, flushed once to the ray
+    /// tracing tables when the outermost scope exits.
+    static FREED: std::cell::RefCell<(usize, Vec<(u64, u64)>)> =
+        const { std::cell::RefCell::new((0, Vec::new())) };
+}
+
+/// Active [`FREED`] scope; the outermost hands gathered ranges to `hwrt` on drop.
+#[cfg(windows)]
+struct FreedGathered(bool);
+
+#[cfg(windows)]
+impl FreedGathered {
+    fn begin() -> Self {
+        Self::begin_with(crate::hwrt::freed_gathered())
+    }
+
+    fn begin_with(on: bool) -> Self {
+        if on {
+            FREED.with(|f| f.borrow_mut().0 += 1);
+        }
+        Self(on)
+    }
+
+    /// Pops one nesting level and returns the gathered ranges when exiting the
+    /// outermost scope (empty for inner scopes or when disabled).
+    fn finish(&mut self) -> Vec<(u64, u64)> {
+        if !self.0 {
+            return Vec::new();
+        }
+        self.0 = false;
+        FREED.with(|f| {
+            let mut f = f.borrow_mut();
+            f.0 -= 1;
+            if f.0 == 0 {
+                std::mem::take(&mut f.1)
+            } else {
+                Vec::new()
+            }
+        })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for FreedGathered {
+    fn drop(&mut self) {
+        let freed = self.finish();
+        if !freed.is_empty() {
+            crate::hwrt::title_memory_freed_many(&freed);
+        }
+    }
+}
+
 /// The runtime is about to unmap title memory `[at, at + len)`: it is
 /// nothing of ours any more. Its protection goes with it. Until the change
 /// is done ([`Remapping`]) no refresh guards what is there: one that did
@@ -4195,6 +4263,20 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
     crate::texback::remapped(at, len);
+    // Inside a page-mapping copy: evict RT tables once at its end with all ranges.
+    #[cfg(windows)]
+    if len != 0
+        && !FREED.with(|f| {
+            let mut f = f.borrow_mut();
+            let inside = f.0 > 0;
+            if inside {
+                f.1.push((at as u64, len as u64));
+            }
+            inside
+        })
+    {
+        crate::hwrt::title_memory_freed(at, len);
+    }
     notify_memory_changed(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let mask = range_mask(first, last);
@@ -7239,5 +7321,28 @@ mod ask_holds {
         });
         assert!(done.load(SeqCst));
         drop(Askings::hold(vec![(AT, AT + 20)]));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn freed_gathered_batches_nested_unmaps_until_outermost_scope_ends() {
+        let mut outer = super::FreedGathered::begin_with(true);
+        super::FREED.with(|f| f.borrow_mut().1.push((0x1000, 0x1000)));
+        {
+            let mut inner = super::FreedGathered::begin_with(true);
+            super::FREED.with(|f| f.borrow_mut().1.push((0x2000, 0x1000)));
+            // Inner scope does not flush yet.
+            assert!(inner.finish().is_empty());
+        }
+        // Outermost scope flushes all gathered ranges once and clears the TLS buffer.
+        assert_eq!(outer.finish(), vec![(0x1000, 0x1000), (0x2000, 0x1000)]);
+        super::FREED.with(|f| {
+            let f = f.borrow();
+            assert_eq!(f.0, 0);
+            assert!(f.1.is_empty());
+        });
+        // Disabled scope records nothing and returns empty.
+        let mut off = super::FreedGathered::begin_with(false);
+        assert!(off.finish().is_empty());
     }
 }
