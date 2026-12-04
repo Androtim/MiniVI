@@ -11,16 +11,17 @@
 //! - **Safe in `must_exec` (header + linear prefix before any `discard`) AND
 //!   speculatively:** pure non-trapping `Bin` (`Add`/`Sub`/`Mul`/`And`/`Or`/
 //!   `Xor`), `Cast`, `Cmp`, `Select`, `Extract`, `Gep`, `Attr::ReadNone` math
-//!   and clamps (`dx.op.binary.i32` / `Tag::Clamp`), `createHandleFromBinding`
-//!   with `annotateHandle` (of a binding handle), and constant-global `Op::Load`
-//!   (`space == 0`, `init.is_some()`).
+//!   and clamps (`dx.op.binary.i32` / `Tag::Clamp`), and
+//!   `createHandleFromBinding` with `annotateHandle` (of a binding handle).
 //! - **Safe in `must_exec` ONLY (strictly NO speculative hoist out of
 //!   conditional branches):** `createHandleFromHeap` + `annotateHandle`
 //!   (preserves wave-uniformity and branch-specific handle annotations),
 //!   `cbufferLoadLegacy`, `getDimensions`, `self.pure_loads` (`SLOT_MEMORY`,
-//!   `SLOT_STRIDES`), `Shl`/`LShr`/`AShr` (only when RHS is a constant
-//!   `< bits`), and `UDiv`/`SDiv`/`URem` (only when divisor is a non-zero
-//!   constant, and `!= -1` for `SDiv`).
+//!   `SLOT_STRIDES`), constant-global `Op::Load` (`space == 0`,
+//!   `init.is_some()` — prevents OOB speculative LUT reads from guarded
+//!   branches), `Shl`/`LShr`/`AShr` (only when RHS is a constant `< bits`),
+//!   and `UDiv`/`SDiv`/`URem` (only when divisor is a non-zero constant, and
+//!   `!= -1` for `SDiv`).
 //! - **NEVER HOIST (hard deadlock / UB invariant):** non-pure `rawBufferLoad`
 //!   SRVs, `textureLoad`, `sample*`, LDS/TGSM `Op::Load` (`space == 3`) —
 //!   shaders contain cross-wave spin-polling loops with zero writes inside the
@@ -167,7 +168,9 @@ impl Module {
                         if self.globals[g as usize].space == 0
                             && self.globals[g as usize].init.is_some() =>
                     {
-                        HoistSafety::Speculative
+                        // MustExecOnly: conditional LUT loads inside branches
+                        // must never be speculatively executed out-of-bounds.
+                        HoistSafety::MustExecOnly
                     }
                     // NEVER hoist LDS/TGSM (`space == 3`) or non-constant loads!
                     _ => HoistSafety::Never,
@@ -1047,6 +1050,79 @@ mod tests {
         assert!(
             m.blocks[head].body.contains(&h_i),
             "createHandleFromHeap after discard must stay in loop header"
+        );
+        m.write();
+    }
+
+    #[test]
+    fn licm_constant_global_load_hoists_from_must_exec_but_not_cond_branch() {
+        let Kit {
+            mut m,
+            b: entry,
+            writes,
+            ..
+        } = kit();
+        let i32t = m.int(32);
+        let f_in_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        let load_input = m.function("dx.op.loadInput.i32", f_in_ty, Some(Attr::ReadNone), false);
+        let (k0, k1, k4) = (m.i32(0), m.i32(1), m.i32(4));
+        let base_idx = m.call(entry, load_input, vec![k0, k0]);
+
+        // Constant global LUT (`space == 0`, `init.is_some()`).
+        let arr_ty = m.array(4, i32t);
+        let (t10, t20, t30, t40) = (m.i32(10), m.i32(20), m.i32(30), m.i32(40));
+        let tbl_init = m.aggregate(arr_ty, &[t10, t20, t30, t40]);
+        let tbl = m.constant_global("lut", tbl_init);
+
+        let head = m.new_block();
+        let cond_then = m.new_block();
+        let latch = m.new_block();
+        let exit = m.new_block();
+        m.terminate(entry, Term::Br(head));
+
+        let iv = m.phi(head, i32t);
+        // `must_exec` constant-global load in header -> MUST hoist into `entry`!
+        let must_ptr = m.element(head, tbl, k1);
+        let must_lut = m.load(head, must_ptr);
+
+        // Guard `base_idx < 4` protects `cond_lut` from OOB access when `base_idx >= 4`.
+        let in_bounds = m.cmp(head, pred::IULT, base_idx, k4);
+        m.terminate(head, Term::CondBr(in_bounds, cond_then, latch));
+
+        // Conditional constant-global load inside `if` -> MUST NOT speculatively hoist!
+        let cond_ptr = m.element(cond_then, tbl, base_idx);
+        let cond_lut = m.load(cond_then, cond_ptr);
+        let sum = m.bin(cond_then, Bin::Add, must_lut, cond_lut);
+        m.call(cond_then, writes, vec![iv, sum]);
+        m.terminate(cond_then, Term::Br(latch));
+
+        let next = m.bin(latch, Bin::Add, iv, k1);
+        let cont = m.cmp(latch, pred::IULT, next, k4);
+        m.terminate(latch, Term::CondBr(cont, head, exit));
+        m.set_phi(iv, vec![(k0, entry), (next, latch)]);
+        m.terminate(exit, Term::Ret);
+
+        m.optimise(LICM);
+
+        let in_blk = |blk: usize, v: V| match v {
+            V::Inst(i) => m.blocks[blk].body.contains(&i),
+            _ => false,
+        };
+        assert!(
+            in_blk(entry, must_lut),
+            "must_exec constant-global load in header MUST hoist to preheader"
+        );
+        assert!(
+            !in_blk(head, must_lut),
+            "hoisted must_exec constant-global load removed from header"
+        );
+        assert!(
+            in_blk(cond_then, cond_lut),
+            "conditional constant-global load MUST NOT speculatively hoist out of branch"
+        );
+        assert!(
+            !in_blk(entry, cond_lut),
+            "conditional constant-global load must not appear in preheader"
         );
         m.write();
     }

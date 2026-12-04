@@ -11,10 +11,12 @@
 //! - **Never creates a critical edge into a loop header or out of a loop**,
 //!   preserving DXC dedicated preheaders/exits and `bitcode.rs` AMD empty-latch
 //!   folding.
-//! - **Never coalesces across `dx.op.barrier` / `dx.op.discard`**, and for
-//!   complementary-guard coalescing (`if (g) { T1 } if (!g) { T2 }` ->
-//!   `if (g) { T1 } else { T2 }`), forbids reordering `Writes` against `Reads`
-//!   or `Writes` across lanes of the same wave.
+//! - **Never coalesces across `dx.op.barrier`, `dx.op.discard*`,
+//!   `Effect::Lanes` / wave / quad / derivative / helper-lane / `calculateLOD`
+//!   ops, or implicit-derivative `sample*` ops**, and for complementary-guard
+//!   coalescing (`if (g) { T1 } if (!g) { T2 }` -> `if (g) { T1 } else { T2 }`),
+//!   forbids reordering `Writes` against `Reads` or `Writes` across lanes of the
+//!   same wave.
 
 use std::collections::HashMap;
 
@@ -31,19 +33,37 @@ impl Module {
         )
     }
 
-    /// Whether instruction `i` is a `dx.op.barrier` or `dx.op.discard`.
-    fn is_barrier_or_discard(&self, i: u32) -> bool {
-        matches!(
-            &self.insts[i as usize].op,
-            Op::Call(f, _)
-                if {
-                    let short = self.funcs[*f as usize]
-                        .name
-                        .strip_prefix("dx.op.")
-                        .unwrap_or(&self.funcs[*f as usize].name);
-                    short == "barrier" || short.starts_with("discard")
-                }
-        )
+    /// Whether instruction `i` forbids guard diamond coalescing: barriers,
+    /// discards, `Effect::Lanes`, wave/quad/derivative/helper-lane/LOD ops,
+    /// implicit-derivative sample ops, or `dx.op.unary.f32` derivative opcodes
+    /// (`83..=86`).
+    fn blocks_guard_coalescing(&self, effects: &[Effect], i: u32) -> bool {
+        if self.class(effects, i) == Effect::Lanes {
+            return true;
+        }
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return false;
+        };
+        let short = self.funcs[*f as usize]
+            .name
+            .strip_prefix("dx.op.")
+            .unwrap_or(&self.funcs[*f as usize].name);
+        short == "barrier"
+            || short.starts_with("discard")
+            || short.starts_with("wave")
+            || short.starts_with("quad")
+            || short.starts_with("deriv")
+            || short.starts_with("isHelperLane")
+            || short.starts_with("calculateLOD")
+            || (short.starts_with("sample")
+                && !short.starts_with("sampleLevel")
+                && !short.starts_with("sampleGrad")
+                && !short.starts_with("sampleCmpLevelZero"))
+            || (short == "unary.f32"
+                && args
+                    .first()
+                    .and_then(|&v| self.int_k(v))
+                    .is_some_and(|(_, code)| (83..=86).contains(&code)))
     }
 
     /// Whether `i1` values `a` and `b` are exact logical negations (`b == !a`):
@@ -697,15 +717,16 @@ impl Module {
                         continue;
                     };
 
-                    // Never coalesce across barriers or discards.
+                    // Never coalesce across barriers, discards, cross-lane/wave/quad ops,
+                    // derivative/helper-lane/LOD ops, or implicit-derivative samples.
                     if self.blocks[t1]
                         .body
                         .iter()
-                        .any(|&i| self.is_barrier_or_discard(i))
+                        .any(|&i| self.blocks_guard_coalescing(&effects, i))
                         || self.blocks[t2]
                             .body
                             .iter()
-                            .any(|&i| self.is_barrier_or_discard(i))
+                            .any(|&i| self.blocks_guard_coalescing(&effects, i))
                     {
                         continue;
                     }
@@ -1365,6 +1386,127 @@ mod tests {
             "complementary guard must NOT reorder Writes in T1 against Reads in T2"
         );
         m.write();
+    }
+
+    #[test]
+    fn simplify_cfg_skips_coalescing_cross_lane_wave_quad_and_implicit_deriv_sample_ops() {
+        // Both same-guard (`if (g) { T1 } if (g) { T2 }`) and complementary-guard
+        // (`if (g) { T1 } if (!g) { T2 }`) diamonds MUST NOT coalesce when T2 contains
+        // wave/quad/derivative/helper-lane/calculateLOD or implicit-derivative sample ops.
+        // T1 is pure so the ONLY guard preventing coalescing is `blocks_guard_coalescing`.
+        let blocked_ops: &[(&str, Option<Attr>, u32)] = &[
+            ("dx.op.quadReadLaneAt.i32", Some(Attr::NoUnwind), 122),
+            ("dx.op.waveReadLaneAt.i32", Some(Attr::NoUnwind), 117),
+            ("dx.op.sample.f32", Some(Attr::ReadOnly), 60),
+            ("dx.op.unary.f32", Some(Attr::ReadNone), 83), // DerivCoarseX
+            ("dx.op.calculateLOD", Some(Attr::ReadOnly), 81),
+            ("dx.op.isHelperLane", Some(Attr::ReadNone), 221),
+        ];
+
+        for &(op_name, attr, opcode) in blocked_ops {
+            for same_guard in [true, false] {
+                let Kit {
+                    mut m,
+                    b: p,
+                    writes,
+                    ..
+                } = kit();
+                let i32t = m.int(32);
+                let f_in_ty = m.func_ty(i32t, vec![i32t, i32t]);
+                let load_input =
+                    m.function("dx.op.loadInput.i32", f_in_ty, Some(Attr::ReadNone), false);
+                let op_fn = m.function(op_name, f_in_ty, attr, false);
+                let (k0, k1, op_k) = (m.i32(0), m.i32(1), m.i32(opcode));
+                let x = m.call(p, load_input, vec![k0, k0]);
+                let g1 = m.cmp(p, pred::NE, x, k0);
+
+                let t1 = m.new_block();
+                let j1 = m.new_block();
+                let t2 = m.new_block();
+                let j2 = m.new_block();
+
+                m.terminate(p, Term::CondBr(g1, t1, j1));
+                let v1 = m.bin(t1, Bin::Add, x, k1);
+                m.terminate(t1, Term::Br(j1));
+
+                let p1 = m.phi(j1, i32t);
+                m.set_phi(p1, vec![(v1, t1), (k0, p)]);
+                let g2 = if same_guard {
+                    g1
+                } else {
+                    m.cmp(j1, pred::EQ, x, k0)
+                };
+                m.terminate(j1, Term::CondBr(g2, t2, j2));
+
+                let v2 = m.call(t2, op_fn, vec![op_k, p1]);
+                m.terminate(t2, Term::Br(j2));
+
+                let p2 = m.phi(j2, i32t);
+                m.set_phi(p2, vec![(v2, t2), (p1, j1)]);
+                m.call(j2, writes, vec![k0, p2]);
+                m.terminate(j2, Term::Ret);
+
+                m.optimise(SIMPLIFY_CFG);
+                assert!(
+                    matches!(m.blocks[j1].term, Some(Term::CondBr(..))),
+                    "{op_name} (same_guard={same_guard}) in T2 MUST NOT coalesce"
+                );
+                m.write();
+            }
+        }
+
+        // Positive control: explicit-LOD `dx.op.sampleLevel.f32` does NOT use implicit
+        // quad derivatives and MAY coalesce when T1 is pure.
+        for same_guard in [true, false] {
+            let Kit {
+                mut m,
+                b: p,
+                writes,
+                ..
+            } = kit();
+            let i32t = m.int(32);
+            let f_in_ty = m.func_ty(i32t, vec![i32t, i32t]);
+            let load_input =
+                m.function("dx.op.loadInput.i32", f_in_ty, Some(Attr::ReadNone), false);
+            let sample_lvl =
+                m.function("dx.op.sampleLevel.f32", f_in_ty, Some(Attr::ReadOnly), false);
+            let (k0, k1, op62) = (m.i32(0), m.i32(1), m.i32(62));
+            let x = m.call(p, load_input, vec![k0, k0]);
+            let g1 = m.cmp(p, pred::NE, x, k0);
+
+            let t1 = m.new_block();
+            let j1 = m.new_block();
+            let t2 = m.new_block();
+            let j2 = m.new_block();
+
+            m.terminate(p, Term::CondBr(g1, t1, j1));
+            let v1 = m.bin(t1, Bin::Add, x, k1);
+            m.terminate(t1, Term::Br(j1));
+
+            let p1 = m.phi(j1, i32t);
+            m.set_phi(p1, vec![(v1, t1), (k0, p)]);
+            let g2 = if same_guard {
+                g1
+            } else {
+                m.cmp(j1, pred::EQ, x, k0)
+            };
+            m.terminate(j1, Term::CondBr(g2, t2, j2));
+
+            let v2 = m.call(t2, sample_lvl, vec![op62, p1]);
+            m.terminate(t2, Term::Br(j2));
+
+            let p2 = m.phi(j2, i32t);
+            m.set_phi(p2, vec![(v2, t2), (p1, j1)]);
+            m.call(j2, writes, vec![k0, p2]);
+            m.terminate(j2, Term::Ret);
+
+            m.optimise(SIMPLIFY_CFG);
+            assert!(
+                m.blocks[j1].term.is_none(),
+                "explicit-LOD sampleLevel (same_guard={same_guard}) should still coalesce"
+            );
+            m.write();
+        }
     }
 
     #[cfg(windows)]
