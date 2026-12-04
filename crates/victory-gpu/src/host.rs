@@ -3767,19 +3767,16 @@ mod relay_tests {
 }
 
 /// The most host lists in the air before the flights are settled
-/// (`VICTORY_LATE_WAIT_LISTS`, 256; `=128` is the value before: with the
-/// relay it stopped the submitting thread twice a frame for 92-103 ms in
-/// all while the card stood idle 64-113 ms a frame, runs 158, 159 and 162;
-/// 32 settled the flights three times a
-/// frame in run 92 and 64 still 1.3-1.7 times in run 99, with 12,919 tables
-/// asked and none refused; watch "tables asked, N refused"): their dynamic
-/// descriptor slots, upload
-/// memory and scratch chunks are held until then, and a frame's lists held
-/// all at once ran the slots out before (run 45).
+/// (`VICTORY_LATE_WAIT_LISTS`, 512; `=256` was the value before, which barely
+/// held a single 210–250 list frame and stalled the submitting thread 2–3
+/// times per frame waiting on `lists in the air`; `=128` stopped it for
+/// 92–103 ms). Dynamic descriptor slots comfortably hold two frames in flight.
+///
+/// Ported from `ReTerryDavis/ReVIctory` (commit `aefb79b`, GPL-3.0).
 fn late_most() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_LATE_WAIT_LISTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256).max(1)
+        std::env::var("VICTORY_LATE_WAIT_LISTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(512).max(1)
     })
 }
 

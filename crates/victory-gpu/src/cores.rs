@@ -31,11 +31,186 @@ fn cpu_sets() -> Vec<(u32, u8)> {
     sets
 }
 
+/// Parses `GetLogicalProcessorInformationEx(RelationCache, ...)` records into
+/// per-logical-processor maximum cache sizes (bytes) for processor group 0.
+///
+/// Uses raw-pointer offset reads rather than forming an 80-byte
+/// `&SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` reference so 56-byte
+/// `RelationCache` records (including the final record in the buffer) are
+/// parsed safely without out-of-bounds reads or skipping the tail entry.
+fn parse_l3_cache_records(buf: &[u8]) -> [u32; 64] {
+    use std::mem::offset_of;
+    use windows_sys::Win32::System::SystemInformation::{
+        CACHE_RELATIONSHIP, GROUP_AFFINITY, LOGICAL_PROCESSOR_RELATIONSHIP, RelationCache,
+        SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+    };
+
+    const HEADER_SIZE: usize = offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Anonymous);
+    const REL_OFFSET: usize = offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Relationship);
+    const SIZE_OFFSET: usize = offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Size);
+    const MASKS_OFFSET: usize = offset_of!(CACHE_RELATIONSHIP, Anonymous);
+
+    let mut by_processor = [0u32; 64];
+    let mut at = 0usize;
+    while buf.len() - at >= HEADER_SIZE {
+        let bytes_left = buf.len() - at;
+        // SAFETY: `at + HEADER_SIZE <= buf.len()`, so the 8-byte header
+        // (`Relationship` and `Size`) lies within `buf`. Reading via raw
+        // pointers with `read_unaligned` avoids forming an 80-byte
+        // `&SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` over a 56-byte record.
+        let rec = unsafe { buf.as_ptr().add(at) };
+        let relationship = unsafe { rec.add(REL_OFFSET).cast::<LOGICAL_PROCESSOR_RELATIONSHIP>().read_unaligned() };
+        let record_size = unsafe { rec.add(SIZE_OFFSET).cast::<u32>().read_unaligned() } as usize;
+        if record_size < HEADER_SIZE || record_size > bytes_left {
+            break;
+        }
+        if relationship == RelationCache && record_size >= HEADER_SIZE + size_of::<CACHE_RELATIONSHIP>() {
+            // SAFETY: `record_size >= HEADER_SIZE + size_of::<CACHE_RELATIONSHIP>()`
+            // and `record_size <= bytes_left`, so `CACHE_RELATIONSHIP` lies within `buf`.
+            let cache = unsafe { rec.add(HEADER_SIZE).cast::<CACHE_RELATIONSHIP>().read_unaligned() };
+            let mask_count = usize::from(cache.GroupCount.max(1));
+            for g in 0..mask_count {
+                let Some(mask_off) = HEADER_SIZE
+                    .checked_add(MASKS_OFFSET)
+                    .and_then(|o| o.checked_add(g.checked_mul(size_of::<GROUP_AFFINITY>())?))
+                else {
+                    break;
+                };
+                if mask_off + size_of::<GROUP_AFFINITY>() > record_size {
+                    break;
+                }
+                // SAFETY: `mask_off + size_of::<GROUP_AFFINITY>() <= record_size <= bytes_left`.
+                let mask = unsafe { rec.add(mask_off).cast::<GROUP_AFFINITY>().read_unaligned() };
+                if mask.Group == 0 {
+                    let bits = mask.Mask as u64;
+                    for (p, size) in by_processor.iter_mut().enumerate() {
+                        if (bits >> p) & 1 != 0 {
+                            *size = (*size).max(cache.CacheSize);
+                        }
+                    }
+                }
+            }
+        }
+        at += record_size;
+    }
+    by_processor
+}
+
+/// The bytes of the last-level cache each processor set of group 0 shares,
+/// by set id (none known: empty).
+///
+/// Ported from `ReTerryDavis/ReVIctory` (`cores.rs`, commit `1ee967b`, GPL-3.0).
+fn l3_of_sets() -> Vec<(u32, u32)> {
+    use windows_sys::Win32::System::SystemInformation::{
+        GetLogicalProcessorInformationEx, GetSystemCpuSetInformation, RelationCache, SYSTEM_CPU_SET_INFORMATION,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut bytes = 0u32;
+    // SAFETY: a size query, then the call into a buffer of that size.
+    unsafe { GetLogicalProcessorInformationEx(RelationCache, std::ptr::null_mut(), &mut bytes) };
+    let mut buffer = vec![0u64; (bytes as usize).div_ceil(8).max(1)];
+    // SAFETY: as above; the buffer holds `bytes` bytes, aligned for the records.
+    let ok = unsafe { GetLogicalProcessorInformationEx(RelationCache, buffer.as_mut_ptr().cast(), &mut bytes) };
+    let by_processor = if ok != 0 {
+        let len = (bytes as usize).min(buffer.len() * size_of::<u64>());
+        // SAFETY: `buffer` is initialized for `buffer.len() * size_of::<u64>()` bytes.
+        let slice = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), len) };
+        parse_l3_cache_records(slice)
+    } else {
+        [0u32; 64]
+    };
+    let mut bytes = 0u32;
+    // SAFETY: as for `cpu_sets`.
+    unsafe { GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut bytes, GetCurrentProcess(), 0) };
+    let mut buffer = vec![0u64; (bytes as usize).div_ceil(8).max(1)];
+    // SAFETY: as above.
+    let ok = unsafe { GetSystemCpuSetInformation(buffer.as_mut_ptr().cast(), bytes, &mut bytes, GetCurrentProcess(), 0) };
+    let mut sizes = Vec::new();
+    let mut at = 0usize;
+    while ok != 0 && at + size_of::<SYSTEM_CPU_SET_INFORMATION>() <= bytes as usize {
+        // SAFETY: a record inside the buffer; each says its own size.
+        let info = unsafe { &*(buffer.as_ptr().cast::<u8>().add(at).cast::<SYSTEM_CPU_SET_INFORMATION>()) };
+        if info.Size == 0 {
+            break;
+        }
+        // SAFETY: the record's type is CpuSet (the only one there is).
+        let set = unsafe { &info.Anonymous.CpuSet };
+        if set.Group == 0
+            && let Some(&size) = by_processor.get(set.LogicalProcessorIndex as usize)
+        {
+            sizes.push((set.Id, size));
+        }
+        at += info.Size as usize;
+    }
+    sizes
+}
+
+/// Whether the cores of the largest last-level cache count as the fast ones
+/// where all cores are of one efficiency class (`VICTORY_CACHE_CORES=0`: not).
+/// On dual-CCD processors with stacked cache on one CCD (e.g. Ryzen X3D),
+/// every core reports the same efficiency class, so L3 cache size identifies
+/// the cache-backed CCD.
+fn cache_cores() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CACHE_CORES").is_none_or(|v| v != "0"))
+}
+
 /// The sets of the fastest class, if there are slower ones too.
 fn fast_of(sets: &[(u32, u8)]) -> Vec<u32> {
     let best = sets.iter().map(|c| c.1).max().unwrap_or(0);
     let fast: Vec<u32> = sets.iter().filter(|c| c.1 == best).map(|c| c.0).collect();
     if fast.len() == sets.len() { Vec::new() } else { fast }
+}
+
+/// The sets on the largest last-level cache (`l3`: bytes by set id), if
+/// another one is smaller and the largest serves at least eight sets.
+fn fast_by_cache(sets: &[(u32, u8)], l3: &[(u32, u32)]) -> Vec<u32> {
+    let size = |id: u32| l3.iter().find(|s| s.0 == id).map_or(0, |s| s.1);
+    let sizes: Vec<u32> = sets.iter().map(|s| size(s.0)).collect();
+    let (Some(&most), Some(&least)) = (sizes.iter().max(), sizes.iter().min()) else {
+        return Vec::new();
+    };
+    if least == 0 || least == most {
+        return Vec::new();
+    }
+    let fast: Vec<u32> = sets.iter().filter(|s| size(s.0) == most).map(|s| s.0).collect();
+    if fast.len() < 8 { Vec::new() } else { fast }
+}
+
+/// Whether list translator threads prefer the non-fast processor sets (e.g.
+/// the second CCD on dual-CCD X3D CPUs or E-cores on hybrid CPUs) so they stay
+/// out of the way of the submitting lane and its helpers
+/// (`VICTORY_LIST_OTHER=0`: off, any processor).
+///
+/// Ported from `ReTerryDavis/ReVIctory` (commit `1ee967b`, GPL-3.0).
+fn list_other() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_OTHER").is_none_or(|v| v != "0"))
+}
+
+/// The processor sets a list translator is told (empty: any).
+fn list_sets(sets: &[(u32, u8)], fast: &[u32], other: bool, stage: u32) -> Vec<u32> {
+    match other {
+        true if !fast.is_empty() => sets.iter().map(|s| s.0).filter(|id| !fast.contains(id)).collect(),
+        _ if stage >= 3 => fast.to_vec(),
+        _ => Vec::new(),
+    }
+}
+
+/// Places a list translator thread on its preferred processor sets
+/// ([`list_other`], [`stage`]).
+///
+/// Ported from `ReTerryDavis/ReVIctory` (commit `1ee967b`, GPL-3.0).
+pub(crate) fn translates() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
+    if !(list_other() || stage() >= 3) {
+        return;
+    }
+    let (sets, fast) = all_and_fast_cpu_sets();
+    let own = list_sets(sets, fast, list_other(), stage());
+    let (at, count) = selected_cpu_sets_arg(&own);
+    // SAFETY: current thread handle and valid system CPU set ids (or null/0).
+    unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), at, count) };
 }
 
 /// `VICTORY_FAST_CORES`: 0: no thread asks; 1: the threads a frame waits for
@@ -124,13 +299,27 @@ fn effective_priority(part: Part, raised: bool, explicit: Option<i32>) -> Option
     }
 }
 
-/// Cached fastest CPU-set ids and total group-0 CPU-set count.
-fn fast_cpu_sets() -> &'static (Vec<u32>, usize) {
-    static FAST: std::sync::OnceLock<(Vec<u32>, usize)> = std::sync::OnceLock::new();
-    FAST.get_or_init(|| {
+/// Cached group-0 CPU sets and fastest CPU-set ids (by efficiency class, or
+/// by largest last-level cache on dual-CCD X3D CPUs when [`cache_cores`] is
+/// enabled).
+fn all_and_fast_cpu_sets() -> &'static (Vec<(u32, u8)>, Vec<u32>) {
+    static SETS: std::sync::OnceLock<(Vec<(u32, u8)>, Vec<u32>)> = std::sync::OnceLock::new();
+    SETS.get_or_init(|| {
         let sets = cpu_sets();
-        (fast_of(&sets), sets.len())
+        let by_class = fast_of(&sets);
+        let fast = if !by_class.is_empty() || !cache_cores() {
+            by_class
+        } else {
+            fast_by_cache(&sets, &l3_of_sets())
+        };
+        (sets, fast)
     })
+}
+
+/// Cached fastest CPU-set ids and total group-0 CPU-set count.
+fn fast_cpu_sets() -> (&'static [u32], usize) {
+    let (sets, fast) = all_and_fast_cpu_sets();
+    (fast.as_slice(), sets.len())
 }
 
 /// Pointer and count to pass to `SetThreadSelectedCpuSets`: a null pointer
@@ -372,5 +561,101 @@ mod tests {
             priority_of(Part::Lane, lane_priority()),
             "Part::Lane priority must reflect VICTORY_LANE_PRIORITY regardless of VICTORY_HELPER_PRIORITY"
         );
+    }
+
+    #[test]
+    fn dual_ccd_cache_detection_and_list_other_placement() {
+        // Dual-CCD X3D layout: 16 logical processors on 96 MiB L3 (CCD0), 16 on 32 MiB L3 (CCD1),
+        // all reporting the same efficiency class.
+        let sets: Vec<(u32, u8)> = (0..32).map(|i| (256 + i, 0)).collect();
+        let l3: Vec<(u32, u32)> = (0..32)
+            .map(|i| (256 + i, if i < 16 { 96 << 20 } else { 32 << 20 }))
+            .collect();
+        assert!(fast_of(&sets).is_empty());
+        let fast = fast_by_cache(&sets, &l3);
+        let expected_fast: Vec<u32> = (256..272).collect();
+        let expected_other: Vec<u32> = (272..288).collect();
+        assert_eq!(fast, expected_fast);
+
+        // With `list_other` enabled, list translators land on the non-fast CCD.
+        assert_eq!(list_sets(&sets, &fast, true, 2), expected_other);
+        // With `list_other` disabled, stage < 3 leaves them unconstrained, stage >= 3 puts them on fast.
+        assert!(list_sets(&sets, &fast, false, 2).is_empty());
+        assert_eq!(list_sets(&sets, &fast, false, 3), expected_fast);
+        // Uniform-cache single-CCD CPUs return empty for both `fast_by_cache` and `list_sets`.
+        let uniform_l3: Vec<(u32, u32)> = (0..16).map(|i| (256 + i, 96 << 20)).collect();
+        assert!(fast_by_cache(&sets[..16], &uniform_l3).is_empty());
+        assert!(list_sets(&sets[..16], &[], true, 2).is_empty());
+    }
+
+    #[test]
+    fn parse_l3_cache_records_reads_final_56_byte_record() {
+        use std::mem::offset_of;
+        use windows_sys::Win32::System::SystemInformation::{
+            CACHE_RELATIONSHIP, CACHE_RELATIONSHIP_0, GROUP_AFFINITY, RelationCache,
+            SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+        };
+
+        const HEADER_SIZE: usize = offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Anonymous);
+        const RECORD_SIZE: usize = HEADER_SIZE + size_of::<CACHE_RELATIONSHIP>();
+        assert_eq!(HEADER_SIZE, 8);
+        assert_eq!(RECORD_SIZE, 56);
+        assert!(size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>() > RECORD_SIZE);
+
+        let push_cache_record = |buf: &mut Vec<u8>, level: u8, cache_size: u32, group: u16, mask: usize| {
+            let start = buf.len();
+            buf.resize(start + RECORD_SIZE, 0);
+            buf[start..start + 4].copy_from_slice(&RelationCache.to_ne_bytes());
+            buf[start + 4..start + 8].copy_from_slice(&(RECORD_SIZE as u32).to_ne_bytes());
+            let cache = CACHE_RELATIONSHIP {
+                Level: level,
+                Associativity: 0,
+                LineSize: 64,
+                CacheSize: cache_size,
+                Type: 0,
+                Reserved: [0; 18],
+                GroupCount: 1,
+                Anonymous: CACHE_RELATIONSHIP_0 {
+                    GroupMask: GROUP_AFFINITY {
+                        Mask: mask,
+                        Group: group,
+                        Reserved: [0; 3],
+                    },
+                },
+            };
+            // SAFETY: `CACHE_RELATIONSHIP` is plain data written into the freshly resized 56-byte record.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (&raw const cache).cast::<u8>(),
+                    buf.as_mut_ptr().add(start + HEADER_SIZE),
+                    size_of::<CACHE_RELATIONSHIP>(),
+                );
+            }
+        };
+
+        let mut buf = Vec::new();
+        // L1/L2 records ahead of L3 records.
+        push_cache_record(&mut buf, 1, 32 << 10, 0, 0x00ff);
+        push_cache_record(&mut buf, 3, 32 << 20, 0, 0xff00);
+        // Non-group-0 record must be ignored.
+        push_cache_record(&mut buf, 3, 128 << 20, 1, 0x00ff);
+        // Final 56-byte entry is the 96 MiB L3 cache for logical processors 0..8.
+        push_cache_record(&mut buf, 3, 96 << 20, 0, 0x00ff);
+
+        let by_proc = parse_l3_cache_records(&buf);
+        for p in 0..8 {
+            assert_eq!(by_proc[p], 96 << 20, "final 56-byte L3 record must not be skipped for proc {p}");
+        }
+        for p in 8..16 {
+            assert_eq!(by_proc[p], 32 << 20, "second CCD L3 size for proc {p}");
+        }
+        for p in 16..64 {
+            assert_eq!(by_proc[p], 0, "unlisted proc {p}");
+        }
+
+        // Truncated trailing header or zero-sized record must terminate cleanly.
+        let mut malformed = buf.clone();
+        malformed.extend_from_slice(&[0u8; 4]);
+        assert_eq!(parse_l3_cache_records(&malformed), by_proc);
     }
 }

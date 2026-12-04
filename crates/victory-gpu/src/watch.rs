@@ -1530,6 +1530,16 @@ impl Bits {
         unsafe { piece.as_ref() }
     }
 
+    /// Lock-free read-only check (no atomic RMW / cache-line invalidation).
+    /// Ported from `ReTerryDavis/ReVIctory` (commit `1ee967b`, GPL-3.0).
+    #[inline]
+    fn has(&self, block: usize) -> bool {
+        let word = block / 64;
+        let bit = 1 << (block % 64);
+        self.piece(word)
+            .is_some_and(|piece| piece[word % Bits::WORDS].load(std::sync::atomic::Ordering::Relaxed) & bit != 0)
+    }
+
     fn set(&self, block: usize) {
         self.swap_on(block);
     }
@@ -2526,6 +2536,11 @@ struct Guards {
     opened: std::collections::HashMap<usize, (std::time::Instant, std::time::Duration), std::hash::BuildHasherDefault<PageHash>>,
 }
 
+/// Lock-free filter for blocks currently recorded in `Guards::opened`: avoids
+/// probing `Guards::opened` on the ~99% of guarded blocks not resting
+/// (`ReTerryDavis/ReVIctory`, commit `1ee967b`, GPL-3.0).
+static RESTING: Bits = Bits::new();
+
 impl Guards {
     const fn new() -> Guards {
         Guards {
@@ -2547,7 +2562,14 @@ impl Guards {
 
     /// Whether `block` is left open for now: the title has just written it.
     fn rests(&self, block: usize, rest: std::time::Duration) -> bool {
-        self.opened.get(&block).is_some_and(|&(at, hot)| at.elapsed() < rest.max(hot))
+        if self.opened.is_empty() || !RESTING.has(block) {
+            return false;
+        }
+        let resting = self.opened.get(&block).is_some_and(|&(at, hot)| at.elapsed() < rest.max(hot));
+        if !resting && !rest.is_zero() {
+            RESTING.clear(block);
+        }
+        resting
     }
 
     /// A write fault opened `block`.
@@ -2559,6 +2581,7 @@ impl Guards {
     /// found [`hot`].
     fn opened_at(&mut self, block: usize, at: std::time::Instant, hot: Option<std::time::Duration>) {
         const MANY: usize = 1 << 13;
+        RESTING.set(block);
         if self.opened.len() >= MANY {
             self.opened.retain(|_, (at, hot)| at.elapsed() < (*hot).max(std::time::Duration::from_millis(50)));
             if self.opened.len() >= MANY {
@@ -7422,5 +7445,28 @@ mod ask_holds {
         // Disabled scope records nothing and returns empty.
         let mut off = super::FreedGathered::begin_with(false);
         assert!(off.finish().is_empty());
+    }
+
+    #[test]
+    fn resting_filter_tracks_opened_blocks_and_clears_on_expiry() {
+        static LOCAL: super::Bits = super::Bits::new();
+        assert!(!LOCAL.has(123));
+        LOCAL.set(123);
+        assert!(LOCAL.has(123));
+        LOCAL.clear(123);
+        assert!(!LOCAL.has(123));
+
+        let mut g = super::Guards::new();
+        let block = 0x3_0001;
+        let rest = std::time::Duration::from_secs(60);
+        assert!(!g.rests(block, rest));
+        g.opened_at(block, std::time::Instant::now(), None);
+        assert!(super::RESTING.has(block));
+        assert!(g.rests(block, rest));
+        // Once expired, `rests` returns false and clears the `RESTING` filter bit.
+        let expired = std::time::Instant::now() - std::time::Duration::from_secs(120);
+        g.opened_at(block, expired, None);
+        assert!(!g.rests(block, rest));
+        assert!(!super::RESTING.has(block));
     }
 }
