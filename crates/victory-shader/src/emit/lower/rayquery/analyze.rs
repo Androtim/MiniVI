@@ -4030,11 +4030,11 @@ fn find_triangle_hit_info(
         ni_inst.read(Reg::S(crate::ir::EXEC + 1)),
     );
     let cb_active_bool = match &cb_kind {
-        CallbackKind::Blocks { blocks, .. } => blocks.first().and_then(|&b| {
+        CallbackKind::Blocks { blocks, .. } => blocks.first().map(|&b| {
             if !st.bools.meet(&[(st.reach[b], true), (ce, false)]) {
-                Some(st.reach[b])
+                st.reach[b]
             } else {
-                Some(ce)
+                ce
             }
         }),
         CallbackKind::Inline { .. } => inline_entry_guard.or(Some(ce)),
