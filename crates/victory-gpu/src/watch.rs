@@ -3562,6 +3562,8 @@ fn open_resolved_with(
     let here = blocks.len();
     if !aliased.is_empty() {
         let one = open_one_view();
+        #[cfg(feature = "diagnostics")]
+        let mut opened = 0u64;
         for (block, others) in aliased {
             let block = *block;
             if !set.get(block).aliased.contains(block) {
@@ -3571,6 +3573,12 @@ fn open_resolved_with(
             for &other in others {
                 if one {
                     // Before the first can be written.
+                    // Ported from lobomfz/VIctory-xmem PR #424 (commit ca1f0e4, GPL-3.0):
+                    // count the aliased views whose clean bit this open actually cleared.
+                    #[cfg(feature = "diagnostics")]
+                    if set.get(other).clean.contains(other) {
+                        opened += 1;
+                    }
                     set.get_mut(other).clean.remove(other);
                     PUBLISHED.clear(other);
                     continue;
@@ -3582,7 +3590,14 @@ fn open_resolved_with(
             }
         }
         #[cfg(feature = "diagnostics")]
-        ALIASES[1].fetch_add((blocks.len() - here) as u64, std::sync::atomic::Ordering::Relaxed);
+        {
+            let count = if one {
+                opened
+            } else {
+                (blocks.len() - here) as u64
+            };
+            ALIASES[1].fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+        }
     }
     unguard_in_set(set, &blocks);
     here
@@ -7082,6 +7097,45 @@ mod many_askers_tests {
 
         let g1 = super::guard_shard(super::guard_stripe(b1));
         assert!(!g1.clean.contains(b1));
+    }
+
+    /// Opening an aliased block in single-view mode counts each other view
+    /// whose clean bit was actually cleared (`ALIASES[1]`), without counting
+    /// already-unclean views (lobomfz/VIctory-xmem PR #424, commit ca1f0e4,
+    /// GPL-3.0).
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn open_resolved_with_counts_cleared_clean_aliases() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let b0 = 0x24_0000usize;
+        let b1 = 0x24_0040usize;
+        let b2 = 0x24_0080usize;
+        let b3 = 0x24_00c0usize;
+        let mask = super::block_mask(b0)
+            | super::block_mask(b1)
+            | super::block_mask(b2)
+            | super::block_mask(b3);
+        let before = super::ALIASES[1].load(Relaxed);
+        {
+            let mut set = super::lock_shards(mask);
+            set.get_mut(b0).alias(b0);
+            set.get_mut(b1).clean.insert(b1);
+            set.get_mut(b2).clean.insert(b2);
+            // b3 is not clean, so clearing it must not increment the count.
+            set.get_mut(b3).clean.remove(b3);
+            let aliased = vec![(b0, vec![b1, b2, b3])];
+            let here = super::open_resolved_with(&mut set, b0, b0 + 1, &aliased);
+            assert_eq!(here, 0);
+            assert!(!set.get(b0).aliased.contains(b0));
+            assert!(!set.get(b1).clean.contains(b1));
+            assert!(!set.get(b2).clean.contains(b2));
+            assert!(!set.get(b3).clean.contains(b3));
+        }
+        let after = super::ALIASES[1].load(Relaxed);
+        assert!(
+            after.saturating_sub(before) >= 2,
+            "expected ALIASES[1] to count the 2 cleared clean alias views (before={before}, after={after})"
+        );
     }
 
     #[test]
