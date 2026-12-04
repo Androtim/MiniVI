@@ -3028,11 +3028,18 @@ mod tests {
         assert_eq!(create(bad, none, &mut h), E_INVALIDARG);
     }
 
+    /// Serializes unit tests that drive [`sync_heaps`] directly so one test's
+    /// `sync_heaps` round cannot consume another test's `MEM_WRITE_WATCH` bits
+    /// before its own assertions run.
+    #[cfg(windows)]
+    static SYNC_HEAPS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// A descriptor copied into a placed heap as bytes is mirrored before
     /// the next submission, even though no descriptor method saw the copy.
     #[cfg(windows)]
     #[test]
     fn records_copied_as_bytes_are_made_at_the_next_sync() {
+        let _sync_guard = SYNC_HEAPS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
@@ -3087,6 +3094,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn dirty_sampler_across_two_watch_pages_is_mirrored() {
+        let _sync_guard = SYNC_HEAPS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };

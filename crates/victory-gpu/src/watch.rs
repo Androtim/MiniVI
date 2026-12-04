@@ -3576,7 +3576,7 @@ fn open_resolved_with(
                     // Ported from lobomfz/VIctory-xmem PR #424 (commit ca1f0e4, GPL-3.0):
                     // count the aliased views whose clean bit this open actually cleared.
                     #[cfg(feature = "diagnostics")]
-                    if set.get(other).clean.contains(other) {
+                    if !(first..last).contains(&other) && set.get(other).clean.contains(other) {
                         opened += 1;
                     }
                     set.get_mut(other).clean.remove(other);
@@ -7100,41 +7100,65 @@ mod many_askers_tests {
     }
 
     /// Opening an aliased block in single-view mode counts each other view
-    /// whose clean bit was actually cleared (`ALIASES[1]`), without counting
-    /// already-unclean views (lobomfz/VIctory-xmem PR #424, commit ca1f0e4,
-    /// GPL-3.0).
+    /// outside `first..last` whose clean bit was actually cleared
+    /// (`ALIASES[1]`), without counting `block` itself, clean aliases already
+    /// inside `first..last`, or already-unclean views (lobomfz/VIctory-xmem
+    /// PR #424, commit ca1f0e4, GPL-3.0).
     #[cfg(feature = "diagnostics")]
     #[test]
     fn open_resolved_with_counts_cleared_clean_aliases() {
         use std::sync::atomic::Ordering::Relaxed;
         let b0 = 0x24_0000usize;
+        let b0_in_range = b0 + 1;
         let b1 = 0x24_0040usize;
         let b2 = 0x24_0080usize;
         let b3 = 0x24_00c0usize;
-        let mask = super::block_mask(b0)
-            | super::block_mask(b1)
-            | super::block_mask(b2)
-            | super::block_mask(b3);
+        // Hold all guard shards so concurrent watch tests cannot call
+        // `open_resolved_with` and perturb `ALIASES[1]` during our assertions.
+        let mut set = super::lock_shards(u64::MAX);
+
+        // Case 1: `pages_of` includes `b0` itself; `b0_in_range` is also inside
+        // `first..last`. Only the two clean views outside `first..last` (`b1`,
+        // `b2`) may be counted; `b0`, `b0_in_range`, and unclean `b3` must not.
+        set.get_mut(b0).alias(b0);
+        set.get_mut(b0).clean.insert(b0);
+        set.get_mut(b0_in_range).clean.insert(b0_in_range);
+        set.get_mut(b1).clean.insert(b1);
+        set.get_mut(b2).clean.insert(b2);
+        set.get_mut(b3).clean.remove(b3);
         let before = super::ALIASES[1].load(Relaxed);
-        {
-            let mut set = super::lock_shards(mask);
-            set.get_mut(b0).alias(b0);
-            set.get_mut(b1).clean.insert(b1);
-            set.get_mut(b2).clean.insert(b2);
-            // b3 is not clean, so clearing it must not increment the count.
-            set.get_mut(b3).clean.remove(b3);
-            let aliased = vec![(b0, vec![b1, b2, b3])];
-            let here = super::open_resolved_with(&mut set, b0, b0 + 1, &aliased);
-            assert_eq!(here, 0);
-            assert!(!set.get(b0).aliased.contains(b0));
-            assert!(!set.get(b1).clean.contains(b1));
-            assert!(!set.get(b2).clean.contains(b2));
-            assert!(!set.get(b3).clean.contains(b3));
-        }
+        let aliased = vec![(b0, vec![b0, b0_in_range, b1, b2, b3])];
+        let here = super::open_resolved_with(&mut set, b0, b0 + 2, &aliased);
         let after = super::ALIASES[1].load(Relaxed);
-        assert!(
-            after.saturating_sub(before) >= 2,
-            "expected ALIASES[1] to count the 2 cleared clean alias views (before={before}, after={after})"
+        assert_eq!(here, 0);
+        assert!(!set.get(b0).aliased.contains(b0));
+        assert!(!set.get(b0).clean.contains(b0));
+        assert!(!set.get(b0_in_range).clean.contains(b0_in_range));
+        assert!(!set.get(b1).clean.contains(b1));
+        assert!(!set.get(b2).clean.contains(b2));
+        assert!(!set.get(b3).clean.contains(b3));
+        assert_eq!(
+            after - before,
+            2,
+            "expected ALIASES[1] to count only the 2 cleared clean alias views outside first..last (before={before}, after={after})"
+        );
+
+        // Case 2: `b0` itself is clean and included in `others`, while the only
+        // external alias `b3` is already unclean -> delta must be 0.
+        set.get_mut(b0).alias(b0);
+        set.get_mut(b0).clean.insert(b0);
+        set.get_mut(b3).clean.remove(b3);
+        let before = super::ALIASES[1].load(Relaxed);
+        let aliased = vec![(b0, vec![b0, b3])];
+        let here = super::open_resolved_with(&mut set, b0, b0 + 1, &aliased);
+        let after = super::ALIASES[1].load(Relaxed);
+        assert_eq!(here, 0);
+        assert!(!set.get(b0).aliased.contains(b0));
+        assert!(!set.get(b0).clean.contains(b0));
+        assert_eq!(
+            after - before,
+            0,
+            "expected ALIASES[1] not to increment when zero external alias views were clean (before={before}, after={after})"
         );
     }
 
