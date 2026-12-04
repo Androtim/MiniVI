@@ -69,13 +69,92 @@ pub(crate) fn keep_many_on_fast_cores(what: &str) {
     ask(what, 3);
 }
 
+/// Whether the submitting thread and those it waits for run at a priority the
+/// title's threads do not stand above (`VICTORY_LANE_PRIORITY`, on; `0`: as
+/// before, "above normal" for the submitting thread and "normal" for helpers).
+///
+/// Ported from `ReTerryDavis/ReVIctory` (`cores.rs` and PR #9 `7adf1b9`, GPL-3.0).
+fn lane_priority() -> bool {
+    crate::toggled!("VICTORY_LANE_PRIORITY")
+}
+
+/// What a thread that asked is to the frame, for its priority
+/// ([`lane_priority`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Part {
+    /// The submitting thread.
+    Lane,
+    /// One it or the title waits for.
+    Helper,
+    /// One whose work nothing waits for at once.
+    Beside,
+}
+
+/// The part of the thread `what`.
+fn part_of(what: &str) -> Part {
+    match what {
+        "victory-submit" => Part::Lane,
+        "victory-textures" | "victory-list" | "victory-records" | "victory-views" => Part::Beside,
+        _ => Part::Helper,
+    }
+}
+
+/// The priority of a thread that is `part` (Windows' numbers: 0 normal,
+/// 1 above normal, 2 highest).
+fn priority_of(part: Part, raised: bool) -> i32 {
+    match (part, raised) {
+        (Part::Lane, true) => 2,
+        (Part::Lane, false) | (Part::Helper, true) => 1,
+        _ => 0,
+    }
+}
+
+/// Pointer and count to pass to `SetThreadSelectedCpuSets`: a null pointer
+/// with count 0 when `sets` is empty (uniform-core processors, where the
+/// thread stays on any processor while still receiving its priority).
+///
+/// Ported from `ReTerryDavis/ReVIctory` PR #9 (`7adf1b9`, GPL-3.0).
+fn selected_cpu_sets_arg(sets: &[u32]) -> (*const u32, u32) {
+    if sets.is_empty() {
+        (std::ptr::null(), 0)
+    } else {
+        (sets.as_ptr(), sets.len() as u32)
+    }
+}
+
+/// Threads that asked: a handle of each, and what it is to the frame.
+static ASKED: std::sync::Mutex<Vec<(usize, Part)>> = std::sync::Mutex::new(Vec::new());
+
+/// Applies fast-core selection and [`lane_priority`] to all registered threads.
+///
+/// On uniform-core processors (`fast.is_empty()`), passes `(null, 0)` to
+/// `SetThreadSelectedCpuSets` so threads remain free to run on any core while
+/// still receiving their priority (`ReTerryDavis/ReVIctory` PR #9, `7adf1b9`, GPL-3.0).
+pub(crate) fn settle() {
+    use windows_sys::Win32::System::Threading::{SetThreadPriority, SetThreadSelectedCpuSets};
+    if stage() == 0 {
+        return;
+    }
+    let sets = cpu_sets();
+    let fast = fast_of(&sets);
+    let (at, count) = selected_cpu_sets_arg(&fast);
+    let raised = lane_priority();
+    let explicit = helper_priority();
+    for &(thread, part) in ASKED.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        // SAFETY: a handle kept open, and the system's own set ids (or null/0).
+        unsafe { SetThreadSelectedCpuSets(thread as _, at, count) };
+        // (A thread beside the frame keeps what it has; explicit numeric
+        // `VICTORY_HELPER_PRIORITY=<n>` takes precedence when set.)
+        if part != Part::Beside && explicit.is_none() {
+            // SAFETY: as above.
+            unsafe { SetThreadPriority(thread as _, priority_of(part, raised)) };
+        }
+    }
+}
+
 /// The priority our own threads that a frame waits for, and those they share
 /// their work with, run at (`VICTORY_HELPER_PRIORITY=<n>`, a thread priority
-/// from -2 to 2; not given: as made, normal, the submitting thread above
-/// normal). A frame's timeline in the first gameplay area (run timeline,
-/// 2026-11-26) had such threads woken and not running yet for 4-11 ms of its
-/// chain: the listing threads up to 5.4 ms at a time, while the title's own
-/// workers held every processor.
+/// from -2 to 2; not given: controlled by [`lane_priority`]).
 fn helper_priority() -> Option<i32> {
     static PRIORITY: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
     *PRIORITY.get_or_init(|| {
@@ -84,7 +163,9 @@ fn helper_priority() -> Option<i32> {
 }
 
 fn ask(what: &str, from: u32) {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, SetThreadSelectedCpuSets};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, GetCurrentThreadId, OpenThread, SetThreadPriority, THREAD_SET_LIMITED_INFORMATION,
+    };
     if let Some(priority) = helper_priority() {
         // SAFETY: this thread's own priority.
         let set = unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0;
@@ -98,14 +179,19 @@ fn ask(what: &str, from: u32) {
         let sets = cpu_sets();
         (fast_of(&sets), sets.len())
     });
-    // All alike (or nothing known): nothing to ask for.
-    if fast.is_empty() {
+    // All alike (or nothing known): no processors to ask for, but the thread
+    // is still registered and told its priority ([`lane_priority`]).
+    // (Ported from `ReTerryDavis/ReVIctory` PR #9, `7adf1b9`, GPL-3.0.)
+    // SAFETY: our own thread; the handle stays open.
+    let thread = unsafe { OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, GetCurrentThreadId()) };
+    if thread.is_null() {
+        tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept on the fast cores");
         return;
     }
-    // SAFETY: our own thread and a list of the system's own set ids.
-    let ok = unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), fast.as_ptr(), fast.len() as u32) };
-    if ok == 0 {
-        tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept on the fast cores");
+    ASKED.lock().unwrap_or_else(|e| e.into_inner()).push((thread as usize, part_of(what)));
+    settle();
+    if fast.is_empty() {
+        tracing::info!(what, of, "the processors are all alike: the thread is told its priority only (VICTORY_LANE_PRIORITY)");
     } else {
         tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not)");
     }
@@ -170,5 +256,51 @@ mod tests {
         assert!(fast_of(&[]).is_empty());
         assert!(!cpu_sets().is_empty());
         std::thread::spawn(|| keep_on_fast_cores("test")).join().unwrap();
+    }
+
+    #[test]
+    fn lane_priority_parts_priorities_and_uniform_core_registration() {
+        assert_eq!(part_of("victory-submit"), Part::Lane);
+        assert_eq!(part_of("victory-list"), Part::Beside);
+        assert_eq!(part_of("victory-textures"), Part::Beside);
+        assert_eq!(part_of("victory-records"), Part::Beside);
+        assert_eq!(part_of("victory-views"), Part::Beside);
+        assert_eq!(part_of("victory-wide"), Part::Helper);
+        assert_eq!(part_of("victory-send"), Part::Helper);
+
+        assert_eq!(priority_of(Part::Lane, true), 2);
+        assert_eq!(priority_of(Part::Lane, false), 1);
+        assert_eq!(priority_of(Part::Helper, true), 1);
+        assert_eq!(priority_of(Part::Helper, false), 0);
+        assert_eq!(priority_of(Part::Beside, true), 0);
+        assert_eq!(priority_of(Part::Beside, false), 0);
+
+        let (null_ptr, zero_len) = selected_cpu_sets_arg(&[]);
+        assert!(null_ptr.is_null());
+        assert_eq!(zero_len, 0);
+        let fast = [256u32, 257];
+        let (ptr, len) = selected_cpu_sets_arg(&fast);
+        assert_eq!(ptr, fast.as_ptr());
+        assert_eq!(len, 2);
+
+        // Even on a uniform-core CPU (`fast_of` empty), `keep_on_fast_cores`
+        // registers the calling thread and applies `settle()`.
+        let before = ASKED.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let applied_priority = std::thread::spawn(|| {
+            keep_on_fast_cores("victory-submit");
+            // SAFETY: querying our own thread's priority.
+            unsafe {
+                windows_sys::Win32::System::Threading::GetThreadPriority(
+                    windows_sys::Win32::System::Threading::GetCurrentThread(),
+                )
+            }
+        })
+        .join()
+        .unwrap();
+        let after = ASKED.lock().unwrap_or_else(|e| e.into_inner()).len();
+        assert!(after > before, "thread must be registered in ASKED even when cores are uniform");
+        if helper_priority().is_none() {
+            assert_eq!(applied_priority, priority_of(Part::Lane, lane_priority()));
+        }
     }
 }
