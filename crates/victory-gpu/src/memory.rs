@@ -107,6 +107,50 @@ fn one_arena() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_ONE_ARENA").is_none_or(|v| v != "0"))
 }
+
+/// Parses `VICTORY_MEMORY_EVICT_FRAMES` (positive frame count, `None` when off).
+///
+/// Ported from `ReTerryDavis/ReVIctory` PR #33 (`a11b8d3`, GPL-3.0).
+fn evict_frames_from(raw: Option<&str>) -> Option<u64> {
+    raw?.trim().parse::<u64>().ok().filter(|&n| n > 0)
+}
+
+/// `VICTORY_MEMORY_EVICT_FRAMES=<n>` (off without it): a page taken for a
+/// view that is only read (the builder's input, a reading program's view),
+/// that no packed structure has bytes in and no builder was given to write, is
+/// given back when no list named it for `n` frames. What it held is the
+/// title's own bytes, so it can be taken again; a shader that still finds
+/// it by a pointer notes a fault, and the page is back the frame after.
+fn evict_frames() -> Option<u64> {
+    static FRAMES: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *FRAMES.get_or_init(|| {
+        let raw = std::env::var("VICTORY_MEMORY_EVICT_FRAMES").ok();
+        let n = evict_frames_from(raw.as_deref())?;
+        tracing::info!(
+            frames = n,
+            "title memory by address: pages only read are given back when unnamed that long (VICTORY_MEMORY_EVICT_FRAMES)"
+        );
+        Some(n)
+    })
+}
+
+/// Parses `VICTORY_MEMORY_EVICT_ABOVE_MB` (default 2048 MiB) into page count.
+///
+/// Ported from `ReTerryDavis/ReVIctory` PR #33 (`a11b8d3`, GPL-3.0).
+fn evict_above_from(raw: Option<&str>) -> usize {
+    let mb = raw.and_then(|v| v.trim().parse::<usize>().ok());
+    mb.unwrap_or(2048).saturating_mul((1 << 20) / PAGE as usize)
+}
+
+/// `VICTORY_MEMORY_EVICT_ABOVE_MB` (2048): [`evict_frames`] gives pages back
+/// only while more than this is held, in pages.
+fn evict_above() -> usize {
+    static PAGES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PAGES.get_or_init(|| {
+        let raw = std::env::var("VICTORY_MEMORY_EVICT_ABOVE_MB").ok();
+        evict_above_from(raw.as_deref())
+    })
+}
 /// What is compared at a time.
 const PIECE: usize = 4096;
 /// Pages held, at most (3 GiB on > 9 GiB GPUs).
@@ -293,6 +337,15 @@ struct Held {
     /// them alone.
     owners: u32,
     theirs: bool,
+    /// The address of the builder's root view it was first taken for, when
+    /// nothing packed was there yet (the title's streaming had not come): if
+    /// a packed structure lands at that address the page is theirs after all.
+    /// (Ported from `ReTerryDavis/ReVIctory` PR #33, `a11b8d3`, GPL-3.0.)
+    view: Option<u64>,
+    /// Taken for a view that is only read, and nothing since gave a builder
+    /// the page to write; the frame a list last named it.
+    loose: bool,
+    named: u64,
 }
 
 /// A shared 2 GiB reserved raw-UAV buffer whose 64 MiB chunks are backed
@@ -375,6 +428,8 @@ struct Memory {
     open: std::collections::HashSet<usize>,
     /// Pages taken from faults, in all.
     faulted: usize,
+    /// Pages given back for being unnamed ([`evict_frames`]).
+    evicted: std::collections::HashSet<u64>,
     /// Holdings so far ([`Held::serial`]).
     holdings: u64,
     /// The arena pages held from faults (the walking programs', the
@@ -426,6 +481,18 @@ struct Stats {
     packed: u64,
     packed_bytes: u64,
     gone: u64,
+    /// Pages given back with gone/replaced packed structures.
+    packed_given: u64,
+    /// Of the pages that came for another view: for a program that only
+    /// reads, for a view the builder also writes, for one it only reads; and
+    /// those of the builder's that a packed structure landed on after all.
+    views: [u64; 3],
+    view_adopted: u64,
+    /// Packed structures that gave way to another at their address.
+    replaced: u64,
+    /// Pages given back for being unnamed, and those of them asked for again.
+    let_go: u64,
+    evicted_again: u64,
     /// Pages that came for an address in constants, a written view, another
     /// view, a structure named in upload memory.
     came: [u64; 4],
@@ -523,6 +590,7 @@ impl Memory {
             free: Vec::new(),
             open: Default::default(),
             faulted: 0,
+            evicted: Default::default(),
             holdings: 0,
             fault_order: Default::default(),
             fault_held: [0; 2],
@@ -942,6 +1010,7 @@ impl Memory {
 
     /// `page` is held at `fp` in an arena.
     fn hold(&mut self, page: u64, fp: FreePage) {
+        self.evicted.remove(&page);
         self.holdings += 1;
         let serial = self.holdings;
         let (slot, gpu_offset) = (fp.slot, fp.gpu_offset);
@@ -960,6 +1029,9 @@ impl Memory {
                 fault: 0,
                 owners: 0,
                 theirs: false,
+                view: None,
+                loose: false,
+                named: self.frame,
             },
         );
         self.order.push((page, serial));
@@ -995,7 +1067,7 @@ impl Memory {
     fn remove_packed(&mut self, address: u64, keep_through: Option<u64>) {
         let dir = self.directory.0;
         let mut cleared = false;
-        let removed = release_packed_pages(
+        let (removed, freed) = release_packed_pages(
             &mut self.packed,
             &mut self.pages,
             &mut self.free,
@@ -1003,8 +1075,10 @@ impl Memory {
             keep_through,
             |page| {
                 cleared = true;
+                let entry = directory_entry(dir, page);
                 // SAFETY: an entry of the directory, under the mutex.
-                unsafe { directory_entry(dir, page).write_volatile(0) };
+                unsafe { entry.write_volatile(0) };
+                crate::watch::wrote(entry as usize, 8);
             },
         );
         if cleared {
@@ -1012,6 +1086,10 @@ impl Memory {
         }
         if removed {
             self.stats.gone += 1;
+            self.stats.packed_given += freed;
+            if keep_through.is_some() {
+                self.stats.replaced += 1;
+            }
         }
     }
 
@@ -1040,7 +1118,24 @@ impl Memory {
                 self.let_go(page);
                 self.stats.dead += 1;
             }
-            if fault.is_some() && !dead {
+            let frame = self.frame;
+            // Only while the pages held are many: a page given back that rays
+            // still reach by a pointer reads zeros for a frame.
+            // (Ported from `ReTerryDavis/ReVIctory` PR #33, `a11b8d3`, GPL-3.0.)
+            let stale = !dead
+                && self.pages.len() >= evict_above()
+                && evict_frames().is_some_and(|n| {
+                    self.pages.get(&page).is_some_and(|h| is_stale_loose(h, serial, frame, n))
+                });
+            if stale {
+                self.let_go(page);
+                if self.evicted.len() >= 1 << 18 {
+                    self.evicted.clear();
+                }
+                self.evicted.insert(page);
+                self.stats.let_go += 1;
+            }
+            if fault.is_some() && !dead && !stale {
                 self.bring(page, page + 1);
             } else {
                 self.order.swap_remove(self.sweep);
@@ -1103,6 +1198,12 @@ impl Memory {
         let mut end = first;
         while end * PAGE < address + len && self.map(end) {
             end += 1;
+        }
+        let frame = self.frame;
+        for page in first..end {
+            if let Some(held) = self.pages.get_mut(&page) {
+                held.named = frame;
+            }
         }
         self.bring(first, end);
     }
@@ -1243,11 +1344,19 @@ impl Memory {
                 }
                 if let Some(held) = self.pages.get_mut(&page) {
                     held.owners += 1;
-                    held.theirs |= new;
+                    held.loose = false;
+                    // (A page taken for this address's view while the
+                    // structure was still on its way is held for nothing else.
+                    // Ported from `ReTerryDavis/ReVIctory` PR #33, `a11b8d3`, GPL-3.0.)
+                    if !new && !held.theirs && held.view == Some(address) {
+                        self.stats.view_adopted += 1;
+                    }
+                    held.theirs |= new || held.view == Some(address);
                 }
                 // (Unpacked in place, on the card alone.)
                 self.adopt(page);
             }
+            self.stats.view_adopted += adopt_view_tail_pages(&mut self.pages, address, last);
             self.stats.packed_bytes += len;
         }
         for page in page..=last {
@@ -1362,9 +1471,10 @@ impl Memory {
             .map(|&(p, _)| format!("{:#x}", p * PAGE))
             .collect();
         // Those given back and wanted again first: they are read.
-        if !self.given.is_empty() {
+        if !self.given.is_empty() || !self.evicted.is_empty() {
             let given = &self.given;
-            pages.sort_by_cached_key(|p| !given.contains_key(&p.0));
+            let evicted = &self.evicted;
+            pages.sort_by_cached_key(|p| !(given.contains_key(&p.0) || evicted.contains(&p.0)));
         }
         let (mut made, gave) = (0, self.stats.given);
         // Why the others got none: the frame's limit; no room (the limit of
@@ -1377,11 +1487,23 @@ impl Memory {
             if self.copy_of(page).is_some() {
                 continue;
             }
+            let ours = self.evicted.contains(&page);
             if page < 0x1_0000 || page >= u64::from(MEMORY_PAGES) - 1 || self.refused.contains(&page) {
                 left[2] += 1;
             } else if made >= FAULTS {
                 left[0] += 1;
-            } else if self.map_for(page, Some(builds)) {
+            } else if ours && self.map_for(page, None) {
+                // One of ours given back for being unnamed is taken again
+                // whatever the fault allowance (`ReTerryDavis/ReVIctory` PR #33, GPL-3.0).
+                made += 1;
+                self.evicted.remove(&page);
+                self.stats.evicted_again += 1;
+                if let Some(held) = self.pages.get_mut(&page) {
+                    held.loose = true;
+                    held.named = frame;
+                }
+                self.bring(page, page + 1);
+            } else if !ours && self.map_for(page, Some(builds)) {
                 made += 1;
                 self.faulted += 1;
                 self.given.remove(&page);
@@ -1454,6 +1576,10 @@ impl Memory {
         to_check.dedup();
         for page in to_check {
             if self.map(page) {
+                let frame = self.frame;
+                if let Some(held) = self.pages.get_mut(&page) {
+                    held.named = frame;
+                }
                 self.bring(page, page + 1);
             }
         }
@@ -1526,8 +1652,8 @@ impl Memory {
         tracing::info!(
             "title memory by address: {} pages ({} MB) in {} arenas ({} pools), {} view slots in all; per frame {:.0} dispatches that read, {:.0} that build, \
              {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
-             {:.1} packed structures ({} there), {:.2} ms; {} windows; since the last line {} KB of packed structures came and {} of them went, \
-             and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}; \
+             {:.1} packed structures ({} there), {:.2} ms; {} windows; since the last line {} KB of packed structures came and {} of them went ({} of them for another at their address, {} pages given back, {} free), \
+             and pages for constants {}, views written {}, others {} (for programs that read {}, for views the builder writes {}, for views it reads {}; {} of the builder's taken over by a packed structure), upload memory {}, faults in all {}; {} pages only read let go for being unnamed and {} of those asked for again; \
              from faults {} pages held ({} MB of at most {}: the walking programs' {}, the builder's {}), the oldest {} frames old; \
              since the last line {} made, {} given back for others ({} of them wanted again within {} frames), \
              {} gone with the title's memory, {} named by a list since; per frame {:.1} not the title's ({:.1} of them below 4 GiB), \
@@ -1551,11 +1677,20 @@ impl Memory {
             self.windows,
             s.packed_bytes >> 10,
             s.gone,
+            s.replaced,
+            s.packed_given,
+            self.free.len(),
             s.came[0],
             s.came[1],
             s.came[2],
+            s.views[0],
+            s.views[1],
+            s.views[2],
+            s.view_adopted,
             s.came[3],
             self.faulted,
+            s.let_go,
+            s.evicted_again,
             self.fault_held[0] + self.fault_held[1],
             ((self.fault_held[0] + self.fault_held[1]) as u64 * PAGE) >> 20,
             (fault_pages() as u64 * PAGE) >> 20,
@@ -1831,10 +1966,12 @@ pub(crate) fn ready(
                 for page in at / PAGE..=(at + len - 1) / PAGE {
                     let new = m.copy_of(page).is_none();
                     if m.map(page)
-                        && new
                         && let Some(held) = m.pages.get_mut(&page)
                     {
-                        held.theirs = true;
+                        if new {
+                            held.theirs = true;
+                        }
+                        held.loose = false;
                     }
                 }
                 m.bring(at / PAGE, (at + len - 1) / PAGE + 1);
@@ -1863,6 +2000,7 @@ pub(crate) fn ready(
                 }
                 let before = held(m);
                 m.ready(at, BUILT);
+                disown_builder_written_pages(&mut m.pages, at, BUILT);
                 came[1] += held(m).saturating_sub(before);
             }
         }
@@ -1877,8 +2015,28 @@ pub(crate) fn ready(
                 came[3] += held(m).saturating_sub(before);
             }
             None => {
+                // Pages the builder's view takes now may turn out to be a
+                // packed structure's when the list is submitted
+                // ([`Memory::land`]): they are marked, to be given back with it.
+                // (Ported from `ReTerryDavis/ReVIctory` PR #33, `a11b8d3`, GPL-3.0.)
+                let pages = at / PAGE..=(at + VIEW - 1) / PAGE;
+                let fresh: [bool; 8] =
+                    std::array::from_fn(|i| (i as u64) < VIEW / PAGE + 1 && m.copy_of(at / PAGE + i as u64).is_none());
+                let read_only = !(builds && written.contains(&at));
                 m.ready(at, if builds { VIEW } else { PAGE });
-                came[2] += held(m).saturating_sub(before);
+                for (i, page) in pages.enumerate() {
+                    if fresh[i]
+                        && let Some(held) = m.pages.get_mut(&page)
+                    {
+                        if builds {
+                            held.view = Some(at);
+                        }
+                        held.loose = read_only;
+                    }
+                }
+                let n = held(m).saturating_sub(before);
+                came[2] += n;
+                m.stats.views[if !builds { 0 } else if written.contains(&at) { 1 } else { 2 }] += n;
             }
         }
     }
@@ -2180,6 +2338,58 @@ fn submit_refresh_epoch(
     }
 }
 
+/// Whether a read-only view page has gone unnamed for more than `evict_after`
+/// frames and has no packed owner or fault-recycled lifecycle.
+///
+/// Ported from `ReTerryDavis/ReVIctory` PR #33 (`a11b8d3`, GPL-3.0).
+fn is_stale_loose(held: &Held, serial: u64, frame: u64, evict_after: u64) -> bool {
+    held.serial == serial
+        && held.loose
+        && held.owners == 0
+        && !held.theirs
+        && held.fault == 0
+        && held.named.saturating_add(evict_after) < frame
+}
+
+/// Marks pages in a builder-written range as non-loose and disowns speculative
+/// `view` tail ownership on pages that no packed structure owns (`owners == 0`),
+/// so a neighboring packed structure leaving cannot reclaim a live built BVH.
+fn disown_builder_written_pages(pages: &mut HashMap<u64, Held>, at: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    for page in at / PAGE..=(at + len - 1) / PAGE {
+        if let Some(held) = pages.get_mut(&page) {
+            held.loose = false;
+            if held.owners == 0 {
+                held.view = None;
+                held.theirs = false;
+            }
+        }
+    }
+}
+
+/// Adopts view pages past `last` up to `(address + VIEW - 1) / PAGE` that were
+/// originally mapped for the builder's root view at `address` before the packed
+/// structure landed, so they are reclaimed when the structure leaves.
+///
+/// Ported from `ReTerryDavis/ReVIctory` PR #33 (`a11b8d3`, GPL-3.0).
+fn adopt_view_tail_pages(pages: &mut HashMap<u64, Held>, address: u64, last: u64) -> u64 {
+    let mut adopted = 0;
+    for page in last + 1..=(address + VIEW - 1) / PAGE {
+        if let Some(held) = pages.get_mut(&page)
+            && held.view == Some(address)
+        {
+            if !held.theirs {
+                adopted += 1;
+            }
+            held.theirs = true;
+            held.loose = false;
+        }
+    }
+    adopted
+}
+
 fn release_packed_pages(
     packed: &mut HashMap<u64, Packed>,
     pages: &mut HashMap<u64, Held>,
@@ -2187,16 +2397,25 @@ fn release_packed_pages(
     address: u64,
     keep_through: Option<u64>,
     mut clear_entry: impl FnMut(u64),
-) -> bool {
+) -> (bool, u64) {
     let Some(old) = packed.remove(&address) else {
-        return false;
+        return (false, 0);
     };
-    for page in address / PAGE..=(address + old.len - 1) / PAGE {
+    let last = (address + old.len - 1) / PAGE;
+    let mut freed = 0u64;
+    // Its own pages, and those past its end that were taken for the
+    // builder's view of this address before it was known how long it is.
+    // (Ported from `ReTerryDavis/ReVIctory` PR #33, `a11b8d3`, GPL-3.0.)
+    for page in address / PAGE..=last.max((address + VIEW - 1) / PAGE) {
         let Some(held) = pages.get_mut(&page) else {
             continue;
         };
-        held.owners = held.owners.saturating_sub(1);
-        let keep = keep_through.is_some_and(|last| page <= last);
+        if page <= last {
+            held.owners = held.owners.saturating_sub(1);
+        } else if held.view != Some(address) {
+            continue;
+        }
+        let keep = keep_through.is_some_and(|keep_last| page <= keep_last);
         if !keep && held.owners == 0 && held.theirs {
             let Some(held) = pages.remove(&page) else {
                 continue;
@@ -2209,9 +2428,10 @@ fn release_packed_pages(
                 shadow: held.shadow,
             });
             clear_entry(page);
+            freed += 1;
         }
     }
-    true
+    (true, freed)
 }
 
 #[cfg(test)]
@@ -2330,6 +2550,9 @@ mod tests {
             fault: 0,
             owners,
             theirs,
+            view: None,
+            loose: false,
+            named: 1,
         };
         let mut packed = HashMap::new();
         packed.insert(addr, Packed { frame: 10, len: 4 * PAGE, header: 0x1111 });
@@ -2347,14 +2570,17 @@ mod tests {
         let mut cleared = Vec::new();
 
         // Replace `addr` with a smaller 2-page structure (`base_page..=base_page+1`).
-        assert!(release_packed_pages(
-            &mut packed,
-            &mut pages,
-            &mut free,
-            addr,
-            Some(base_page + 1),
-            |p| cleared.push(p),
-        ));
+        assert_eq!(
+            release_packed_pages(
+                &mut packed,
+                &mut pages,
+                &mut free,
+                addr,
+                Some(base_page + 1),
+                |p| cleared.push(p),
+            ),
+            (true, 1)
+        );
         assert!(!packed.contains_key(&addr));
         // Overlapping pages keep their original (slot, at) and are not freed.
         assert_eq!(pages[&base_page].at, 10 * PAGE as usize);
@@ -2370,14 +2596,17 @@ mod tests {
         assert_eq!(pages[&(base_page + 3)].owners, 1);
 
         // Replacing non-theirs tail leaves it in place as well.
-        assert!(release_packed_pages(
-            &mut packed,
-            &mut pages,
-            &mut free,
-            non_theirs_addr,
-            Some(base_page + 10),
-            |p| cleared.push(p),
-        ));
+        assert_eq!(
+            release_packed_pages(
+                &mut packed,
+                &mut pages,
+                &mut free,
+                non_theirs_addr,
+                Some(base_page + 10),
+                |p| cleared.push(p),
+            ),
+            (true, 0)
+        );
         assert_eq!(pages[&(base_page + 11)].owners, 0);
         assert_eq!(free.len(), 1);
         assert_eq!(cleared.len(), 1);
@@ -2386,18 +2615,134 @@ mod tests {
         packed.insert(addr, Packed { frame: 11, len: 2 * PAGE, header: 0x3333 });
         pages.get_mut(&base_page).unwrap().owners = 1;
         pages.get_mut(&(base_page + 1)).unwrap().owners = 1;
-        assert!(release_packed_pages(
-            &mut packed,
-            &mut pages,
-            &mut free,
-            addr,
-            None,
-            |p| cleared.push(p),
-        ));
+        assert_eq!(
+            release_packed_pages(
+                &mut packed,
+                &mut pages,
+                &mut free,
+                addr,
+                None,
+                |p| cleared.push(p),
+            ),
+            (true, 2)
+        );
         assert!(!pages.contains_key(&base_page));
         assert!(!pages.contains_key(&(base_page + 1)));
         assert_eq!(free.len(), 3);
         assert_eq!(cleared.len(), 3);
+    }
+
+    #[test]
+    fn view_pages_past_packed_structure_are_adopted_and_reclaimed_on_gone() {
+        let addr = 0x10_0000_u64 * PAGE;
+        let base_page = addr / PAGE;
+        let other_addr = (base_page + 3) * PAGE;
+        let mut backing = vec![0u8; 64];
+        let dummy = Shadow::unbacked(addr, backing.as_mut_ptr(), PAGE, false);
+        let make_view_held = |slot: usize, view: Option<u64>, owners: u32, theirs: bool| Held {
+            at: slot * PAGE as usize,
+            slot: 1,
+            gpu_offset: slot as u64 * PAGE,
+            chunk: None,
+            shadow: dummy.clone(),
+            taken: 1,
+            looked: 1,
+            born: 1,
+            serial: slot as u64,
+            fault: 0,
+            owners,
+            theirs,
+            view,
+            loose: true,
+            named: 1,
+        };
+        let mut pages = HashMap::new();
+        // Builder root view mapped 4 pages (VIEW = 256 KiB = 4 * 64 KiB) before a 1-page packed structure landed.
+        pages.insert(base_page, make_view_held(1, Some(addr), 1, true));
+        pages.insert(base_page + 1, make_view_held(2, Some(addr), 0, false));
+        pages.insert(base_page + 2, make_view_held(3, Some(addr), 0, false));
+        // Page 3 was mapped for a different view address and must NOT be adopted or reclaimed.
+        pages.insert(base_page + 3, make_view_held(4, Some(other_addr), 0, false));
+
+        assert_eq!(adopt_view_tail_pages(&mut pages, addr, base_page), 2);
+        assert!(pages[&(base_page + 1)].theirs);
+        assert!(!pages[&(base_page + 1)].loose);
+        assert!(pages[&(base_page + 2)].theirs);
+        assert!(!pages[&(base_page + 2)].loose);
+        assert!(!pages[&(base_page + 3)].theirs);
+        assert!(pages[&(base_page + 3)].loose);
+
+        // Re-running adoption is idempotent.
+        assert_eq!(adopt_view_tail_pages(&mut pages, addr, base_page), 0);
+
+        let mut packed = HashMap::new();
+        packed.insert(addr, Packed { frame: 10, len: PAGE, header: 0x4444 });
+        let mut free = Vec::new();
+        let mut cleared = Vec::new();
+        assert_eq!(
+            release_packed_pages(&mut packed, &mut pages, &mut free, addr, None, |p| cleared.push(p)),
+            (true, 3)
+        );
+        assert!(!pages.contains_key(&base_page));
+        assert!(!pages.contains_key(&(base_page + 1)));
+        assert!(!pages.contains_key(&(base_page + 2)));
+        assert!(pages.contains_key(&(base_page + 3)));
+        assert_eq!(free.len(), 3);
+        assert_eq!(cleared, vec![base_page, base_page + 1, base_page + 2]);
+    }
+
+    #[test]
+    fn evict_env_parsing_and_stale_loose_page_eligibility() {
+        assert_eq!(evict_frames_from(None), None);
+        assert_eq!(evict_frames_from(Some("")), None);
+        assert_eq!(evict_frames_from(Some("0")), None);
+        assert_eq!(evict_frames_from(Some("abc")), None);
+        assert_eq!(evict_frames_from(Some(" 600 ")), Some(600));
+
+        const PAGES_PER_MIB: usize = ((1 << 20) / PAGE) as usize;
+        assert_eq!(evict_above_from(None), 2048 * PAGES_PER_MIB);
+        assert_eq!(evict_above_from(Some("bad")), 2048 * PAGES_PER_MIB);
+        assert_eq!(evict_above_from(Some("1024")), 1024 * PAGES_PER_MIB);
+        assert_eq!(evict_above_from(Some("0")), 0);
+        assert_eq!(evict_above_from(Some(&usize::MAX.to_string())), usize::MAX);
+
+        let addr = 0x10_0000_u64 * PAGE;
+        let mut backing = vec![0u8; 64];
+        let dummy = Shadow::unbacked(addr, backing.as_mut_ptr(), PAGE, false);
+        let mut held = Held {
+            at: 0,
+            slot: 1,
+            gpu_offset: 0,
+            chunk: None,
+            shadow: dummy,
+            taken: 1,
+            looked: 1,
+            born: 10,
+            serial: 7,
+            fault: 0,
+            owners: 0,
+            theirs: false,
+            view: None,
+            loose: true,
+            named: 100,
+        };
+
+        // Not stale at boundary (100 + 600 == 700), stale at 701.
+        assert!(!is_stale_loose(&held, 7, 700, 600));
+        assert!(is_stale_loose(&held, 7, 701, 600));
+        // Wrong serial, non-loose, owned, theirs, or fault-managed are never evicted here.
+        assert!(!is_stale_loose(&held, 8, 701, 600));
+        held.loose = false;
+        assert!(!is_stale_loose(&held, 7, 701, 600));
+        held.loose = true;
+        held.owners = 1;
+        assert!(!is_stale_loose(&held, 7, 701, 600));
+        held.owners = 0;
+        held.theirs = true;
+        assert!(!is_stale_loose(&held, 7, 701, 600));
+        held.theirs = false;
+        held.fault = 1;
+        assert!(!is_stale_loose(&held, 7, 701, 600));
     }
 
     #[test]
@@ -2544,6 +2889,111 @@ void main() {
         assert_eq!(sizes_sync_mode(None, Some("0")), SizesSync::Off);
         assert_eq!(sizes_sync_mode(Some("1"), Some("0")), SizesSync::Eager);
         assert_eq!(sizes_sync_mode(Some("1"), None), SizesSync::Eager);
+    }
+
+    #[test]
+    fn builder_write_disowns_speculative_view_tail_so_packed_release_keeps_built_bvh() {
+        let addr = 0x10_0000_u64 * PAGE;
+        let base_page = addr / PAGE;
+        let mut backing = vec![0u8; 64];
+        let dummy = Shadow::unbacked(addr, backing.as_mut_ptr(), PAGE, false);
+        let make_held = |slot: usize, view: Option<u64>, owners: u32, theirs: bool| Held {
+            at: slot * PAGE as usize,
+            slot: 1,
+            gpu_offset: slot as u64 * PAGE,
+            chunk: None,
+            shadow: dummy.clone(),
+            taken: 1,
+            looked: 1,
+            born: 1,
+            serial: slot as u64,
+            fault: 0,
+            owners,
+            theirs,
+            view,
+            loose: true,
+            named: 1,
+        };
+        let mut pages = HashMap::new();
+        // 1-page packed structure at `addr` plus 3 speculative `VIEW` tail pages.
+        pages.insert(base_page, make_held(1, Some(addr), 1, true));
+        pages.insert(base_page + 1, make_held(2, Some(addr), 0, false));
+        pages.insert(base_page + 2, make_held(3, Some(addr), 0, false));
+        pages.insert(base_page + 3, make_held(4, Some(addr), 0, false));
+        assert_eq!(adopt_view_tail_pages(&mut pages, addr, base_page), 3);
+
+        // Builder writes a dynamically built BVH overlapping `base_page + 1..=base_page + 2`
+        // (and even touching `base_page` which still has `owners == 1`).
+        let built_at = base_page * PAGE;
+        disown_builder_written_pages(&mut pages, built_at, 3 * PAGE);
+
+        // Page with `owners == 1` stays packed-owned (`theirs = true`, `view = Some(addr)`),
+        // while `owners == 0` speculative tail pages in the written range are disowned.
+        assert!(!pages[&base_page].loose);
+        assert!(pages[&base_page].theirs);
+        assert_eq!(pages[&base_page].view, Some(addr));
+        for p in [base_page + 1, base_page + 2] {
+            assert!(!pages[&p].loose);
+            assert!(!pages[&p].theirs);
+            assert_eq!(pages[&p].view, None);
+        }
+        // Unwritten tail page `base_page + 3` remains adopted by `addr`.
+        assert!(pages[&(base_page + 3)].theirs);
+        assert_eq!(pages[&(base_page + 3)].view, Some(addr));
+
+        // When `addr` streams out, only `base_page` and unwritten `base_page + 3` are freed;
+        // builder-written pages `base_page + 1` and `base_page + 2` survive intact.
+        let mut packed = HashMap::new();
+        packed.insert(addr, Packed { frame: 10, len: PAGE, header: 0x5555 });
+        let mut free = Vec::new();
+        let mut cleared = Vec::new();
+        assert_eq!(
+            release_packed_pages(&mut packed, &mut pages, &mut free, addr, None, |p| cleared.push(p)),
+            (true, 2)
+        );
+        assert!(!pages.contains_key(&base_page));
+        assert!(pages.contains_key(&(base_page + 1)));
+        assert!(pages.contains_key(&(base_page + 2)));
+        assert!(!pages.contains_key(&(base_page + 3)));
+        assert_eq!(cleared, vec![base_page, base_page + 3]);
+    }
+
+    #[test]
+    fn hold_clears_stale_evicted_entry_and_remove_packed_clears_directory_entry() {
+        let Some(mut mem) = Memory::new() else { return };
+        let page = 0x10_0000_u64;
+        let addr = page * PAGE;
+        let mut backing = vec![0u8; 64];
+        let dummy = Shadow::unbacked(addr, backing.as_mut_ptr(), PAGE, false);
+
+        // Stale `evicted` entry must be removed when the page is remapped via `hold()`.
+        mem.evicted.insert(page);
+        assert!(mem.evicted.contains(&page));
+        mem.hold(
+            page,
+            FreePage {
+                slot: 1,
+                gpu_offset: PAGE,
+                chunk: None,
+                at: backing.as_mut_ptr() as usize,
+                shadow: dummy,
+            },
+        );
+        assert!(!mem.evicted.contains(&page), "Memory::hold() must remove stale evicted entry");
+        // Verify directory entry was populated, then cleared by `remove_packed()`.
+        let entry = directory_entry(mem.directory.0, page);
+        // SAFETY: valid directory entry inside `mem.directory`.
+        assert_ne!(unsafe { entry.read_volatile() }, 0);
+        mem.packed.insert(addr, Packed { frame: 1, len: PAGE, header: 0x6666 });
+        let held = mem.pages.get_mut(&page).unwrap();
+        held.owners = 1;
+        held.theirs = true;
+        let epoch_before = mem.directory_dirty_epoch;
+        mem.remove_packed(addr, None);
+        // SAFETY: valid directory entry inside `mem.directory`.
+        assert_eq!(unsafe { entry.read_volatile() }, 0);
+        assert_ne!(mem.directory_dirty_epoch, epoch_before);
+        assert!(!mem.pages.contains_key(&page));
     }
 
     #[test]

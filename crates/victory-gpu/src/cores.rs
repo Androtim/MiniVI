@@ -69,13 +69,112 @@ pub(crate) fn keep_many_on_fast_cores(what: &str) {
     ask(what, 3);
 }
 
-/// The priority our own threads that a frame waits for, and those they share
-/// their work with, run at (`VICTORY_HELPER_PRIORITY=<n>`, a thread priority
-/// from -2 to 2; not given: as made, normal, the submitting thread above
-/// normal). A frame's timeline in the first gameplay area (run timeline,
-/// 2026-11-26) had such threads woken and not running yet for 4-11 ms of its
-/// chain: the listing threads up to 5.4 ms at a time, while the title's own
-/// workers held every processor.
+/// Whether the submitting thread and those it waits for run at a priority the
+/// title's threads do not stand above (`VICTORY_LANE_PRIORITY`, on; `0`: as
+/// before, "above normal" for the submitting thread and "normal" for helpers).
+///
+/// Ported from `ReTerryDavis/ReVIctory` (`cores.rs` and PR #9 `7adf1b9`, GPL-3.0).
+fn lane_priority() -> bool {
+    crate::toggled!("VICTORY_LANE_PRIORITY")
+}
+
+/// What a thread that asked is to the frame, for its priority
+/// ([`lane_priority`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Part {
+    /// The submitting thread.
+    Lane,
+    /// One it or the title waits for.
+    Helper,
+    /// One whose work nothing waits for at once.
+    Beside,
+}
+
+/// The part of the thread `what`.
+fn part_of(what: &str) -> Part {
+    match what {
+        "victory-submit" => Part::Lane,
+        "victory-textures" | "victory-list" | "victory-records" | "victory-views" | "victory-wide-sub" => Part::Beside,
+        _ => Part::Helper,
+    }
+}
+
+/// The priority of a thread that is `part` (Windows' numbers: 0 normal,
+/// 1 above normal, 2 highest).
+fn priority_of(part: Part, raised: bool) -> i32 {
+    match (part, raised) {
+        (Part::Lane, true) => 2,
+        (Part::Lane, false) | (Part::Helper, true) => 1,
+        _ => 0,
+    }
+}
+
+/// The effective Windows thread priority for a registered thread of `part`,
+/// or `None` for threads beside the frame (which keep whatever priority
+/// their owner set).
+///
+/// `VICTORY_HELPER_PRIORITY=<n>` (`explicit`) overrides only `Part::Helper`
+/// so the launcher default (`VICTORY_HELPER_PRIORITY=1`) does not mask
+/// `VICTORY_LANE_PRIORITY` on `victory-submit` (`Part::Lane`).
+fn effective_priority(part: Part, raised: bool, explicit: Option<i32>) -> Option<i32> {
+    match part {
+        Part::Lane => Some(priority_of(Part::Lane, raised)),
+        Part::Helper => Some(explicit.unwrap_or_else(|| priority_of(Part::Helper, raised))),
+        Part::Beside => None,
+    }
+}
+
+/// Cached fastest CPU-set ids and total group-0 CPU-set count.
+fn fast_cpu_sets() -> &'static (Vec<u32>, usize) {
+    static FAST: std::sync::OnceLock<(Vec<u32>, usize)> = std::sync::OnceLock::new();
+    FAST.get_or_init(|| {
+        let sets = cpu_sets();
+        (fast_of(&sets), sets.len())
+    })
+}
+
+/// Pointer and count to pass to `SetThreadSelectedCpuSets`: a null pointer
+/// with count 0 when `sets` is empty (uniform-core processors, where the
+/// thread stays on any processor while still receiving its priority).
+///
+/// Ported from `ReTerryDavis/ReVIctory` PR #9 (`7adf1b9`, GPL-3.0).
+fn selected_cpu_sets_arg(sets: &[u32]) -> (*const u32, u32) {
+    if sets.is_empty() {
+        (std::ptr::null(), 0)
+    } else {
+        (sets.as_ptr(), sets.len() as u32)
+    }
+}
+
+/// Threads that asked: thread id, a handle of each, and what it is to the frame.
+static ASKED: std::sync::Mutex<Vec<(u32, usize, Part)>> = std::sync::Mutex::new(Vec::new());
+
+/// Applies fast-core selection and [`lane_priority`] to all registered threads.
+///
+/// On uniform-core processors (`fast.is_empty()`), passes `(null, 0)` to
+/// `SetThreadSelectedCpuSets` so threads remain free to run on any core while
+/// still receiving their priority (`ReTerryDavis/ReVIctory` PR #9, `7adf1b9`, GPL-3.0).
+pub(crate) fn settle() {
+    use windows_sys::Win32::System::Threading::{SetThreadPriority, SetThreadSelectedCpuSets};
+    if stage() == 0 {
+        return;
+    }
+    let (fast, _) = fast_cpu_sets();
+    let (at, count) = selected_cpu_sets_arg(fast);
+    let raised = lane_priority();
+    let explicit = helper_priority();
+    for &(_, thread, part) in ASKED.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        // SAFETY: a handle kept open, and the system's own set ids (or null/0).
+        unsafe { SetThreadSelectedCpuSets(thread as _, at, count) };
+        if let Some(priority) = effective_priority(part, raised, explicit) {
+            // SAFETY: as above.
+            unsafe { SetThreadPriority(thread as _, priority) };
+        }
+    }
+}
+
+/// The priority our own helper threads run at (`VICTORY_HELPER_PRIORITY=<n>`,
+/// a thread priority from -2 to 2; not given: controlled by [`lane_priority`]).
 fn helper_priority() -> Option<i32> {
     static PRIORITY: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
     *PRIORITY.get_or_init(|| {
@@ -84,8 +183,14 @@ fn helper_priority() -> Option<i32> {
 }
 
 fn ask(what: &str, from: u32) {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, SetThreadSelectedCpuSets};
-    if let Some(priority) = helper_priority() {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, GetCurrentThreadId, OpenThread, SetThreadPriority, THREAD_SET_LIMITED_INFORMATION,
+    };
+    let part = part_of(what);
+    if part == Part::Helper
+        && let Some(priority) = helper_priority()
+    {
         // SAFETY: this thread's own priority.
         let set = unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0;
         tracing::debug!(what, priority, set, "the thread's priority (VICTORY_HELPER_PRIORITY)");
@@ -93,19 +198,40 @@ fn ask(what: &str, from: u32) {
     if stage() < from {
         return;
     }
-    static FAST: std::sync::OnceLock<(Vec<u32>, usize)> = std::sync::OnceLock::new();
-    let (fast, of) = FAST.get_or_init(|| {
-        let sets = cpu_sets();
-        (fast_of(&sets), sets.len())
-    });
-    // All alike (or nothing known): nothing to ask for.
-    if fast.is_empty() {
-        return;
+    let (fast, of) = fast_cpu_sets();
+    // All alike (or nothing known): no processors to ask for, but the thread
+    // is still registered and told its priority ([`lane_priority`]).
+    // (Ported from `ReTerryDavis/ReVIctory` PR #9, `7adf1b9`, GPL-3.0.)
+    // SAFETY: queries the current thread id.
+    let tid = unsafe { GetCurrentThreadId() };
+    let registered = {
+        let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = asked.iter_mut().find(|(id, _, _)| *id == tid) {
+            entry.2 = part;
+            true
+        } else {
+            false
+        }
+    };
+    if !registered {
+        // SAFETY: our own thread; the handle stays open unless deduplicated below.
+        let thread = unsafe { OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, tid) };
+        if thread.is_null() {
+            tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept on the fast cores");
+            return;
+        }
+        let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = asked.iter_mut().find(|(id, _, _)| *id == tid) {
+            entry.2 = part;
+            // SAFETY: duplicate handle opened for an already-registered thread.
+            unsafe { CloseHandle(thread) };
+        } else {
+            asked.push((tid, thread as usize, part));
+        }
     }
-    // SAFETY: our own thread and a list of the system's own set ids.
-    let ok = unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), fast.as_ptr(), fast.len() as u32) };
-    if ok == 0 {
-        tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept on the fast cores");
+    settle();
+    if fast.is_empty() {
+        tracing::info!(what, of, "the processors are all alike: the thread is told its priority only (VICTORY_LANE_PRIORITY)");
     } else {
         tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not)");
     }
@@ -170,5 +296,81 @@ mod tests {
         assert!(fast_of(&[]).is_empty());
         assert!(!cpu_sets().is_empty());
         std::thread::spawn(|| keep_on_fast_cores("test")).join().unwrap();
+    }
+
+    #[test]
+    fn lane_priority_parts_priorities_and_uniform_core_registration() {
+        assert_eq!(part_of("victory-submit"), Part::Lane);
+        assert_eq!(part_of("victory-list"), Part::Beside);
+        assert_eq!(part_of("victory-textures"), Part::Beside);
+        assert_eq!(part_of("victory-records"), Part::Beside);
+        assert_eq!(part_of("victory-views"), Part::Beside);
+        assert_eq!(part_of("victory-wide-sub"), Part::Beside);
+        assert_eq!(part_of("victory-wide"), Part::Helper);
+        assert_eq!(part_of("victory-send"), Part::Helper);
+
+        assert_eq!(priority_of(Part::Lane, true), 2);
+        assert_eq!(priority_of(Part::Lane, false), 1);
+        assert_eq!(priority_of(Part::Helper, true), 1);
+        assert_eq!(priority_of(Part::Helper, false), 0);
+        assert_eq!(priority_of(Part::Beside, true), 0);
+        assert_eq!(priority_of(Part::Beside, false), 0);
+
+        // `VICTORY_HELPER_PRIORITY=1` (launcher default) or `0` must NOT mask
+        // `VICTORY_LANE_PRIORITY` on `Part::Lane`, and must never touch `Part::Beside`.
+        assert_eq!(effective_priority(Part::Lane, true, None), Some(2));
+        assert_eq!(effective_priority(Part::Lane, true, Some(1)), Some(2));
+        assert_eq!(effective_priority(Part::Lane, true, Some(0)), Some(2));
+        assert_eq!(effective_priority(Part::Lane, false, Some(1)), Some(1));
+        assert_eq!(effective_priority(Part::Lane, false, Some(0)), Some(1));
+
+        assert_eq!(effective_priority(Part::Helper, true, None), Some(1));
+        assert_eq!(effective_priority(Part::Helper, false, None), Some(0));
+        assert_eq!(effective_priority(Part::Helper, true, Some(0)), Some(0));
+        assert_eq!(effective_priority(Part::Helper, false, Some(1)), Some(1));
+        assert_eq!(effective_priority(Part::Helper, true, Some(2)), Some(2));
+
+        assert_eq!(effective_priority(Part::Beside, true, None), None);
+        assert_eq!(effective_priority(Part::Beside, true, Some(1)), None);
+        assert_eq!(effective_priority(Part::Beside, false, Some(2)), None);
+
+        let (null_ptr, zero_len) = selected_cpu_sets_arg(&[]);
+        assert!(null_ptr.is_null());
+        assert_eq!(zero_len, 0);
+        let fast = [256u32, 257];
+        let (ptr, len) = selected_cpu_sets_arg(&fast);
+        assert_eq!(ptr, fast.as_ptr());
+        assert_eq!(len, 2);
+
+        // Even on a uniform-core CPU (`fast_of` empty), `keep_on_fast_cores`
+        // registers the calling thread, applies `settle()`, and deduplicates
+        // repeated calls from the same thread by tid.
+        let (tid, applied_priority, count_after_first, count_after_second) = std::thread::spawn(|| {
+            keep_on_fast_cores("victory-submit");
+            let c1 = ASKED.lock().unwrap_or_else(|e| e.into_inner()).len();
+            keep_on_fast_cores("victory-submit");
+            let c2 = ASKED.lock().unwrap_or_else(|e| e.into_inner()).len();
+            // SAFETY: querying our own thread id and priority.
+            let (tid, prio) = unsafe {
+                (
+                    windows_sys::Win32::System::Threading::GetCurrentThreadId(),
+                    windows_sys::Win32::System::Threading::GetThreadPriority(
+                        windows_sys::Win32::System::Threading::GetCurrentThread(),
+                    ),
+                )
+            };
+            (tid, prio, c1, c2)
+        })
+        .join()
+        .unwrap();
+        let asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+        let matches = asked.iter().filter(|(id, _, _)| *id == tid).count();
+        assert_eq!(matches, 1, "repeated ask() on the same thread must deduplicate by tid");
+        assert_eq!(count_after_second, count_after_first, "second ask() on same tid must not append a duplicate entry");
+        assert_eq!(
+            applied_priority,
+            priority_of(Part::Lane, lane_priority()),
+            "Part::Lane priority must reflect VICTORY_LANE_PRIORITY regardless of VICTORY_HELPER_PRIORITY"
+        );
     }
 }
