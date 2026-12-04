@@ -175,6 +175,13 @@ impl Pending {
         for s in &shaders {
             key.update(s.stage.as_bytes());
             key.update(s.hash.as_bytes());
+            // A masked twin (`Shader::masked`) keeps the title shader's hash:
+            // its form tells them apart while the plain key stays unchanged.
+            // Ported from `ReTerryDavis/ReVIctory` PR `#31` (`4a783e4`, GPL-3.0).
+            if let Some(mask) = s.mask {
+                key.update(b"masked");
+                key.update(&mask.position_row.map_or(u64::MAX, u64::from).to_le_bytes());
+            }
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
         let scene_input = scene_input(&shaders);

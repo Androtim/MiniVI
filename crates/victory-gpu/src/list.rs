@@ -2281,6 +2281,53 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
     at
 }
 
+/// Newer lists' `0x470` `OMSetSampleMaskX(mask)`, from the title's state flush:
+/// which samples of each pixel of a 2x2 quad subsequent draws may write, 16
+/// bits per pixel (`PA_SC_AA_MASK_X0Y0_X1Y0` and `_X0Y1_X1Y1`). Titles use
+/// complementary masks to cross-fade between object LODs; ignoring this slot
+/// lets both LODs cover every pixel and causes stippling / z-fighting flicker.
+///
+/// Host targets have one sample, so each pixel is kept by its sample 0 bit
+/// (`victory_shader::emit::quad_pixels`). A host pipeline's `SampleMask` is
+/// uniform across pixels, so draws under a partial mask take their pipeline's
+/// guarded masked twin, whose pixel shader discards excluded pixels via a root
+/// constant (`victory_shader::emit::USER_PIXEL_MASK`,
+/// `State::graphics_pipeline`). Draws without a pixel shader (depth-only) are
+/// left unmasked. The first partial mask is logged once.
+///
+/// `VICTORY_SAMPLE_MASK=0`: ignored, restoring baseline behavior.
+///
+/// Ported from `ReTerryDavis/ReVIctory` PR `#31` (`4a783e4`, GPL-3.0).
+extern "system" fn sample_mask_x(this: This, mask: u64) {
+    if !sample_mask_on() {
+        return;
+    }
+    #[cfg(windows)]
+    with_state(this, |_, s| s.set_sample_mask(mask));
+    #[cfg(not(windows))]
+    let _ = this;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SEEN: AtomicBool = AtomicBool::new(false);
+    if victory_shader::emit::quad_pixels(mask).is_some() && !SEEN.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            mask = format_args!("{mask:#018x}"),
+            "console sample mask active: partial-coverage draws use masked pixel twins (VICTORY_SAMPLE_MASK=0: disabled)"
+        );
+    }
+}
+
+/// Whether the title's sample mask is followed ([`sample_mask_x`]); on unless
+/// `VICTORY_SAMPLE_MASK=0`.
+fn sample_mask_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| sample_mask_switch(std::env::var_os("VICTORY_SAMPLE_MASK").as_deref()))
+}
+
+/// [`sample_mask_on`]'s value for the switch's value. Pure, for testing.
+fn sample_mask_switch(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v != "0")
+}
+
 /// Draw state the host has no use for (root signatures: ours come with
 /// the pipeline; depth order and shading rate hints): any arguments,
 /// nothing returned.
@@ -3030,12 +3077,11 @@ const fn newer_slot(slot: usize) -> usize {
 
 /// Methods only newer titles' lists have. 0x490: the enhanced barrier
 /// `(group count, groups)`, with 16-byte groups `(type, count, barriers)`
-/// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470 `(u64)`,
-/// called from the title's state flush with its result unused.
-/// shortcut: 0x470's purpose is unknown; ignored until a title shows it
-/// matters.
+/// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470 `(u64)` is
+/// `OMSetSampleMaskX`; [`sample_mask_x`] implements its per-quad pixel
+/// coverage.
 const NEWER_METHODS: [(usize, *const ()); 3] = [
-    (142, ignored_state as *const ()),
+    (142, sample_mask_x as *const ()),
     (146, barrier_groups as *const ()),
     (148, allocate_upload as *const ()),
 ];
@@ -3531,5 +3577,28 @@ mod bc_copy_tests {
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(depth), 0);
         assert_eq!(release(uav), 0);
+    }
+
+    /// Newer lists' 0x470 is `OMSetSampleMaskX` ([`sample_mask_x`]); older
+    /// lists have nothing there for it. `VICTORY_SAMPLE_MASK=0` alone turns it
+    /// off.
+    #[test]
+    fn the_sample_mask_is_slot_142_of_newer_lists_and_has_a_switch() {
+        let ours = sample_mask_x as *const ();
+        assert_eq!(NEWER_LIST_FUNCTIONS.0[142], ours);
+        assert_eq!(0x470 / 8, 142);
+        assert!(LIST_FUNCTIONS.0.iter().all(|&f| f != ours));
+        #[cfg(windows)]
+        {
+            // (A written-down list records it in order with its draws.)
+            assert_eq!(NEWER_THIN_FUNCTIONS.0[142], thin::table(true)[142]);
+            assert_ne!(NEWER_THIN_FUNCTIONS.0[142], ours);
+            assert!(THIN_FUNCTIONS.0.iter().all(|&f| f != ours));
+        }
+        assert!(sample_mask_switch(None));
+        for on in ["1", "", "yes"] {
+            assert!(sample_mask_switch(Some(std::ffi::OsStr::new(on))), "{on:?}");
+        }
+        assert!(!sample_mask_switch(Some(std::ffi::OsStr::new("0"))));
     }
 }

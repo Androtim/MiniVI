@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use victory_pipeline::{Cache, Converter};
-use victory_shader::emit::{HostShader, RayQueries, StaticSampler, UserData};
+use victory_shader::emit::{HostShader, PixelMask, RayQueries, StaticSampler, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
@@ -185,15 +185,55 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    host_shader_as(container, None)
+}
+
+/// The translation of a console pixel shader container for draws under the
+/// console's sample mask (`OMSetSampleMaskX`), from the cache when there is
+/// one.
+///
+/// Ported from `ReTerryDavis/ReVIctory` PR `#31` (`4a783e4`, GPL-3.0).
+#[cfg(windows)]
+pub(crate) fn host_shader_masked(container: &[u8], mask: PixelMask) -> Result<HostShader, String> {
+    host_shader_as(container, Some(mask))
+}
+
+fn host_shader_as(container: &[u8], mask: Option<PixelMask>) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| {
+        let run = || victory_shader::emit::translate(c);
+        match mask {
+            Some(mask) => victory_shader::emit::with_pixel_mask(mask, run),
+            None => run(),
+        }
+        .map_err(|e| e.to_string())
+    };
     let shader = match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate),
+        Some(cache) => cached(cache, &mask_key(build(), mask), container, translate),
         None => translate(container),
     }?;
     // Its static samplers into the list every process makes them from.
     #[cfg(windows)]
     crate::pipeline::samplers::know(&shader.static_samplers);
     Ok(shader)
+}
+
+/// The cache's key for a translation in the masked form `mask`
+/// ([`host_shader_masked`]): `key` itself for the plain form (every entry made
+/// before stays valid), else a distinct key for each row the position is read
+/// from, so masked and plain translations never share an entry.
+/// (`VICTORY_SAMPLE_MASK` is not in `TRANSLATOR_ENV_KEYS`: it only selects
+/// whether draws request the masked twin, without changing any translation.)
+///
+/// Ported from `ReTerryDavis/ReVIctory` PR `#31` (`4a783e4`, GPL-3.0).
+fn mask_key(key: [u8; 32], mask: Option<PixelMask>) -> [u8; 32] {
+    let Some(mask) = mask else {
+        return key;
+    };
+    let mut hash = blake3::Hasher::new();
+    hash.update(&key);
+    hash.update(b"pixel program under the console's sample mask");
+    hash.update(&mask.position_row.map_or(u64::MAX, u64::from).to_le_bytes());
+    *hash.finalize().as_bytes()
 }
 
 /// The cache entry's converter: the build and the container in, the
@@ -701,5 +741,28 @@ mod tests {
             translator_env_key_for("VICTORY_NAN_SCRUB", Some("1")),
             translator_env_key_for("VICTORY_NAN_SCRUB", Some("2"))
         );
+    }
+
+    /// The masked form of a pixel program (`host_shader_masked`) has keys of
+    /// its own, one for each row its position is read from, under every build
+    /// and form; the plain one keeps its key.
+    #[test]
+    fn the_masked_form_never_shares_a_key_with_the_plain_one() {
+        let rows = [None, Some(0), Some(1), Some(2)];
+        let mut seen = Vec::new();
+        for build in [[7u8; 32], [8u8; 32]] {
+            for settings in [0u8, 1u8] {
+                let mut plain = build;
+                plain[0] = settings;
+                assert_eq!(mask_key(plain, None), plain);
+                seen.push(plain);
+                for position_row in rows {
+                    seen.push(mask_key(plain, Some(PixelMask { position_row })));
+                }
+            }
+        }
+        for (i, k) in seen.iter().enumerate() {
+            assert!(seen[..i].iter().all(|other| other != k), "key {i} is another's");
+        }
     }
 }
