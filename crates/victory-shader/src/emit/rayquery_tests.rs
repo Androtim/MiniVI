@@ -2860,7 +2860,7 @@ fn callback_blocks_inner_wave32_waterfall_and_guarded_scratch_mov_validate_with_
     );
     assert!(!dxil_bad1.is_empty());
 
-    // Negative 2: restoring outer `search_blk` EXEC instead of `cb_head` entry EXEC -> Invariant 4 bails.
+    // Negative 2: restoring outer `search_blk` EXEC instead of `cb_head` entry EXEC -> EXEC-subset invariant bails.
     let n_wrong_exec = make_prog(false, true);
     let (dxil_bad2, rq_bad2) = lowered_native(&n_wrong_exec);
     assert_eq!(rq_bad2.lifted, [0, 0], "restoring outer search_blk EXEC instead of cb_head EXEC must bail");
@@ -2868,7 +2868,7 @@ fn callback_blocks_inner_wave32_waterfall_and_guarded_scratch_mov_validate_with_
         rq_bad2
             .why
             .as_deref()
-            .is_some_and(|w| w.contains("CallbackKind::Blocks move reach differs from entry")),
+            .is_some_and(|w| w.contains("callback widens EXEC outside non-opaque entry mask")),
         "unexpected bail reason: {:?}",
         rq_bad2.why
     );
@@ -5865,6 +5865,174 @@ fn post_merge_mov_clobbering_opaque_hit_tmax_or_state_bails() {
             Mode::InlineUnguardedClobberOpaqueState => {
                 w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
                 w.push(vop1(0x01, 32, c_int(3))); // post-merge unguarded clobber v32 = 3!
+            }
+        }
+
+        if is_state_mode {
+            let miss_word = w.len();
+            patch_branch_rel(&mut w, br_miss, 0x08, miss_word);
+            w.push(sop1(0x03, 126, 17)); // s_mov_b32 exec_lo, s17
+            w.push(vopc(0xC5, c_int(3), 32)); // v_cmp_ne_u32 vcc_lo, 3, v32
+            w.push(vop1(0x01, 14, vgpr(14)));
+            w.push(vop1(0x01, 15, vgpr(15)));
+            w.push(vop1(0x01, 13, vgpr(13)));
+            w.push(vop1(0x01, 3, vgpr(3)));
+            w.push(vop1(0x01, 32, vgpr(32)));
+            w.push(vop1(0x01, 33, vgpr(33)));
+            w.push(sop2(0x00, 20, 20, 128 + 1));
+            w.push(sopc(0x0A, 20, 128 + 2));
+            emit_branch_rel(&mut w, 0x05, loop_hdr_word);
+        } else {
+            push_bvh64_latch(&mut w, loop_hdr_word, br_miss);
+        }
+
+        w.extend(buffer_store_dword(3, 12));
+        w.extend(buffer_store_dword(33, 12));
+        w.push(0xBF81_0000);
+        let prog = NativeProgram { vgprs: 48, ..native(&w) };
+        let (dxil, rq) = lowered_native(&prog);
+        assert_eq!(
+            rq.lifted, [0, 0],
+            "{label} must bail, why={:?}",
+            rq.why
+        );
+        assert!(
+            rq.why.as_deref().is_some_and(|s| s.contains(expected_why)),
+            "{label}: expected skip reason containing {expected_why:?}, got {:?}",
+            rq.why
+        );
+        assert!(!dxil.is_empty());
+    }
+}
+
+#[test]
+fn in_callback_exec_widening_clobbering_opaque_hit_bails() {
+    let _g = HwRt::on(true);
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        BlocksWidenClobberOpaqueTmax,
+        BlocksWidenClobberOpaqueState,
+        BlocksWidenOrSaveexecClobberOpaqueTmax,
+        BlocksWidenWrexecOuterClobberOpaqueTmax,
+        InlineAliasedSaveexecRestoreTmax,
+        InlineAliasedSaveexecRestoreState,
+    }
+
+    for (mode, label, expected_why) in [
+        (
+            Mode::BlocksWidenClobberOpaqueTmax,
+            "CallbackKind::Blocks s_mov_b32 exec_lo, s18 clobbering opaque tmax",
+            "callback widens EXEC outside non-opaque entry mask",
+        ),
+        (
+            Mode::BlocksWidenClobberOpaqueState,
+            "CallbackKind::Blocks s_mov_b32 exec_lo, s18 clobbering opaque accept_first_hit state",
+            "callback widens EXEC outside non-opaque entry mask",
+        ),
+        (
+            Mode::BlocksWidenOrSaveexecClobberOpaqueTmax,
+            "CallbackKind::Blocks s_or_saveexec_b32 s19, s18 clobbering opaque tmax",
+            "callback widens EXEC outside non-opaque entry mask",
+        ),
+        (
+            Mode::BlocksWidenWrexecOuterClobberOpaqueTmax,
+            "CallbackKind::Blocks s_andn2_wrexec_b32 s22, s18 widening to opaque lanes",
+            "callback widens EXEC outside non-opaque entry mask",
+        ),
+        (
+            Mode::InlineAliasedSaveexecRestoreTmax,
+            "CallbackKind::Inline aliased s21=s18 closing inner saveexec + Pattern B tmax",
+            "inner EXEC restore in inline callback does not match saved inner EXEC",
+        ),
+        (
+            Mode::InlineAliasedSaveexecRestoreState,
+            "CallbackKind::Inline aliased s21=s18 closing inner saveexec + Pattern B state",
+            "inner EXEC restore in inline callback does not match saved inner EXEC",
+        ),
+    ] {
+        let mut w = Vec::new();
+        push_bvh64_preheader(&mut w);
+        let is_state_mode = matches!(
+            mode,
+            Mode::BlocksWidenClobberOpaqueState | Mode::InlineAliasedSaveexecRestoreState
+        );
+        if is_state_mode {
+            w.push(vop1(0x01, 32, c_int(3))); // v32 = v_state = 3
+        }
+        w.push(s_mov_b32(20, 128));
+        let (loop_hdr_word, br_miss) = push_bvh64_loop_to_tri_hit(&mut w);
+
+        // Pre-callback opaque-hit update before `ni: v_cmpx_ne_u32 exec_lo, 1, v34`.
+        if is_state_mode {
+            w.push(vopc(0xC2, c_int(1), 34)); // v_cmp_eq_u32 vcc_lo, 1, v34 (opaque?)
+            w.extend(vop3(0x101, 32, c_int(3), c_int(0), 106)); // v_cndmask_b32_e64 v32, 3, 0, vcc_lo
+        } else {
+            w.push(vop1(0x01, 40, vgpr(3))); // v40 = v3_hdr (pre-hit tmax)
+            w.push(vopc(0xC2, c_int(1), 34)); // v_cmp_eq_u32 vcc_lo, 1, v34 (opaque?)
+            w.push(vop2(0x01, 3, vgpr(3), 28)); // v_cndmask_b32 v3, v3, v28, vcc_lo
+        }
+
+        w.push(sop1(0x03, 18, 126)); // s18 = exec_lo (search_exec)
+        if matches!(
+            mode,
+            Mode::InlineAliasedSaveexecRestoreTmax | Mode::InlineAliasedSaveexecRestoreState
+        ) {
+            w.push(sop1(0x03, 21, 18)); // s21 = s18 (aliased outer search_exec!)
+        }
+        w.push(vopc(0xD5, c_int(1), 34)); // v_cmpx_ne_u32 exec_lo, 1, v34 (ni_exec_bool)
+
+        match mode {
+            Mode::BlocksWidenClobberOpaqueTmax => {
+                let br_merge = w.len();
+                w.push(sopp(0x08, 0)); // s_cbranch_execz -> tri_merge_block
+                w.push(sop1(0x03, 126, 18)); // widens EXEC back to search_exec!
+                w.push(vop1(0x01, 3, vgpr(40))); // clobbers opaque-hit tmax!
+                let merge_word = w.len();
+                patch_branch_rel(&mut w, br_merge, 0x08, merge_word);
+                w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+            }
+            Mode::BlocksWidenClobberOpaqueState => {
+                let br_merge = w.len();
+                w.push(sopp(0x08, 0)); // s_cbranch_execz -> tri_merge_block
+                w.push(sop1(0x03, 126, 18)); // widens EXEC back to search_exec!
+                w.push(vop1(0x01, 32, c_int(3))); // clobbers opaque-hit accept_first_hit state!
+                let merge_word = w.len();
+                patch_branch_rel(&mut w, br_merge, 0x08, merge_word);
+                w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+            }
+            Mode::BlocksWidenOrSaveexecClobberOpaqueTmax => {
+                let br_merge = w.len();
+                w.push(sopp(0x08, 0)); // s_cbranch_execz -> tri_merge_block
+                w.push(sop1(0x3D, 19, 18)); // s_or_saveexec_b32 s19, s18 (widens EXEC!)
+                w.push(vop1(0x01, 3, vgpr(40))); // clobbers opaque-hit tmax!
+                w.push(sop1(0x03, 126, 19)); // s_mov_b32 exec_lo, s19
+                let merge_word = w.len();
+                patch_branch_rel(&mut w, br_merge, 0x08, merge_word);
+                w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+            }
+            Mode::BlocksWidenWrexecOuterClobberOpaqueTmax => {
+                let br_merge = w.len();
+                w.push(sopp(0x08, 0)); // s_cbranch_execz -> tri_merge_block
+                w.push(sop1(0x47, 22, 18)); // s_andn2_wrexec_b32 s22, s18 (activates opaque lanes!)
+                w.push(vop1(0x01, 3, vgpr(40))); // clobbers opaque-hit tmax!
+                let merge_word = w.len();
+                patch_branch_rel(&mut w, br_merge, 0x08, merge_word);
+                w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+            }
+            Mode::InlineAliasedSaveexecRestoreTmax => {
+                w.push(sop1(0x3C, 19, 106)); // s_and_saveexec_b32 s19, vcc_lo
+                w.push(sop1(0x03, 126, 21)); // s_mov_b32 exec_lo, s21 (widens to search_exec!)
+                w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0))); // vcc_lo = (v0 != 0)
+                w.push(vop2(0x01, 3, vgpr(40), 28)); // v_cndmask_b32 v3, v40, v28, vcc_lo
+                w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+            }
+            Mode::InlineAliasedSaveexecRestoreState => {
+                w.push(sop1(0x3C, 19, 106)); // s_and_saveexec_b32 s19, vcc_lo
+                w.push(sop1(0x03, 126, 21)); // s_mov_b32 exec_lo, s21 (widens to search_exec!)
+                w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0))); // vcc_lo = (v0 != 0)
+                w.extend(vop3(0x101, 32, c_int(3), c_int(0), 106)); // v_cndmask_b32_e64 v32, 3, 0, vcc_lo
+                w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
             }
         }
 

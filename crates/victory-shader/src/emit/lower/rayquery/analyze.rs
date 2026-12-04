@@ -3976,19 +3976,68 @@ fn find_triangle_hit_info(
         ni_inst.write(Reg::S(crate::ir::EXEC)),
         ni_inst.write(Reg::S(crate::ir::EXEC + 1)),
     );
+    let Some(ce) = ni_exec_bool else {
+        return Err("cannot resolve non-opaque callback entry EXEC mask".to_owned());
+    };
+    // Enforce the callback `EXEC`-subset invariant: every `EXEC` write inside
+    // `cb_inst_sites` must stay within `ce` (so a callback can never widen `EXEC`
+    // back onto opaque-hit lanes while `st.guards[b][i]` becomes `None`).
+    for &site in &cb_inst_sites {
+        let inst = ir.inst(site);
+        let writes_exec = inst.writes.iter().any(|&(r, _)| {
+            r == Reg::S(crate::ir::EXEC) || (p.wave64 && r == Reg::S(crate::ir::EXEC + 1))
+        });
+        if !writes_exec {
+            continue;
+        }
+        let Some(ew_lo) = inst.write(Reg::S(crate::ir::EXEC)) else {
+            return Err("callback widens EXEC outside non-opaque entry mask".to_owned());
+        };
+        let ew_hi = if p.wave64 {
+            let Some(h) = inst.write(Reg::S(crate::ir::EXEC + 1)) else {
+                return Err("callback widens EXEC outside non-opaque entry mask".to_owned());
+            };
+            Some(h)
+        } else {
+            None
+        };
+        let mut on_stack = Vec::new();
+        let mut steps = 0usize;
+        if !cb_mask_within_ce(
+            p,
+            st,
+            ir,
+            &cb_site_set,
+            &cb_block_set,
+            ce,
+            ew_lo,
+            ew_hi,
+            &mut on_stack,
+            &mut steps,
+        ) {
+            return Err("callback widens EXEC outside non-opaque entry mask".to_owned());
+        }
+    }
+    let cb_exec_within_entry = |inst: &Inst| -> bool {
+        exec_mask_of(
+            inst.read(Reg::S(crate::ir::EXEC)),
+            inst.read(Reg::S(crate::ir::EXEC + 1)),
+        )
+        .is_some_and(|se| !st.bools.meet(&[(se, true), (ce, false)]))
+    };
     let search_exec = exec_mask_of(
         ni_inst.read(Reg::S(crate::ir::EXEC)),
         ni_inst.read(Reg::S(crate::ir::EXEC + 1)),
     );
     let cb_active_bool = match &cb_kind {
         CallbackKind::Blocks { blocks, .. } => blocks.first().and_then(|&b| {
-            if ni_exec_bool.is_some_and(|ce| !st.bools.meet(&[(st.reach[b], true), (ce, false)])) {
+            if !st.bools.meet(&[(st.reach[b], true), (ce, false)]) {
                 Some(st.reach[b])
             } else {
-                ni_exec_bool
+                Some(ce)
             }
         }),
-        CallbackKind::Inline { .. } => inline_entry_guard.or(ni_exec_bool),
+        CallbackKind::Inline { .. } => inline_entry_guard.or(Some(ce)),
     };
     let is_cb_or_merge_phi = |val: Value| -> bool {
         is_blocks_cb
@@ -3998,18 +4047,22 @@ fn find_triangle_hit_info(
                 .is_some_and(|&(b, _)| cb_block_set.contains(&b) || b == tri_merge_block)
     };
     let is_cb_entry_guard = |ds: Site, di: &Inst, g: Option<Bool>| -> bool {
-        g.is_none()
-            || (cb_site_set.contains(&ds)
-                && match &cb_kind {
-                    CallbackKind::Inline { .. } => g == inline_entry_guard,
-                    CallbackKind::Blocks { .. } => ni_exec_bool.is_some_and(|ce| {
-                        g == Some(ce)
-                            || exec_mask_of(
-                                di.read(Reg::S(crate::ir::EXEC)),
-                                di.read(Reg::S(crate::ir::EXEC + 1)),
-                            ) == Some(ce)
-                    }),
-                })
+        if cb_site_set.contains(&ds) {
+            cb_exec_within_entry(di)
+                && (g.is_none()
+                    || match &cb_kind {
+                        CallbackKind::Inline { .. } => g == inline_entry_guard,
+                        CallbackKind::Blocks { .. } => {
+                            g == Some(ce)
+                                || exec_mask_of(
+                                    di.read(Reg::S(crate::ir::EXEC)),
+                                    di.read(Reg::S(crate::ir::EXEC + 1)),
+                                ) == Some(ce)
+                        }
+                    })
+        } else {
+            g.is_none()
+        }
     };
     let is_unguarded_or_inline_entry = |val: Value| -> bool {
         let Some(&ds) = ir.def_inst.get(&val) else {
@@ -4234,8 +4287,9 @@ fn find_triangle_hit_info(
                     return true;
                 }
                 let di = ir.inst(ds);
-                if st.guards[ds.0][ds.1].is_some()
-                    && !read_old_dst(di, v).is_some_and(check_old)
+                if !cb_exec_within_entry(di)
+                    || (st.guards[ds.0][ds.1].is_some()
+                        && !read_old_dst(di, v).is_some_and(check_old))
                 {
                     return false;
                 }
@@ -4838,9 +4892,12 @@ fn find_triangle_hit_info(
     let mut pattern_b_cndmasks: HashSet<(Value, u8, Value)> = HashSet::new();
     let mut pattern_b_state_cndmasks: HashSet<Value> = HashSet::new();
     let pattern_b_guard_ok = |s: Site, g: Option<Bool>| -> bool {
-        g.is_none()
-            || (cb_site_set.contains(&s)
-                && (g == inline_entry_guard || (is_blocks_cb && g == ni_exec_bool)))
+        if cb_site_set.contains(&s) {
+            cb_exec_within_entry(ir.inst(s))
+                && (g.is_none() || g == inline_entry_guard || (is_blocks_cb && g == Some(ce)))
+        } else {
+            g.is_none()
+        }
     };
     for &site in cb_inst_sites.iter().rev() {
         let inst = ir.inst(site);
@@ -5105,6 +5162,7 @@ fn find_triangle_hit_info(
         if !cb_dominates_merge(site.0) {
             return Ok(SiteDecision::NonDominating);
         }
+        let site_inst = ir.inst(site);
         if st.reach[site.0] != st.reach[cb_head] {
             let mut reach_meets = crate::structure::Meets::default();
             let implies_cb_head = !st.bools.meet_seen(
@@ -5115,31 +5173,31 @@ fn find_triangle_hit_info(
                 &[(st.reach[cb_head], true), (st.reach[site.0], true)],
                 &mut reach_meets,
             );
-            let site_inst = ir.inst(site);
             let site_exec = exec_mask_of(
                 site_inst.read(Reg::S(crate::ir::EXEC)),
                 site_inst.read(Reg::S(crate::ir::EXEC + 1)),
             );
             let unguarded = st.guards[site.0][site.1].is_none()
-                || ni_exec_bool.is_some_and(|ce| {
-                    site_exec == Some(ce) || st.guards[site.0][site.1] == Some(ce)
-                });
-            let exec_matches_entry = ni_exec_bool.is_some_and(|ce| {
-                site_exec.is_some_and(|se| {
-                    se == ce
-                        || (se == st.reach[cb_head]
-                            && !st.bools.meet_seen(&[(se, true), (ce, false)], &mut reach_meets))
-                })
+                || site_exec == Some(ce)
+                || st.guards[site.0][site.1] == Some(ce);
+            let exec_matches_entry = site_exec.is_some_and(|se| {
+                se == ce
+                    || (se == st.reach[cb_head]
+                        && !st.bools.meet_seen(&[(se, true), (ce, false)], &mut reach_meets))
             });
             if implies_cb_head && non_vacuous && unguarded && exec_matches_entry {
                 return Ok(SiteDecision::Commit(CommitDecision::Always));
             }
             return Err("CallbackKind::Blocks move reach differs from entry".to_owned());
         }
+        if !cb_exec_within_entry(site_inst) {
+            return Err(
+                "CallbackKind::Blocks move EXEC exceeds non-opaque entry mask".to_owned(),
+            );
+        }
         match st.guards[site.0][site.1] {
             None => {
-                let implies_nonop = ni_exec_bool
-                    .is_some_and(|ce| !st.bools.meet(&[(st.reach[site.0], true), (ce, false)]));
+                let implies_nonop = !st.bools.meet(&[(st.reach[site.0], true), (ce, false)]);
                 if implies_nonop {
                     Ok(SiteDecision::Commit(CommitDecision::Always))
                 } else {
@@ -5147,14 +5205,13 @@ fn find_triangle_hit_info(
                 }
             }
             Some(gb)
-                if ni_exec_bool.is_some_and(|ce| {
-                    let site_inst = ir.inst(site);
+                if {
                     let site_exec = exec_mask_of(
                         site_inst.read(Reg::S(crate::ir::EXEC)),
                         site_inst.read(Reg::S(crate::ir::EXEC + 1)),
                     );
                     site_exec == Some(ce) || gb == ce
-                }) =>
+                } =>
             {
                 // Under `without_skips` (Case 1b), every lane in `search_blk` enters `cb_head`
                 // with `EXEC` narrowed to `ni_exec_bool`; that entry mask itself is unguarded
@@ -5419,6 +5476,9 @@ fn find_triangle_hit_info(
         // Defer reach/guard validation until after target filtering so internal
         // scratch/flag moves (e.g. `v_mov_b32 v_flag, 0`) skip cleanly.
         let inline_site_decision = |s: Site, err_msg: &str| -> Result<SiteDecision, String> {
+            if !cb_exec_within_entry(ir.inst(s)) {
+                return Err("inline callback EXEC exceeds non-opaque entry mask".to_owned());
+            }
             let g = st.guards[s.0][s.1];
             if g == inline_entry_guard {
                 Ok(SiteDecision::Commit(CommitDecision::Always))
@@ -5880,7 +5940,7 @@ fn find_triangle_hit_info(
                     || validated_state_merge_phis.contains(&sov_p)
             });
             let preserves_old_state_ok = match g {
-                None if in_cb && is_blocks_cb => true,
+                None if in_cb && is_blocks_cb && cb_exec_within_entry(inst) => true,
                 None => read_old_dst(inst, w)
                     .is_some_and(|ov| plain_const_val(ir, st, ov) == Some(3) || is_old_state_val(ov)),
                 Some(_) if in_cb && is_cb_entry_guard(site, inst, g) => {
@@ -6084,7 +6144,7 @@ fn find_triangle_hit_info(
                                 || is_validated_attr_val(sov_p, k, hp)
                         });
                         let preserves_old_dst_ok = match g {
-                            None if in_cb && is_blocks_cb => true,
+                            None if in_cb && is_blocks_cb && cb_exec_within_entry(inst) => true,
                             None => read_old_dst(inst, w).is_some_and(|ov| is_old_val(ov, hp, k)),
                             Some(_) if in_cb && is_cb_entry_guard(site, inst, g) => {
                                 read_old_dst(inst, w)
@@ -6847,21 +6907,51 @@ fn extract_callback_region(
 
     // Helper: finds the saved EXEC register & exact SSA value just before `ni` (in `search_blk`,
     // or unique predecessor tail if split right before `v_cmpx_ne_u32`).
-    let find_saved_exec = |insts: &[Inst]| -> Option<(u8, Value)> {
+    let expected_mov = if p.wave64 { "s_mov_b64" } else { "s_mov_b32" };
+    let expected_and_saveexec = if p.wave64 {
+        "s_and_saveexec_b64"
+    } else {
+        "s_and_saveexec_b32"
+    };
+    let expected_andn1_saveexec = if p.wave64 {
+        "s_andn1_saveexec_b64"
+    } else {
+        "s_andn1_saveexec_b32"
+    };
+    let saved_dst_of = |ins: &Inst| -> Option<(u8, Value, Option<Value>)> {
+        let Fields::Sop {
+            dst: Some(Operand::Scalar { code: sr, .. }),
+            ..
+        } = &ins.fields
+        else {
+            return None;
+        };
+        if *sr == EXEC || *sr == EXEC + 1 || *sr == crate::gfx10::NULL {
+            return None;
+        }
+        let lo = ins.write(Reg::S(*sr))?;
+        let hi = if p.wave64 {
+            Some(ins.write(Reg::S(*sr + 1))?)
+        } else {
+            None
+        };
+        Some((*sr, lo, hi))
+    };
+    let find_saved_exec = |insts: &[Inst]| -> Option<(u8, Value, Option<Value>)> {
         for ins in insts.iter().rev() {
-            if matches!(
-                ins.name(),
-                "s_mov_b32" | "s_mov_b64" | "s_and_saveexec_b32" | "s_and_saveexec_b64"
-            ) && ins.reads.iter().any(|&(r, _)| r == Reg::S(EXEC))
-                && let Some((sr, wv)) = ins.writes.iter().find_map(|&(r, w)| match r {
-                    Reg::S(sr) if sr != EXEC && sr != EXEC + 1 => Some((sr, w)),
-                    _ => None,
-                })
+            if (ins.name() == expected_mov || ins.name() == expected_and_saveexec)
+                && ins.read(Reg::S(EXEC)).is_some()
+                && (!p.wave64 || ins.read(Reg::S(EXEC + 1)).is_some())
+                && let Some(saved) = saved_dst_of(ins)
             {
-                return Some((sr, wv));
+                return Some(saved);
             }
             // If EXEC was written by an instruction that did not save it, stop looking further back.
-            if ins.writes.iter().any(|&(r, _)| r == Reg::S(EXEC)) {
+            if ins
+                .writes
+                .iter()
+                .any(|&(r, _)| r == Reg::S(EXEC) || (p.wave64 && r == Reg::S(EXEC + 1)))
+            {
                 break;
             }
         }
@@ -6873,16 +6963,15 @@ fn extract_callback_region(
     if ni + 1 == blk.insts.len()
         && let crate::ir::Exit::Jump(cb_entry) = blk.exit
         && loop_blocks.contains(&cb_entry)
-        && let Some((saved_sr, saved_val)) = find_saved_exec(&blk.insts[..ni])
+        && let Some((saved_sr, saved_val, saved_hi)) = find_saved_exec(&blk.insts[..ni])
     {
         let is_restore_block = |b: usize| -> bool {
             p.blocks[b].insts.iter().any(|ins| {
-                matches!(ins.name(), "s_mov_b32" | "s_mov_b64")
-                    && ins.writes.iter().any(|&(r, _)| r == Reg::S(EXEC))
-                    && ins
-                        .reads
-                        .iter()
-                        .any(|&(r, rv)| r == Reg::S(saved_sr) && rv == saved_val)
+                ins.name() == expected_mov
+                    && ins.write(Reg::S(EXEC)).is_some()
+                    && (!p.wave64 || ins.write(Reg::S(EXEC + 1)).is_some())
+                    && ins.read(Reg::S(saved_sr)) == Some(saved_val)
+                    && (!p.wave64 || ins.read(Reg::S(saved_sr + 1)) == saved_hi)
             })
         };
         let mut merge_found: Option<usize> = None;
@@ -6954,7 +7043,7 @@ fn extract_callback_region(
     }
 
     // Case 2: Inline predicated callback inside `search_blk` up to the matching
-    // `s_mov_b32/b64 exec, saved` (skipping any inner nested EXEC save/restores!).
+    // `s_mov_b32/b64 exec, saved` (strictly matching nested inner saved EXEC pairs!).
     if search_blk == latch {
         return Err("inline non-opaque callback inside loop latch block".to_owned());
     }
@@ -6966,44 +7055,91 @@ fn extract_callback_region(
             None
         }
     });
-    let mut exec_depth = 0usize;
+    let expected_xor = if p.wave64 { "s_xor_b64" } else { "s_xor_b32" };
+    let expected_andn2 = if p.wave64 { "s_andn2_b64" } else { "s_andn2_b32" };
+    let mut exec_stack: Vec<(u8, Value, Option<Value>)> = Vec::new();
     let mut end_idx = None;
     for i in ni + 1..blk.insts.len() {
         let inst = &blk.insts[i];
-        let writes_exec = inst.writes.iter().any(|&(r, _)| r == Reg::S(EXEC));
+        let writes_exec = inst
+            .writes
+            .iter()
+            .any(|&(r, _)| r == Reg::S(EXEC) || (p.wave64 && r == Reg::S(EXEC + 1)));
         if !writes_exec {
             continue;
         }
-        if inst.name().contains("saveexec") {
-            exec_depth += 1;
+        if inst.name() == expected_and_saveexec || inst.name() == expected_andn1_saveexec {
+            let Some(saved_entry) = saved_dst_of(inst) else {
+                return Err(
+                    "inner saveexec in inline callback has no saved register".to_owned(),
+                );
+            };
+            exec_stack.push(saved_entry);
             continue;
         }
-        if matches!(inst.name(), "s_mov_b32" | "s_mov_b64") {
-            if let Some((sr, sv)) = saved_exec {
-                if inst
-                    .reads
-                    .iter()
-                    .any(|&(r, rv)| r == Reg::S(sr) && rv == sv)
-                {
-                    if exec_depth != 0 {
-                        return Err("outer EXEC restored before inner EXEC save/restore closed".to_owned());
-                    }
-                    end_idx = Some(i);
-                    break;
+        let reads_saved = |reg: u8, lo: Value, hi: Option<Value>| -> bool {
+            inst.read(Reg::S(reg)) == Some(lo)
+                && (!p.wave64 || inst.read(Reg::S(reg + 1)) == hi)
+        };
+        if inst.name() == expected_mov {
+            if inst.write(Reg::S(EXEC)).is_none()
+                || (p.wave64 && inst.write(Reg::S(EXEC + 1)).is_none())
+            {
+                return Err("partial EXEC write inside inline callback".to_owned());
+            }
+            let Some((sr, sv, sv_hi)) = saved_exec else {
+                return Err(
+                    "EXEC restored inside inline callback without an identified outer save register"
+                        .to_owned(),
+                );
+            };
+            if reads_saved(sr, sv, sv_hi) {
+                if !exec_stack.is_empty() {
+                    return Err(
+                        "outer EXEC restored before inner EXEC save/restore closed".to_owned(),
+                    );
                 }
-                if exec_depth == 0 {
-                    return Err("EXEC overwritten inside inline callback without restoring outer saved EXEC".to_owned());
-                }
-                exec_depth -= 1;
-            } else if saved_exec.is_some() && exec_depth > 0 {
-                exec_depth -= 1;
-            } else if saved_exec.is_some() {
                 end_idx = Some(i);
                 break;
-            } else {
-                return Err("EXEC restored inside inline callback without an identified outer save register".to_owned());
             }
-        } else if exec_depth == 0 && !inst.name().starts_with("v_cmpx") {
+            let Some(&(inner_sr, inner_sv, inner_hi)) = exec_stack.last() else {
+                return Err(
+                    "EXEC overwritten inside inline callback without restoring outer saved EXEC"
+                        .to_owned(),
+                );
+            };
+            if !reads_saved(inner_sr, inner_sv, inner_hi) {
+                return Err(
+                    "inner EXEC restore in inline callback does not match saved inner EXEC"
+                        .to_owned(),
+                );
+            }
+            exec_stack.pop();
+        } else if (inst.name() == expected_xor || inst.name() == expected_andn2)
+            && let Some(&(inner_sr, inner_sv, inner_hi)) = exec_stack.last()
+            && let Fields::Sop { src, .. } = &inst.fields
+            && src.len() >= 2
+        {
+            let is_exec_op = |op: &Operand| {
+                matches!(*op, Operand::Scalar { code, .. } if code == EXEC)
+            };
+            let is_inner_op = |op: &Operand| {
+                matches!(*op, Operand::Scalar { code, .. } if code == inner_sr)
+                    && reads_saved(inner_sr, inner_sv, inner_hi)
+            };
+            let valid_else_flip = if inst.name() == expected_andn2 {
+                is_inner_op(&src[0]) && is_exec_op(&src[1])
+            } else {
+                (is_inner_op(&src[0]) && is_exec_op(&src[1]))
+                    || (is_exec_op(&src[0]) && is_inner_op(&src[1]))
+            };
+            if !valid_else_flip {
+                return Err(format!(
+                    "untracked EXEC write {} inside inline callback",
+                    inst.name()
+                ));
+            }
+        } else if !inst.name().starts_with("v_cmpx") {
             return Err(format!(
                 "untracked EXEC write {} inside inline callback",
                 inst.name()
@@ -7021,6 +7157,222 @@ fn extract_callback_region(
         search_blk,
         sites,
     ))
+}
+
+/// Proves inductively that a callback lane mask `(lo, hi)` stays within the
+/// non-opaque callback entry mask `ce`, using `st.bools` first and falling back
+/// to structural co-induction over callback-internal PHIs and narrowing/subset-
+/// preserving scalar EXEC ops (e.g., inner waterfall loops).
+#[allow(clippy::too_many_arguments)]
+fn cb_mask_within_ce(
+    p: &Program,
+    st: &crate::structure::Structured,
+    ir: &IrIndex<'_>,
+    cb_site_set: &HashSet<Site>,
+    cb_block_set: &HashSet<usize>,
+    ce: Bool,
+    lo: Value,
+    hi: Option<Value>,
+    on_stack: &mut Vec<(Value, Option<Value>)>,
+    steps: &mut usize,
+) -> bool {
+    if *steps >= 128 {
+        return false;
+    }
+    *steps += 1;
+    let hi = if p.wave64 {
+        let Some(hv) = hi else {
+            return false;
+        };
+        Some(hv)
+    } else {
+        None
+    };
+    if let Some(mb) = st.mask_bits(lo, hi)
+        && !st.bools.meet(&[(mb, true), (ce, false)])
+    {
+        return true;
+    }
+    let key = (lo, hi);
+    if on_stack.contains(&key) {
+        return true;
+    }
+    on_stack.push(key);
+    let res = 'eval: {
+        // 1. Callback-internal PHI (e.g. inner waterfall loop EXEC / remaining-lanes PHI).
+        if let Some(&(pb, pi)) = ir.def_phi.get(&lo) {
+            if !cb_block_set.contains(&pb) {
+                break 'eval false;
+            }
+            let hi_phi = if let Some(hv) = hi {
+                let Some(&(hpb, hpi)) = ir.def_phi.get(&hv) else {
+                    break 'eval false;
+                };
+                if hpb != pb {
+                    break 'eval false;
+                }
+                Some(&p.blocks[pb].phis[hpi])
+            } else {
+                None
+            };
+            let lo_phi = &p.blocks[pb].phis[pi];
+            let mut checked_any = false;
+            for (idx, (&pred, &lo_arg)) in p.blocks[pb].preds.iter().zip(&lo_phi.args).enumerate()
+            {
+                if ir.rpo[pred] == usize::MAX {
+                    continue;
+                }
+                checked_any = true;
+                let hi_arg = if let Some(hp) = hi_phi {
+                    let Some(&ha) = hp.args.get(idx) else {
+                        break 'eval false;
+                    };
+                    Some(ha)
+                } else {
+                    None
+                };
+                if !cb_mask_within_ce(
+                    p,
+                    st,
+                    ir,
+                    cb_site_set,
+                    cb_block_set,
+                    ce,
+                    lo_arg,
+                    hi_arg,
+                    on_stack,
+                    steps,
+                ) {
+                    break 'eval false;
+                }
+            }
+            break 'eval checked_any;
+        }
+
+        // 2. Callback-internal instruction writing a lane mask.
+        let Some(&ds) = ir.def_inst.get(&lo) else {
+            break 'eval false;
+        };
+        if !cb_site_set.contains(&ds) {
+            break 'eval false;
+        }
+        if let Some(hv) = hi
+            && ir.def_inst.get(&hv) != Some(&ds)
+        {
+            break 'eval false;
+        }
+        let inst = ir.inst(ds);
+        let width = if p.wave64 { "_b64" } else { "_b32" };
+        let is_exec_write = inst.write(Reg::S(EXEC)) == Some(lo)
+            && (!p.wave64 || inst.write(Reg::S(EXEC + 1)) == hi);
+        let exec_in = || -> Option<(Value, Option<Value>)> {
+            let elo = inst.read(Reg::S(EXEC))?;
+            let ehi = if p.wave64 {
+                Some(inst.read(Reg::S(EXEC + 1))?)
+            } else {
+                None
+            };
+            Some((elo, ehi))
+        };
+        let read_scalar_mask = |op: &Operand| -> Option<(Value, Option<Value>)> {
+            match *op {
+                Operand::Scalar { code, .. } if code != crate::gfx10::NULL => {
+                    let slo = inst.read(Reg::S(code))?;
+                    let shi = if p.wave64 {
+                        Some(inst.read(Reg::S(code + 1))?)
+                    } else {
+                        None
+                    };
+                    Some((slo, shi))
+                }
+                _ => None,
+            }
+        };
+        let mut recurse = |pair: (Value, Option<Value>)| -> bool {
+            cb_mask_within_ce(
+                p,
+                st,
+                ir,
+                cb_site_set,
+                cb_block_set,
+                ce,
+                pair.0,
+                pair.1,
+                on_stack,
+                steps,
+            )
+        };
+
+        if inst.name().starts_with("v_cmpx") {
+            if !is_exec_write {
+                break 'eval false;
+            }
+            break 'eval exec_in().is_some_and(&mut recurse);
+        }
+
+        let Fields::Sop { dst, src, .. } = &inst.fields else {
+            break 'eval false;
+        };
+        let Some(op) = inst
+            .name()
+            .strip_prefix("s_")
+            .and_then(|s| s.strip_suffix(width))
+        else {
+            break 'eval false;
+        };
+        let is_dst_write = !is_exec_write
+            && matches!(dst, Some(Operand::Scalar { code, .. }) if *code != crate::gfx10::NULL
+                && inst.write(Reg::S(*code)) == Some(lo)
+                && (!p.wave64 || inst.write(Reg::S(*code + 1)) == hi));
+
+        if let Some(stem) = op.strip_suffix("_saveexec") {
+            if is_dst_write {
+                // `dst` receives the previous `EXEC`.
+                break 'eval exec_in().is_some_and(&mut recurse);
+            }
+            if !is_exec_write {
+                break 'eval false;
+            }
+            break 'eval match stem {
+                "and" | "andn1" => exec_in().is_some_and(&mut recurse),
+                "andn2" => src.first().and_then(read_scalar_mask).is_some_and(&mut recurse),
+                "or" | "xor" => {
+                    exec_in().is_some_and(&mut recurse)
+                        && src.first().and_then(read_scalar_mask).is_some_and(&mut recurse)
+                }
+                _ => false,
+            };
+        }
+        if let Some(stem) = op.strip_suffix("_wrexec") {
+            if !is_exec_write && !is_dst_write {
+                break 'eval false;
+            }
+            break 'eval match stem {
+                "andn1" => exec_in().is_some_and(&mut recurse),
+                "andn2" => src.first().and_then(read_scalar_mask).is_some_and(&mut recurse),
+                _ => false,
+            };
+        }
+
+        if !is_exec_write && !is_dst_write {
+            break 'eval false;
+        }
+        match op {
+            "mov" => src.first().and_then(read_scalar_mask).is_some_and(&mut recurse),
+            "and" => {
+                src.first().and_then(read_scalar_mask).is_some_and(&mut recurse)
+                    || src.get(1).and_then(read_scalar_mask).is_some_and(&mut recurse)
+            }
+            "andn2" => src.first().and_then(read_scalar_mask).is_some_and(&mut recurse),
+            "xor" | "or" | "cselect" => {
+                src.first().and_then(read_scalar_mask).is_some_and(&mut recurse)
+                    && src.get(1).and_then(read_scalar_mask).is_some_and(&mut recurse)
+            }
+            _ => false,
+        }
+    };
+    on_stack.pop();
+    res
 }
 
 fn callback_sites(p: &Program, cb: &Callback) -> Vec<Site> {
