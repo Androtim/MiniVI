@@ -860,18 +860,22 @@ enum Stand {
 
 static NEUTRALS: [std::sync::OnceLock<Option<ID3D12Resource>>; 8] = [const { std::sync::OnceLock::new() }; 8];
 
-/// Whether the neutral stand-in uses opaque alpha (`0xff` instead of `0x80`).
-/// Default off (`0x80` alpha) so unmapped/evicted overlay, decal, puddle, and
-/// mask textures do not evaluate as 100% opaque; opt in with
+/// Whether the neutral stand-in uses opaque alpha (`0xff` instead of `0x00`)
+/// for alpha-capable formats.
+/// Default off (`0x00` transparent alpha) so unmapped/evicted smoke, particle,
+/// decal, overlay, puddle, and alpha-tested cutout textures stay invisible
+/// instead of rendering translucent or solid gray squares; opt in with
 /// `VICTORY_STANDIN_OPAQUE=1` to keep alpha-tested cutouts visible when unuploaded.
 fn standin_opaque() -> bool {
     crate::asked_for!("VICTORY_STANDIN_OPAQUE")
 }
 
 /// Stand-in texel: neutral `0x80` chroma/luma (`~0.502`, preventing YCbCr/BC5
-/// null-zero decoding to neon green), with opaque `0xff` alpha or `0x80`.
+/// null-zero decoding to neon green), with transparent `0x00` alpha by default
+/// (hiding unstreamed alpha-blended particles/smoke/decals and alpha-tested
+/// cutouts) or opaque `0xff` alpha when `VICTORY_STANDIN_OPAQUE=1`.
 const fn standin_texel(opaque: bool) -> [u8; 4] {
-    [0x80, 0x80, 0x80, if opaque { 0xff } else { 0x80 }]
+    [0x80, 0x80, 0x80, if opaque { 0xff } else { 0x00 }]
 }
 
 /// Whether 1D, 3D, and cube views also receive shaped neutral stand-ins and
@@ -951,8 +955,8 @@ fn integer_format(format: u32) -> bool {
 
 /// Whether `0.5` gray is a safe picture stand-in for `format`, excluding linear
 /// depth/distance float/16-bit unorm data, HDR lighting/reflection float/BC6H
-/// maps, single-channel roughness/wetness/mask formats (`R8_UNORM`, `BC4_UNORM`),
-/// depth-stencil, and signed normal formats.
+/// maps, single-channel roughness/wetness/alpha mask formats (`R8_UNORM`,
+/// `A8_UNORM`, `BC4_UNORM`), depth-stencil, and signed normal formats.
 fn gray_fits(format: u32) -> bool {
     !matches!(
         DXGI_FORMAT(format as i32),
@@ -962,6 +966,7 @@ fn gray_fits(format: u32) -> bool {
             | DXGI_FORMAT_R32_FLOAT
             | DXGI_FORMAT_R16G16B16A16_FLOAT
             | DXGI_FORMAT_R11G11B10_FLOAT
+            | DXGI_FORMAT_R9G9B9E5_SHAREDEXP
             | DXGI_FORMAT_R16G16_FLOAT
             | DXGI_FORMAT_R16_FLOAT
             | DXGI_FORMAT_BC6H_TYPELESS
@@ -969,7 +974,9 @@ fn gray_fits(format: u32) -> bool {
             | DXGI_FORMAT_BC6H_SF16
             | DXGI_FORMAT_R16G16_UNORM
             | DXGI_FORMAT_R16_UNORM
+            | DXGI_FORMAT_R8_TYPELESS
             | DXGI_FORMAT_R8_UNORM
+            | DXGI_FORMAT_A8_UNORM
             | DXGI_FORMAT_BC4_TYPELESS
             | DXGI_FORMAT_BC4_UNORM
             | DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
@@ -987,6 +994,40 @@ fn gray_fits(format: u32) -> bool {
             | DXGI_FORMAT_BC4_SNORM
             | DXGI_FORMAT_BC5_SNORM
     )
+}
+
+/// Whether `format` is a non-alpha picture or normal-map format whose hardware
+/// SRV always returns `1.0` in the alpha channel (`BC5`, `R8G8`, `B8G8R8X8`,
+/// `B5G6R5`).
+const fn format_without_alpha(format: u32) -> bool {
+    matches!(
+        DXGI_FORMAT(format as i32),
+        DXGI_FORMAT_BC5_TYPELESS
+            | DXGI_FORMAT_BC5_UNORM
+            | DXGI_FORMAT_R8G8_TYPELESS
+            | DXGI_FORMAT_R8G8_UNORM
+            | DXGI_FORMAT_B8G8R8X8_TYPELESS
+            | DXGI_FORMAT_B8G8R8X8_UNORM
+            | DXGI_FORMAT_B8G8R8X8_UNORM_SRGB
+            | DXGI_FORMAT_B5G6R5_UNORM
+    )
+}
+
+/// Component mapping for a neutral stand-in SRV of `format`.
+/// Non-alpha formats (`BC5`, `R8G8`, `B8G8R8X8`, `B5G6R5`) force `A = 1.0`
+/// to match real hardware SRV semantics while keeping `RGB = 0x80` (`~0.502`);
+/// alpha-capable formats use the stand-in texel's alpha (`0x00` by default,
+/// or `0xff` with `VICTORY_STANDIN_OPAQUE=1`).
+const fn standin_component_mapping(format: u32) -> u32 {
+    if format_without_alpha(format) {
+        (D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0.0 as u32)
+            | ((D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_1.0 as u32) << 3)
+            | ((D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_2.0 as u32) << 6)
+            | ((D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1.0 as u32) << 9)
+            | (1 << 12)
+    } else {
+        D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
+    }
 }
 
 /// A 1x1 neutral stand-in texture of shape `stand`, created on first use.
@@ -1098,10 +1139,11 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
     let pc_fmt = crate::resource::pc_format(format);
     let integer = kinds && integer_format(pc_fmt);
     let data = !integer && standin_pictures() && !gray_fits(pc_fmt);
+    let mapping = standin_component_mapping(pc_fmt);
     let srv = |view_dimension, anonymous| D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R8G8B8A8_UNORM,
         ViewDimension: view_dimension,
-        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Shader4ComponentMapping: mapping,
         Anonymous: anonymous,
     };
     let (stand, desc) = match dimension {
@@ -8249,11 +8291,27 @@ mod tests {
             for dim in [2, 3, 4, 5, 8, 9, 10] {
                 assert!(neutral_for(&view(98, dim), at).is_some(), "dim {dim}");
             }
-            // Integer, float data, depth, and signed normal formats stay null `(0,0,0,0)`.
+            // Alpha-capable (BC3, R8G8B8A8) and non-alpha (BC5, R8G8, B8G8R8X8) picture/normal formats.
+            for fmt in [
+                DXGI_FORMAT_BC3_UNORM,
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                DXGI_FORMAT_BC5_UNORM,
+                DXGI_FORMAT_R8G8_UNORM,
+                DXGI_FORMAT_B8G8R8X8_UNORM,
+            ] {
+                assert!(neutral_for(&view(fmt.0 as u32, 4), at).is_some(), "fmt {}", fmt.0);
+            }
+            // Integer, float/HDR data, single-channel mask, depth, and signed normal formats stay null `(0,0,0,0)`.
             assert!(neutral_for(&view(42, 4), at).is_none(), "R32_UINT");
             assert!(neutral_for(&view(41, 4), at).is_none(), "R32_FLOAT");
             assert!(neutral_for(&view(40, 4), at).is_none(), "D32_FLOAT");
             assert!(neutral_for(&view(51, 4), at).is_none(), "R8G8_SNORM");
+            assert!(neutral_for(&view(DXGI_FORMAT_A8_UNORM.0 as u32, 4), at).is_none(), "A8_UNORM");
+            assert!(neutral_for(&view(DXGI_FORMAT_R8_TYPELESS.0 as u32, 4), at).is_none(), "R8_TYPELESS");
+            assert!(
+                neutral_for(&view(DXGI_FORMAT_R9G9B9E5_SHAREDEXP.0 as u32, 4), at).is_none(),
+                "R9G9B9E5_SHAREDEXP"
+            );
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
     }
@@ -8262,26 +8320,90 @@ mod tests {
     fn neutral_standin_rules_and_texel_formats() {
         assert!(!standin_opaque(), "VICTORY_STANDIN_OPAQUE must default off");
         assert_eq!(standin_texel(true), [0x80, 0x80, 0x80, 0xff]);
-        assert_eq!(standin_texel(false), [0x80, 0x80, 0x80, 0x80]);
+        assert_eq!(standin_texel(false), [0x80, 0x80, 0x80, 0x00]);
 
         assert!(integer_format(DXGI_FORMAT_R32_UINT.0 as u32));
         assert!(integer_format(DXGI_FORMAT_R8G8B8A8_SINT.0 as u32));
         assert!(!integer_format(DXGI_FORMAT_BC7_UNORM.0 as u32));
 
-        assert!(gray_fits(DXGI_FORMAT_BC7_UNORM.0 as u32));
-        assert!(gray_fits(DXGI_FORMAT_BC5_UNORM.0 as u32));
-        assert!(gray_fits(DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32));
-        assert!(!gray_fits(DXGI_FORMAT_R32_FLOAT.0 as u32));
-        assert!(!gray_fits(DXGI_FORMAT_R16G16B16A16_FLOAT.0 as u32));
-        assert!(!gray_fits(DXGI_FORMAT_R11G11B10_FLOAT.0 as u32));
-        assert!(!gray_fits(DXGI_FORMAT_BC6H_UF16.0 as u32));
-        assert!(!gray_fits(DXGI_FORMAT_BC6H_SF16.0 as u32));
-        assert!(!gray_fits(DXGI_FORMAT_R16_UNORM.0 as u32));
-        assert!(!gray_fits(DXGI_FORMAT_R8_UNORM.0 as u32));
-        assert!(!gray_fits(DXGI_FORMAT_BC4_UNORM.0 as u32));
-        assert!(!gray_fits(DXGI_FORMAT_D32_FLOAT.0 as u32));
-        assert!(!gray_fits(DXGI_FORMAT_R8G8_SNORM.0 as u32));
-        assert!(!gray_fits(DXGI_FORMAT_BC5_SNORM.0 as u32));
+        // Picture & normal formats that use the neutral stand-in.
+        for fmt in [
+            DXGI_FORMAT_BC1_UNORM,
+            DXGI_FORMAT_BC1_UNORM_SRGB,
+            DXGI_FORMAT_BC2_UNORM,
+            DXGI_FORMAT_BC3_UNORM,
+            DXGI_FORMAT_BC3_UNORM_SRGB,
+            DXGI_FORMAT_BC5_UNORM,
+            DXGI_FORMAT_BC7_UNORM,
+            DXGI_FORMAT_BC7_UNORM_SRGB,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_FORMAT_B8G8R8X8_UNORM,
+            DXGI_FORMAT_R8G8_UNORM,
+            DXGI_FORMAT_R10G10B10A2_UNORM,
+        ] {
+            assert!(gray_fits(fmt.0 as u32), "expected gray_fits for fmt {}", fmt.0);
+        }
+        // Data, HDR, mask, depth, and signed normal formats stay null `(0,0,0,0)`.
+        for fmt in [
+            DXGI_FORMAT_R32_FLOAT,
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            DXGI_FORMAT_R11G11B10_FLOAT,
+            DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+            DXGI_FORMAT_BC6H_UF16,
+            DXGI_FORMAT_BC6H_SF16,
+            DXGI_FORMAT_R16_UNORM,
+            DXGI_FORMAT_R8_TYPELESS,
+            DXGI_FORMAT_R8_UNORM,
+            DXGI_FORMAT_A8_UNORM,
+            DXGI_FORMAT_BC4_TYPELESS,
+            DXGI_FORMAT_BC4_UNORM,
+            DXGI_FORMAT_D32_FLOAT,
+            DXGI_FORMAT_R8G8_SNORM,
+            DXGI_FORMAT_BC5_SNORM,
+        ] {
+            assert!(!gray_fits(fmt.0 as u32), "expected !gray_fits for fmt {}", fmt.0);
+        }
+
+        // Non-alpha formats force A=1.0 in Shader4ComponentMapping (matching hardware SRV semantics);
+        // alpha-capable formats use default mapping so they read standin_texel's alpha (0x00 default).
+        const FORCE_A1: u32 = (D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0.0 as u32)
+            | ((D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_1.0 as u32) << 3)
+            | ((D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_2.0 as u32) << 6)
+            | ((D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1.0 as u32) << 9)
+            | (1 << 12);
+        assert_eq!(FORCE_A1, 6792);
+        for fmt in [
+            DXGI_FORMAT_BC5_TYPELESS,
+            DXGI_FORMAT_BC5_UNORM,
+            DXGI_FORMAT_R8G8_TYPELESS,
+            DXGI_FORMAT_R8G8_UNORM,
+            DXGI_FORMAT_B8G8R8X8_TYPELESS,
+            DXGI_FORMAT_B8G8R8X8_UNORM,
+            DXGI_FORMAT_B8G8R8X8_UNORM_SRGB,
+            DXGI_FORMAT_B5G6R5_UNORM,
+        ] {
+            assert!(format_without_alpha(fmt.0 as u32), "expected no-alpha for fmt {}", fmt.0);
+            assert_eq!(standin_component_mapping(fmt.0 as u32), FORCE_A1);
+        }
+        for fmt in [
+            DXGI_FORMAT_UNKNOWN,
+            DXGI_FORMAT_BC1_UNORM,
+            DXGI_FORMAT_BC2_UNORM,
+            DXGI_FORMAT_BC3_UNORM,
+            DXGI_FORMAT_BC3_UNORM_SRGB,
+            DXGI_FORMAT_BC7_UNORM,
+            DXGI_FORMAT_BC7_UNORM_SRGB,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_FORMAT_R10G10B10A2_UNORM,
+            DXGI_FORMAT_R16G16B16A16_UNORM,
+            DXGI_FORMAT_B5G5R5A1_UNORM,
+            DXGI_FORMAT_B4G4R4A4_UNORM,
+        ] {
+            assert!(!format_without_alpha(fmt.0 as u32), "expected alpha-capable for fmt {}", fmt.0);
+            assert_eq!(standin_component_mapping(fmt.0 as u32), D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+        }
 
         let placed = |addr: u64, kind| {
             let mut resource = [0u32; 14];
