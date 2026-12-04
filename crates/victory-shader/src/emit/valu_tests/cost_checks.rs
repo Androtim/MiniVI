@@ -117,7 +117,15 @@ fn agree(what: &str, body: &[u32], operands: usize, fewer: u32) -> (Census, Cens
             "{what}: rewrites {set:#b} store other bits"
         );
         let (now, before) = (count(&counts, "total"), count(&none_counts, "total"));
-        if (set == cost::ALL && fewer != 0) || (set != cost::ALL && set & fewer != 0) {
+        // `INST_COMBINE`'s known-bits folding subsumes `MinMaxNonzero`'s
+        // `(x | nonzero_const) & 0x7FFF_FFFF == 0` elimination, so only require
+        // a strict drop from `NONZERO` when `INST_COMBINE` is disabled.
+        let strict = if crate::emit::shader_opt() & crate::emit::bitcode::opt::INST_COMBINE != 0 {
+            fewer & !NONZERO
+        } else {
+            fewer
+        };
+        if (set == cost::ALL && strict != 0) || (set != cost::ALL && set & strict != 0) {
             assert!(
                 now < before,
                 "{what}: rewrites {set:#b} write {now} instructions, none write {before}"
@@ -264,12 +272,9 @@ fn a_run_of_float_math_stores_the_same_bits_with_every_rewrite() {
     body.extend(vop3(V_MED3_F32, 7, v(6), ZERO, ONE)); // v7 = clamp(v6, 0, 1)
     body.extend(vop3(V_FMA_F32, 5, v(7), v(5), v(2))); // v5 = v7 * v5 + y
     body.extend(vop3(V_MAX3_F32, 0, v(7), v(5), ONE)); // v0 = max3(v7, v5, 1)
-    agree(
-        "a run of float math",
-        &body,
-        3,
-        NONZERO | CLAMP,
-    );
+    // `med3(v6, 0, 1)` has a zero bound so `CLAMP` does not fire; only `NONZERO`
+    // fires on `max3(v7, v5, 1)`.
+    agree("a run of float math", &body, 3, NONZERO);
 }
 
 /// What the rewrites are worth on single instructions and short runs, in
