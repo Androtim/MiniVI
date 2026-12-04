@@ -444,15 +444,36 @@ fn decode_quant24_loop(
     first_pos
 }
 
+/// Validates 24-24-16 quantized vertex buffer byte bounds and returns
+/// `(actual_stride, vbytes)`.
+///
+/// Fails closed (`None`) if `vb_va < 0x20`, `vcount == 0`, or either the source
+/// byte span (`vbytes`) or decoded staging size (`vcount * 12`) overflows or
+/// exceeds `MAX_DECODE_READ_BYTES`.
+pub(super) fn quant24_bounds(vb_va: u64, vcount: u32, stride: u64) -> Option<(u64, u64)> {
+    let actual_stride = (stride & 0x7FFF).max(8);
+    if vb_va < 0x20 || vcount == 0 {
+        return None;
+    }
+    let vbytes = u64::from(vcount.saturating_sub(1))
+        .checked_mul(actual_stride)?
+        .checked_add(8)?;
+    let stage_bytes = (vcount as usize).checked_mul(12)?;
+    if vbytes > MAX_DECODE_READ_BYTES as u64 || stage_bytes > MAX_DECODE_READ_BYTES {
+        return None;
+    }
+    Some((actual_stride, vbytes))
+}
+
 /// Validated 32-byte quantization header at `vb_va - 0x20` plus bounded byte
 /// dimensions for packed 24-24-16 vertex buffers.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Quant24Header {
-    pub(super) bias: [f32; 3],
-    pub(super) scale: [f32; 3],
-    pub(super) swizzle: u32,
-    pub(super) actual_stride: u64,
-    pub(super) vbytes: u64,
+struct Quant24Header {
+    bias: [f32; 3],
+    scale: [f32; 3],
+    swizzle: u32,
+    actual_stride: u64,
+    vbytes: u64,
 }
 
 /// Reads and validates the 32-byte quantization header at `vb_va - 0x20`:
@@ -462,22 +483,8 @@ pub(super) struct Quant24Header {
 /// Fails closed (`None`) if `vb_va < 0x20`, `vcount == 0`, byte sizes overflow
 /// or exceed `MAX_DECODE_READ_BYTES`, the header cannot be read, or any
 /// `bias`/`scale` component is non-finite.
-pub(super) fn read_quant24_header(
-    vb_va: u64,
-    vcount: u32,
-    stride: u64,
-) -> Option<Quant24Header> {
-    let actual_stride = (stride & 0x7FFF).max(8);
-    if vb_va < 0x20 || vcount == 0 {
-        return None;
-    }
-    let vbytes = u64::from(vcount.saturating_sub(1))
-        .checked_mul(actual_stride)?
-        .checked_add(8)?;
-    let stage_bytes = (vcount as usize).checked_mul(12)?;
-    if usize::try_from(vbytes).is_err() || stage_bytes > MAX_DECODE_READ_BYTES {
-        return None;
-    }
+fn read_quant24_header(vb_va: u64, vcount: u32, stride: u64) -> Option<Quant24Header> {
+    let (actual_stride, vbytes) = quant24_bounds(vb_va, vcount, stride)?;
     let mut hdr = [0u8; 32];
     if !crate::host::read_into((vb_va - 0x20) as *const u8, &mut hdr) {
         return None;
@@ -508,7 +515,7 @@ pub(super) fn read_quant24_header(
 /// CPU fallback decoder for a console 24-24-16 quantized 3D vertex buffer using a
 /// pre-validated [`Quant24Header`]. Appends decoded `DXGI_FORMAT_R32G32B32_FLOAT`
 /// vertices (`stride = 12`) into `stage` and returns `(stage_off, first_pos)`.
-pub(super) fn decode_title_quant24_vb_with_header(
+fn decode_title_quant24_vb_with_header(
     vb_va: u64,
     vcount: u32,
     hdr: &Quant24Header,
@@ -552,7 +559,6 @@ pub(super) fn decode_title_quant24_vb_with_header(
 /// The 32-byte quantization header sits at `vb_va - 0x20`:
 /// - `vb - 0x20`: `bias: [f32; 3]`, `swizzle: u32`
 /// - `vb - 0x10`: `scale: [f32; 3]`
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn decode_title_quant24_vb(
     vb_va: u64,
     vcount: u32,
@@ -768,10 +774,14 @@ mod tests {
         assert_eq!(clamped.actual_stride, 8);
         assert_eq!(clamped.vbytes, 16);
 
-        // Invalid counts / addresses rejected.
+        // Invalid counts / addresses / byte bounds rejected.
         assert!(read_quant24_header(0x10, 1, 8).is_none());
         assert!(read_quant24_header(vb_va, 0, 8).is_none());
         assert!(read_quant24_header(vb_va, (MAX_DECODE_READ_BYTES / 12 + 1) as u32, 8).is_none());
+        // Stride-amplified `vbytes > MAX_DECODE_READ_BYTES` rejected even when `stage_bytes` fits.
+        assert!(quant24_bounds(vb_va, 10_000, 0x7FFC).is_none());
+        assert!(read_quant24_header(vb_va, 10_000, 0x7FFC).is_none());
+        assert_eq!(quant24_bounds(vb_va, 10_000, 8), Some((8, 9_999 * 8 + 8)));
 
         // Non-finite bias or scale components rejected.
         for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {

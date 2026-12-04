@@ -40,8 +40,8 @@ use budget::{
     should_read_stats, should_sample_feedback,
 };
 use decoders::{
-    DecodedIb, MESHLET_CACHE_BYTES, MeshletCache, Quant24Header, decode_title_meshlet_ib,
-    decode_title_quant24_vb_with_header, read_quant24_header,
+    DecodedIb, MESHLET_CACHE_BYTES, MeshletCache, decode_title_meshlet_ib,
+    decode_title_quant24_vb, quant24_bounds,
 };
 use sanitize::{
     OwnedBuild, OwnedGeometry, POSTBUILD_HLSL, PostbuildAnswer, SANITIZE_HLSL, TITLE_MESHLET_IFMT,
@@ -1459,31 +1459,25 @@ impl HwRtManager {
     fn decode_quant24(
         &self,
         list4: &ID3D12GraphicsCommandList4,
-        src: u64,
+        host_hdr: u64,
         dst: u64,
         vcount: u32,
-        hdr: &Quant24Header,
+        stride: u64,
     ) {
-        let stride = hdr.actual_stride;
         let stride_u32 = stride as u32;
+        let hdr_base = host_hdr & !15;
+        let hdr_bias = (host_hdr & 15) as u32;
         for (done, batch) in sanitize_chunks(vcount, stride) {
-            let chunk_src = src + u64::from(done).saturating_mul(stride);
+            let vb_offset = hdr_bias + 0x20 + (u64::from(done).saturating_mul(stride) as u32);
             let chunk_dst = dst + u64::from(done) * 12;
-            let params = quant24_root_params(
-                batch,
-                stride_u32,
-                (chunk_src & 15) as u32,
-                hdr.swizzle,
-                hdr.bias,
-                hdr.scale,
-            );
+            let params = quant24_root_params(batch, stride_u32, hdr_bias, vb_offset);
             // SAFETY: open command list, live source shadow & destination lease buffers,
-            // 4-byte aligned `chunk_src` & `stride`, 16-byte aligned `chunk_src & !15` & `chunk_dst`.
+            // 4-byte aligned `host_hdr` & `stride`, 16-byte aligned `hdr_base` & `chunk_dst`.
             unsafe {
                 list4.SetComputeRootSignature(&self.quant24_root);
                 list4.SetPipelineState(&self.decode_quant24_pso);
-                list4.SetComputeRoot32BitConstants(0, 10, params.as_ptr().cast(), 0);
-                list4.SetComputeRootShaderResourceView(1, chunk_src & !15);
+                list4.SetComputeRoot32BitConstants(0, 4, params.as_ptr().cast(), 0);
+                list4.SetComputeRootShaderResourceView(1, hdr_base);
                 list4.SetComputeRootUnorderedAccessView(2, chunk_dst);
                 list4.Dispatch(batch.div_ceil(64), 1, 1);
             }
@@ -2702,40 +2696,42 @@ impl HwRtManager {
                         );
                     }
                 };
-                let Some(hdr) = read_quant24_header(vertex_buffer, vertex_count, actual_stride)
+                let Some((q_stride, vbytes)) =
+                    quant24_bounds(vertex_buffer, vertex_count, actual_stride)
                 else {
                     warn_bad_q24();
                     return None;
                 };
                 let dst_bytes = u64::from(vertex_count).checked_mul(12)?;
-                let gpu_dst = if hdr.actual_stride.is_multiple_of(4)
-                    && let Some(sh) = crate::shadow::find(vertex_buffer, hdr.vbytes)
+                let hdr_va = vertex_buffer - 0x20;
+                let total_bytes = vbytes + 0x20;
+                let gpu_dst = if q_stride.is_multiple_of(4)
+                    && let Some(sh) = crate::shadow::find(hdr_va, total_bytes)
                 {
                     let (sh_start, sh_len) = sh.span();
-                    let host_src = if vertex_buffer >= sh_start {
-                        sh.gpu(vertex_buffer)
+                    let host_hdr = if hdr_va >= sh_start {
+                        sh.gpu(hdr_va)
                     } else {
                         0
                     };
                     if quant24_shadow_eligible(
                         vertex_buffer,
-                        hdr.vbytes,
-                        hdr.actual_stride,
+                        vbytes,
+                        q_stride,
                         sh_start,
                         sh_len,
-                        host_src,
+                        host_hdr,
                     ) && let Some(dst) = self.work(list, work, dst_bytes)
                     {
-                        sh.refresh(list, vertex_buffer, hdr.vbytes);
+                        sh.refresh(list, hdr_va, total_bytes);
                         list.keep(&sh.buffer);
                         #[cfg(feature = "diagnostics")]
                         list.note_op(|| {
                             format!(
-                                "hardware RT: quant24 GPU decode, {vertex_count} vertices (swizzle {})",
-                                hdr.swizzle
+                                "hardware RT: quant24 GPU decode, {vertex_count} vertices (stride {q_stride})"
                             )
                         });
-                        self.decode_quant24(list4, host_src, dst, vertex_count, &hdr);
+                        self.decode_quant24(list4, host_hdr, dst, vertex_count, q_stride);
                         *bound = true;
                         STATS[16].fetch_add(1, Ordering::Relaxed);
                         SANITY[1].fetch_add(1, Ordering::Relaxed);
@@ -2755,19 +2751,17 @@ impl HwRtManager {
                             rehydrate = b.is_rehydrate,
                             dest = format_args!("{:#x}", b.dest_va),
                             vcount = vertex_count,
-                            swizzle = hdr.swizzle,
-                            bias = ?hdr.bias,
-                            scale = ?hdr.scale,
+                            stride = q_stride,
                             gpu = true,
                             "hwrt: decoded quant24 3D vertex buffer on GPU"
                         );
                     }
                     (DXGI_FORMAT_R32G32B32_FLOAT, dst, 12u64, false)
                 } else {
-                    let Some((vb_off, first_pos)) = decode_title_quant24_vb_with_header(
+                    let Some((vb_off, bias, scale, swizzle, first_pos)) = decode_title_quant24_vb(
                         vertex_buffer,
                         vertex_count,
-                        &hdr,
+                        actual_stride,
                         stage,
                     ) else {
                         warn_bad_q24();
@@ -2781,9 +2775,9 @@ impl HwRtManager {
                             rehydrate = b.is_rehydrate,
                             dest = format_args!("{:#x}", b.dest_va),
                             vcount = vertex_count,
-                            swizzle = hdr.swizzle,
-                            bias = ?hdr.bias,
-                            scale = ?hdr.scale,
+                            swizzle,
+                            bias = ?bias,
+                            scale = ?scale,
                             v0 = ?first_pos,
                             gpu = false,
                             "hwrt: decoded quant24 3D vertex buffer on CPU fallback"
@@ -5337,27 +5331,22 @@ mod tests {
                 .collect();
             assert_eq!(cpu_words.len(), vcount as usize * 3);
 
-            // Copy packed vertices into GPU upload SRV buffer at `+c.src_bias` (tests non-16-byte offsets).
+            // Copy `[32-byte header][packed vertices]` into GPU upload SRV buffer at `+c.src_bias`
+            // (tests non-16-byte header alignment: 0, 4, 8, 12).
             let out_bytes = u64::from(vcount) * 12;
-            // SAFETY: persistently mapped 4096-byte shared buffers; `c.src_bias + vbytes < 4096`.
+            // SAFETY: persistently mapped 4096-byte shared buffers; `c.src_bias + 0x20 + vbytes < 4096`.
             unsafe {
                 std::ptr::write_bytes(src_ptr, 0xCC, 4096);
                 std::ptr::copy_nonoverlapping(
-                    cpu_mem.as_ptr().add(0x20),
+                    cpu_mem.as_ptr(),
                     src_ptr.add(c.src_bias as usize),
-                    vbytes,
+                    0x20 + vbytes,
                 );
                 std::ptr::write_bytes(rb_ptr, 0xDD, out_bytes as usize);
             }
 
-            let params = quant24_root_params(
-                vcount,
-                c.stride as u32,
-                (c.src_bias & 15) as u32,
-                c.swizzle,
-                c.bias,
-                c.scale,
-            );
+            let hdr_bias = (c.src_bias & 15) as u32;
+            let params = quant24_root_params(vcount, c.stride as u32, hdr_bias, hdr_bias + 0x20);
             list.keep(&src_buf);
             list.keep(&dst_buf);
             list.keep(&rb_buf);
@@ -5365,7 +5354,7 @@ mod tests {
             unsafe {
                 list.list.SetComputeRootSignature(&q_root);
                 list.list.SetPipelineState(&q_pso);
-                list.list.SetComputeRoot32BitConstants(0, 10, params.as_ptr().cast(), 0);
+                list.list.SetComputeRoot32BitConstants(0, 4, params.as_ptr().cast(), 0);
                 list.list.SetComputeRootShaderResourceView(1, src_va + (c.src_bias & !15));
                 list.list.SetComputeRootUnorderedAccessView(2, dst_va);
                 list.list.Dispatch(vcount.div_ceil(64), 1, 1);
@@ -5467,22 +5456,11 @@ mod tests {
         host.execute(&[&list]);
         list.reset();
 
-        // SAFETY: `8 + multi_vbytes <= 4096`.
+        // SAFETY: `8 + 0x20 + multi_vbytes <= 4096`.
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                cpu_multi.as_ptr().add(0x20),
-                src_ptr.add(8),
-                multi_vbytes,
-            );
+            std::ptr::copy_nonoverlapping(cpu_multi.as_ptr(), src_ptr.add(8), 0x20 + multi_vbytes);
         }
-        let params = quant24_root_params(
-            multi_vcount,
-            multi_stride as u32,
-            8,
-            multi_swizzle,
-            multi_bias,
-            multi_scale,
-        );
+        let params = quant24_root_params(multi_vcount, multi_stride as u32, 8, 8 + 0x20);
         list.keep(&src_buf);
         list.keep(&dst_buf);
         list.keep(&rb_buf);
@@ -5490,7 +5468,7 @@ mod tests {
         unsafe {
             list.list.SetComputeRootSignature(&q_root);
             list.list.SetPipelineState(&q_pso);
-            list.list.SetComputeRoot32BitConstants(0, 10, params.as_ptr().cast(), 0);
+            list.list.SetComputeRoot32BitConstants(0, 4, params.as_ptr().cast(), 0);
             list.list.SetComputeRootShaderResourceView(1, src_va);
             list.list.SetComputeRootUnorderedAccessView(2, dst_va);
             list.list.Dispatch(multi_vcount.div_ceil(64), 1, 1);
@@ -5527,6 +5505,129 @@ mod tests {
                     .read_volatile()
             };
             assert_eq!(word, 0xA5A5_A5A5, "tail sentinel dword {i} was clobbered");
+        }
+
+        // Coherence test: mutate `[header + vertices]` AFTER recording and BEFORE submission.
+        // Because `decode_quant24_vb` reads the header directly from `g_src`, the GPU must
+        // observe the submission-time header and vertices together (no torn record-time header).
+        let coh_vcount = 4u32;
+        let coh_out_bytes = u64::from(coh_vcount) * 12;
+        let mut new_mem = vec![0u8; 0x20 + coh_vcount as usize * 8];
+        let new_bias = [10.0f32, -20.0, 30.0];
+        let new_scale = [0.5f32, 0.25, -1.0];
+        let new_swizzle = 0u32;
+        for i in 0..3 {
+            new_mem[i * 4..i * 4 + 4].copy_from_slice(&new_bias[i].to_le_bytes());
+            new_mem[16 + i * 4..16 + i * 4 + 4].copy_from_slice(&new_scale[i].to_le_bytes());
+        }
+        new_mem[12..16].copy_from_slice(&new_swizzle.to_le_bytes());
+        for vi in 0..coh_vcount {
+            let [w0, w1] = pack_q24(vi + 1, vi * 2 + 3, vi * 4 + 5);
+            let off = 0x20 + vi as usize * 8;
+            new_mem[off..off + 4].copy_from_slice(&w0.to_le_bytes());
+            new_mem[off + 4..off + 8].copy_from_slice(&w1.to_le_bytes());
+        }
+        let mut coh_stage = Vec::new();
+        let (coh_off, ..) =
+            decoders::decode_title_quant24_vb(new_mem.as_ptr() as u64 + 0x20, coh_vcount, 8, &mut coh_stage)
+                .expect("CPU coherence reference decode succeeds");
+        let coh_cpu_words: Vec<u32> = coh_stage[coh_off as usize..]
+            .chunks_exact(4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+
+        // Seed `src_ptr` with all-zeros (stale header/vertices) at record time.
+        // SAFETY: 4096-byte shared buffers.
+        unsafe {
+            std::ptr::write_bytes(src_ptr, 0x00, 0x20 + coh_vcount as usize * 8);
+            std::ptr::write_bytes(rb_ptr, 0xDD, coh_out_bytes as usize);
+        }
+        let coh_params = quant24_root_params(coh_vcount, 8, 0, 0x20);
+        list.keep(&src_buf);
+        list.keep(&dst_buf);
+        list.keep(&rb_buf);
+        // SAFETY: open command list, live resources kept on list, valid transitions.
+        unsafe {
+            list.list.SetComputeRootSignature(&q_root);
+            list.list.SetPipelineState(&q_pso);
+            list.list.SetComputeRoot32BitConstants(0, 4, coh_params.as_ptr().cast(), 0);
+            list.list.SetComputeRootShaderResourceView(1, src_va);
+            list.list.SetComputeRootUnorderedAccessView(2, dst_va);
+            list.list.Dispatch(coh_vcount.div_ceil(64), 1, 1);
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &dst_buf,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            list.list.CopyBufferRegion(&rb_buf, 0, &dst_buf, 0, coh_out_bytes);
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &dst_buf,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+        }
+        list.close();
+        // Overwrite header + vertices AFTER recording and BEFORE submission.
+        // SAFETY: `new_mem.len() <= 4096`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(new_mem.as_ptr(), src_ptr, new_mem.len());
+        }
+        host.execute(&[&list]);
+        assert_eq!(host.log_messages(), None, "coherence: debug layer error on execute");
+        list.reset();
+        let coh_gpu_words: Vec<u32> = (0..coh_vcount as usize * 3)
+            .map(|i| unsafe { rb_ptr.cast::<u32>().add(i).read_volatile() })
+            .collect();
+        assert_eq!(
+            coh_gpu_words, coh_cpu_words,
+            "GPU decode_quant24_vb must observe submission-time header and vertices coherently"
+        );
+
+        // Non-finite header coefficients in GPU memory must scrub every vertex to quiet NaN.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for word_idx in [0usize, 1, 2, 4, 5, 6] {
+                let mut bad_mem = new_mem.clone();
+                bad_mem[word_idx * 4..word_idx * 4 + 4].copy_from_slice(&bad.to_bits().to_le_bytes());
+                // SAFETY: `bad_mem.len() <= 4096`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bad_mem.as_ptr(), src_ptr, bad_mem.len());
+                    std::ptr::write_bytes(rb_ptr, 0x00, coh_out_bytes as usize);
+                }
+                list.keep(&src_buf);
+                list.keep(&dst_buf);
+                list.keep(&rb_buf);
+                // SAFETY: open command list, live resources kept on list, valid transitions.
+                unsafe {
+                    list.list.SetComputeRootSignature(&q_root);
+                    list.list.SetPipelineState(&q_pso);
+                    list.list.SetComputeRoot32BitConstants(0, 4, coh_params.as_ptr().cast(), 0);
+                    list.list.SetComputeRootShaderResourceView(1, src_va);
+                    list.list.SetComputeRootUnorderedAccessView(2, dst_va);
+                    list.list.Dispatch(coh_vcount.div_ceil(64), 1, 1);
+                    list.list.ResourceBarrier(&[crate::host::transition(
+                        &dst_buf,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    )]);
+                    list.list.CopyBufferRegion(&rb_buf, 0, &dst_buf, 0, coh_out_bytes);
+                    list.list.ResourceBarrier(&[crate::host::transition(
+                        &dst_buf,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    )]);
+                }
+                list.close();
+                host.execute(&[&list]);
+                assert_eq!(host.log_messages(), None, "non-finite header: debug layer error");
+                list.reset();
+                let bad_gpu_words: Vec<u32> = (0..coh_vcount as usize * 3)
+                    .map(|i| unsafe { rb_ptr.cast::<u32>().add(i).read_volatile() })
+                    .collect();
+                assert!(
+                    bad_gpu_words.iter().all(|&w| w == sanitize::NAN_BITS),
+                    "non-finite header word {word_idx} ({bad:?}) must emit quiet NaN, got {bad_gpu_words:#x?}"
+                );
+            }
         }
     }
 }
