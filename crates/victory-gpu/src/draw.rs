@@ -4768,7 +4768,8 @@ impl State {
             return false;
         }
         // Transition the depth SRV to readable before the stand-in reads it.
-        if let Some(resource) = found_views.borrow().iter().find(|(h, _)| *h == depth.ptr).map(|&(_, r)| r) {
+        let depth_res = found_views.borrow().iter().find(|(h, _)| *h == depth.ptr).map(|&(_, r)| r);
+        if let Some(resource) = depth_res {
             let state = if seen.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) {
                 DEPTH_READ | SHADER_RESOURCE
             } else {
@@ -4776,9 +4777,59 @@ impl State {
             };
             crate::list::ensure_state(list, resource as This, state);
         }
+        // Locate a matching scene stencil plane (`Texture2D<uint2>`) for
+        // stencil-aware `place_stencil`/`gather_stencil` passes (`Role::Resolve`).
+        // Adapted from `ReTerryDavis/ReVIctory` (`cac3d3c`, GPL-3.0).
+        let stencil = if role == Role::Resolve {
+            let from_used = t
+                .used
+                .iter()
+                .filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table)
+                .filter(|u| stencil_at((u.slot, u.table_offset_dwords)))
+                .filter_map(|u| entry(ResourceType::Srv, (u.slot, u.table_offset_dwords)))
+                .find(|(d, _)| d.Width == seen.Width && d.Height == seen.Height)
+                .map(|(_, h)| h);
+            let found = from_used.or_else(|| {
+                let Some(Root::Table(table)) = self.roots_ref(true).first() else { return None };
+                let start = match self.ambient_tables.iter().find(|m| m.0 == 0) {
+                    Some(m) => m.1,
+                    None => self.user_value(true, 0, RootType::Table, 0),
+                };
+                for offset in (0..1600u32).step_by(8) {
+                    let Some(view) = crate::descriptor::view(table + u64::from(offset) * 4) else { continue };
+                    if !stencil_view(Some(view.clone())) {
+                        continue;
+                    }
+                    let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+                    let View::Shader(resource, _) = view else { continue };
+                    let Some(host) = crate::resource::host_resource(resource as This) else { continue };
+                    // SAFETY: a live resource.
+                    let d = unsafe { host.GetDesc() };
+                    if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                        && d.Width == seen.Width
+                        && d.Height == seen.Height
+                    {
+                        let handle = heap.gpu_handle((start + offset * 4) / 32);
+                        found_views.borrow_mut().push((handle.ptr, resource));
+                        return Some(handle);
+                    }
+                }
+                None
+            });
+            if let Some(st_handle) = found
+                && let Some(st_res) = found_views.borrow().iter().find(|(h, _)| *h == st_handle.ptr).map(|&(_, r)| r)
+                && Some(st_res) != depth_res
+            {
+                crate::list::ensure_state(list, st_res as This, DEPTH_READ | SHADER_RESOURCE);
+            }
+            found
+        } else {
+            None
+        };
         let ran = crate::ambient::after(list, role, &Views {
             image,
             depth,
+            stencil,
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
             depth_size: [seen.Width as u32, seen.Height],
@@ -5208,9 +5259,31 @@ impl State {
     ) -> Few<(u8, u32), 16> {
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
+        let uav_snap_on = snapshot_uav_tables();
         for group in &plan.groups {
             let slot = group.slot;
+            // Snapshot descriptor tables containing UAVs at record time
+            // (`VICTORY_SNAPSHOT_UAV_TABLES`, on by default) so culling passes
+            // that execute frames later cannot write into rewritten next-frame
+            // slots or null views. Ported from `ReTerryDavis/ReVIctory`
+            // (`cac3d3c`, GPL-3.0).
+            let uav_snapshot = should_snapshot_uav_table(
+                group.has_uav,
+                group.indexed.is_empty(),
+                group.max_dword,
+                uav_snap_on,
+            );
+            if uav_snapshot {
+                let n = UAV_SNAPSHOTS.fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 1 || n == 1 << 20 {
+                    tracing::info!(
+                        times = n,
+                        "tables with unordered access views copied when recorded (VICTORY_SNAPSHOT_UAV_TABLES)"
+                    );
+                }
+            }
             let needs_snapshot = group.has_cbv
+                || uav_snapshot
                 || match self.roots_ref(compute).get(usize::from(slot)) {
                     Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
                         heap.host()
@@ -6998,6 +7071,22 @@ fn sky_miss_should_skip(
         && matches!(layer, crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
 }
 
+/// Maximum descriptor-table width (in 32-byte slots) snapshotted at record time
+/// for unordered access views (`VICTORY_SNAPSHOT_UAV_TABLES`).
+/// Ported from `ReTerryDavis/ReVIctory` (`cac3d3c`, GPL-3.0).
+const UAV_SNAPSHOT_MOST: u32 = 256;
+
+static UAV_SNAPSHOTS: AtomicU64 = AtomicU64::new(0);
+
+fn snapshot_uav_tables() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SNAPSHOT_UAV_TABLES").is_none_or(|v| v != "0"))
+}
+
+fn should_snapshot_uav_table(has_uav: bool, indexed_empty: bool, max_dword: u32, enabled: bool) -> bool {
+    enabled && has_uav && indexed_empty && max_dword / 8 < UAV_SNAPSHOT_MOST
+}
+
 #[cfg(test)]
 mod sample_mask_tests {
     use super::*;
@@ -7031,5 +7120,17 @@ mod sample_mask_tests {
         s.set_sample_mask(0x0000_ffff_ffff_0000);
         s.reset(std::ptr::null());
         assert_eq!((s.pixel_mask, word(&s)), (None, 0xf));
+    }
+
+    #[test]
+    fn uav_table_snapshot_predicate_respects_flags_indexing_and_width() {
+        assert!(should_snapshot_uav_table(true, true, 0, true));
+        assert!(should_snapshot_uav_table(true, true, (UAV_SNAPSHOT_MOST - 1) * 8, true));
+        // Width at or above UAV_SNAPSHOT_MOST slots is skipped.
+        assert!(!should_snapshot_uav_table(true, true, UAV_SNAPSHOT_MOST * 8, true));
+        // Indexed tables, non-UAV tables, or disabled switch are skipped.
+        assert!(!should_snapshot_uav_table(true, false, 16, true));
+        assert!(!should_snapshot_uav_table(false, true, 16, true));
+        assert!(!should_snapshot_uav_table(true, true, 16, false));
     }
 }

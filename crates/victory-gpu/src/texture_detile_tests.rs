@@ -551,7 +551,7 @@ fn p1_reacquired_zero_staging_aborts_when_unpopulated_and_recovers_later() {
         assert!(newly_made);
         {
             let mut last = st.last.lock().unwrap();
-            assert_eq!(st.refresh_unlocked(&mut last, size), 0);
+            assert_eq!(st.refresh_unlocked(&mut last, size, crate::ds_hold::write_seq()), 0);
         }
         assert!(!g.cpu().is_populated());
         assert!(cpu_bytes(g.cpu(), bytes).iter().all(|&b| b == 0));

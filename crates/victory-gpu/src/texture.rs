@@ -2022,6 +2022,7 @@ impl Staging {
     fn refresh_timed(&self) -> usize {
         let size = self.read;
         let start = self.memory as usize;
+        let end = start.saturating_add(size);
         let mut last = waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()));
         let last = &mut *last;
         if let Some(cpu) = self.current_cpu()
@@ -2029,7 +2030,30 @@ impl Staging {
         {
             last.reset_for_new_cpu(cpu.id);
         }
+        // Defer texture uploads while an overlapping streaming write is active
+        // or races with the read (`VICTORY_COMING_WAITS`; ported from
+        // `ReTerryDavis/ReVIctory` `cac3d3c`, GPL-3.0).
+        if crate::ds_hold::coming_waits() && crate::ds_hold::active(start, end) {
+            crate::ds_hold::RACES_DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            last.asked = 0;
+            crate::descriptor::host::read_short(start as u64);
+            return 0;
+        }
+        let coming_before = crate::ds_hold::write_seq();
         let exact = self.exact.swap(false, std::sync::atomic::Ordering::Relaxed);
+        let raced_coming = |last: &mut Last| -> bool {
+            if crate::ds_hold::coming_waits() && crate::ds_hold::active_or_raced_since(start, end, coming_before) {
+                crate::ds_hold::RACES_DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                last.asked = 0;
+                if exact {
+                    self.exact.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                crate::descriptor::host::read_short(start as u64);
+                true
+            } else {
+                false
+            }
+        };
         let alone = self.once.load(std::sync::atomic::Ordering::Relaxed);
         if alone && !exact && last.hash.is_some() {
             return 0;
@@ -2041,12 +2065,20 @@ impl Staging {
             last.asked = now;
             // Read through the copy, which stands unmapped pages: memory of
             // big pools is too slow to ask page by page.
+            let mut raced = false;
             with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                if raced_coming(last) {
+                    raced = true;
+                    return;
+                }
                 if let Some(cpu_id) = self.detile(read) {
                     last.cpu_id = cpu_id;
                 }
             });
+            if raced {
+                return 0;
+            }
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
             return size;
@@ -2104,13 +2136,13 @@ impl Staging {
             // texture is read through the kernel instead, whole or not at
             // all (`no_wait`).
             let Some(mapped) = crate::watch::title_memory_reading_now() else {
-                return self.refresh_unlocked(last, size);
+                return self.refresh_unlocked(last, size, coming_before);
             };
             mapped
         } else if exact && exact_unlocked() {
             match crate::watch::title_memory_reading_now() {
                 Some(mapped) => mapped,
-                None => match self.refresh_exact_unlocked(last, size) {
+                None => match self.refresh_exact_unlocked(last, size, coming_before) {
                     Some(read) => {
                         if read {
                             found_blind(last);
@@ -2138,8 +2170,14 @@ impl Staging {
             last.partial = Some(frame);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
+            let mut raced = false;
             let changed = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                if raced_coming(last) {
+                    last.partial = None;
+                    raced = true;
+                    return false;
+                }
                 let hash = digest(read);
                 if last.hash == Some(hash) {
                     return false;
@@ -2153,6 +2191,9 @@ impl Staging {
                 }
                 true
             });
+            if raced {
+                return 0;
+            }
             #[cfg(feature = "diagnostics")]
             if changed {
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
@@ -2168,6 +2209,9 @@ impl Staging {
         // view becomes one of those before the read in place below is done.)
         if through_copy() || !crate::watch::soft_runs(start, size).is_empty() {
             return with_title(self.memory, size, |tiled| {
+                if raced_coming(last) {
+                    return 0;
+                }
                 let hash = digest(tiled);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
@@ -2188,6 +2232,9 @@ impl Staging {
         // stays committed while `_mapped` is held.
         let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
         let hash = digest(tiled);
+        if raced_coming(last) {
+            return 0;
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
         if last.hash == Some(hash) {
@@ -2210,10 +2257,18 @@ impl Staging {
     /// next refresh (what was learnt about writes to it is forgotten, so
     /// that it is not passed over as unwritten); one never filled takes the
     /// pages that are there ([`Staging::fill`]). Returns the bytes read.
-    fn refresh_unlocked(&self, last: &mut Last, size: usize) -> usize {
+    fn refresh_unlocked(&self, last: &mut Last, size: usize, coming_before: u64) -> usize {
         use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        let start = self.memory as usize;
+        let end = start.saturating_add(size);
+        let mut raced = false;
         let read = with_read(size, |read| {
             if !crate::host::read_into(self.memory, read) {
+                return false;
+            }
+            if crate::ds_hold::coming_waits() && crate::ds_hold::active_or_raced_since(start, end, coming_before) {
+                crate::ds_hold::RACES_DEFERRED.fetch_add(1, Relaxed);
+                raced = true;
                 return false;
             }
             let hash = digest(read);
@@ -2225,11 +2280,16 @@ impl Staging {
             }
             true
         });
+        if raced {
+            last.asked = 0;
+            crate::descriptor::host::read_short(start as u64);
+            return 0;
+        }
         if read {
             UNLOCKED[0].fetch_add(1, Relaxed);
             size
         } else if last.hash.is_none() && !self.uploaded.load(Acquire) && fill_unlocked() {
-            self.fill(last, size)
+            self.fill(last, size, coming_before)
         } else {
             UNLOCKED[1].fetch_add(1, Relaxed);
             last.asked = 0;
@@ -2244,11 +2304,19 @@ impl Staging {
     /// lock would be. `Some(changed)` if read (and detiled if it changed),
     /// `None` if a page was missing: then the refresh waits for the lock
     /// as before.
-    fn refresh_exact_unlocked(&self, last: &mut Last, size: usize) -> Option<bool> {
+    fn refresh_exact_unlocked(&self, last: &mut Last, size: usize, coming_before: u64) -> Option<bool> {
         use std::sync::atomic::Ordering::Relaxed;
+        let start = self.memory as usize;
+        let end = start.saturating_add(size);
         let mut changed = false;
+        let mut raced = false;
         let read = with_read(size, |read| {
             if !crate::host::read_into(self.memory, read) {
+                return false;
+            }
+            if crate::ds_hold::coming_waits() && crate::ds_hold::active_or_raced_since(start, end, coming_before) {
+                crate::ds_hold::RACES_DEFERRED.fetch_add(1, Relaxed);
+                raced = true;
                 return false;
             }
             let hash = digest(read);
@@ -2261,6 +2329,12 @@ impl Staging {
             }
             true
         });
+        if raced {
+            last.asked = 0;
+            self.exact.store(true, Relaxed);
+            crate::descriptor::host::read_short(start as u64);
+            return Some(false);
+        }
         EXACT_UNLOCKED[usize::from(!read)].fetch_add(1, Relaxed);
         read.then_some(changed)
     }
@@ -2273,10 +2347,12 @@ impl Staging {
     /// change one page of it) are read when that change is over. If less
     /// was read than was mapped when the upload was recorded, or is mapped
     /// now, the texture's slots are looked at again.
-    fn fill(&self, last: &mut Last, size: usize) -> usize {
+    fn fill(&self, last: &mut Last, size: usize, coming_before: u64) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         let start = self.memory as u64;
+        let end = (self.memory as usize).saturating_add(size);
         let mut there = 0;
+        let mut raced = false;
         let got = with_read(size, |read| {
             let mut got = 0;
             for _ in 0..4 {
@@ -2287,6 +2363,11 @@ impl Staging {
                 }
                 crate::watch::change_over();
             }
+            if crate::ds_hold::coming_waits() && crate::ds_hold::active_or_raced_since(self.memory as usize, end, coming_before) {
+                crate::ds_hold::RACES_DEFERRED.fetch_add(1, Relaxed);
+                raced = true;
+                return 0;
+            }
             if got != 0 {
                 last.hash = Some(digest(read));
                 if let Some(cpu_id) = self.detile(read) {
@@ -2295,6 +2376,11 @@ impl Staging {
             }
             got
         });
+        if raced {
+            last.asked = 0;
+            crate::descriptor::host::read_short(start);
+            return 0;
+        }
         last.partial = Some(crate::frame::current());
         UNLOCKED[2].fetch_add(1, Relaxed);
         if got < there.max(self.expected.load(Relaxed)) {
