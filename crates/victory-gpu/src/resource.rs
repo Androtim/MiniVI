@@ -1925,6 +1925,26 @@ pub(crate) fn default_view_kind(this: This) -> Option<(u32, u32)> {
     Some((desc.format, dim))
 }
 
+/// A texture's `(width, height)` (`None` for null or buffer resources).
+/// Ported from `ReTerryDavis/ReVIctory` (`cac3d3c`, GPL-3.0).
+#[cfg(windows)]
+pub(crate) fn texture_size(this: This) -> Option<(u64, u32)> {
+    if this.is_null() {
+        return None;
+    }
+    let d = resource(this).desc;
+    (d.dimension != BUFFER).then_some((d.width, d.height))
+}
+
+/// [`texture_size`] of a texture placed with the description `desc`.
+/// Ported from `ReTerryDavis/ReVIctory` (`cac3d3c`, GPL-3.0).
+#[cfg(windows)]
+pub(crate) fn placed_size(desc: &[u32; 14]) -> Option<(u64, u32)> {
+    // SAFETY: 56 bytes in `ResourceDesc` layout.
+    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    (d.dimension != BUFFER).then_some((d.width, d.height))
+}
+
 /// Whether a texture described by `desc` should get its host copy eagerly
 /// when a view is written into a view heap instead of waiting for first
 /// command-list use: unordered-access textures without render-target or depth
@@ -7331,5 +7351,22 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(super::waste_evict_need(256 * MB, 100 * MB, block), block);
         assert_eq!(super::waste_evict_need(32 * MB, 4 * GIB, block), 32 * MB);
         assert_eq!(super::waste_evict_need(32 * MB, 100 * MB, block), 32 * MB);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn placed_size_distinguishes_buffers_and_textures() {
+        let mut buf_desc = [0u32; 14];
+        buf_desc[0] = super::BUFFER;
+        buf_desc[4] = 128;
+        buf_desc[6] = 72;
+        assert_eq!(super::placed_size(&buf_desc), None);
+
+        let mut tex_desc = [0u32; 14];
+        tex_desc[0] = 3; // TEXTURE_2D
+        tex_desc[4] = 128;
+        tex_desc[5] = 0;
+        tex_desc[6] = 72;
+        assert_eq!(super::placed_size(&tex_desc), Some((128, 72)));
     }
 }

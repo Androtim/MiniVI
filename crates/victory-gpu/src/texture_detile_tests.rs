@@ -551,7 +551,7 @@ fn p1_reacquired_zero_staging_aborts_when_unpopulated_and_recovers_later() {
         assert!(newly_made);
         {
             let mut last = st.last.lock().unwrap();
-            assert_eq!(st.refresh_unlocked(&mut last, size), 0);
+            assert_eq!(st.refresh_unlocked(&mut last, size, crate::ds_hold::write_seq()), (0, false));
         }
         assert!(!g.cpu().is_populated());
         assert!(cpu_bytes(g.cpu(), bytes).iter().all(|&b| b == 0));
@@ -606,4 +606,64 @@ fn p1_reacquired_zero_staging_aborts_when_unpopulated_and_recovers_later() {
     st.dirty.store(false, Release);
     drop(g_direct);
     assert!(!st.has_cpu());
+}
+
+#[test]
+fn first_upload_prelude_aborts_when_coming_write_defers_refresh() {
+    use std::sync::atomic::Ordering::{Acquire, Release};
+
+    let Some(device) = warp() else {
+        eprintln!("no software adapter: skipped");
+        return;
+    };
+    let l = layout(64, 64, 4, 1, true, Swizzle::SW_64KB_S);
+    let size = l.size as usize;
+    let mut title_mem = vec![0u8; size];
+    for (i, b) in title_mem.iter_mut().enumerate() {
+        *b = ((i.wrapping_mul(0x9e37_79b9) >> 24) as u8) | 1;
+    }
+    let st = Arc::new(staging(&device, &title_mem, &l, false));
+    let bytes = st.bytes;
+    let want = expected(&st, &title_mem);
+    st.dirty.store(true, Release);
+    assert!(!st.uploaded.load(Acquire));
+    assert!(st.dirty.load(Acquire));
+
+    // Register an active overlapping streaming write so `VICTORY_COMING_WAITS` defers refresh.
+    let start = title_mem.as_ptr() as usize;
+    let hold = crate::ds_hold::register(&[(start, size)]).expect("ds_hold enabled by default");
+
+    // 1. First-upload `prepare_prelude_upload` must abort without claiming upload or clearing dirty.
+    assert!(st.prepare_prelude_upload(|| upload(&device, bytes)).is_none());
+    assert!(!st.uploaded.load(Acquire), "must not mark uploaded when staging is unpopulated");
+    assert!(st.dirty.load(Acquire), "must keep dirty=true after deferred first upload");
+
+    // 2. `refresh_exact_unlocked` returns `Raced` and `refresh_timed` returns `(0, true)`.
+    {
+        let (g, _) = st.acquire_upload(|| upload(&device, bytes)).expect("guard");
+        {
+            let mut last = st.last.lock().unwrap();
+            let before = crate::ds_hold::write_seq();
+            assert!(matches!(
+                st.refresh_exact_unlocked(&mut last, size, before),
+                ExactUnlocked::Raced
+            ));
+        }
+        assert_eq!(st.refresh_now(), (0, true));
+        assert!(!g.cpu().is_populated());
+        drop(g);
+    }
+
+    // 3. Once the streaming write completes, first-upload prelude succeeds and populates VRAM.
+    drop(hold);
+    let (g_prelude, first_upload) = st
+        .prepare_prelude_upload(|| upload(&device, bytes))
+        .expect("prelude upload succeeds once streaming write finishes");
+    assert!(first_upload);
+    assert!(g_prelude.cpu().is_populated());
+    assert_eq!(cpu_bytes(g_prelude.cpu(), bytes), want);
+    assert!(st.uploaded.load(Acquire));
+    assert!(!st.dirty.load(Acquire));
+    drop(g_prelude);
+    st.dirty.store(false, Release);
 }
