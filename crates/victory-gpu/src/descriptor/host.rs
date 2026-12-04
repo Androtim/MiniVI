@@ -10326,10 +10326,14 @@ thread_local! {
 #[inline]
 fn views_entry_alive(i: u32, generation: u32) -> bool {
     let views = super::views_read();
-    views
-        .list
-        .get(i as usize)
-        .is_some_and(|(_, current)| *current == generation)
+    views.list.get(i as usize).is_some_and(|slot| {
+        if slot.live && slot.generation == generation {
+            slot.touch(crate::frame::current());
+            true
+        } else {
+            false
+        }
+    })
 }
 
 fn mirror_cache_with_key<R>(key: u64, f: &mut Option<impl FnOnce(&View) -> R>) -> Option<R> {
