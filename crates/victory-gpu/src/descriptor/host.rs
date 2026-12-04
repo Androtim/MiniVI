@@ -356,11 +356,17 @@ pub(crate) struct HostHeap {
     /// (`victory_shader::emit::SLOT_STRIDES`): an upload buffer of
     /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping.
     strides: Option<(ID3D12Resource, u64, usize)>,
+    /// RAM shadow of [`HostHeap::strides`] so unchanged entries skip write-combining
+    /// `write_volatile` flushes (`ReTerryDavis/ReVIctory`, commit `1ee967b`, GPL-3.0).
+    stride_shadow: Box<[std::sync::atomic::AtomicU32]>,
     /// View heaps: the 64-bit title base address of the buffer or
     /// ray-tracing acceleration structure view at each title slot
     /// (`victory_shader::emit::SLOT_VIEW_ADDRESSES`): an upload buffer of
     /// `SLOT_STRIDES_COUNT` `u64` entries, its GPU address and its mapping.
     addresses: Option<(ID3D12Resource, u64, usize)>,
+    /// RAM shadow of [`HostHeap::addresses`] so unchanged entries skip write-combining
+    /// `write_volatile` flushes (`ReTerryDavis/ReVIctory`, commit `1ee967b`, GPL-3.0).
+    address_shadow: Box<[std::sync::atomic::AtomicU64]>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -3092,7 +3098,21 @@ impl HostHeap {
             chunks: std::array::from_fn(|_| Mutex::new((0, 0))),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
+            stride_shadow: (0..if strides.is_some() {
+                (count + extra).min(victory_shader::emit::SLOT_STRIDES_COUNT)
+            } else {
+                0
+            })
+                .map(|_| std::sync::atomic::AtomicU32::new(0))
+                .collect(),
             strides,
+            address_shadow: (0..if addresses.is_some() {
+                (count + extra).min(victory_shader::emit::SLOT_STRIDES_COUNT)
+            } else {
+                0
+            })
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
             addresses,
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
@@ -4697,12 +4717,19 @@ impl HostHeap {
     }
 
     /// Writes `word` (stride | format kind) for view-heap slot `index` into
-    /// the host's [`victory_shader::emit::SLOT_STRIDES`] table.
+    /// the host's [`victory_shader::emit::SLOT_STRIDES`] table, skipping the
+    /// write-combining store when `stride_shadow` already holds `word`.
     #[inline]
     fn write_stride(&self, index: u32, word: u32) {
         if let Some((_, _, data)) = &self.strides
             && index < victory_shader::emit::SLOT_STRIDES_COUNT
         {
+            if let Some(cached) = self.stride_shadow.get(index as usize) {
+                if cached.load(std::sync::atomic::Ordering::Relaxed) == word {
+                    return;
+                }
+                cached.store(word, std::sync::atomic::Ordering::Relaxed);
+            }
             // SAFETY: inside the mapping; shaders read it while we write (a
             // single aligned dword: either value is one the slot had, and
             // dynamic slots are exclusively owned until submission finishes).
@@ -4711,12 +4738,19 @@ impl HostHeap {
     }
 
     /// Writes the 64-bit title base address for view-heap slot `index` into
-    /// the host's [`victory_shader::emit::SLOT_VIEW_ADDRESSES`] table.
+    /// the host's [`victory_shader::emit::SLOT_VIEW_ADDRESSES`] table, skipping
+    /// the write-combining store when `address_shadow` already holds `address`.
     #[inline]
     fn write_address(&self, index: u32, address: u64) {
         if let Some((_, _, data)) = &self.addresses
             && index < victory_shader::emit::SLOT_STRIDES_COUNT
         {
+            if let Some(cached) = self.address_shadow.get(index as usize) {
+                if cached.load(std::sync::atomic::Ordering::Relaxed) == address {
+                    return;
+                }
+                cached.store(address, std::sync::atomic::Ordering::Relaxed);
+            }
             // SAFETY: inside the `SLOT_STRIDES_COUNT * 8` mapping; single
             // aligned 64-bit store so concurrent shader reads see either the
             // old or new address without torn low/high dwords.

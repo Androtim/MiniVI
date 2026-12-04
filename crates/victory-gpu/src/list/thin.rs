@@ -715,7 +715,7 @@ fn start() {
     let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
     for i in 0..threads {
         let worker = move || {
-            crate::cores::keep_many_on_fast_cores("victory-list");
+            crate::cores::translates();
             crate::queue::no_drain_here();
             loop {
                 // What was held back and is no longer, first: it is older.
