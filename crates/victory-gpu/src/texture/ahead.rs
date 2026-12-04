@@ -385,10 +385,19 @@ impl Worker {
         if self.allocator_in_flight {
             self.replace_allocator()?;
         }
+        let mut any_recorded = false;
         for job in jobs {
             job.staging.refresh();
-            let do_record = !job.staging.uploaded.load(Acquire) || job.upload.cpu().is_populated();
+            // Only record jobs whose CPU staging buffer was actually populated by
+            // `refresh()`; copying an unpopulated/recycled staging buffer produces
+            // BC/grey texture artifacts (adapted from `ReTerryDavis/ReVIctory`
+            // `2b910e0`, GPL-3.0).
+            let do_record = job.upload.cpu().is_populated();
             job.recorded.store(do_record, Release);
+            any_recorded |= do_record;
+        }
+        if !any_recorded {
+            return Ok(());
         }
         // SAFETY: this worker's allocator and list, whose last submission has
         // run; the jobs hold what the list names until after the wait.
@@ -456,7 +465,11 @@ fn finish(jobs: Vec<Arc<Job>>, ok: bool) {
                 }
                 flipped = true;
             } else {
+                // Re-queue slots whose ahead-of-list upload was skipped (unpopulated
+                // staging) so they fall back to direct upload instead of staying grey
+                // (adapted from `ReTerryDavis/ReVIctory` `2b910e0`, GPL-3.0).
                 job.copy.ahead.store(LISTED, Release);
+                crate::descriptor::host::read_short(job.staging.memory as u64);
             }
             BYTES.fetch_sub(job.staging.read as u64, Relaxed);
         }
@@ -495,8 +508,10 @@ fn finish(jobs: Vec<Arc<Job>>, ok: bool) {
         for job in &jobs {
             job.staging.uploaded.store(false, Relaxed);
             job.staging.dirty.store(true, Relaxed);
-            // Fall back to direct-queue upload and suppress all descriptor flips.
+            // Fall back to direct-queue upload, re-queue slots, and suppress all
+            // descriptor flips (adapted from `ReTerryDavis/ReVIctory` `2b910e0`, GPL-3.0).
             job.copy.ahead.store(LISTED, Release);
+            crate::descriptor::host::read_short(job.staging.memory as u64);
             BYTES.fetch_sub(job.staging.read as u64, Relaxed);
             *job.then.lock().unwrap_or_else(|e| e.into_inner()) = Then::Failed;
         }
