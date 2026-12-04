@@ -534,6 +534,9 @@ const SOURCE: &str = r#"
 // The depth range is volatile: keep and mean do not read depth and pass the
 // image UAV handle in that table slot instead.
 #define RS "RootConstants(num32BitConstants=19, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+// Stencil-aware place/gather root signature (`t1`: scene stencil SRV).
+// Adapted from `ReTerryDavis/ReVIctory` (`cac3d3c`, GPL-3.0).
+#define RS_STENCIL "RootConstants(num32BitConstants=19, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(SRV(t1, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -550,9 +553,14 @@ cbuffer Set : register(b0) {
 Texture2D<float> depth : register(t0);
 #endif
 // Cells: the light they send out (then, at CELLS, the slow mean), from
-// CELLS + 1 on where they are, from SHARES on the share of the title's own
-// light at each of the 25 places of a cell the keep reads (x; y: written).
+// CELLS + 1 on where they are (sign of `.w` encodes interior stencil when
+// `place_stencil` runs), from SHARES on the share of the title's own light at
+// each of the 25 places of a cell the keep reads (x; y: written), followed by
+// `INT_MEAN_IDX` (`float4(slow_int, int_scale)`) and `INT_META_IDX`
+// (`float4(has_int, int_frac, gscale, stencil_ready)`).
 #define SHARES (2 * CELLS + 1)
+#define INT_MEAN_IDX (SHARES + 25 * CELLS)
+#define INT_META_IDX (SHARES + 25 * CELLS + 1)
 RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
@@ -560,6 +568,39 @@ static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 // cos/sin(2.399963) for golden-angle spiral stepping without per-tap trig.
 static const float CA = -0.7373688780783201;
 static const float SA = 0.6754902942615237;
+
+bool ok1(float x) {
+    return !isnan(x) && !isinf(x);
+}
+
+bool ok3(float3 v) {
+    return !any(isnan(v)) && !any(isinf(v));
+}
+
+// Effective brightness matching `LUMA` on neutral/warm hues while avoiding
+// under-counting saturated blue/violet sky misses.
+float energy(float3 c) {
+    return max(dot(c, LUMA), 0.65 * max(c.r, max(c.g, c.b)));
+}
+
+bool is_sky_tinted(float3 c) {
+    return c.b > 1.15 * max(c.r, c.g) && dot(c, LUMA) > 1e-5;
+}
+
+// Warm/neutral interior room bounce floor from the interior-only temporal mean
+// (falling back to global slow mean when no interior cells are present).
+float3 room_bounce_base() {
+    float4 im = cells[INT_MEAN_IDX];
+    float3 slow_int = ok3(im.rgb) ? max(im.rgb, 0.0) : float3(0, 0, 0);
+    float3 slow_glob = max(cells[CELLS].rgb, 0.0);
+    float3 base = dot(slow_int, LUMA) > 1e-6 ? slow_int : slow_glob;
+    float bl = dot(base, LUMA);
+    if (base.b > 1.12 * max(base.r, base.g) && bl > 1e-5) {
+        float3 neutral = float3(1.02, 0.99, 0.94) * bl;
+        base = lerp(base, neutral, 0.65);
+    }
+    return max(base, float3(0.018, 0.017, 0.015));
+}
 
 #ifndef BOUND
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
@@ -596,32 +637,95 @@ void keep(uint3 at : SV_DispatchThreadID) {
     }
     cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
 }
-groupshared float3 mean_sum[64];
+groupshared float4 mean_sum[64];
+groupshared float4 mean_isum[64];
+groupshared uint mean_icnt[64];
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void mean(uint3 gtid : SV_GroupThreadID) {
     uint tid = gtid.x;
     float3 s = 0.0;
+    float wsum = 0.0;
+    float3 isum = 0.0;
+    float iwsum = 0.0;
+    uint icnt = 0u;
     for (uint i = tid; i < CELLS; i += 64) {
-        s += cells[i].rgb;
+        float3 c = cells[i].rgb;
+        float4 prev_p = cells[CELLS + 1 + i];
+        bool is_sky = prev_p.z > 900.0;
+        bool is_int = prev_p.w < 0.0 && !is_sky;
+        // Down-weight distant sky cells so a bright window never tints the room mean.
+        float w = is_sky ? 0.05 : 1.0;
+        s += c * w;
+        wsum += w;
+        if (is_int) {
+            isum += c;
+            iwsum += 1.0;
+            icnt += 1u;
+        }
     }
-    mean_sum[tid] = s;
+    mean_sum[tid] = float4(s, wsum);
+    mean_isum[tid] = float4(isum, iwsum);
+    mean_icnt[tid] = icnt;
     GroupMemoryBarrierWithGroupSync();
     for (uint stride = 32; stride > 0; stride >>= 1) {
-        if (tid < stride) mean_sum[tid] += mean_sum[tid + stride];
+        if (tid < stride) {
+            mean_sum[tid] += mean_sum[tid + stride];
+            mean_isum[tid] += mean_isum[tid + stride];
+            mean_icnt[tid] += mean_icnt[tid + stride];
+        }
         GroupMemoryBarrierWithGroupSync();
     }
     if (tid == 0) {
         float4 was = cells[CELLS];
-        float3 now = mean_sum[0] / CELLS;
+        float3 now = mean_sum[0].rgb / max(mean_sum[0].a, 1.0);
+        uint int_cnt = mean_icnt[0];
+        bool in_room = int_cnt >= (CELLS / 8u);
         // (`jump` > 0: a change of more than that factor either way is
         // followed at once, as a new room is.)
         float a = max(dot(now, LUMA), 1e-5), b = max(dot(was.rgb, LUMA), 1e-5);
-        bool jumped = jump > 0.0 && max(a / b, b / a) > jump;
+        float eff_jump = in_room && jump > 0.0 ? max(jump, 12.0) : jump;
+        bool jumped = eff_jump > 0.0 && max(a / b, b / a) > eff_jump;
         // Its fourth part: seconds since the light around last jumped (from
         // 0.001; 0: nothing kept yet).
         float age = was.a > 0.0 && !jumped ? was.a + dt : 0.001;
-        cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, jumped ? 1.0 : follow) : now, age);
+        float3 slow = was.a > 0.0 ? lerp(was.rgb, now, jumped ? 1.0 : follow) : now;
+        cells[CELLS] = float4(slow, age);
+        float gscale = min(1.0, max(dot(slow, LUMA), 1e-9) / a);
+        if (in_room) gscale = max(gscale, 0.35);
+
+        // Separate interior-only temporal mean so rotating toward or away
+        // from bright exterior windows does not collapse indoor bounce.
+        float4 prev_im = cells[INT_MEAN_IDX];
+        float3 prev_rgb = ok3(prev_im.rgb) ? max(prev_im.rgb, 0.0) : float3(0, 0, 0);
+        float prev_il = dot(prev_rgb, LUMA);
+        float step_dt = clamp(dt > 0.0 ? dt : 0.016, 0.001, 0.1);
+        float3 slow_int = prev_rgb;
+        float int_scale = 1.0;
+        if (int_cnt >= 64u) {
+            float3 now_int = mean_isum[0].rgb / max(mean_isum[0].a, 1.0);
+            float ai = max(dot(now_int, LUMA), 1e-5);
+            float bi = max(prev_il, 1e-5);
+            bool init_int = prev_il <= 1e-6;
+            bool cut_int = !init_int && max(ai / bi, bi / ai) > 16.0;
+            float tau = ai > bi ? 0.45 : 2.0;
+            float alpha_i = (init_int || cut_int) ? 1.0 : saturate(1.0 - exp(-step_dt / tau));
+            slow_int = lerp(prev_rgb, now_int, alpha_i);
+            int_scale = clamp(max(dot(slow_int, LUMA), 1e-5) / ai, 0.55, 1.45);
+        } else {
+            float3 seed = min(now, 0.35);
+            float alpha_o = prev_il <= 1e-6 ? 1.0 : saturate(1.0 - exp(-step_dt / 1.5));
+            slow_int = lerp(prev_rgb, seed, alpha_o);
+            int_scale = 1.0;
+        }
+        cells[INT_MEAN_IDX] = float4(slow_int, int_scale);
+        float stencil_ready = cells[INT_META_IDX].w;
+        cells[INT_META_IDX] = float4(
+            int_cnt >= 64u ? 1.0 : 0.0,
+            float(int_cnt) / float(CELLS),
+            gscale,
+            stencil_ready
+        );
     }
 }
 #endif
@@ -636,6 +740,44 @@ void place(uint3 at : SV_DispatchThreadID) {
     float tan_x = tan_y * size.x * inv_size.y;
     float3 p = seen_fast(int2((float2(at.xy) + 0.5) * size / float2(CX, CY)), max_p, inv_size, tan_x);
     cells[CELLS + 1 + at.y * CX + at.x] = float4(p, p.z * p.z);
+    if (at.x == 0u && at.y == 0u) {
+        cells[INT_META_IDX].w = 0.0;
+    }
+}
+#endif
+
+#ifdef PLACE_STENCIL
+// Stencil-aware `place` (64x36): encodes interior stencil bit (`& 8u`) into
+// the sign of `cells[CELLS + 1 + i].w` (`-(z^2)` for interior, `+(z^2)` for
+// exterior/sky) so `mean`, `gather_stencil`, `bound_alpha`, and `clear_air`
+// separate interior rooms from bright exterior/sky regions.
+// Adapted from `ReTerryDavis/ReVIctory` (`cac3d3c`, GPL-3.0).
+Texture2D<uint2> stencil_tex : register(t1);
+[RootSignature(RS_STENCIL)]
+[numthreads(8, 4, 1)]
+void place_stencil(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= CX || at.y >= CY) return;
+    float2 size = float2(width, height);
+    int2 max_p = int2(width - 1, height - 1);
+    float2 inv_size = 1.0 / size;
+    float tan_x = tan_y * size.x * inv_size.y;
+    float2 cell = size / float2(CX, CY);
+    int2 center = clamp(int2((float2(at.xy) + 0.5) * cell), int2(0, 0), max_p);
+    float3 p = seen_fast(center, max_p, inv_size, tan_x);
+    bool is_int = false;
+    if (p.z < 900.0) {
+        uint hits = 0u;
+        for (uint k = 0u; k < 4u; k++) {
+            int2 q = clamp(int2((float2(at.xy) + float2(k & 1u, k >> 1u) * 0.5 + 0.25) * cell), int2(0, 0), max_p);
+            if ((stencil_tex.Load(int3(q, 0)).g & 8u) != 0u) hits += 1u;
+        }
+        is_int = hits >= 2u;
+    }
+    float zz = p.z * p.z;
+    cells[CELLS + 1 + at.y * CX + at.x] = float4(p, is_int ? -zz : zz);
+    if (at.x == 0u && at.y == 0u) {
+        cells[INT_META_IDX].w = 1.0;
+    }
 }
 #endif
 
@@ -666,7 +808,10 @@ void gather(uint3 at : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
             float3 L = tile_lit[j];
             float3 d = c.xyz - p;
             float dd = dot(d, d);
-            float w = c.w / (dd + r2);
+            float inv_dr = rcp(dd + r2);
+            bool is_sky = c.z > 900.0;
+            float w_raw = abs(c.w) * inv_dr;
+            float w = is_sky ? (w_raw * 0.04) : w_raw;
             float3 dir = d * rsqrt(dd + r2q);
             whole += w;
             toward += w * dir;
@@ -689,29 +834,154 @@ void gather(uint3 at : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
 }
 #endif
 
+#ifdef GATHER_STENCIL
+// Stencil-aware 160x90 directional SH gather: keeps interior probes anchored
+// to interior surfaces and bounded warm window portals so exterior surfaces
+// seen through openings do not cause indoor brightness swings.
+// Adapted from `ReTerryDavis/ReVIctory` (`cac3d3c`, GPL-3.0).
+Texture2D<uint2> stencil_tex : register(t1);
+groupshared float4 gs_pos[64];
+groupshared float3 gs_lit[64];
+groupshared float gs_gscale;
+groupshared float gs_gint_scale;
+groupshared float3 gs_gint_base;
+groupshared float gs_gint_base_l;
+[RootSignature(RS_STENCIL)]
+[numthreads(8, 8, 1)]
+void gather_stencil(uint3 at : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
+    uint tid = gtid.y * 8 + gtid.x;
+    if (tid == 0u) {
+        float sc = cells[INT_META_IDX].z;
+        gs_gscale = (ok1(sc) && sc > 0.0 && sc <= 1.0) ? sc : 1.0;
+        float isc = cells[INT_MEAN_IDX].w;
+        gs_gint_scale = (ok1(isc) && isc >= 0.4 && isc <= 2.0) ? isc : 1.0;
+        gs_gint_base = room_bounce_base();
+        gs_gint_base_l = max(dot(gs_gint_base, LUMA), 0.02);
+    }
+    bool active = at.x < PX && at.y < PY;
+    uint2 safe_at = min(at.xy, uint2(PX - 1, PY - 1));
+    float2 size = float2(width, height);
+    int2 max_p = int2(width - 1, height - 1);
+    float2 inv_size = 1.0 / size;
+    float tan_x = tan_y * size.x * inv_size.y;
+    int2 center = clamp(int2((float2(safe_at) + 0.5) * size / float2(PX, PY)), int2(0, 0), max_p);
+    float3 p = seen_fast(center, max_p, inv_size, tan_x);
+    bool p_int = active && p.z < 900.0 && ((stencil_tex.Load(int3(center, 0)).g & 8u) != 0u);
+    float r2 = 0.25 + 0.0025 * p.z * p.z;
+    float r2q = 0.25 * r2;
+    float whole = 0;
+    float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
+    GroupMemoryBarrierWithGroupSync();
+    float ext_cap = max(3.5 * gs_gint_base_l, 0.45);
+    for (uint base = 0; base < CELLS; base += 64) {
+        gs_pos[tid] = cells[CELLS + 1 + base + tid];
+        gs_lit[tid] = cells[base + tid].rgb;
+        GroupMemoryBarrierWithGroupSync();
+        if (active) {
+            [unroll(8)] for (uint j = 0; j < 64; j++) {
+                float4 c = gs_pos[j];
+                float3 L = gs_lit[j];
+                float3 d = c.xyz - p;
+                float dd = dot(d, d);
+                float inv_dr = rcp(dd + r2);
+                bool is_sky = c.z > 900.0;
+                bool cell_int = (c.w < 0.0) && !is_sky;
+                float cw = abs(c.w);
+                float w_raw = cw * inv_dr;
+                float w = w_raw;
+                if (p_int) {
+                    if (is_sky) {
+                        w = w_raw * 0.02;
+                    } else if (!cell_int) {
+                        w = min(cw, 25.0) * inv_dr * 0.12;
+                        float ll = energy(L);
+                        if (ll > ext_cap) {
+                            L *= ext_cap / max(ll, 1e-6);
+                        }
+                        if (is_sky_tinted(L)) {
+                            float l_luma = dot(L, LUMA);
+                            L = lerp(L, float3(1.02, 0.99, 0.94) * l_luma, 0.60);
+                        }
+                    }
+                } else if (is_sky) {
+                    w = w_raw * 0.04;
+                }
+                float3 dir = d * rsqrt(dd + r2q);
+                whole += w;
+                toward += w * dir;
+                light += w * L;
+                red += w * L.r * dir;
+                green += w * L.g * dir;
+                blue += w * L.b * dir;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (active) {
+        float scale = p_int ? gs_gint_scale : gs_gscale;
+        whole = max(whole, 1e-6);
+        toward /= whole;
+        whole /= scale;
+        light /= whole;
+        if (p_int) {
+            light = max(light, gs_gint_base * 0.50);
+        }
+        uint at0 = (safe_at.y * PX + safe_at.x) * 3;
+        points[at0] = float4(red / whole - light.r * toward, light.r);
+        points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
+        points[at0 + 2] = float4(blue / whole - light.b * toward, light.b);
+    }
+}
+#endif
+
 #ifdef AIR
 RWTexture3D<float3> scattered : register(u0);
 // No more than a multiple of the light around: of the room as the last
 // seconds showed it, and of the surface seen in this direction (towards a
-// window the air outside may be as bright as the sky is). In dark interiors
-// or menus, near-field air must not exceed local surface luminance.
+// window the air outside may be as bright as the sky is). When interior
+// stencil is active, leave exterior/underwater froxels untouched and blend
+// smoothly across doorway edges (`ReTerryDavis/ReVIctory` `cac3d3c`, GPL-3.0).
 [RootSignature(RS)]
 [numthreads(8, 8, 2)]
 void clear_air(uint3 at : SV_DispatchThreadID) {
     uint w, h, d;
     scattered.GetDimensions(w, h, d);
     if (at.x >= w || at.y >= h || at.z >= d) return;
-    uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
+    float2 uv = (float2(at.xy) + 0.5) / float2(w, h);
+    bool has_st = cells[INT_META_IDX].w > 0.5;
+    float int_w = 1.0;
+    if (has_st) {
+        int2 c0 = int2(round(uv * float2(CX, CY) - 0.5));
+        float int_acc = 0.0, tot_w = 0.0;
+        for (int dy = -1; dy <= 1; dy++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                int2 cell = clamp(c0 + int2(dx, dy), int2(0, 0), int2(CX, CY) - 1);
+                float wt = (dx == 0 && dy == 0) ? 2.0 : ((dx == 0 || dy == 0) ? 1.0 : 0.5);
+                float4 cp = cells[CELLS + 1 + uint(cell.y * CX + cell.x)];
+                if (cp.w < 0.0 && cp.z <= 900.0) {
+                    int_acc += wt;
+                }
+                tot_w += wt;
+            }
+        }
+        float col_int = int_acc / max(tot_w, 1.0);
+        int_w = smoothstep(0.25, 0.65, col_int);
+        if (int_w <= 0.0) return;
+    }
+    uint2 q = min(uint2(uv * float2(PX, PY)), uint2(PX - 1, PY - 1));
     uint at0 = (q.y * PX + q.x) * 3;
     float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
     float seen_luma = max(dot(seen_there, LUMA), 0.0);
-    float cells_luma = max(dot(cells[CELLS].rgb, LUMA), 0.0);
+    float cells_luma = max(dot(has_st ? room_bounce_base() : cells[CELLS].rgb, LUMA), 0.0);
     float room = min(cells_luma, seen_luma);
     float far = float(at.z) / float(d);
     float cap = air * lerp(room, seen_luma, far);
     float3 c = scattered[at];
     float has = dot(c, LUMA);
-    if (has > cap) scattered[at] = c * (cap / has);
+    if (has > cap) {
+        float3 out_c = c * (cap / has);
+        scattered[at] = lerp(c, out_c, int_w);
+    }
 }
 #endif
 
@@ -720,17 +990,13 @@ RWTexture3D<float3> alpha_light : register(u0);
 groupshared uint gs_sky_cells[64];
 groupshared float gs_alpha_sky;
 
-// Effective brightness matching `LUMA` on neutral/warm hues while avoiding
-// under-counting saturated blue/violet sky misses.
-float energy(float3 c) {
-    return max(dot(c, LUMA), 0.65 * max(c.r, max(c.g, c.b)));
-}
-
 // Bound transparent surfaces and particles in their 32x16x64 volume
 // (`CS_SpatialFilterAlpha`): without RT structures, missed rays fill indoor
 // dust/smoke/glass with bright blue sky radiance (`VICTORY_AMBIENT_ALPHA`).
-// Ported from `lobomfz/VIctory-xmem` PR #186 + `ReTerryDavis/ReVIctory`
-// `40b5f9c` (GPL-3.0).
+// When interior stencil is active, leave exterior/underwater/sky froxels
+// untouched to prevent 32x16 blocky artifacts and blend smoothly across
+// doorway edges. Ported from `lobomfz/VIctory-xmem` PR #186 +
+// `ReTerryDavis/ReVIctory` `40b5f9c` & `cac3d3c` (GPL-3.0).
 [RootSignature(RS)]
 [numthreads(8, 4, 2)]
 void bound_alpha(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
@@ -765,7 +1031,32 @@ void bound_alpha(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     float has = energy(c);
     if (has <= 0.0) return;
 
-    float2 g = (float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY) - 0.5;
+    float2 uv = (float2(at.xy) + 0.5) / float2(w, h);
+    bool has_st = cells[INT_META_IDX].w > 0.5;
+
+    // Sample 3x3 cell neighborhood for both sky visibility and interior stencil fraction.
+    float2 cg = uv * float2(CX, CY) - 0.5;
+    int2 c0 = int2(round(cg));
+    float sky_w = 0.0, int_acc = 0.0, tot_w = 0.0;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            int2 cell = clamp(c0 + int2(dx, dy), int2(0, 0), int2(CX, CY) - 1);
+            float wt = (dx == 0 && dy == 0) ? 2.0 : ((dx == 0 || dy == 0) ? 1.0 : 0.5);
+            float4 cp = cells[CELLS + 1 + uint(cell.y * CX + cell.x)];
+            if (cp.z > 900.0) {
+                sky_w += wt;
+            } else if (cp.w < 0.0) {
+                int_acc += wt;
+            }
+            tot_w += wt;
+        }
+    }
+    float local_sky = sky_w / max(tot_w, 1.0);
+    float col_int = has_st ? (int_acc / max(tot_w, 1.0)) : 0.0;
+    float int_w = has_st ? smoothstep(0.25, 0.65, col_int) : 0.0;
+    if (has_st && int_w <= 0.0) return;
+
+    float2 g = uv * float2(PX, PY) - 0.5;
     int2 g0 = int2(floor(g));
     float2 f = g - float2(g0);
     float3 seen_there = 0;
@@ -776,25 +1067,25 @@ void bound_alpha(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         seen_there += bw * float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
     }
 
-    // Out of doors (open sky seen in the frame), any froxel column that sees
-    // sky behind trees/foliage is open air, not a dark indoor room: do not let
-    // shadowed tree silhouettes clamp sky froxels into 32x16 rectangular blocks.
-    float2 cg = (float2(at.xy) + 0.5) / float2(w, h) * float2(CX, CY) - 0.5;
-    int2 c0 = int2(round(cg));
-    float sky_w = 0.0, tot_w = 0.0;
-    for (int dy = -1; dy <= 1; dy++) {
-        for (int dx = -1; dx <= 1; dx++) {
-            int2 cell = clamp(c0 + int2(dx, dy), int2(0, 0), int2(CX, CY) - 1);
-            float wt = (dx == 0 && dy == 0) ? 2.0 : ((dx == 0 || dy == 0) ? 1.0 : 0.5);
-            if (cells[CELLS + 1 + uint(cell.y * CX + cell.x)].z > 900.0) {
-                sky_w += wt;
-            }
-            tot_w += wt;
-        }
-    }
-    float local_sky = sky_w / max(tot_w, 1.0);
-
     float far = (float(at.z) + 0.5) / float(d);
+    if (has_st) {
+        float3 est = lerp(room_bounce_base(), seen_there, far * 0.7);
+        float est_luma = max(dot(est, LUMA), 1e-5);
+        float cap = max(air * est_luma, 0.04);
+        float top = lerp(cap, max(has, cap), local_sky * far * 0.5);
+        if (has > top || (is_sky_tinted(c) && has > est_luma * 1.15)) {
+            float scale = min(top / max(has, 1e-6), 1.0);
+            float3 clamped = c * scale;
+            float target_luma = min(top, max(dot(clamped, LUMA), 0.0));
+            float3 room_tint = est * (target_luma / est_luma);
+            float tint_w = is_sky_tinted(c) ? 0.90 : saturate(1.0 - scale);
+            float3 out_c = lerp(clamped, room_tint, tint_w);
+            alpha_light[at] = lerp(c, out_c, int_w);
+        }
+        return;
+    }
+
+    // Fallback when interior stencil is unavailable: keep sky/foliage froxels untouched.
     float3 slow = max(cells[CELLS].rgb, 0.0);
     float3 near_room = dot(slow, LUMA) > dot(seen_there, LUMA) ? seen_there : slow;
     float3 est = lerp(near_room, seen_there, far);
@@ -810,9 +1101,6 @@ void bound_alpha(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (has > top) {
         float scale = top / max(has, 1e-6);
         float3 clamped = c * scale;
-        // When heavily clamped (sky miss indoors), shift the sky's blue/red
-        // tint toward the room's own ambient hue without ever brightening past
-        // the clamped luminance (`energy(c)` exceeds `LUMA` on saturated sky).
         if (est_luma > 1e-5) {
             float target_luma = min(top, dot(clamped, LUMA));
             float3 room_tint = est * (target_luma / est_luma);
@@ -1079,7 +1367,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
 
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS) * 16;
+const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 2) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 
 struct Pass {
@@ -1088,6 +1376,8 @@ struct Pass {
     mean: ID3D12PipelineState,
     place: ID3D12PipelineState,
     gather: ID3D12PipelineState,
+    /// Optional stencil-aware `(root, place_stencil, gather_stencil)` passes.
+    stencil: Option<(ID3D12RootSignature, ID3D12PipelineState, ID3D12PipelineState)>,
     raise: ID3D12PipelineState,
     raise_untraced_outliers: Option<ID3D12PipelineState>,
     air: ID3D12PipelineState,
@@ -1152,6 +1442,38 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     })()
     .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for reflections without the scene's depth"))
     .ok();
+    let stencil = (|| -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState, ID3D12PipelineState)> {
+        let place_code =
+            crate::host::compile(&format!("#define PLACE_STENCIL\n{clean}{SOURCE}"), s!("place_stencil"), s!("cs_5_1"))?;
+        let gather_code = crate::host::compile(
+            &format!("#define GATHER_STENCIL\n{clean}{SOURCE}"),
+            s!("gather_stencil"),
+            s!("cs_5_1"),
+        )?;
+        // SAFETY: the root signature is embedded in the compiled shaders; plain creations.
+        unsafe {
+            let st_root: ID3D12RootSignature = device.CreateRootSignature(0, &place_code)?;
+            let place_pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&st_root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: place_code.as_ptr().cast(),
+                    BytecodeLength: place_code.len(),
+                },
+                ..Default::default()
+            })?;
+            let gather_pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&st_root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: gather_code.as_ptr().cast(),
+                    BytecodeLength: gather_code.len(),
+                },
+                ..Default::default()
+            })?;
+            Ok((st_root, place_pso, gather_pso))
+        }
+    })()
+    .inspect_err(|e| tracing::warn!(error = %e, "stencil-aware ambient passes unavailable; falling back"))
+    .ok();
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -1159,6 +1481,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         mean,
         place,
         gather,
+        stencil,
         raise,
         raise_untraced_outliers,
         air,
@@ -1255,6 +1578,8 @@ pub(crate) struct Views {
     pub(crate) image: D3D12_GPU_DESCRIPTOR_HANDLE,
     /// The scene's depth, for [`Role::Resolve`].
     pub(crate) depth: D3D12_GPU_DESCRIPTOR_HANDLE,
+    /// Optional scene stencil plane (`Texture2D<uint2>`) matching `depth_size`.
+    pub(crate) stencil: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
     /// The size of the image, and how many slices it has.
     pub(crate) size: [u32; 2],
     pub(crate) slices: u32,
@@ -1621,12 +1946,37 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             }
             Role::Resolve => {
                 if constant == 0.0 {
-                    l.SetPipelineState(&pass.place);
-                    l.Dispatch(8, 9, 1);
-                    uav_barrier_for(l, &pass.cells);
-                    l.SetPipelineState(&pass.gather);
-                    l.Dispatch(20, 12, 1);
-                    uav_barrier_for(l, &pass.points);
+                    if let (Some(stencil), Some((st_root, place_st, gather_st))) =
+                        (views.stencil, pass.stencil.as_ref())
+                    {
+                        l.SetComputeRootSignature(st_root);
+                        l.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
+                        l.SetComputeRootDescriptorTable(1, views.depth);
+                        l.SetComputeRootDescriptorTable(2, stencil);
+                        l.SetComputeRootDescriptorTable(3, views.image);
+                        l.SetComputeRootUnorderedAccessView(4, pass.cells.GetGPUVirtualAddress());
+                        l.SetComputeRootUnorderedAccessView(5, pass.points.GetGPUVirtualAddress());
+                        l.SetPipelineState(place_st);
+                        l.Dispatch(8, 9, 1);
+                        uav_barrier_for(l, &pass.cells);
+                        l.SetPipelineState(gather_st);
+                        l.Dispatch(20, 12, 1);
+                        uav_barrier_for(l, &pass.points);
+                        // Rebind the main root signature before `raise`.
+                        l.SetComputeRootSignature(&pass.root);
+                        l.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
+                        l.SetComputeRootDescriptorTable(1, views.depth);
+                        l.SetComputeRootDescriptorTable(2, views.image);
+                        l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
+                        l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+                    } else {
+                        l.SetPipelineState(&pass.place);
+                        l.Dispatch(8, 9, 1);
+                        uav_barrier_for(l, &pass.cells);
+                        l.SetPipelineState(&pass.gather);
+                        l.Dispatch(20, 12, 1);
+                        uav_barrier_for(l, &pass.points);
+                    }
                     GATHERED.store(true, Ordering::Relaxed);
                     GATHERED_FRAME.store(crate::frame::current(), Ordering::Relaxed);
                 }
@@ -2043,7 +2393,9 @@ mod tests {
             ("#define KEEP\n", s!("keep")),
             ("#define KEEP\n", s!("mean")),
             ("#define PLACE\n", s!("place")),
+            ("#define PLACE_STENCIL\n", s!("place_stencil")),
             ("#define GATHER\n", s!("gather")),
+            ("#define GATHER_STENCIL\n", s!("gather_stencil")),
             ("#define RAISE\n", s!("raise")),
             ("#define RAISE_OUTLIERS\n", s!("raise")),
             ("#define AIR\n", s!("clear_air")),
