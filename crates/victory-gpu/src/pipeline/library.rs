@@ -55,6 +55,8 @@ use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{HSTRING, Interface, PCWSTR};
 
+mod name_gate;
+
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// Keeps the pipeline library and the early list in `dir` from now on.
@@ -544,12 +546,15 @@ unsafe impl Sync for Library {}
 
 /// Held by a load of the pipeline named `name`: loads of the same name
 /// wait for each other (the host's one exception to the library's thread
-/// safety: such a load may change that pipeline's entry). Names share 64
-/// locks, so two different names seldom wait.
-fn same_name(name: &str) -> MutexGuard<'static, ()> {
-    static LOADING: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
-    let at = name.bytes().fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(usize::from(b)));
-    LOADING[at % LOADING.len()].lock().unwrap_or_else(|e| e.into_inner())
+/// safety: such a load may change that pipeline's entry). Different names
+/// share only the brief bookkeeping lock, never the driver's load call.
+///
+/// Ported from `lobomfz/VIctory-xmem` (`GPL-3.0`, commit `00aa4d38820e94c2f85d14dcf93ee7e12d9d735f`, PR #335).
+fn same_name(name: &str) -> name_gate::Guard<'_> {
+    static LOADING: OnceLock<name_gate::NameGate> = OnceLock::new();
+    LOADING
+        .get_or_init(name_gate::NameGate::default)
+        .enter(name)
 }
 
 /// With `VICTORY_LIBRARY_LOCK=1`: held by every library call, as before.

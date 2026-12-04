@@ -1728,7 +1728,7 @@ pub(crate) struct HostList {
     /// [`allocator_trim`] a reset now and then takes a new one, and the old
     /// one, which keeps the most memory its list ever recorded into it, goes.
     allocator: Mutex<(ID3D12CommandAllocator, u64)>,
-    pub(crate) list: ID3D12GraphicsCommandList,
+    pub(crate) list: rec::Rec,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Upload memory for data the list's draws make (expanded vertices),
@@ -4061,6 +4061,21 @@ struct CardTake {
     own: Option<send::Own>,
 }
 
+/// Splits joined-part boundary markers `(index, needs_gpu_wait)` around a `cut`
+/// index when `execute_parts` breaks a joined submission in two.
+fn split_part_waits(parts: &[(usize, bool)], cut: usize) -> (Vec<(usize, bool)>, Vec<(usize, bool)>) {
+    let first = parts.iter().copied().filter(|&(p, _)| p < cut).collect();
+    let second = parts.iter().filter(|&&(p, _)| p > cut).map(|&(p, w)| (p - cut, w)).collect();
+    (first, second)
+}
+
+/// Filters joined-part boundary markers to only those separated by a GPU wait
+/// or cross-queue borrow, shifting indices by `shift` (1 when an `own` list is
+/// prepended to `runs`).
+fn waited_part_indices(parts: &[(usize, bool)], shift: usize) -> Vec<usize> {
+    parts.iter().filter(|&&(_, w)| w).map(|&(n, _)| n + shift).collect()
+}
+
 /// Prepared submission handed off to [`sender`] when [`split_send`] is active.
 struct Handoff {
     number: u64,
@@ -5392,6 +5407,7 @@ mod front;
 mod menu;
 mod panel;
 mod parts;
+mod rec;
 mod screenshot;
 pub(crate) mod telemetry;
 mod place;
@@ -5856,7 +5872,7 @@ impl Host {
             }
             Ok(HostList {
                 allocator: Mutex::new((allocator, now_ms())),
-                list,
+                list: rec::Rec::new(list),
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
@@ -7362,8 +7378,13 @@ impl Host {
     }
 
     /// [`Host::execute_late`] of parts of submissions in one: another begins
-    /// at each place of `order` in `parts` ([`joins`]).
-    pub(crate) fn execute_parts(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
+    /// at each place of `order` in `parts` ([`joins`]); the bool records
+    /// whether a GPU-satisfied wait or cross-queue borrow separated that part
+    /// from the one before it (requiring a GPU joint barrier).
+    ///
+    /// No-wait join drain skip ported from `ReTerryDavis/ReVIctory` (`GPL-3.0`,
+    /// commit `b90eeea4a9ddd03dcb7a797b07094700e606efee`).
+    pub(crate) fn execute_parts(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[(usize, bool)]) {
         if order.is_empty() {
             crate::list::recycle(lists, &order);
             return;
@@ -7378,8 +7399,7 @@ impl Host {
         } {
             match split(lists, order, cut) {
                 Ok([(lists, order), (more, behind)]) => {
-                    let first: Vec<usize> = parts.iter().copied().filter(|&p| p < cut).collect();
-                    let second: Vec<usize> = parts.iter().filter(|&&p| p > cut).map(|p| p - cut).collect();
+                    let (first, second) = split_part_waits(parts, cut);
                     self.execute_parts(lists, order, &first);
                     self.execute_parts(more, behind, &second);
                 }
@@ -7390,7 +7410,7 @@ impl Host {
         self.send_late(lists, order, parts);
     }
 
-    fn send_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
+    fn send_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[(usize, bool)]) {
         let apart = split_send();
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
@@ -7827,7 +7847,7 @@ impl Host {
     fn submit<'a>(
         &'a self,
         runs: &[&HostList],
-        parts: &[usize],
+        parts: &[(usize, bool)],
         late: bool,
         publish: bool,
     ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
@@ -7955,7 +7975,9 @@ impl Host {
             }
             None => runs,
         };
-        let parts: Vec<usize> = parts.iter().map(|&n| n + usize::from(own.is_some())).collect();
+        let shift = usize::from(own.is_some());
+        let waited_parts = waited_part_indices(parts, shift);
+        let parts: Vec<usize> = parts.iter().map(|&(n, _)| n + shift).collect();
         // The plan for two queues: the textures' states before the preludes
         // move them.
         let probe = two_queues::on().then(|| two_queues::probe(runs));
@@ -8207,7 +8229,7 @@ impl Host {
                 fence: *submitted,
                 lists,
                 firsts,
-                parts,
+                parts: waited_parts,
                 take,
                 flown,
                 heaps: heaps_synced,
@@ -8260,7 +8282,7 @@ impl Host {
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
             let mut barriers = PooledPreludes::default();
-            let cuts: Vec<usize> = parts.iter().filter(|&&n| n > 0).filter_map(|&n| firsts.get(n).copied()).collect();
+            let cuts: Vec<usize> = waited_parts.iter().filter(|&&n| n > 0).filter_map(|&n| firsts.get(n).copied()).collect();
             let (prepared, inside_len) = self.prepare_part_barriers(lists, &cuts, &mut barriers);
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
@@ -8959,6 +8981,7 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
+        self.list.clear_held();
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
         self.changed_something();
@@ -9189,7 +9212,7 @@ impl HostList {
                 D3D12_RESOURCE_STATES(wanted as i32),
             );
             // SAFETY: an open list and a live texture.
-            unsafe { self.list.ResourceBarrier(&[barrier]) };
+            unsafe { self.list.barriers(&[barrier]) };
         }
     }
 
@@ -9589,15 +9612,17 @@ impl HostList {
             Value: 0,
         });
         // SAFETY: an open list; the buffer is the list's own and in the
-        // common state at the start of every recording.
+        // common state at the start of every recording. Flush before
+        // `WriteBufferImmediate` since `list2` bypasses `Rec`'s `Deref`.
         unsafe {
-            self.list.ResourceBarrier(&[transition(
+            self.list.barriers(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
+            self.list.flush();
             list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
-            self.list.ResourceBarrier(&[transition(
+            self.list.barriers(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -9621,13 +9646,13 @@ impl HostList {
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
         unsafe {
-            self.list.ResourceBarrier(&[transition(
+            self.list.barriers(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
             self.list.CopyBufferRegion(mapped, offset + 4, card, 4, 16);
-            self.list.ResourceBarrier(&[transition(
+            self.list.barriers(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
                 D3D12_RESOURCE_STATE_COMMON,
@@ -9695,7 +9720,7 @@ impl HostList {
             .collect();
         // SAFETY: an open list and live buffers this recording left in
         // `COPY_SOURCE`.
-        unsafe { self.list.ResourceBarrier(&barriers) };
+        unsafe { self.list.barriers(&barriers) };
         self.deferred().retired_uavs.extend(between);
     }
 
@@ -9711,7 +9736,7 @@ impl HostList {
         if !barriers.is_empty() {
             // SAFETY: an open list and live buffers this recording left in
             // `INDIRECT_ARGUMENT`.
-            unsafe { self.list.ResourceBarrier(&barriers) };
+            unsafe { self.list.barriers(&barriers) };
         }
     }
 
@@ -9736,7 +9761,7 @@ impl HostList {
         );
         // SAFETY: an open list and a live buffer this recording left in
         // `INDIRECT_ARGUMENT`.
-        unsafe { self.list.ResourceBarrier(&[barrier]) };
+        unsafe { self.list.barriers(&[barrier]) };
     }
 
     /// The state the list's indirect scratch buffer `scratch` is in at this
@@ -14195,6 +14220,22 @@ mod spare {
         assert_eq!(gone.iter().map(|g| g.0).collect::<Vec<_>>(), vec![1, 2], "the oldest go");
         assert_eq!(spare.bytes, 4);
         assert_eq!(spare.take(4), Some(3));
+    }
+
+    #[test]
+    fn waited_part_indices_skips_no_wait_joins_and_applies_shift() {
+        let parts = [(2, false), (5, true), (8, false), (11, true)];
+        assert_eq!(super::waited_part_indices(&parts, 0), vec![5, 11]);
+        assert_eq!(super::waited_part_indices(&parts, 1), vec![6, 12]);
+        assert!(super::waited_part_indices(&[(1, false), (3, false)], 1).is_empty());
+    }
+
+    #[test]
+    fn split_part_waits_preserves_flags_across_cut() {
+        let parts = [(1, false), (3, true), (4, false), (6, true), (9, false)];
+        let (first, second) = super::split_part_waits(&parts, 4);
+        assert_eq!(first, vec![(1, false), (3, true)]);
+        assert_eq!(second, vec![(2, true), (5, false)]);
     }
 }
 
