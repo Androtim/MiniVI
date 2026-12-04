@@ -1601,6 +1601,7 @@ mod tests {
             Plain::WRITE64 as u64,
             Plain::WAIT_VALUE as u64,
             Plain::WAIT_VALUE64 as u64,
+            Plain::SAMPLE_MASK as u64,
             RESET,
             CLOSE,
             UPLOAD,
