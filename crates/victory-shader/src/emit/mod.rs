@@ -169,6 +169,33 @@ pub fn helper_own() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HELPER_OWN").is_none_or(|v| v != "0"))
 }
 
+/// Whether a pixel lane killed by a console pixel shader stays in its 2x2 quad as a helper lane
+/// (`VICTORY_KILL_CONTINUE`; on unless `0`). A lane branch whose one side ends the program with no
+/// non-null export (clearing EXEC and jumping to `exp null` + `s_endpgm`) becomes `dx.op.discard`
+/// of the killed lanes followed by an unconditional branch to the live continuation block. On the
+/// console, `s_wqm` keeps killed lanes running in whole-quad mode as helpers so subsequent quad
+/// swizzles and derivatives see valid values; exiting early (`discard` + `ret`) instead left
+/// helper registers undefined on AMD RDNA 3/4, causing stippled/disappearing alpha-tested foliage,
+/// tree trunks, and speckled translucent surfaces. Part of the translation: the shader cache keys
+/// on it.
+///
+/// Ported from `lobomfz/VIctory-xmem` (GPL-3.0, commit `837007cfcfc602866f6bb06852f9408c1dc9ce89`,
+/// merge `f7bc339d8a6d7de8b148c20727e622cbc80c0bb0`).
+pub fn kill_continue() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_KILL_CONTINUE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_KILL_CONTINUE").is_none_or(|v| v != "0"))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// A test's override for [`kill_continue`], scoped to the current thread.
+    pub(crate) static TEST_KILL_CONTINUE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// `DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER` of a console pixel program: the
 /// depth and stencil tests (and the depth write) run before the program, as
 /// HLSL's `[earlydepthstencil]` asks.
@@ -1715,7 +1742,10 @@ mod tests {
         if !dxc.exists() {
             return None;
         }
-        let file = std::env::temp_dir().join(format!("victory-interp-{}.dxil", std::process::id()));
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let file = std::env::temp_dir()
+            .join(format!("victory-interp-{}-{n}.dxil", std::process::id()));
         std::fs::write(&file, container).ok()?;
         let out = std::process::Command::new(dxc)
             .arg("-dumpbin")
@@ -2636,6 +2666,433 @@ mod tests {
                 })
                 .collect();
             assert!(bad.is_empty(), "{label}: {} of {} texels: {:?}", bad.len(), lit.len(), bad[0]);
+        }
+    }
+
+    /// A killed pixel stays in its 2x2 quad as a helper lane (`VICTORY_KILL_CONTINUE`,
+    /// default on): screen-door kill (`v_cmpx`, `s_andn2` of the live mask, `s_cbranch_scc0`
+    /// to a null export, `s_wqm`), followed by quad swizzles of a value computed after the
+    /// kill. Column 0 (`x < 1`) is killed; live right-hand neighbors read its post-kill `2*x`
+    /// via quad swizzle. Also checks that `VICTORY_KILL_CONTINUE=0` still translates cleanly.
+    ///
+    /// Ported from `lobomfz/VIctory-xmem` (GPL-3.0, commit
+    /// `837007cfcfc602866f6bb06852f9408c1dc9ce89`).
+    #[test]
+    #[cfg(windows)]
+    fn a_killed_pixel_stays_in_its_quad() {
+        use super::host::{Draw, Host, Root};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_SHADER_VISIBILITY_MESH, D3D12_SHADER_VISIBILITY_PIXEL,
+        };
+        struct KillGuard(Option<bool>);
+        impl Drop for KillGuard {
+            fn drop(&mut self) {
+                super::TEST_KILL_CONTINUE.set(self.0);
+            }
+        }
+        let _one = super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let swizzle = |dst: u32, src: u32, pattern: u32| {
+            [
+                0xD800_0000 | 0x35 << 18 | 0x8000 | pattern,
+                dst << 24 | src,
+            ]
+        };
+        let mut words = vec![
+            0xBE92_037E, // s_mov_b32 s18, exec_lo (live mask)
+            0xBEFE_097E, // s_wqm_b32 exec_lo, exec_lo (whole-quad mode)
+            0xBE96_037E, // s_mov_b32 s22, exec_lo
+            0x7C28_04F2, // v_cmpx_gt_f32 exec_lo, 1.0, v2 (x < 1: killed)
+            0x8A12_7E12, // s_andn2_b32 s18, s18, exec_lo
+            0xBF84_0010, // s_cbranch_scc0 kill (no lane left)
+            0xBE94_0912, // s_wqm_b32 s20, s18
+            0x877E_1416, // s_and_b32 exec_lo, s22, s20
+            0xBEFC_0380, // s_mov_b32 m0, 0
+            // Value computed after the kill: only present if killed lanes ran on as helpers.
+            0x060E_0502, // v_add_f32 v7, v2, v2
+        ];
+        words.extend(swizzle(4, 7, 0xB1)); // lanes 1 0 3 2
+        words.extend(swizzle(5, 3, 0x4E)); // lanes 2 3 0 1
+        words.extend(swizzle(6, 2, 0xA0)); // lanes 0 0 2 2
+        words.extend([
+            0x0808_0F04, // v_sub_f32 v4, v4, v7
+            0x080A_0705, // v_sub_f32 v5, v5, v3
+            0x080C_0506, // v_sub_f32 v6, v6, v2
+            0xF800_180F,
+            0x0302_0504, // exp mrt0 v4, v5, v2, v3 done vm
+            0xBF81_0000, // s_endpgm
+            // kill:
+            0x877E_127E, // s_and_b32 exec_lo, exec_lo, s18
+            0xBEFE_0312, // s_mov_b32 exec_lo, s18
+            0xF800_1890,
+            0x0000_0000, // exp null off, off, off, off done vm
+            0xBF81_0000, // s_endpgm
+        ]);
+        let mut native = emit_native(&words, 1 << 1 | 1 << 8 | 1 << 9);
+        native.vgprs = 8;
+        let out = SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let position = SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 3,
+            half: false,
+        };
+        let isg1 = container::signature(&[position], true);
+        let osg1 = container::signature(&[out], false);
+        let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
+        let c = Container::parse(&bytes).unwrap();
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+
+        let _guard = KillGuard(super::TEST_KILL_CONTINUE.replace(Some(true)));
+        let ps = emit(&c, &native, &p, &st, &io, &res).unwrap();
+        if let Some(path) = super::validator::Validator::default_path() {
+            let mut v = super::validator::Validator::load(Some(&path)).unwrap();
+            v.validate(&mut ps.dxil.clone()).unwrap();
+        }
+        // Fallback (`VICTORY_KILL_CONTINUE=0`) also translates and validates cleanly.
+        super::TEST_KILL_CONTINUE.set(Some(false));
+        let ps_off = emit(&c, &native, &p, &st, &io, &res).unwrap();
+        if let Some(path) = super::validator::Validator::default_path() {
+            let mut v = super::validator::Validator::load(Some(&path)).unwrap();
+            v.validate(&mut ps_off.dxil.clone()).unwrap();
+        }
+        assert_ne!(ps.dxil, ps_off.dxil, "kill_continue must change lowered DXIL");
+
+        let ms = triangle_mesh_to(TRIANGLE, 4.0).unwrap();
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(host) = Host::new(warp) else {
+                continue;
+            };
+            let Ok(root) = host.root_signature_for(&[
+                (&ms, D3D12_SHADER_VISIBILITY_MESH),
+                (&ps, D3D12_SHADER_VISIBILITY_PIXEL),
+            ]) else {
+                continue;
+            };
+            let Ok(pso) = host.mesh_pipeline_with(&root, &ms.dxil, &ps.dxil) else {
+                eprintln!("no mesh pipeline on {label}; skipped");
+                continue;
+            };
+            let texels = host
+                .draw(
+                    &root,
+                    &pso,
+                    &Draw {
+                        roots: vec![(0, Root::Constants(vec![0])), (1, Root::Constants(vec![0]))],
+                        textures: &[],
+                        samplers: &[],
+                        vertices: &[],
+                        stride: 0,
+                        size: (16, 16),
+                        mesh_groups: 1,
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{label}: draw: {e}"));
+            // Column 0 killed: nothing written there; every other texel lit.
+            let lit: Vec<(usize, &[f32; 4])> =
+                texels.iter().enumerate().filter(|t| t.1[2] != 0.0).collect();
+            assert!(
+                lit.iter().all(|(n, _)| n % 16 != 0),
+                "{label}: a killed texel was written"
+            );
+            assert_eq!(lit.len(), 16 * 15, "{label}: texels lit");
+            let bad: Vec<_> = lit
+                .iter()
+                .filter(|(n, t)| {
+                    let x = if n % 2 == 0 { 2.0 } else { -2.0 };
+                    let y = if n / 16 % 2 == 0 { 1.0 } else { -1.0 };
+                    (t[0], t[1]) != (x, y)
+                })
+                .collect();
+            assert!(
+                bad.is_empty(),
+                "{label}: {} of {} texels: {:?}",
+                bad.len(),
+                lit.len(),
+                bad[0]
+            );
+        }
+    }
+
+    /// A depth-only pixel shader with a conditional early return to a live
+    /// `exp null done vm; s_endpgm` exit must NOT be misclassified as a kill
+    /// block by `VICTORY_KILL_CONTINUE` (live pixels must not be discarded).
+    #[test]
+    fn depth_only_live_null_exit_is_not_discarded() {
+        struct KillGuard(Option<bool>);
+        impl Drop for KillGuard {
+            fn drop(&mut self) {
+                super::TEST_KILL_CONTINUE.set(self.0);
+            }
+        }
+        let words = [
+            0x7C08_04F2u32, // 0: v_cmp_gt_f32 vcc_lo, 1.0, v2 (x < 1.0)
+            0xBE92_3C6A,    // 1: s_and_saveexec_b32 s18, vcc_lo
+            0xBF88_0003,    // 2: s_cbranch_execz +3 -> B_else (word 6)
+            // B_early_ret (live null exit; EXEC is NOT cleared):
+            0xF800_1890,
+            0x0000_0000, // 3..4: exp null off, off, off, off done vm
+            0xBF81_0000, // 5: s_endpgm
+            // B_else:
+            0x8A7E_7E12, // 6: s_andn2_b32 exec_lo, s18, exec_lo
+            0x0608_0502, // 7: v_add_f32 v4, v2, v2
+            0xF800_1890,
+            0x0000_0000, // 8..9: exp null off, off, off, off done vm
+            0xBF81_0000, // 10: s_endpgm
+        ];
+        let mut native = emit_native(&words, 1 << 1 | 1 << 8 | 1 << 9);
+        native.vgprs = 5;
+        let position = SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 3,
+            half: false,
+        };
+        let isg1 = container::signature(&[position], true);
+        let osg1 = container::signature(&[], false);
+        let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
+        let c = Container::parse(&bytes).unwrap();
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+
+        let _guard = KillGuard(super::TEST_KILL_CONTINUE.replace(Some(true)));
+        let ps = emit(&c, &native, &p, &st, &io, &res).unwrap();
+        super::TEST_KILL_CONTINUE.set(Some(false));
+        let ps_off = emit(&c, &native, &p, &st, &io, &res).unwrap();
+        #[cfg(windows)]
+        if let Some(path) = super::validator::Validator::default_path() {
+            let mut v = super::validator::Validator::load(Some(&path)).unwrap();
+            v.validate(&mut ps.dxil.clone()).unwrap();
+            v.validate(&mut ps_off.dxil.clone()).unwrap();
+        }
+        assert_eq!(
+            ps.dxil, ps_off.dxil,
+            "live depth-only early return must not trigger kill_continue"
+        );
+        #[cfg(windows)]
+        if let Some(ir) = dump_dxil(&ps.dxil) {
+            assert!(
+                !ir.contains("dx.op.discard"),
+                "live depth-only early return must not discard:\n{ir}"
+            );
+        }
+    }
+
+    /// A depth-only alpha-tested pixel shader with an inverted compare
+    /// (`v_cmpx_le_f32` + `s_and_b32` + `s_cbranch_scc0 B_kill`) where both
+    /// `B_live` and `B_kill` end in `exp null done vm; s_endpgm` must classify
+    /// only `B_kill` (EXEC provably `Bool::FALSE`) as the kill block so live
+    /// pixels survive and killed pixels are discarded.
+    #[test]
+    fn depth_only_alpha_test_inverted_compare_discards_only_killed_lanes() {
+        struct KillGuard(Option<bool>);
+        impl Drop for KillGuard {
+            fn drop(&mut self) {
+                super::TEST_KILL_CONTINUE.set(self.0);
+            }
+        }
+        let words = [
+            0xBE92_037Eu32, // 0: s_mov_b32 s18, exec_lo
+            0xBEFE_097E,    // 1: s_wqm_b32 exec_lo, exec_lo
+            0x7C26_04F2,    // 2: v_cmpx_le_f32 exec_lo, 1.0, v2 (1.0 <= x live, x < 1.0 killed)
+            0x8712_7E12,    // 3: s_and_b32 s18, s18, exec_lo
+            0xBF84_0004,    // 4: s_cbranch_scc0 +4 -> B_kill (word 9)
+            // B_live (live null exit; EXEC = s18 != 0):
+            0xBEFE_0312, // 5: s_mov_b32 exec_lo, s18
+            0xF800_1890,
+            0x0000_0000, // 6..7: exp null off, off, off, off done vm
+            0xBF81_0000, // 8: s_endpgm
+            // B_kill (kill null exit; EXEC = s18 == 0):
+            0x877E_127E, // 9: s_and_b32 exec_lo, exec_lo, s18
+            0xBEFE_0312, // 10: s_mov_b32 exec_lo, s18
+            0xF800_1890,
+            0x0000_0000, // 11..12: exp null off, off, off, off done vm
+            0xBF81_0000, // 13: s_endpgm
+        ];
+        let mut native = emit_native(&words, 1 << 1 | 1 << 8 | 1 << 9);
+        native.vgprs = 4;
+        let position = SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 3,
+            half: false,
+        };
+        let isg1 = container::signature(&[position], true);
+        let osg1 = container::signature(&[], false);
+        let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
+        let c = Container::parse(&bytes).unwrap();
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+
+        let _guard = KillGuard(super::TEST_KILL_CONTINUE.replace(Some(true)));
+        let ps = emit(&c, &native, &p, &st, &io, &res).unwrap();
+        super::TEST_KILL_CONTINUE.set(Some(false));
+        let ps_off = emit(&c, &native, &p, &st, &io, &res).unwrap();
+        #[cfg(windows)]
+        if let Some(path) = super::validator::Validator::default_path() {
+            let mut v = super::validator::Validator::load(Some(&path)).unwrap();
+            v.validate(&mut ps.dxil.clone()).unwrap();
+            v.validate(&mut ps_off.dxil.clone()).unwrap();
+        }
+        assert_ne!(
+            ps.dxil, ps_off.dxil,
+            "alpha-tested depth-only shader must use kill_continue for B_kill"
+        );
+        #[cfg(windows)]
+        if let Some(ir) = dump_dxil(&ps.dxil) {
+            assert!(
+                ir.contains("fcmp ole float 1.000000e+00, %1")
+                    && ir.contains("xor i1 %2, true")
+                    && ir.contains("call void @dx.op.discard(i32 82, i1 %3)"),
+                "expected discard of !(1.0 <= x) killed lanes only:\n{ir}"
+            );
+            assert!(
+                !ir.contains("dx.op.discard(i32 82, i1 true)"),
+                "live pixels must not be unconditionally discarded:\n{ir}"
+            );
+        }
+    }
+
+    /// A wave32 pixel shader's lane index (`v_mbcnt_lo_u32_b32 v, -1, 0` followed by
+    /// `v_mbcnt_hi_u32_b32`) stays in `0..31` even on 64-lane host waves, and wide-ballot
+    /// operations (`s_bcnt1_i32_b32`, `s_cmp_eq_u32`) inspect both dwords of the host ballot.
+    ///
+    /// Ported from `lobomfz/VIctory-xmem` (GPL-3.0, commits
+    /// `e5243e48bfeca53a017e276749c1febd56eddc5a` and `f0fc9905ca1562e3d925a0b6978d1a280110c056`).
+    #[test]
+    #[cfg(windows)]
+    fn wave32_pixel_lane_number_and_wide_ballot() {
+        use super::host::{Draw, Host, Root};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_SHADER_VISIBILITY_MESH, D3D12_SHADER_VISIBILITY_PIXEL,
+        };
+        let _one = super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let words = [
+            0xD765_0000u32,
+            0x0001_00C1, // v_mbcnt_lo_u32_b32 v0, -1, 0
+            0xD766_0000,
+            0x0402_00C1, // v_mbcnt_hi_u32_b32 v0, -1, v0 (no-op in wave32)
+            0x7E00_0D00, // v_cvt_f32_u32 v0, v0
+            0xBE80_0F7E, // s_bcnt1_i32_b32 s0, exec_lo (full host wave count)
+            0x7E02_0C00, // v_cvt_f32_u32 v1, s0
+            0xBF06_C17E, // s_cmp_eq_u32 exec_lo, -1 (all lanes active in host wave)
+            0x8981_8180, // s_cselect_b32 s1, 1, 0
+            0x7E04_0C01, // v_cvt_f32_u32 v2, s1
+            0x7E06_02F2, // v_mov_b32 v3, 1.0
+            0xF800_180F,
+            0x0302_0100, // exp mrt0 v0, v1, v2, v3 done vm
+            0xBF81_0000, // s_endpgm
+        ];
+        let mut native = emit_native(&words, 0);
+        native.vgprs = 4;
+        let out = SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let isg1 = container::signature(&[], true);
+        let osg1 = container::signature(&[out], false);
+        let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
+        let c = Container::parse(&bytes).unwrap();
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let ps = emit(&c, &native, &p, &st, &io, &res).unwrap();
+        if let Some(path) = super::validator::Validator::default_path() {
+            let mut v = super::validator::Validator::load(Some(&path)).unwrap();
+            v.validate(&mut ps.dxil.clone()).unwrap();
+        }
+        let ms = triangle_mesh_to(TRIANGLE, 4.0).unwrap();
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(host) = Host::new(warp) else {
+                continue;
+            };
+            let Ok(root) = host.root_signature_for(&[
+                (&ms, D3D12_SHADER_VISIBILITY_MESH),
+                (&ps, D3D12_SHADER_VISIBILITY_PIXEL),
+            ]) else {
+                continue;
+            };
+            let Ok(pso) = host.mesh_pipeline_with(&root, &ms.dxil, &ps.dxil) else {
+                eprintln!("no mesh pipeline on {label}; skipped");
+                continue;
+            };
+            let texels = host
+                .draw(
+                    &root,
+                    &pso,
+                    &Draw {
+                        roots: vec![(0, Root::Constants(vec![0])), (1, Root::Constants(vec![0]))],
+                        textures: &[],
+                        samplers: &[],
+                        vertices: &[],
+                        stride: 0,
+                        size: (16, 16),
+                        mesh_groups: 1,
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{label}: draw: {e}"));
+            assert_eq!(texels.len(), 256);
+            for (n, t) in texels.iter().enumerate() {
+                assert_eq!(t[3], 1.0, "{label}: texel {n} not lit");
+                assert!(
+                    (0.0..32.0).contains(&t[0]) && t[0].fract() == 0.0,
+                    "{label}: texel {n} wave32 lane index out of 0..31: {}",
+                    t[0]
+                );
+                assert!(
+                    t[1] >= 1.0 && t[1] <= 64.0,
+                    "{label}: texel {n} wave active count out of range: {}",
+                    t[1]
+                );
+            }
         }
     }
 
