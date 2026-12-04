@@ -34,12 +34,23 @@
 //!   Adapted from GPL-3.0 `lobomfz/VIctory-xmem` (`fd19a20`),
 //!   `ReTerryDavis/ReVIctory` (`40b5f9c`), and `washingtonrbo/ochin-nvidia`
 //!   (`d0fe794`).
+//! - [`SIMPLIFY_CFG`]: control-flow simplification (branch inversion, same-target
+//!   `CondBr` collapse, single-pred/single-succ block merge, empty guard diamond
+//!   to `Select`, safe empty forwarding-block bypass preserving loop critical
+//!   edges, and adjacent same-guard / complementary-guard diamond coalescing).
+//! - [`LICM`]: loop-invariant code motion over reducible natural loops
+//!   (innermost-first), reusing dedicated preheaders or lazily synthesizing one,
+//!   strictly respecting `must_exec`-only wave-uniformity for heap handles and
+//!   never hoisting non-pure SRVs/textures/LDS/wave ops.
 //! - [`INST_COMBINE`]: exact instruction combining, depth-4 known-bits
 //!   simplification, `dx.op.binary.i32`/`dx.op.unaryBits.i32` constant and
 //!   idempotence folding, and float `Select` + `PHI` web promotion.
 //!
 //! Which passes run is `emit::shader_opt()` (`VICTORY_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
+
+mod cfg;
+mod licm;
 
 use std::collections::HashMap;
 
@@ -77,18 +88,27 @@ pub const WIDE: u32 = 64;
 /// `ReTerryDavis/ReVIctory` (`40b5f9c`), and `washingtonrbo/ochin-nvidia`
 /// (`d0fe794`).
 pub const DOM_LOADS: u32 = 128;
+/// Control-flow simplification (branch inversion, same-target collapse, linear
+/// block merge, empty guard diamond to `Select`, safe forwarding-block bypass,
+/// and adjacent same-guard / complementary-guard diamond coalescing).
+pub const SIMPLIFY_CFG: u32 = 256;
+/// Loop-invariant code motion over reducible natural loops (innermost-first).
+pub const LICM: u32 = 512;
 /// Exact instruction combining, depth-4 known-bits simplification, integer
 /// `dx.op.binary.i32`/`dx.op.unaryBits.i32` folds, and float `Select` + `PHI`
 /// web promotion.
 pub const INST_COMBINE: u32 = 1024;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | DOM_LOADS | INST_COMBINE;
+pub const MODULE: u32 =
+    DEAD | FOLD | REUSE | FACTS | LOADS | DOM_LOADS | SIMPLIFY_CFG | LICM | INST_COMBINE;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | WIDE;
 /// The passes that run when nothing says which: every pass including [`WIDE`],
-/// [`DOM_LOADS`], and [`INST_COMBINE`] (`1279`; `VICTORY_SHADER_OPT=255` omits
+/// [`DOM_LOADS`], [`SIMPLIFY_CFG`], [`LICM`], and [`INST_COMBINE`] (`2047`;
+/// `VICTORY_SHADER_OPT=1279` omits [`SIMPLIFY_CFG`] and [`LICM`],
+/// `VICTORY_SHADER_OPT=255` omits [`SIMPLIFY_CFG`], [`LICM`], and
 /// [`INST_COMBINE`], `VICTORY_SHADER_OPT=127` also omits [`DOM_LOADS`], and
-/// `VICTORY_SHADER_OPT=63` omits [`WIDE`], [`DOM_LOADS`], and [`INST_COMBINE`]).
+/// `VICTORY_SHADER_OPT=63` also omits [`WIDE`]).
 pub const DEFAULT: u32 = ALL;
 
 /// What the instructions a module writes use, of the features a shader
@@ -310,7 +330,10 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS | DOM_LOADS | INST_COMBINE) != 0 {
+        if passes
+            & (FOLD | REUSE | FACTS | LOADS | DOM_LOADS | SIMPLIFY_CFG | LICM | INST_COMBINE)
+            != 0
+        {
             // Drop dead instructions up front so dead non-bitcast users do not
             // block float-web promotion on iteration 0.
             if passes & DEAD != 0 {
@@ -324,12 +347,20 @@ impl Module {
                 if passes & (FOLD | INST_COMBINE) != 0 {
                     changed |= self.promote_float_webs(passes & INST_COMBINE != 0);
                 }
-                changed |= self.merge(passes);
+                if passes & (FOLD | REUSE | FACTS | LOADS | DOM_LOADS | INST_COMBINE) != 0 {
+                    changed |= self.merge(passes);
+                }
                 if passes & FOLD != 0 {
                     changed |= self.prune();
                 }
                 if passes & DEAD != 0 {
                     changed |= self.dce_insts();
+                }
+                if passes & SIMPLIFY_CFG != 0 {
+                    changed |= self.simplify_cfg();
+                }
+                if passes & LICM != 0 {
+                    changed |= self.licm();
                 }
                 if !changed {
                     break;
@@ -2670,19 +2701,19 @@ impl Module {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// `main` with one block and a function of each kind of effect.
-    struct Kit {
-        m: Module,
-        b: usize,
-        pure: V,
-        reads: V,
-        writes: V,
+    pub(super) struct Kit {
+        pub(super) m: Module,
+        pub(super) b: usize,
+        pub(super) pure: V,
+        pub(super) reads: V,
+        pub(super) writes: V,
     }
 
-    fn kit() -> Kit {
+    pub(super) fn kit() -> Kit {
         let mut m = Module::default();
         let i32t = m.int(32);
         let void = m.void();
@@ -3068,16 +3099,58 @@ mod tests {
         let q = m.phi(join, i32t);
         m.set_phi(q, vec![(p, meet), (y, other)]);
         m.call(join, writes, vec![q, q]);
+        let m_no_cfg = {
+            let Diamond {
+                k: Kit {
+                    mut m, writes, ..
+                },
+                x,
+                y,
+                c,
+                then,
+                other,
+                join,
+            } = diamond();
+            let i32t = m.int(32);
+            let (deep, never, meet) = (m.new_block(), m.new_block(), m.new_block());
+            m.terminate(then, Term::CondBr(c, deep, never));
+            m.terminate(deep, Term::Br(meet));
+            m.call(never, writes, vec![y, y]);
+            m.terminate(never, Term::Br(meet));
+            let p = m.phi(meet, i32t);
+            m.set_phi(p, vec![(x, deep), (y, never)]);
+            m.call(meet, writes, vec![p, p]);
+            m.terminate(meet, Term::Br(join));
+            let q = m.phi(join, i32t);
+            m.set_phi(q, vec![(p, meet), (y, other)]);
+            m.call(join, writes, vec![q, q]);
+            m.optimise(FOLD | FACTS | DEAD);
+            assert!(matches!(m.blocks[then].term, Some(Term::Br(t)) if t == deep));
+            assert_eq!(stores(&m, meet), [[x, x]]);
+            assert!(m.blocks[meet].phis.is_empty());
+            assert_eq!(body(&m, never), 0, "emptied: nothing reaches it");
+            let Op::Phi(incoming) = &m.insts[m.blocks[join].phis[0] as usize].op else {
+                panic!()
+            };
+            assert_eq!(incoming, &vec![(x, meet), (y, other)]);
+            m
+        };
+        m_no_cfg.write();
+
+        // With `ALL` (including `SIMPLIFY_CFG`), the linear chain `then -> deep -> meet`
+        // merges into `then`, and empty forwarding block `other` is bypassed directly
+        // from `b -> join`.
         m.optimise(ALL);
-        assert!(matches!(m.blocks[then].term, Some(Term::Br(t)) if t == deep));
-        assert_eq!(stores(&m, meet), [[x, x]]);
-        assert!(m.blocks[meet].phis.is_empty());
+        assert!(matches!(m.blocks[then].term, Some(Term::Br(t)) if t == join));
+        assert_eq!(stores(&m, then), [[x, x]]);
+        assert!(m.blocks[deep].term.is_none());
+        assert!(m.blocks[meet].term.is_none());
+        assert!(m.blocks[other].term.is_none());
         assert_eq!(body(&m, never), 0, "emptied: nothing reaches it");
         let Op::Phi(incoming) = &m.insts[m.blocks[join].phis[0] as usize].op else {
             panic!()
         };
-        assert_eq!(incoming, &vec![(x, meet), (y, other)]);
-        let _ = b;
+        assert_eq!(incoming, &vec![(x, then), (y, b)]);
         m.write();
     }
 
@@ -3803,7 +3876,7 @@ mod tests {
 
     /// Runs `m` on `inputs`: the stores it makes, in order (and how it
     /// ended). Reads a value before its definition ran: a panic.
-    fn run(m: &Module, inputs: &[u32]) -> Vec<(String, Vec<u64>)> {
+    pub(super) fn run(m: &Module, inputs: &[u32]) -> Vec<(String, Vec<u64>)> {
         let mut vals: Vec<Option<u64>> = vec![None; m.insts.len()];
         let mut memory = [0u64; 16];
         let mut trace = Vec::new();
@@ -4289,6 +4362,10 @@ mod tests {
                 REUSE,
                 FACTS,
                 LOADS,
+                SIMPLIFY_CFG,
+                LICM,
+                SIMPLIFY_CFG | LICM,
+                SIMPLIFY_CFG | LICM | DEAD,
                 INST_COMBINE,
                 INST_COMBINE | DEAD,
                 FOLD | FACTS,
