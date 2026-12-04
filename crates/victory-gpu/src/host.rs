@@ -13236,19 +13236,26 @@ impl Host {
 
     /// Lets the swap chain and what presents with it go, optionally waiting for
     /// in-flight GPU work first (`settle = false` when the device is already
-    /// removed). Used before Streamline is shut down; nothing presents afterwards.
-    pub(crate) fn drop_presenter_with_settle(&self, settle: bool) {
+    /// removed). Acquires `self.presenter` first so `before_drop` runs while no
+    /// `Present` or `ResizeBuffers` is in flight and while the swap chain is
+    /// still alive (preserving the `self.presenter` -> Streamline `CALLS` lock
+    /// order), then drains GPU work without holding `CALLS`, and finally drops
+    /// the presenter. Used before Streamline is shut down; nothing presents
+    /// afterwards.
+    pub(crate) fn drop_presenter_before_shutdown(&self, settle: bool, before_drop: impl FnOnce()) {
+        let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        before_drop();
         if settle {
             settle_now(WHY_SYNC);
         }
-        *self.presenter.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *presenter = None;
     }
 
     /// Lets the swap chain and what presents with it go, once everything
     /// sent has run (`victory upscaler-check`: before Streamline is shut
     /// down; nothing presents afterwards).
     pub(crate) fn drop_presenter(&self) {
-        self.drop_presenter_with_settle(true);
+        self.drop_presenter_before_shutdown(true, || {});
     }
 
     fn presenter(

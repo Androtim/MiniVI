@@ -236,6 +236,10 @@ struct Sl {
 }
 
 static SL: OnceLock<Sl> = OnceLock::new();
+/// Set to `true` only after `slInit` returns `0` (`SL` is populated before
+/// invoking `slInit`, so `SL.get().is_some()` alone does not mean Streamline
+/// initialized successfully).
+static SL_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 /// What is on once the library is in: the switches and the features found.
 struct Plan {
@@ -542,6 +546,7 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
     if code != 0 {
         return Err(format!("slInit failed: {} ({code})", abi::result_name(code)));
     }
+    SL_INITIALIZED.store(true, Release);
     let adapter = default_adapter();
     let luid = adapter.as_ref().map(|a| a.1);
     let supported = |feature: u32| -> Result<(), String> {
@@ -922,6 +927,9 @@ fn preload_cuda() {
 /// queue is made through Streamline's device proxy. The native queue to use
 /// for everything, if it was made here.
 pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
+    if SHUTTING_DOWN.load(Acquire) || !SL_INITIALIZED.load(Acquire) {
+        return None;
+    }
     let plan = PLAN.get()?;
     let sl = SL.get()?;
     // DLSS starts here, and with it CUDA, which would otherwise reserve 52 GB
@@ -1808,6 +1816,10 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     let (set_options, marker) = (functions.dlssg_set_options?, functions.pcl_set_marker?);
     let began = std::time::Instant::now();
     let frame = frame as u32;
+    let mut calls = calls();
+    if SHUTTING_DOWN.load(Acquire) || !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
+        return None;
+    }
     let token = frame_token(sl, frame)?;
     let mark = |m: u32| {
         let began = std::time::Instant::now();
@@ -1815,10 +1827,6 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         unsafe { marker(m, token) };
         spent(T_MARKERS, began);
     };
-    let mut calls = calls();
-    if SHUTTING_DOWN.load(Acquire) || !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
-        return None;
-    }
     if calls.simulating != Some(frame) {
         mark(abi::SIMULATION_START);
     }
@@ -1983,8 +1991,8 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     } else {
         FG_OFF.fetch_add(1, Relaxed);
     }
-    drop(calls);
     mark(abi::PRESENT_START);
+    drop(calls);
     spent(T_BEFORE, began);
     Some(Presenting { token, frame })
 }
@@ -2150,14 +2158,7 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
     spent(T_AFTER, began);
 }
 
-/// Our swap chain's buffers are about to be made again: frame generation is
-/// off until the next present with an upscaling (Streamline asks so).
-pub(crate) fn resizing() {
-    if !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
-        return;
-    }
-    let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
-    let mut calls = calls();
+fn disable_framegen_locked(calls: &mut Calls, set_options: abi::SlDlssgSetOptions) {
     if calls.framegen_on {
         let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -2167,6 +2168,31 @@ pub(crate) fn resizing() {
         calls.framegen_times = 0;
         FG_PER.store(1, Relaxed);
     }
+}
+
+/// Our swap chain's buffers are about to be made again: frame generation is
+/// off until the next present with an upscaling (Streamline asks so).
+pub(crate) fn resizing() {
+    if SHUTTING_DOWN.load(Acquire) || !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
+        return;
+    }
+    let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
+    let mut calls = calls();
+    if SHUTTING_DOWN.load(Acquire) {
+        return;
+    }
+    disable_framegen_locked(&mut calls, set_options);
+}
+
+/// Turns DLSS Frame Generation off during [`shutdown_once`] while `host.presenter`
+/// is locked and the proxied swap chain is still alive.
+fn disable_framegen_for_shutdown() {
+    if !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
+        return;
+    }
+    let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
+    let mut calls = calls();
+    disable_framegen_locked(&mut calls, set_options);
 }
 
 /// `victory upscaler-check`: Streamline, DLSS and DLSS Frame Generation on
@@ -2206,24 +2232,28 @@ fn should_run_shutdown(initialized: bool, enabled: bool, already_shutting_down: 
 /// (`0xc0000005` in `DLSSGInstanceManager::ReleaseInstance`).
 fn shutdown_once(enabled: bool) -> Option<i32> {
     let sl = SL.get();
-    if !should_run_shutdown(sl.is_some(), enabled, SHUTTING_DOWN.load(Acquire)) {
+    if !should_run_shutdown(SL_INITIALIZED.load(Acquire), enabled, SHUTTING_DOWN.load(Acquire)) {
         return None;
     }
     if SHUTTING_DOWN.swap(true, AcqRel) {
         return None;
     }
     let sl = sl?;
-    // Disable DLSS-G while its proxy swap chain is still alive.
-    resizing();
-    for ready in [&FG_READY, &DLSS_READY, &SWAP_CHAIN_PROXIED, &PRESENT_HOOKED, &HUDLESS_WANTED] {
-        ready.store(false, Release);
-    }
-    // Drop the proxied swap chain before `slShutdown`, draining in-flight GPU
-    // work first unless the device is already removed.
-    if let Some(host) = crate::host::host() {
+    // Disable DLSS-G while holding `host.presenter` (preserving the
+    // `presenter -> CALLS` lock order) and while the proxied swap chain is
+    // still alive, then settle in-flight GPU work (when the device is healthy)
+    // and drop the swap chain before `slShutdown`.
+    if let Some(host) = crate::host::host_made() {
         // SAFETY: plain D3D12 device status query.
         let healthy = unsafe { host.device.GetDeviceRemovedReason() }.is_ok();
-        host.drop_presenter_with_settle(healthy);
+        host.drop_presenter_before_shutdown(healthy, || {
+            if healthy {
+                disable_framegen_for_shutdown();
+            }
+        });
+    }
+    for ready in [&FG_READY, &DLSS_READY, &SWAP_CHAIN_PROXIED, &PRESENT_HOOKED, &HUDLESS_WANTED] {
+        ready.store(false, Release);
     }
     // Hold `calls()` so any concurrent Streamline call completes before
     // `slShutdown()` and subsequent callers observe `SHUTTING_DOWN == true`.
@@ -2236,6 +2266,7 @@ fn shutdown_once(enabled: bool) -> Option<i32> {
     // SAFETY: Streamline was initialised; swap chain is dropped and no other
     // thread can call into Streamline while `_calls` is held or afterward.
     let code = unsafe { (sl.shutdown)() };
+    SL_INITIALIZED.store(false, Release);
     tracing::info!(code, result = abi::result_name(code), "Streamline shut down before process exit");
     Some(code)
 }
@@ -2654,7 +2685,12 @@ mod tests {
         assert!(!should_run_shutdown(false, true, false));
         assert!(!should_run_shutdown(true, false, false));
         assert!(!should_run_shutdown(true, true, true));
-        // Without Streamline initialized, `shutdown_once` is a clean no-op.
+        // `SL_INITIALIZED` starts false (only set after `slInit` returns 0),
+        // so `shutdown_once` is a clean no-op and leaves `SHUTTING_DOWN` false.
+        assert!(!SL_INITIALIZED.load(Acquire));
         assert_eq!(shutdown_once(true), None);
+        assert!(!SHUTTING_DOWN.load(Acquire));
+        // `resizing` is also a safe no-op when uninitialized or shutting down.
+        resizing();
     }
 }
