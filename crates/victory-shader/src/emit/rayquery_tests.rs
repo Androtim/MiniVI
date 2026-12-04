@@ -5408,3 +5408,366 @@ fn pattern_a_mixed_state_and_cur_tri_phi_bails() {
     );
     assert!(!dxil.is_empty());
 }
+
+#[test]
+fn multi_phi_fanout_guarded_cb_mov_bad_old_dst_and_conflicting_guard_bail() {
+    let _g = HwRt::on(true);
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        BadOldDstHiddenByFanout,
+        ConflictingGuardHiddenByFanout,
+    }
+
+    // `CallbackKind::Blocks` (`cb_preds.len() == 1`) with header PHIs `v3_hdr` (`tmax_phi`),
+    // `v33_hdr` (`hit_tri_phi`), and a loop-carried dead VGPR `v45_hdr` (`v_mov_b32 v45, v45`
+    // at latch). Inside `cb_head`, `v_mov_b32 v45, v3` fans `v3_cb` out to BOTH `v3_hdr` and
+    // `v45_hdr`. Multi-PHI fanout must never hide an invalid `old_dst` or conflicting inner
+    // `GuardBool` on `tmax_phi`.
+    for (mode, label, expected_why) in [
+        (
+            Mode::BadOldDstHiddenByFanout,
+            "invalid old_dst hidden behind v45 fanout",
+            "guarded callback move does not preserve old committed value",
+        ),
+        (
+            Mode::ConflictingGuardHiddenByFanout,
+            "conflicting inner guard hidden behind v45 fanout",
+            "conflicting commit guards across direct callback moves",
+        ),
+    ] {
+        let mut w = Vec::new();
+        push_bvh64_preheader(&mut w);
+        w.push(vop1(0x01, 45, c_int(0))); // dead loop-carried v45
+        w.push(s_mov_b32(20, 128));
+        let (loop_hdr_word, br_miss) = push_bvh64_loop_to_tri_hit(&mut w);
+
+        w.push(sop1(0x03, 18, 126)); // s18 = exec_lo
+        w.push(vopc(0xD5, c_int(1), 34)); // v_cmpx_ne_u32 exec_lo, 1, v34
+        let br_merge = w.len();
+        w.push(sopp(0x08, 0)); // s_cbranch_execz -> tri_merge_block
+
+        // cb_head:
+        match mode {
+            Mode::BadOldDstHiddenByFanout => {
+                w.push(vop1(0x01, 3, c_int(0))); // clobbers old_dst of v3 to 0.0f!
+                w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0))); // gb: v0 != 0
+                w.push(sop1(0x3C, 19, 106)); // s_and_saveexec_b32 s19, vcc_lo
+                w.push(vop1(0x01, 33, vgpr(36))); // valid hit_tri_phi under gb (old_dst = v33_hdr)
+                w.push(vop1(0x01, 3, vgpr(28))); // invalid old_dst = 0.0f under gb!
+                w.push(sop1(0x03, 126, 19)); // s_mov_b32 exec_lo, s19
+                w.push(vop1(0x01, 45, vgpr(3))); // fanout v3_cb -> v45_hdr
+            }
+            Mode::ConflictingGuardHiddenByFanout => {
+                w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0))); // gb: v0 != 0
+                w.push(sop1(0x3C, 19, 106)); // s_and_saveexec_b32 s19, vcc_lo
+                w.push(vop1(0x01, 33, vgpr(36))); // valid hit_tri_phi under gb
+                w.push(sop1(0x03, 126, 19)); // s_mov_b32 exec_lo, s19
+                w.extend(vop3(0x0C2, 106, c_int(0), vgpr(0), c_int(0))); // gb2: v0 == 0 (conflicts with gb!)
+                w.push(sop1(0x3C, 19, 106)); // s_and_saveexec_b32 s19, vcc_lo
+                w.push(vop1(0x01, 3, vgpr(28))); // valid old_dst = v3_hdr, conflicting guard gb2!
+                w.push(sop1(0x03, 126, 19)); // s_mov_b32 exec_lo, s19
+                w.push(vop1(0x01, 45, vgpr(3))); // fanout v3_cb -> v45_hdr
+            }
+        }
+
+        // tri_merge_block:
+        let merge_word = w.len();
+        patch_branch_rel(&mut w, br_merge, 0x08, merge_word);
+        w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+
+        let miss_word = w.len();
+        patch_branch_rel(&mut w, br_miss, 0x08, miss_word);
+        w.push(sop1(0x03, 126, 17));
+        w.push(vop1(0x01, 14, vgpr(14)));
+        w.push(vop1(0x01, 15, vgpr(15)));
+        w.push(vop1(0x01, 13, vgpr(13)));
+        w.push(vop1(0x01, 3, vgpr(3)));
+        w.push(vop1(0x01, 33, vgpr(33)));
+        w.push(vop1(0x01, 45, vgpr(45))); // carry dead v45 around latch
+        w.push(sop2(0x00, 20, 20, 128 + 1));
+        w.push(sopc(0x0A, 20, 128 + 2));
+        emit_branch_rel(&mut w, 0x05, loop_hdr_word);
+
+        w.extend(buffer_store_dword(3, 12));
+        w.extend(buffer_store_dword(33, 12));
+        w.push(0xBF81_0000);
+        let prog = NativeProgram { vgprs: 48, ..native(&w) };
+        let (dxil, rq) = lowered_native(&prog);
+        assert_eq!(
+            rq.lifted, [0, 0],
+            "{label} must bail, why={:?}",
+            rq.why
+        );
+        assert!(
+            rq.why.as_deref().is_some_and(|s| s.contains(expected_why)),
+            "{label}: expected skip reason containing {expected_why:?}, got {:?}",
+            rq.why
+        );
+        assert!(!dxil.is_empty());
+    }
+}
+
+#[test]
+fn mismatched_cand_kind_and_invalid_old_val_cndmask_bail() {
+    let _g = HwRt::on(true);
+
+    // 1. Pattern C (`CallbackKind::Inline`): committing `cur_tri` into `tmax_phi` (`v3`) alongside
+    //    a valid `hit_tri_phi` commit must bail instead of silently skipping the mismatched write.
+    {
+        let mut w = Vec::new();
+        push_bvh64_preheader(&mut w);
+        w.push(s_mov_b32(20, 128));
+        let (loop_hdr_word, br_miss) = push_bvh64_loop_to_tri_hit(&mut w);
+
+        w.push(sop1(0x03, 18, 126)); // s18 = exec_lo
+        w.push(vopc(0xD5, c_int(1), 34)); // v_cmpx_ne_u32 exec_lo, 1, v34
+        w.push(vop1(0x01, 33, vgpr(36))); // valid hit_tri_phi = cur_tri
+        w.push(vop1(0x01, 3, vgpr(36))); // INVALID: tmax_phi = cur_tri!
+        w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+
+        push_bvh64_latch(&mut w, loop_hdr_word, br_miss);
+        w.extend(buffer_store_dword(3, 12));
+        w.extend(buffer_store_dword(33, 12));
+        w.push(0xBF81_0000);
+        let prog = NativeProgram { vgprs: 48, ..native(&w) };
+        let (dxil, rq) = lowered_native(&prog);
+        assert_eq!(
+            rq.lifted, [0, 0],
+            "Pattern C Inline writing cur_tri into tmax_phi must bail, why={:?}",
+            rq.why
+        );
+        assert!(
+            rq.why
+                .as_deref()
+                .is_some_and(|s| s.contains("callback move routes mismatched candidate attribute")),
+            "expected Pattern C mismatched-attr bail, got {:?}",
+            rq.why
+        );
+        assert!(!dxil.is_empty());
+    }
+
+    // 2. Pattern A (`CallbackKind::Blocks` with B_commit/B_skip): routing `cur_tri` into `tmax_phi`
+    //    must bail instead of falling into `_ => {}`.
+    {
+        let mut w = Vec::new();
+        push_bvh64_preheader(&mut w);
+        w.push(s_mov_b32(20, 128));
+        let (loop_hdr_word, br_miss) = push_bvh64_loop_to_tri_hit(&mut w);
+
+        w.push(vop1(0x01, 41, vgpr(3))); // v41 = v3_hdr
+        w.push(vop1(0x01, 42, vgpr(33))); // v42 = v33_hdr
+        w.push(sop1(0x03, 18, 126)); // s18 = exec_lo
+        w.push(vopc(0xD5, c_int(1), 34)); // v_cmpx_ne_u32 exec_lo, 1, v34
+        let br_merge = w.len();
+        w.push(sopp(0x08, 0)); // s_cbranch_execz -> tri_merge_block
+
+        // B_cb_entry:
+        w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0))); // vcc_lo = (v0 != 0)
+        let br_skip = w.len();
+        w.push(sopp(0x06, 0)); // s_cbranch_vccz -> B_skip
+        // B_commit:
+        w.push(vop1(0x01, 3, vgpr(36))); // INVALID: tmax_phi = cur_tri!
+        w.push(vop1(0x01, 33, vgpr(36))); // hit_tri_phi = cur_tri
+        let br_done = w.len();
+        w.push(sopp(0x02, 0)); // s_branch -> tri_merge_block
+        // B_skip:
+        let skip_word = w.len();
+        patch_branch_rel(&mut w, br_skip, 0x06, skip_word);
+        w.push(vop1(0x01, 3, vgpr(41))); // v3 = v3_hdr
+        w.push(vop1(0x01, 33, vgpr(42))); // v33 = v33_hdr
+
+        // tri_merge_block:
+        let merge_word = w.len();
+        patch_branch_rel(&mut w, br_merge, 0x08, merge_word);
+        patch_branch_rel(&mut w, br_done, 0x02, merge_word);
+        w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+
+        push_bvh64_latch(&mut w, loop_hdr_word, br_miss);
+        w.extend(buffer_store_dword(3, 12));
+        w.extend(buffer_store_dword(33, 12));
+        w.push(0xBF81_0000);
+        let prog = NativeProgram { vgprs: 48, ..native(&w) };
+        let (dxil, rq) = lowered_native(&prog);
+        assert_eq!(
+            rq.lifted, [0, 0],
+            "Pattern A routing cur_tri into tmax_phi must bail, why={:?}",
+            rq.why
+        );
+        assert!(
+            rq.why
+                .as_deref()
+                .is_some_and(|s| s.contains("callback merge PHI routes non-t candidate attribute to tmax PHI")),
+            "expected Pattern A non-t-to-tmax bail, got {:?}",
+            rq.why
+        );
+        assert!(!dxil.is_empty());
+    }
+
+    // 3. Pattern B (`CallbackKind::Inline`): `v_cndmask_b32` with non-PHI `old_v = v_zero` and
+    //    `cur_tri` updating `tmax_phi` alongside a valid `hit_tri_phi` cndmask must bail.
+    {
+        let mut w = Vec::new();
+        push_bvh64_preheader(&mut w);
+        w.push(s_mov_b32(20, 128));
+        let (loop_hdr_word, br_miss) = push_bvh64_loop_to_tri_hit(&mut w);
+
+        w.push(vop1(0x01, 40, c_int(0))); // non-PHI zero VGPR
+        w.push(sop1(0x03, 18, 126)); // s18 = exec_lo
+        w.push(vopc(0xD5, c_int(1), 34)); // v_cmpx_ne_u32 exec_lo, 1, v34
+        w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0))); // vcc_lo = (v0 != 0)
+        w.push(vop2(0x01, 33, vgpr(33), 36)); // valid Pattern B hit_tri_phi
+        w.push(vop2(0x01, 3, vgpr(40), 36)); // INVALID: old_v = v_zero, cand = cur_tri -> tmax_phi!
+        w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+
+        push_bvh64_latch(&mut w, loop_hdr_word, br_miss);
+        w.extend(buffer_store_dword(3, 12));
+        w.extend(buffer_store_dword(33, 12));
+        w.push(0xBF81_0000);
+        let prog = NativeProgram { vgprs: 48, ..native(&w) };
+        let (dxil, rq) = lowered_native(&prog);
+        assert_eq!(
+            rq.lifted, [0, 0],
+            "Pattern B cndmask with non-PHI old_v feeding tmax_phi must bail, why={:?}",
+            rq.why
+        );
+        assert!(
+            rq.why
+                .as_deref()
+                .is_some_and(|s| s.contains("callback commit cndmask has mismatched attribute kind or invalid old value")),
+            "expected Pattern B invalid-old-val bail, got {:?}",
+            rq.why
+        );
+        assert!(!dxil.is_empty());
+    }
+
+    // 4. `validate_tri_merge_phi`: a Pattern B `v_cndmask_b32` validated for `hit_tri_phi`
+    //    reused to feed `tmax_phi` through `tri_merge_block` must bail.
+    {
+        let mut w = Vec::new();
+        push_bvh64_preheader(&mut w);
+        w.push(s_mov_b32(20, 128));
+        let (loop_hdr_word, br_miss) = push_bvh64_loop_to_tri_hit(&mut w);
+
+        w.push(sop1(0x03, 18, 126)); // s18 = exec_lo
+        w.push(vopc(0xD5, c_int(1), 34)); // v_cmpx_ne_u32 exec_lo, 1, v34
+        let br_merge = w.len();
+        w.push(sopp(0x08, 0)); // s_cbranch_execz -> tri_merge_block
+
+        // cb_head:
+        w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0))); // vcc_lo = (v0 != 0)
+        w.push(vop2(0x01, 33, vgpr(33), 36)); // Pattern B validated for hit_tri_phi
+        w.push(vop1(0x01, 3, vgpr(33))); // INVALID: reuses hit_tri cndmask output to feed tmax_phi!
+
+        // tri_merge_block:
+        let merge_word = w.len();
+        patch_branch_rel(&mut w, br_merge, 0x08, merge_word);
+        w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+
+        push_bvh64_latch(&mut w, loop_hdr_word, br_miss);
+        w.extend(buffer_store_dword(3, 12));
+        w.extend(buffer_store_dword(33, 12));
+        w.push(0xBF81_0000);
+        let prog = NativeProgram { vgprs: 48, ..native(&w) };
+        let (dxil, rq) = lowered_native(&prog);
+        assert_eq!(
+            rq.lifted, [0, 0],
+            "cross-PHI reuse of Pattern B cndmask for tmax_phi must bail, why={:?}",
+            rq.why
+        );
+        assert!(
+            rq.why
+                .as_deref()
+                .is_some_and(|s| s.contains("callback commit cndmask has mismatched attribute kind or invalid old value")),
+            "expected cross-PHI cndmask reuse bail, got {:?}",
+            rq.why
+        );
+        assert!(!dxil.is_empty());
+    }
+}
+
+#[test]
+fn unaudited_callback_tmax_writes_bail() {
+    let _g = HwRt::on(true);
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        NeverInlineConstZero,
+        NeverInlineAddF32,
+        CommitInlineAddF32,
+        CommitBlocksConstZero,
+    }
+
+    for (mode, label, expected_why) in [
+        (
+            Mode::NeverInlineConstZero,
+            "Never Inline v_mov_b32 v3, 0",
+            "unhandled committed attribute write in callback",
+        ),
+        (
+            Mode::NeverInlineAddF32,
+            "Never Inline v_add_f32 v3, v3, 1.0",
+            "unhandled committed attribute write in callback",
+        ),
+        (
+            Mode::CommitInlineAddF32,
+            "Commit Inline v_add_f32 v3, v28, 1.0",
+            "unhandled committed attribute write in callback",
+        ),
+        (
+            Mode::CommitBlocksConstZero,
+            "Commit Blocks v_mov_b32 v3, 0",
+            "unhandled committed attribute flow through tri_merge_block PHI",
+        ),
+    ] {
+        let mut w = Vec::new();
+        push_bvh64_preheader(&mut w);
+        w.push(s_mov_b32(20, 128));
+        let (loop_hdr_word, br_miss) = push_bvh64_loop_to_tri_hit(&mut w);
+
+        w.push(sop1(0x03, 18, 126)); // s18 = exec_lo
+        w.push(vopc(0xD5, c_int(1), 34)); // v_cmpx_ne_u32 exec_lo, 1, v34
+        match mode {
+            Mode::NeverInlineConstZero => {
+                w.push(vop1(0x01, 3, c_int(0))); // v_mov_b32 v3, 0
+                w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+            }
+            Mode::NeverInlineAddF32 => {
+                w.push(vop2(0x03, 3, 242, 3)); // v_add_f32 v3, 1.0, v3
+                w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+            }
+            Mode::CommitInlineAddF32 => {
+                w.push(vop1(0x01, 33, vgpr(36))); // valid hit_tri_phi commit
+                w.push(vop2(0x03, 3, 242, 28)); // v_add_f32 v3, 1.0, v28
+                w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+            }
+            Mode::CommitBlocksConstZero => {
+                let br_merge = w.len();
+                w.push(sopp(0x08, 0)); // s_cbranch_execz -> tri_merge_block
+                w.push(vop1(0x01, 33, vgpr(36))); // valid hit_tri_phi commit
+                w.push(vop1(0x01, 3, c_int(0))); // unaudited constant 0 write to tmax_phi
+                let merge_word = w.len();
+                patch_branch_rel(&mut w, br_merge, 0x08, merge_word);
+                w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+            }
+        }
+
+        push_bvh64_latch(&mut w, loop_hdr_word, br_miss);
+        w.extend(buffer_store_dword(3, 12));
+        w.extend(buffer_store_dword(33, 12));
+        w.push(0xBF81_0000);
+        let prog = NativeProgram { vgprs: 48, ..native(&w) };
+        let (dxil, rq) = lowered_native(&prog);
+        assert_eq!(
+            rq.lifted, [0, 0],
+            "{label} must bail, why={:?}",
+            rq.why
+        );
+        assert!(
+            rq.why.as_deref().is_some_and(|s| s.contains(expected_why)),
+            "{label}: expected skip reason containing {expected_why:?}, got {:?}",
+            rq.why
+        );
+        assert!(!dxil.is_empty());
+    }
+}
