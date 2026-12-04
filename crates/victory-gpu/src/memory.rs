@@ -139,7 +139,7 @@ fn evict_frames() -> Option<u64> {
 /// Ported from `ReTerryDavis/ReVIctory` PR #33 (`a11b8d3`, GPL-3.0).
 fn evict_above_from(raw: Option<&str>) -> usize {
     let mb = raw.and_then(|v| v.trim().parse::<usize>().ok());
-    (mb.unwrap_or(2048) << 20) / PAGE as usize
+    mb.unwrap_or(2048).saturating_mul((1 << 20) / PAGE as usize)
 }
 
 /// `VICTORY_MEMORY_EVICT_ABOVE_MB` (2048): [`evict_frames`] gives pages back
@@ -1010,6 +1010,7 @@ impl Memory {
 
     /// `page` is held at `fp` in an arena.
     fn hold(&mut self, page: u64, fp: FreePage) {
+        self.evicted.remove(&page);
         self.holdings += 1;
         let serial = self.holdings;
         let (slot, gpu_offset) = (fp.slot, fp.gpu_offset);
@@ -1074,8 +1075,10 @@ impl Memory {
             keep_through,
             |page| {
                 cleared = true;
+                let entry = directory_entry(dir, page);
                 // SAFETY: an entry of the directory, under the mutex.
-                unsafe { directory_entry(dir, page).write_volatile(0) };
+                unsafe { entry.write_volatile(0) };
+                crate::watch::wrote(entry as usize, 8);
             },
         );
         if cleared {
@@ -1997,11 +2000,7 @@ pub(crate) fn ready(
                 }
                 let before = held(m);
                 m.ready(at, BUILT);
-                for page in at / PAGE..=(at + BUILT - 1) / PAGE {
-                    if let Some(held) = m.pages.get_mut(&page) {
-                        held.loose = false;
-                    }
-                }
+                disown_builder_written_pages(&mut m.pages, at, BUILT);
                 came[1] += held(m).saturating_sub(before);
             }
         }
@@ -2352,6 +2351,24 @@ fn is_stale_loose(held: &Held, serial: u64, frame: u64, evict_after: u64) -> boo
         && held.named.saturating_add(evict_after) < frame
 }
 
+/// Marks pages in a builder-written range as non-loose and disowns speculative
+/// `view` tail ownership on pages that no packed structure owns (`owners == 0`),
+/// so a neighboring packed structure leaving cannot reclaim a live built BVH.
+fn disown_builder_written_pages(pages: &mut HashMap<u64, Held>, at: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    for page in at / PAGE..=(at + len - 1) / PAGE {
+        if let Some(held) = pages.get_mut(&page) {
+            held.loose = false;
+            if held.owners == 0 {
+                held.view = None;
+                held.theirs = false;
+            }
+        }
+    }
+}
+
 /// Adopts view pages past `last` up to `(address + VIEW - 1) / PAGE` that were
 /// originally mapped for the builder's root view at `address` before the packed
 /// structure landed, so they are reclaimed when the structure leaves.
@@ -2687,6 +2704,7 @@ mod tests {
         assert_eq!(evict_above_from(Some("bad")), 2048 * PAGES_PER_MIB);
         assert_eq!(evict_above_from(Some("1024")), 1024 * PAGES_PER_MIB);
         assert_eq!(evict_above_from(Some("0")), 0);
+        assert_eq!(evict_above_from(Some(&usize::MAX.to_string())), usize::MAX);
 
         let addr = 0x10_0000_u64 * PAGE;
         let mut backing = vec![0u8; 64];
@@ -2871,6 +2889,111 @@ void main() {
         assert_eq!(sizes_sync_mode(None, Some("0")), SizesSync::Off);
         assert_eq!(sizes_sync_mode(Some("1"), Some("0")), SizesSync::Eager);
         assert_eq!(sizes_sync_mode(Some("1"), None), SizesSync::Eager);
+    }
+
+    #[test]
+    fn builder_write_disowns_speculative_view_tail_so_packed_release_keeps_built_bvh() {
+        let addr = 0x10_0000_u64 * PAGE;
+        let base_page = addr / PAGE;
+        let mut backing = vec![0u8; 64];
+        let dummy = Shadow::unbacked(addr, backing.as_mut_ptr(), PAGE, false);
+        let make_held = |slot: usize, view: Option<u64>, owners: u32, theirs: bool| Held {
+            at: slot * PAGE as usize,
+            slot: 1,
+            gpu_offset: slot as u64 * PAGE,
+            chunk: None,
+            shadow: dummy.clone(),
+            taken: 1,
+            looked: 1,
+            born: 1,
+            serial: slot as u64,
+            fault: 0,
+            owners,
+            theirs,
+            view,
+            loose: true,
+            named: 1,
+        };
+        let mut pages = HashMap::new();
+        // 1-page packed structure at `addr` plus 3 speculative `VIEW` tail pages.
+        pages.insert(base_page, make_held(1, Some(addr), 1, true));
+        pages.insert(base_page + 1, make_held(2, Some(addr), 0, false));
+        pages.insert(base_page + 2, make_held(3, Some(addr), 0, false));
+        pages.insert(base_page + 3, make_held(4, Some(addr), 0, false));
+        assert_eq!(adopt_view_tail_pages(&mut pages, addr, base_page), 3);
+
+        // Builder writes a dynamically built BVH overlapping `base_page + 1..=base_page + 2`
+        // (and even touching `base_page` which still has `owners == 1`).
+        let built_at = base_page * PAGE;
+        disown_builder_written_pages(&mut pages, built_at, 3 * PAGE);
+
+        // Page with `owners == 1` stays packed-owned (`theirs = true`, `view = Some(addr)`),
+        // while `owners == 0` speculative tail pages in the written range are disowned.
+        assert!(!pages[&base_page].loose);
+        assert!(pages[&base_page].theirs);
+        assert_eq!(pages[&base_page].view, Some(addr));
+        for p in [base_page + 1, base_page + 2] {
+            assert!(!pages[&p].loose);
+            assert!(!pages[&p].theirs);
+            assert_eq!(pages[&p].view, None);
+        }
+        // Unwritten tail page `base_page + 3` remains adopted by `addr`.
+        assert!(pages[&(base_page + 3)].theirs);
+        assert_eq!(pages[&(base_page + 3)].view, Some(addr));
+
+        // When `addr` streams out, only `base_page` and unwritten `base_page + 3` are freed;
+        // builder-written pages `base_page + 1` and `base_page + 2` survive intact.
+        let mut packed = HashMap::new();
+        packed.insert(addr, Packed { frame: 10, len: PAGE, header: 0x5555 });
+        let mut free = Vec::new();
+        let mut cleared = Vec::new();
+        assert_eq!(
+            release_packed_pages(&mut packed, &mut pages, &mut free, addr, None, |p| cleared.push(p)),
+            (true, 2)
+        );
+        assert!(!pages.contains_key(&base_page));
+        assert!(pages.contains_key(&(base_page + 1)));
+        assert!(pages.contains_key(&(base_page + 2)));
+        assert!(!pages.contains_key(&(base_page + 3)));
+        assert_eq!(cleared, vec![base_page, base_page + 3]);
+    }
+
+    #[test]
+    fn hold_clears_stale_evicted_entry_and_remove_packed_clears_directory_entry() {
+        let Some(mut mem) = Memory::new() else { return };
+        let page = 0x10_0000_u64;
+        let addr = page * PAGE;
+        let mut backing = vec![0u8; 64];
+        let dummy = Shadow::unbacked(addr, backing.as_mut_ptr(), PAGE, false);
+
+        // Stale `evicted` entry must be removed when the page is remapped via `hold()`.
+        mem.evicted.insert(page);
+        assert!(mem.evicted.contains(&page));
+        mem.hold(
+            page,
+            FreePage {
+                slot: 1,
+                gpu_offset: PAGE,
+                chunk: None,
+                at: backing.as_mut_ptr() as usize,
+                shadow: dummy,
+            },
+        );
+        assert!(!mem.evicted.contains(&page), "Memory::hold() must remove stale evicted entry");
+        // Verify directory entry was populated, then cleared by `remove_packed()`.
+        let entry = directory_entry(mem.directory.0, page);
+        // SAFETY: valid directory entry inside `mem.directory`.
+        assert_ne!(unsafe { entry.read_volatile() }, 0);
+        mem.packed.insert(addr, Packed { frame: 1, len: PAGE, header: 0x6666 });
+        let held = mem.pages.get_mut(&page).unwrap();
+        held.owners = 1;
+        held.theirs = true;
+        let epoch_before = mem.directory_dirty_epoch;
+        mem.remove_packed(addr, None);
+        // SAFETY: valid directory entry inside `mem.directory`.
+        assert_eq!(unsafe { entry.read_volatile() }, 0);
+        assert_ne!(mem.directory_dirty_epoch, epoch_before);
+        assert!(!mem.pages.contains_key(&page));
     }
 
     #[test]
