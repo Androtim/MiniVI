@@ -671,6 +671,75 @@ pub(super) fn enhanced_barriers(host: &Host) -> bool {
     })
 }
 
+/// Builds the scoped `D3D12_GLOBAL_BARRIER` for [`copy_barrier`]: synchronizes
+/// shaders, indirect argument fetch, index input, copies, and (when
+/// `raytracing` is active) raytracing acceleration-structure builds with
+/// `CopyBufferRegion` without draining `RENDER_TARGET` or `DEPTH_STENCIL`
+/// pipelines (`ReTerryDavis/ReVIctory`, commit `1ee967b`, GPL-3.0).
+fn copy_barrier_desc(before: bool, raytracing: bool) -> D3D12_GLOBAL_BARRIER {
+    let mut shader_sync = D3D12_BARRIER_SYNC_ALL_SHADING
+        | D3D12_BARRIER_SYNC_COPY
+        | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT
+        | D3D12_BARRIER_SYNC_INDEX_INPUT;
+    if raytracing {
+        shader_sync |= D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
+    }
+    let buffer_access = D3D12_BARRIER_ACCESS_VERTEX_BUFFER
+        | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER
+        | D3D12_BARRIER_ACCESS_INDEX_BUFFER
+        | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+        | D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+        | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT
+        | D3D12_BARRIER_ACCESS_COPY_DEST
+        | D3D12_BARRIER_ACCESS_COPY_SOURCE;
+    if before {
+        D3D12_GLOBAL_BARRIER {
+            SyncBefore: shader_sync,
+            SyncAfter: D3D12_BARRIER_SYNC_COPY,
+            AccessBefore: buffer_access,
+            AccessAfter: D3D12_BARRIER_ACCESS_COPY_DEST | D3D12_BARRIER_ACCESS_COPY_SOURCE,
+        }
+    } else {
+        D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COPY,
+            SyncAfter: shader_sync,
+            AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+            AccessAfter: buffer_access,
+        }
+    }
+}
+
+/// Scoped buffer-copy barrier for `place_copy` / `place_source`: uses an
+/// enhanced global barrier scoped to buffer/copy/shader stages (never draining
+/// `RENDER_TARGET` or `DEPTH_STENCIL` pipelines) and falls back to
+/// [`wait_for_all`] when enhanced barriers are unavailable.
+///
+/// Ported from `ReTerryDavis/ReVIctory` (commit `1ee967b`, GPL-3.0).
+///
+/// # Safety
+/// An open list.
+unsafe fn copy_barrier(host: &Host, rec: &super::rec::Rec, before: bool) {
+    if enhanced_barriers(host)
+        && let Ok(list7) = rec.cast::<ID3D12GraphicsCommandList7>()
+    {
+        let barrier = [copy_barrier_desc(before, crate::hwrt::active())];
+        // SAFETY: caller's open list; `rec.cast()` flushed any buffered
+        // barriers via `Deref`; `barrier` has valid D3D12 sync/access scopes.
+        unsafe {
+            list7.Barrier(&[D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pGlobalBarriers: barrier.as_ptr(),
+                },
+            }]);
+        }
+        return;
+    }
+    // SAFETY: fallback when enhanced barriers are not supported.
+    unsafe { wait_for_all(host, rec) };
+}
+
 /// Everything recorded so far is done, and seen, before what follows.
 ///
 /// # Safety
@@ -751,7 +820,7 @@ impl HostList {
         to.refresh(self, dst as u64, len as u64);
         // SAFETY (both): an open list; live buffers (the list holds the
         // copies and its scratch memory), ranges inside them.
-        unsafe { wait_for_all(host, &self.list) };
+        unsafe { copy_barrier(host, &self.list, true) };
         match (&own, &scratch) {
             (Some(from), _) => {
                 from.refresh(self, src as u64, len as u64);
@@ -762,8 +831,8 @@ impl HostList {
                     };
                     unsafe {
                         self.list.CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64);
-                        self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                        wait_for_all(host, &self.list);
+                        self.list.barriers(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                        copy_barrier(host, &self.list, true);
                         self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
                     }
                 } else {
@@ -776,7 +845,7 @@ impl HostList {
             },
             (None, None) => return false,
         }
-        unsafe { wait_for_all(host, &self.list) };
+        unsafe { copy_barrier(host, &self.list, false) };
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
         to.gpu_writes(self, dst as u64, len as u64);
@@ -807,10 +876,10 @@ impl HostList {
         STATS[3].fetch_add(1, Ordering::Relaxed);
         // SAFETY: an open list; live buffers, ranges inside them.
         unsafe {
-            wait_for_all(host, &self.list);
+            copy_barrier(host, &self.list, true);
             self.list.CopyBufferRegion(&between, 0, &from.buffer, from.offset(src as u64), len as u64);
-            self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            wait_for_all(host, &self.list);
+            self.list.barriers(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            copy_barrier(host, &self.list, false);
         }
         Some(between)
     }
@@ -1033,6 +1102,36 @@ mod tests {
         assert!(!fits(0x7_0000, 0, 1 << 16));
         assert!(fits(0x7_0000, 64 << 10, 1 << 16));
         assert!(!fits(0x7_0000, (64 << 10) + 1, 1 << 20));
+    }
+
+    #[test]
+    fn copy_barrier_desc_excludes_render_and_depth_targets() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let forbidden_sync = D3D12_BARRIER_SYNC_RENDER_TARGET.0 | D3D12_BARRIER_SYNC_DEPTH_STENCIL.0;
+        let forbidden_access = D3D12_BARRIER_ACCESS_RENDER_TARGET.0
+            | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0
+            | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0;
+        let rt_sync = D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0;
+
+        for raytracing in [false, true] {
+            let before = super::copy_barrier_desc(true, raytracing);
+            let after = super::copy_barrier_desc(false, raytracing);
+            assert_eq!(before.SyncAfter, D3D12_BARRIER_SYNC_COPY);
+            assert_eq!(after.SyncBefore, D3D12_BARRIER_SYNC_COPY);
+            assert_eq!(before.SyncBefore, after.SyncAfter);
+            assert_eq!(before.AccessBefore, after.AccessAfter);
+            assert_eq!(before.SyncBefore.0 & forbidden_sync, 0);
+            assert_eq!(after.SyncAfter.0 & forbidden_sync, 0);
+            assert_eq!(before.AccessBefore.0 & forbidden_access, 0);
+            assert_eq!(after.AccessAfter.0 & forbidden_access, 0);
+            if raytracing {
+                assert_ne!(before.SyncBefore.0 & rt_sync, 0);
+                assert_ne!(after.SyncAfter.0 & rt_sync, 0);
+            } else {
+                assert_eq!(before.SyncBefore.0 & rt_sync, 0);
+                assert_eq!(after.SyncAfter.0 & rt_sync, 0);
+            }
+        }
     }
 
     /// What copies with two sides cost to make (ignored: a measurement for
