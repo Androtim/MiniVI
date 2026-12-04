@@ -1413,6 +1413,10 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures.
             unsafe { list.list.CopyResource(to, from) };
+            // Ported from `ReTerryDavis/ReVIctory` `fdc4843` (GPL-3.0).
+            if crate::resource::is_linear_2d_capture_rt(dst) {
+                list.texture_written(dst);
+            }
         } else if let (Some((to, a)), Some((from, b))) = (
             crate::resource::buffer_bytes(dst),
             crate::resource::buffer_bytes(src),
@@ -1653,6 +1657,10 @@ extern "system" fn copy_texture_region(
                     host_box,
                 )
             };
+        }
+        // Ported from `ReTerryDavis/ReVIctory` `fdc4843` (GPL-3.0).
+        if crate::resource::is_linear_2d_capture_rt(dst.resource) {
+            list.texture_written(dst.resource);
         }
     }
     #[cfg(not(windows))]
@@ -1973,6 +1981,10 @@ extern "system" fn resolve(
                 );
             }
         }
+        // Ported from `ReTerryDavis/ReVIctory` `fdc4843` (GPL-3.0).
+        if crate::resource::is_linear_2d_capture_rt(dst) {
+            list.texture_written(dst);
+        }
     }
     #[cfg(not(windows))]
     let _ = (this, dst, dst_sub, src, src_sub, format);
@@ -2080,7 +2092,8 @@ extern "system" fn clear_dsv(
 }
 
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
-/// are title memory, copied at submission like buffer copies (if mapped).
+/// are title memory, copied at submission like buffer copies (if mapped), or
+/// read back from the host texture if `src` is a live GPU-rendered target.
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
     #[cfg(windows)]
     if let Some(list) = host_list(this)
@@ -2088,6 +2101,13 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         && src != 0
     {
         let len = len as usize;
+        // Ported from `ReTerryDavis/ReVIctory` `fdc4843` (GPL-3.0).
+        if let Some((tex, copy, layout, is_rt)) = crate::resource::target_copy_at(src)
+            && crate::texback::copy_to_memory(list, tex.get(), copy, layout, is_rt, dst as usize, len)
+        {
+            with_state(this, |_, state| state.copied());
+            return;
+        }
         if list.place_copy(dst as usize, src as usize, len) {
             with_state(this, |_, state| state.copied());
             return;
