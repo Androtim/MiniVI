@@ -633,11 +633,94 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     let text = text.trim_end();
     // (Every plugin in the folder that was not asked for says so.)
     let noise = text.contains("since it is was not requested by the host");
+    let repeat = if kind == abi::LOG_ERROR || kind == abi::LOG_WARN {
+        log_repeat(text)
+    } else {
+        Some(1)
+    };
     match kind {
-        abi::LOG_ERROR => tracing::error!(target: "streamline", "{text}"),
-        abi::LOG_WARN if !noise => tracing::warn!(target: "streamline", "{text}"),
+        abi::LOG_ERROR => {
+            if let Some(times) = repeat {
+                if times == 1 {
+                    tracing::error!(target: "streamline", "{text}");
+                } else {
+                    tracing::error!(
+                        target: "streamline",
+                        "{text} (said {times} times so far; logged every {LOG_REPEAT_EVERY}th)"
+                    );
+                }
+            }
+        }
+        abi::LOG_WARN if !noise => match repeat {
+            Some(1) => tracing::warn!(target: "streamline", "{text}"),
+            Some(times) => tracing::warn!(
+                target: "streamline",
+                "{text} (said {times} times so far; logged every {LOG_REPEAT_EVERY}th)"
+            ),
+            None => {}
+        },
         _ => tracing::debug!(target: "streamline", "{text}"),
     }
+}
+
+/// A message Streamline repeats is logged the first time and then every this many
+/// times, preventing repeated error spam (such as per-frame `out of VRAM (39)` or
+/// driver call failures) from stalling disk I/O.
+///
+/// Ported from `TrustNo1/Darner` (`GPL-3.0`, `https://git.gtahub.st/TrustNo1/Darner`),
+/// commit `3e6c82f` (#111).
+const LOG_REPEAT_EVERY: u64 = 1000;
+
+/// Upper bound on distinct messages tracked in [`LogDeduper`]; beyond this limit,
+/// new messages are logged directly without growing the map unboundedly.
+const LOG_REPEAT_MAX_KEYS: usize = 4096;
+
+struct LogDeduper {
+    seen: std::collections::HashMap<String, u64>,
+    cap: usize,
+    every: u64,
+}
+
+impl LogDeduper {
+    fn new(cap: usize, every: u64) -> Self {
+        Self {
+            seen: std::collections::HashMap::new(),
+            cap,
+            every: every.max(1),
+        }
+    }
+
+    fn record(&mut self, text: &str) -> Option<u64> {
+        let key = message_key(text);
+        if self.seen.len() >= self.cap && !self.seen.contains_key(key) {
+            return Some(1);
+        }
+        let times = self.seen.entry(key.to_owned()).or_insert(0);
+        *times += 1;
+        (*times == 1 || *times % self.every == 0).then_some(*times)
+    }
+}
+
+/// How many times this message has been said (`Some`) when it is to be logged,
+/// `None` when suppressed. Messages are keyed without Streamline's leading
+/// `[time][tid]...` bracketed marks.
+fn log_repeat(text: &str) -> Option<u64> {
+    static SEEN: std::sync::Mutex<Option<LogDeduper>> = std::sync::Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen.get_or_insert_with(|| LogDeduper::new(LOG_REPEAT_MAX_KEYS, LOG_REPEAT_EVERY));
+    seen.record(text)
+}
+
+/// `text` without its leading bracketed marks, which change with every message.
+fn message_key(text: &str) -> &str {
+    let mut rest = text.trim_start();
+    while let Some(after) = rest.strip_prefix('[') {
+        match after.find(']') {
+            Some(end) => rest = after[end + 1..].trim_start(),
+            None => break,
+        }
+    }
+    rest
 }
 
 fn wide(path: &Path) -> Vec<u16> {
@@ -2718,5 +2801,36 @@ mod tests {
         assert!(!should_run_device_made(false, false));
         assert!(!should_run_device_made(true, true));
         assert!(!should_run_device_made(false, true));
+    }
+
+    #[test]
+    fn a_repeated_streamline_message_is_logged_first_then_every_thousandth() {
+        let line = |ms: u32| {
+            format!(
+                "[14-16-19][streamline][error][tid:1460][2s:{ms}ms:799us]dlss.cpp:660[test-only] out of VRAM (39)"
+            )
+        };
+        assert_eq!(
+            message_key(&line(714)),
+            "dlss.cpp:660[test-only] out of VRAM (39)"
+        );
+        assert_eq!(message_key("no marks here"), "no marks here");
+        assert_eq!(message_key("[unclosed mark"), "[unclosed mark");
+        let logged: Vec<u64> = (0..2500).filter_map(|i| log_repeat(&line(i))).collect();
+        assert_eq!(logged, [1, 1000, 2000]);
+    }
+
+    #[test]
+    fn streamline_log_deduper_bounds_distinct_keys() {
+        let mut dedup = LogDeduper::new(2, 1000);
+        assert_eq!(dedup.record("[t:1] msg-a"), Some(1));
+        assert_eq!(dedup.record("[t:2] msg-a"), None);
+        assert_eq!(dedup.record("[t:3] msg-b"), Some(1));
+        assert_eq!(dedup.record("[t:4] msg-b"), None);
+        // Past the distinct-key cap, new messages pass through without unbounded map growth.
+        assert_eq!(dedup.record("[t:5] msg-c"), Some(1));
+        assert_eq!(dedup.record("[t:6] msg-c"), Some(1));
+        // Previously tracked keys remain deduplicated.
+        assert_eq!(dedup.record("[t:7] msg-a"), None);
     }
 }

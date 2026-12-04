@@ -12289,10 +12289,28 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-const BUFFERS: u32 = 2;
+/// Default triple-buffered swap chain (`BufferCount = 3`) so the GPU can
+/// render into a third back buffer while one is scanning out and one is
+/// queued, compatible with `DXGI_SWAP_EFFECT_FLIP_DISCARD`, `ALLOW_TEARING`,
+/// and Streamline DLSS-G / FSR 3 frame generation proxies.
+///
+/// Ported from `ReTerryDavis/ReVIctory` (`GPL-3.0`), commit
+/// `ea1c5709c10f5687197fc83d6383726b273fbe7f` (`ea1c570`).
+const BUFFERS: u32 = 3;
+
+/// Parses `VICTORY_SWAPCHAIN_BUFFERS` (default [`BUFFERS`], clamped to `2..=4`).
+fn swap_chain_buffers_value(raw: Option<&str>) -> u32 {
+    raw.and_then(|v| v.trim().parse::<u32>().ok())
+        .map_or(BUFFERS, |n| n.clamp(2, 4))
+}
+
+fn swap_chain_buffers() -> u32 {
+    swap_chain_buffers_value(std::env::var("VICTORY_SWAPCHAIN_BUFFERS").ok().as_deref())
+}
 
 struct Presenter {
     swap_chain: IDXGISwapChain3,
+    buffers: u32,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
@@ -12350,6 +12368,16 @@ fn chain_flags(tearing: bool) -> DXGI_SWAP_CHAIN_FLAG {
         DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
     } else {
         DXGI_SWAP_CHAIN_FLAG(0)
+    }
+}
+
+/// Present flags for a flip-model swap chain: `DXGI_PRESENT_ALLOW_TEARING` is
+/// only valid when `sync_interval == 0` in windowed/borderless mode.
+fn present_flags(presents_tearing: bool, sync_interval: u32) -> DXGI_PRESENT {
+    if presents_tearing && sync_interval == 0 {
+        DXGI_PRESENT_ALLOW_TEARING
+    } else {
+        DXGI_PRESENT(0)
     }
 }
 
@@ -12970,7 +12998,7 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, chain_flags(p.tearing))
+                    .ResizeBuffers(p.buffers, width, height, format, chain_flags(p.tearing))
             };
             match resized {
                 Ok(()) => {
@@ -13224,14 +13252,7 @@ impl Host {
                 },
             );
             let called = crate::streamline::present_called(&presenting);
-            let shown = p.swap_chain.Present(
-                0,
-                if p.presents_tearing {
-                    DXGI_PRESENT_ALLOW_TEARING
-                } else {
-                    DXGI_PRESENT(0)
-                },
-            );
+            let shown = p.swap_chain.Present(0, present_flags(p.presents_tearing, 0));
             if shown.is_err() && p.presents_tearing {
                 // Presents that may tear were refused: fall back to vertical sync for this run.
                 tracing::warn!(
@@ -13312,7 +13333,9 @@ impl Host {
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
             let tearing = tearing(&factory);
+            let buffers = swap_chain_buffers();
             tracing::info!(
+                buffers,
                 tearing,
                 "swap chain: frames shown as soon as presented (VICTORY_TEARING=0: at the next refresh)"
             );
@@ -13325,7 +13348,7 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: BUFFERS,
+                BufferCount: buffers,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 Flags: chain_flags(tearing).0 as u32,
                 ..Default::default()
@@ -13361,13 +13384,18 @@ impl Host {
                     factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?,
                 ),
             } };
+            // Disable DXGI Alt+Enter exclusive-fullscreen transitions so ALLOW_TEARING
+            // and frame-generation proxies stay in windowed/borderless mode.
+            // Ported from `ReTerryDavis/ReVIctory` (`GPL-3.0`), commit `ea1c570`.
+            let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
             let copy = self.new_list()?;
             copy.close();
-            tracing::info!(width, height, format = format.0, "presenting to a window");
+            tracing::info!(width, height, format = format.0, buffers, allow_tearing = tearing, "presenting to a window");
             self.log_video_memory("right after the swap chain is made");
             screenshot::init();
             Ok(Presenter {
                 swap_chain,
+                buffers,
                 width,
                 height,
                 format,
@@ -14236,6 +14264,34 @@ mod spare {
         let (first, second) = super::split_part_waits(&parts, 4);
         assert_eq!(first, vec![(1, false), (3, true)]);
         assert_eq!(second, vec![(2, true), (5, false)]);
+    }
+
+    #[test]
+    fn swap_chain_buffers_defaults_to_triple_buffered_and_clamps_override() {
+        use super::{BUFFERS, swap_chain_buffers_value};
+        assert_eq!(BUFFERS, 3);
+        assert_eq!(swap_chain_buffers_value(None), 3);
+        assert_eq!(swap_chain_buffers_value(Some("")), 3);
+        assert_eq!(swap_chain_buffers_value(Some("abc")), 3);
+        assert_eq!(swap_chain_buffers_value(Some("1")), 2);
+        assert_eq!(swap_chain_buffers_value(Some("2")), 2);
+        assert_eq!(swap_chain_buffers_value(Some(" 3 ")), 3);
+        assert_eq!(swap_chain_buffers_value(Some("4")), 4);
+        assert_eq!(swap_chain_buffers_value(Some("8")), 4);
+    }
+
+    #[test]
+    fn tearing_chain_and_present_flags_respect_dxgi_contract() {
+        use super::{
+            DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, DXGI_SWAP_CHAIN_FLAG,
+            DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, chain_flags, present_flags,
+        };
+        assert_eq!(chain_flags(true), DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
+        assert_eq!(chain_flags(false), DXGI_SWAP_CHAIN_FLAG(0));
+        assert_eq!(present_flags(true, 0), DXGI_PRESENT_ALLOW_TEARING);
+        assert_eq!(present_flags(false, 0), DXGI_PRESENT(0));
+        // DXGI forbids ALLOW_TEARING when sync_interval != 0.
+        assert_eq!(present_flags(true, 1), DXGI_PRESENT(0));
     }
 }
 

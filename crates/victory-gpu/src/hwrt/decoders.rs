@@ -120,11 +120,14 @@ impl<T> MeshletCache<T> {
         retired
     }
 
-    /// Evicts entries keyed inside `[lo, hi)` when title memory is freed or unmapped.
-    pub(super) fn forget(&mut self, lo: u64, hi: u64) -> Vec<T> {
+    /// Evicts entries whose VA satisfies `gone` when title memory is freed or unmapped.
+    ///
+    /// Ported from `TrustNo1/Darner` (`GPL-3.0`, `https://git.gtahub.st/TrustNo1/Darner`),
+    /// commit `775a0c7` (PR #92).
+    pub(super) fn forget(&mut self, gone: impl Fn(u64) -> bool) -> Vec<T> {
         self.generation = self.generation.wrapping_add(1);
         self.entries
-            .extract_if(|&(va, ..), _| lo <= va && va < hi)
+            .extract_if(|&(va, ..), _| gone(va))
             .map(|(_, entry)| {
                 self.bytes -= entry.bytes;
                 entry.value
@@ -528,7 +531,7 @@ mod tests {
         let key = (64, 3, 3, false);
         let generation = cache.generation;
         assert!(cache.insert(key, 1, allocation, 1, generation).is_empty());
-        assert_eq!(cache.forget(64, 128), [1]);
+        assert_eq!(cache.forget(|va| (64..128).contains(&va)), [1]);
         assert_eq!(cache.bytes, 0);
         assert_eq!(cache.insert(key, 2, allocation, 2, generation), [2]);
         assert_eq!(
