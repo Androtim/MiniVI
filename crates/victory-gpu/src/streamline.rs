@@ -633,7 +633,7 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     let text = text.trim_end();
     // (Every plugin in the folder that was not asked for says so.)
     let noise = text.contains("since it is was not requested by the host");
-    let repeat = if kind == abi::LOG_ERROR || kind == abi::LOG_WARN {
+    let repeat = if kind == abi::LOG_ERROR || (kind == abi::LOG_WARN && !noise) {
         log_repeat(text)
     } else {
         Some(1)
@@ -692,12 +692,16 @@ impl LogDeduper {
 
     fn record(&mut self, text: &str) -> Option<u64> {
         let key = message_key(text);
-        if self.seen.len() >= self.cap && !self.seen.contains_key(key) {
+        let times = if let Some(times) = self.seen.get_mut(key) {
+            *times += 1;
+            *times
+        } else if self.seen.len() >= self.cap {
             return Some(1);
-        }
-        let times = self.seen.entry(key.to_owned()).or_insert(0);
-        *times += 1;
-        (*times == 1 || *times % self.every == 0).then_some(*times)
+        } else {
+            self.seen.insert(key.to_owned(), 1);
+            1
+        };
+        (times == 1 || times % self.every == 0).then_some(times)
     }
 }
 
@@ -1871,11 +1875,13 @@ fn hudless_for(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
 }
 
 /// The planes a present shows (Series S: the scene and the interface over
-/// it), the host states they are in, and the back buffer's size.
+/// it), the host states they are in, the back buffer's size, and the swap
+/// chain's back buffer count.
 pub(crate) struct Planes<'a> {
     pub base: (&'a ID3D12Resource, u32),
     pub overlay: Option<(&'a ID3D12Resource, u32)>,
     pub size: [u32; 2],
+    pub buffers: u32,
 }
 
 /// What [`present_begins`] began, for [`present_ends`].
@@ -1886,6 +1892,17 @@ pub(crate) struct Presenting {
 
 fn dlssg_inputs_ready(constants_result: i32, tag_result: i32) -> bool {
     constants_result == 0 && tag_result == 0
+}
+
+fn build_dlssg_options(on: bool, generated: u32, size: [u32; 2], buffers: u32) -> abi::DlssgOptions {
+    let mut options = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
+    options.num_frames_to_generate = generated;
+    options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+    options.num_back_buffers = buffers;
+    options.color_width = size[0];
+    options.color_height = size[1];
+    options.on_error_callback = Some(present_error);
+    options
 }
 
 /// Before our swap chain's Present of title frame `frame`: with frame
@@ -2025,7 +2042,6 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     let on = on && wanted != 0;
     let times = if on { wanted } else { 0 };
     if on != calls.framegen_on || times != calls.framegen_times {
-        let mut options = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
         // `VICTORY_FRAMEGEN_X=2..6`: frames shown for each one rendered (2 unless set), no more
         // than this card and driver generate (the state says how many: 5 on an RTX 50).
         let mut generated = wanted.max(2) - 1;
@@ -2042,13 +2058,8 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
                 generated = most;
             }
         }
-        options.num_frames_to_generate = generated;
         FG_TIMES.store(generated + 1, Relaxed);
-        options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
-        options.num_back_buffers = 2;
-        options.color_width = planes.size[0];
-        options.color_height = planes.size[1];
-        options.on_error_callback = Some(present_error);
+        let options = build_dlssg_options(on, generated, planes.size, planes.buffers);
         // SAFETY: filled options for viewport 0, on the presenting thread.
         let code = unsafe { set_options(&viewport, &options) };
         tracing::info!(frame, on, times = generated + 1, code, result = abi::result_name(code), "DLSS Frame Generation switched");
@@ -2832,5 +2843,23 @@ mod tests {
         assert_eq!(dedup.record("[t:6] msg-c"), Some(1));
         // Previously tracked keys remain deduplicated.
         assert_eq!(dedup.record("[t:7] msg-a"), None);
+    }
+
+    #[test]
+    fn dlssg_options_uses_configured_swap_chain_buffer_count() {
+        for buffers in [2u32, 3, 4] {
+            let on = build_dlssg_options(true, 1, [2560, 1440], buffers);
+            assert_eq!(on.mode, abi::DLSSG_ON);
+            assert_eq!(on.num_back_buffers, buffers);
+            assert_eq!(on.num_frames_to_generate, 1);
+            assert_eq!(on.color_width, 2560);
+            assert_eq!(on.color_height, 1440);
+            assert_eq!(on.flags, abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF);
+            assert!(on.on_error_callback.is_some());
+
+            let off = build_dlssg_options(false, 1, [1920, 1080], buffers);
+            assert_eq!(off.mode, abi::DLSSG_OFF);
+            assert_eq!(off.num_back_buffers, buffers);
+        }
     }
 }

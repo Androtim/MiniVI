@@ -13249,6 +13249,7 @@ impl Host {
                     base: (texture, state_u32),
                     overlay: overlay.filter(|_| composed),
                     size: [width, height],
+                    buffers: p.buffers,
                 },
             );
             let called = crate::streamline::present_called(&presenting);
