@@ -32,10 +32,10 @@ use crate::host::{HostList, host, retire, retire_resource};
 use crate::object::{E_INVALIDARG, HRESULT, S_OK, This};
 
 use budget::{
-    AsPool, BLAS_BUDGET_LEAST, BLAS_EVICT_DOWN_TO, BLAS_EVICT_PER_FRAME, BLAS_KEEP_FRAMES,
-    BUDGET_LOOK_FRAMES, BUILD_BYTES_PER_FRAME, BUILDS_PER_FRAME, Backlog, BlasJob, BlasLru,
-    BlasMemory, Budget, CAPS, CHUNK_BUILDS, CHUNK_BYTES, LeasePool, Ledger, LiveBlas,
-    REFITS_PER_FRAME, REMAP_HLSL, blas_budget, chunks, marked, table_entries,
+    AsPool, BLAS_EVICT_DOWN_TO, BLAS_EVICT_PER_FRAME, BLAS_KEEP_FRAMES, BUDGET_LOOK_FRAMES,
+    BUILD_BYTES_PER_FRAME, BUILDS_PER_FRAME, Backlog, BlasJob, BlasLru, BlasMemory, Budget, CAPS,
+    CHUNK_BUILDS, CHUNK_BYTES, LeasePool, Ledger, LiveBlas, REFITS_PER_FRAME, REMAP_HLSL, chunks,
+    marked, parse_blas_budget_override, resolve_blas_budget, table_entries,
 };
 use decoders::{
     DecodedIb, MESHLET_CACHE_BYTES, MeshletCache, decode_title_meshlet_ib, decode_title_quant24_vb,
@@ -102,6 +102,18 @@ pub(crate) fn lift_enabled() -> bool {
 fn blas_refit_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_REFIT").is_none_or(|v| v != "0"))
+}
+
+/// Optional explicit BLAS cache budget (`VICTORY_HW_RT_BLAS_BUDGET_MB`):
+/// - `None` (unset) uses the VRAM-tier default.
+/// - `Some(0)` disables BLAS eviction (explicit opt-out).
+/// - `Some(bytes)` enforces the requested budget in bytes.
+fn blas_budget_override() -> Option<u64> {
+    static OVERRIDE: OnceLock<Option<u64>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        let raw = std::env::var("VICTORY_HW_RT_BLAS_BUDGET_MB").ok();
+        parse_blas_budget_override(raw.as_deref())
+    })
 }
 
 /// Queries the host D3D12 device's DXR raytracing tier.
@@ -678,9 +690,17 @@ impl HwRtManager {
             }
         };
 
+        let initial_budget = resolve_blas_budget(
+            blas_budget_override(),
+            host().and_then(|h| h.dedicated_video_memory()),
+            host().and_then(|h| h.video_memory()).map(|[local, ..]| local),
+        );
+        LRU[4].store(initial_budget, Ordering::Relaxed);
+
         tracing::info!(
             tier = raytracing_tier(device).0,
             empty_tlas = format_args!("{:#x}", empty_tlas.gpu_va),
+            blas_budget_mb = initial_budget >> 20,
             "hardware DXR 1.1 RT manager initialized (VICTORY_HW_RT=1)"
         );
 
@@ -716,7 +736,7 @@ impl HwRtManager {
             }),
             lru: Mutex::new(BlasLru::new(BLAS_KEEP_FRAMES)),
             readbacks: Mutex::new(LeasePool::new()),
-            blas_budget: Mutex::new((BLAS_BUDGET_LEAST, u64::MAX)),
+            blas_budget: Mutex::new((initial_budget, u64::MAX)),
         })
     }
 
@@ -869,9 +889,9 @@ impl HwRtManager {
     fn blas_budget_now(&self, frame: u64) -> u64 {
         let mut b = self.blas_budget.lock().unwrap_or_else(|e| e.into_inner());
         if b.1 == u64::MAX || frame.saturating_sub(b.1) >= BUDGET_LOOK_FRAMES {
-            if let Some([local, ..]) = host().and_then(|h| h.video_memory()) {
-                b.0 = blas_budget(local);
-            }
+            let dedicated = host().and_then(|h| h.dedicated_video_memory());
+            let local = host().and_then(|h| h.video_memory()).map(|[local, ..]| local);
+            b.0 = resolve_blas_budget(blas_budget_override(), dedicated, local);
             b.1 = frame;
             LRU[4].store(b.0, Ordering::Relaxed);
         }
@@ -880,6 +900,9 @@ impl HwRtManager {
 
     fn evict_over_budget(&self, frame: u64, waiting: &HashSet<u64>) {
         let budget = self.blas_budget_now(frame);
+        if budget == 0 {
+            return;
+        }
         let live: Vec<LiveBlas> = {
             let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
             let mut by_buffer: HashMap<usize, LiveBlas> = HashMap::new();

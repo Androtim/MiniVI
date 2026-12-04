@@ -13457,6 +13457,15 @@ impl Host {
         self.video_memory_with_system().map(|(planned, _)| planned)
     }
 
+    /// The adapter's dedicated video memory in bytes, if available.
+    pub(crate) fn dedicated_video_memory(&self) -> Option<u64> {
+        let adapter = self.adapter.as_ref()?;
+        // SAFETY: plain DXGI adapter description query.
+        let desc = unsafe { adapter.GetDesc1().ok()? };
+        let bytes = desc.DedicatedVideoMemory as u64;
+        (bytes > 0).then_some(bytes)
+    }
+
     /// System/capped DXGI memory counters without the small-card planning
     /// headroom subtracted, for telemetry and overlay reporting.
     pub(crate) fn system_video_memory(&self) -> Option<[u64; 4]> {

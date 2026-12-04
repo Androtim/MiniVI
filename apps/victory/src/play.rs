@@ -421,21 +421,24 @@ fn settings_with_vram(
     set("VICTORY_FRAME_INTERVAL_US", &(1_000_000.0 / f64::from(fps)).round().to_string());
     set("VICTORY_NO_WATCHDOG", "1");
 
-    // Detect if RT was requested via menu or `--set` so memory caps stay bounded.
-    let bvh_value = o
-        .more
-        .iter()
-        .rev()
-        .filter_map(|m| m.split_once('='))
-        .find(|(k, _)| k.trim() == "VICTORY_BVH_BUILDER")
-        .map(|(_, v)| v.trim())
-        .or_else(|| {
-            menu.iter()
-                .rev()
-                .find(|(k, _)| k == "VICTORY_BVH_BUILDER")
-                .map(|(_, v)| v.as_str())
-        });
-    let rt_on = bvh_value.is_some_and(|v| !v.is_empty() && v != "0");
+    // Detect if software or hardware RT was requested via menu or `--set` so memory caps stay bounded.
+    let effective_var = |name: &str| {
+        o.more
+            .iter()
+            .rev()
+            .filter_map(|m| m.split_once('='))
+            .find(|(k, _)| k.trim() == name)
+            .map(|(_, v)| v.trim())
+            .or_else(|| {
+                menu.iter()
+                    .rev()
+                    .find(|(k, _)| k == name)
+                    .map(|(_, v)| v.as_str())
+            })
+    };
+    let bvh_on = effective_var("VICTORY_BVH_BUILDER").is_some_and(|v| !v.is_empty() && v != "0");
+    let hw_rt_on = effective_var("VICTORY_HW_RT").is_some_and(|v| v == "1");
+    let rt_on = bvh_on || hw_rt_on;
 
     if low_vram {
         let is_4k = !series_s && res == "4k";
@@ -1460,6 +1463,41 @@ mod tests {
         assert_eq!(rt.get("VICTORY_CARD_BUFFERS_MB").map(String::as_str), Some("512"));
         assert_eq!(rt.get("VICTORY_RT_MEMORY_MB").map(String::as_str), Some("768"));
         assert_eq!(rt.get("VICTORY_BVH_FAULTS_ALL").map(String::as_str), Some("8192"));
+    }
+
+    #[test]
+    fn hw_rt_without_bvh_builder_applies_rt_vram_caps_and_honors_overrides() {
+        let mut o = options();
+        o.more.push("VICTORY_HW_RT=1".to_owned());
+
+        // 8 GiB card: tighter card buffers and 768 MiB RT memory cap.
+        let (low, _) = settings_with_vram(&o, &[], Some(Path::new("x")), Some(8018));
+        assert_eq!(low.get("VICTORY_HW_RT").map(String::as_str), Some("1"));
+        assert_eq!(low.get("VICTORY_CARD_BUFFERS_MB").map(String::as_str), Some("512"));
+        assert_eq!(low.get("VICTORY_RT_MEMORY_MB").map(String::as_str), Some("768"));
+        assert_eq!(low.get("VICTORY_BVH_FAULTS_ALL").map(String::as_str), Some("8192"));
+
+        // 12 GiB card: bounded card buffers and 1024 MiB RT memory cap.
+        let (mid, _) = settings_with_vram(&o, &[], Some(Path::new("x")), Some(12288));
+        assert_eq!(mid.get("VICTORY_CARD_BUFFERS_MB").map(String::as_str), Some("512"));
+        assert_eq!(mid.get("VICTORY_RT_MEMORY_MB").map(String::as_str), Some("1024"));
+        assert_eq!(mid.get("VICTORY_BVH_FAULTS_ALL").map(String::as_str), Some("8192"));
+
+        // Explicit --set overrides still win over automatic caps.
+        let mut custom = o.clone();
+        custom.more.push("VICTORY_RT_MEMORY_MB=512".to_owned());
+        custom.more.push("VICTORY_HW_RT_BLAS_BUDGET_MB=0".to_owned());
+        let (overridden, _) = settings_with_vram(&custom, &[], Some(Path::new("x")), Some(8018));
+        assert_eq!(overridden.get("VICTORY_RT_MEMORY_MB").map(String::as_str), Some("512"));
+        assert_eq!(overridden.get("VICTORY_HW_RT_BLAS_BUDGET_MB").map(String::as_str), Some("0"));
+
+        // Explicit VICTORY_HW_RT=0 via --set cancels a menu-saved VICTORY_HW_RT=1.
+        let mut off = options();
+        off.more.push("VICTORY_HW_RT=0".to_owned());
+        let menu_hwrt = parse_menu("VICTORY_HW_RT=1\r\n");
+        let (disabled, _) = settings_with_vram(&off, &menu_hwrt, Some(Path::new("x")), Some(8018));
+        assert_eq!(disabled.get("VICTORY_RT_MEMORY_MB"), None);
+        assert_eq!(disabled.get("VICTORY_CARD_BUFFERS_MB").map(String::as_str), Some("1024"));
     }
 
     #[test]
