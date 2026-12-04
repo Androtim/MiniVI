@@ -921,7 +921,7 @@ struct Physical {
     views: BTreeMap<usize, (usize, Slice)>,
     /// Placeholders that are some view's own, left by its unmapping: address
     /// and length. The title may have joined one with others since.
-    holes: HashMap<usize, usize>,
+    holes: BTreeMap<usize, usize>,
 }
 
 impl Physical {
@@ -2114,9 +2114,7 @@ fn one_placeholder(physical: &mut Physical, base: usize, len: usize) -> bool {
         VirtualFree(base as *mut c_void, len, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)
     }) != 0;
     if joined {
-        for part in parts {
-            physical.holes.remove(&part);
-        }
+        clear_holes(physical, base, len);
         physical.holes.insert(base, len);
     }
     joined
@@ -2164,24 +2162,26 @@ fn coalesce_placeholders(physical: &mut Physical, base: usize, len: usize) -> bo
     };
     if regions.len() == 1 {
         if first_start == base && first_end == end {
+            clear_holes(physical, base, len);
             physical.holes.insert(base, len);
             return true;
         }
-        physical.holes.remove(&first_start);
+        clear_holes(physical, first_start, first_end - first_start);
         split(base, len);
         if one_placeholder_there(base, len) {
+            clear_holes(physical, base, len);
             physical.holes.insert(base, len);
             return true;
         }
         return false;
     }
     if first_start < base {
-        physical.holes.remove(&first_start);
+        clear_holes(physical, first_start, first_end - first_start);
         split(base, first_end - base);
     }
     let &(last_start, last_end) = regions.last().expect("regions.len() >= 2");
     if last_end > end {
-        physical.holes.remove(&last_start);
+        clear_holes(physical, last_start, last_end - last_start);
         split(last_start, end - last_start);
     }
     // SAFETY: acts only on adjacent placeholders verified `MEM_RESERVE` above.
@@ -2189,21 +2189,30 @@ fn coalesce_placeholders(physical: &mut Physical, base: usize, len: usize) -> bo
         VirtualFree(base as *mut c_void, len, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)
     }) != 0;
     if joined {
-        for (region_start, _) in regions {
-            physical.holes.remove(&region_start);
-        }
+        clear_holes(physical, base, len);
         physical.holes.insert(base, len);
     }
     joined
 }
 
-/// Updates `physical.holes` after `[base, base + len)` is taken by a view,
-/// preserving any unmapped suffix of a tracked hole starting at `base`.
-fn consume_hole(physical: &mut Physical, base: usize, len: usize) {
-    if let Some(hole_len) = physical.holes.remove(&base)
-        && hole_len > len
-    {
-        physical.holes.insert(base + len, hole_len - len);
+/// Removes every tracked hole overlapping `[base, base + len)`.
+fn clear_holes(physical: &mut Physical, base: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let end = base.saturating_add(len);
+    let first = physical
+        .holes
+        .range(..=base)
+        .next_back()
+        .filter(|&(&at, &size)| at.saturating_add(size) > base)
+        .map(|(&at, _)| at);
+    let hit: Vec<usize> = first
+        .into_iter()
+        .chain(physical.holes.range(base.saturating_add(1)..end).map(|(&at, _)| at))
+        .collect();
+    for at in hit {
+        physical.holes.remove(&at);
     }
 }
 
@@ -2523,7 +2532,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                     shown_mut().forget(op.at, size, &slice);
                 }
                 victory_gpu::title_memory_unmapping(op.at, PAGE);
-                physical.holes.remove(&op.at);
+                clear_holes(physical, op.at, PAGE);
                 if unlazy(op.at) {
                     // Only in our books: its own placeholder is there.
                     count(Soft::Gone, 1);
@@ -2544,7 +2553,11 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
         if op.had {
             continue;
         }
-        op.own = physical.holes.remove(&op.at) == Some(PAGE) && lean();
+        let exact = physical.holes.get(&op.at) == Some(&PAGE);
+        if exact || op.slice.is_some() {
+            clear_holes(physical, op.at, PAGE);
+        }
+        op.own = exact && lean();
         if op.slice.is_some() && !op.own {
             // Cut out of a larger placeholder here, not side by side: a
             // thread that maps a piece while others cut the same one can
@@ -2565,6 +2578,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                 physical.views.insert(op.at, (PAGE, slice));
             }
             None if op.had && done => {
+                clear_holes(physical, op.at, PAGE);
                 physical.holes.insert(op.at, PAGE);
             }
             _ => ok &= done,
@@ -2703,14 +2717,14 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
 fn map_as(physical: &mut Physical, base: usize, len: usize, slice: Slice, quiet: bool) -> bool {
     let exact = physical.holes.get(&base) == Some(&len);
     if exact {
-        physical.holes.remove(&base);
+        clear_holes(physical, base, len);
     }
     let own = exact && lean();
     if !show_as(base, len, &slice, own, quiet) {
         return false;
     }
     if !exact {
-        consume_hole(physical, base, len);
+        clear_holes(physical, base, len);
     }
     // Noted before the GPU side is told: bytes DirectStorage put in earlier,
     // without notice at these addresses ([`pages_written`]), are there by
@@ -2884,6 +2898,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             // stays lazy.
             count(Soft::Gone, 1);
             if at >= base && at + size <= end {
+                clear_holes(physical, at, size);
                 physical.holes.insert(at, size);
             }
             if at < base {
@@ -2906,6 +2921,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             )
         });
         if gone != 0 && at >= base && at + size <= end {
+            clear_holes(physical, at, size);
             physical.holes.insert(at, size);
         }
         if at < base {
@@ -3243,7 +3259,7 @@ fn map_lazy_as(
         return map_as(physical, base, len, slice, quiet);
     }
     let own = if physical.holes.get(&base) == Some(&len) {
-        physical.holes.remove(&base);
+        clear_holes(physical, base, len);
         true
     } else {
         false
@@ -3253,7 +3269,7 @@ fn map_lazy_as(
         if !one_placeholder_there(base, len) {
             return map_as(physical, base, len, slice, quiet);
         }
-        consume_hole(physical, base, len);
+        clear_holes(physical, base, len);
     }
     // Known as in the books alone before the GPU side is told of the view:
     // a refresh that guards it in between would find a placeholder of the
@@ -3563,10 +3579,18 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     // Windows sets no write-watch bit when decommitting or releasing memory, so
     // record the affected span before freeing and notify the GPU journal on success.
     let (ok, span) = free_tracked(Some(&LIVE), address, size, kind);
-    if ok != 0
-        && let Some((start, end)) = span
-    {
-        victory_gpu::title_memory_decommitted(start, end - start);
+    if ok != 0 {
+        if let Some((start, end)) = span {
+            if !HOLDING.get() {
+                clear_holes(&mut physical(), start, end - start);
+            }
+            victory_gpu::title_memory_decommitted(start, end - start);
+        } else if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) != 0
+            && size > 0
+            && !HOLDING.get()
+        {
+            clear_holes(&mut physical(), address as usize, size);
+        }
     }
     ok
 }
@@ -5203,6 +5227,88 @@ mod tests {
         }
         // SAFETY: `dst` now maps the same committed physical page as `base`.
         assert_eq!(unsafe { dst.cast::<u64>().read_volatile() }, 0xCAFE_BABE_1234_5678);
+
+        assert_eq!(map_pages(base, 8, std::ptr::null(), false), base);
+        assert_eq!(XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
+        assert_ne!(title_virtual_free(base, 0, MEM_RELEASE), 0);
+    }
+
+    #[test]
+    fn partial_hole_mapping_never_fabricates_stale_holes_for_eager_lazy_or_alias() {
+        let pages = allocate(4);
+        let base = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            8 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        );
+        assert!(!base.is_null());
+        let a = base;
+        let src = base.wrapping_byte_add(4 * PAGE);
+        let a_addr = a as usize;
+
+        for lazy in [false, true] {
+            // 1. Map and unmap a 4-page view at `[a, a + 4*PAGE)` -> tracks hole `(a, 4*PAGE)`.
+            assert_eq!(map_pages(a, 4, pages.as_ptr(), lazy), a);
+            assert_eq!(map_pages(a, 4, std::ptr::null(), false), a);
+            assert_eq!(physical().holes.get(&a_addr), Some(&(4 * PAGE)));
+
+            // 2. Map 1 page strictly inside that hole at `a + 2*PAGE`.
+            let p2 = a.wrapping_byte_add(2 * PAGE);
+            assert_eq!(map_pages(p2, 1, &pages[2], lazy), p2);
+            assert_eq!(physical().holes.get(&a_addr), None);
+
+            // 3. Map 1 page at `a`; must NOT fabricate a bogus `a + PAGE -> 3*PAGE` hole.
+            assert_eq!(map_pages(a, 1, &pages[0], lazy), a);
+            assert_ne!(physical().holes.get(&(a_addr + PAGE)), Some(&(3 * PAGE)));
+
+            // 4. Remap 3 pages at `[a + PAGE, a + 4*PAGE)` over the fragmented placeholders.
+            let tail = a.wrapping_byte_add(PAGE);
+            assert_eq!(map_pages(tail, 3, pages[1..4].as_ptr(), lazy), tail);
+            if lazy {
+                assert!(materialize_for(a_addr + PAGE, 3 * PAGE, Touch::Asked));
+            }
+            for (k, &page) in pages[1..4].iter().enumerate() {
+                let value = if lazy { 0xB000 } else { 0xA000 } + k as u64;
+                // SAFETY: `[a + PAGE, a + 4*PAGE)` is mapped (and materialized if lazy).
+                unsafe { tail.wrapping_byte_add(k * PAGE).cast::<u64>().write_volatile(value) };
+                assert_eq!(page_bytes(page)[..8], value.to_le_bytes());
+            }
+            assert_eq!(map_pages(a, 4, std::ptr::null(), false), a);
+        }
+
+        // Same fragmentation sequence followed by `alias_as(..., true, false)` (run-coalesced).
+        assert_eq!(map_pages(src, 4, pages.as_ptr(), false), src);
+        assert_eq!(map_pages(a, 4, pages.as_ptr(), false), a);
+        assert_eq!(map_pages(a, 4, std::ptr::null(), false), a);
+        assert_eq!(map_pages(a.wrapping_byte_add(2 * PAGE), 1, &pages[2], false), a.wrapping_byte_add(2 * PAGE));
+        assert_eq!(map_pages(a, 1, &pages[0], false), a);
+        assert!(alias_as(
+            (a_addr + PAGE) as u64,
+            (src as usize + PAGE) as u64,
+            (3 * PAGE) as u64,
+            true,
+            false,
+        ));
+        for k in 0..3 {
+            let value = 0xC000 + k as u64;
+            // SAFETY: `[a + PAGE, a + 4*PAGE)` is aliased read-write onto `src + PAGE..`.
+            unsafe {
+                a.wrapping_byte_add((k + 1) * PAGE).cast::<u64>().write_volatile(value);
+                assert_eq!(
+                    src.wrapping_byte_add((k + 1) * PAGE).cast::<u64>().read_volatile(),
+                    value
+                );
+            }
+        }
+
+        // `title_virtual_free` placeholder split must clear any overlapping tracked hole.
+        assert_eq!(map_pages(a, 4, pages.as_ptr(), false), a);
+        assert_eq!(map_pages(a, 4, std::ptr::null(), false), a);
+        assert_eq!(physical().holes.get(&a_addr), Some(&(4 * PAGE)));
+        assert_ne!(title_virtual_free(a, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER), 0);
+        assert_eq!(physical().holes.get(&a_addr), None);
 
         assert_eq!(map_pages(base, 8, std::ptr::null(), false), base);
         assert_eq!(XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
