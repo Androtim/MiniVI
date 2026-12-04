@@ -444,33 +444,47 @@ fn decode_quant24_loop(
     first_pos
 }
 
-/// Decodes a console 24-24-16 quantized 3D vertex buffer (`VertexFormat == 16`,
-/// `DXGI_FORMAT_R32G32_FLOAT`, 8 bytes/vertex) into `DXGI_FORMAT_R32G32B32_FLOAT`
-/// (`stride = 12`) appended into `stage`.
+/// Validates 24-24-16 quantized vertex buffer byte bounds and returns
+/// `(actual_stride, vbytes)`.
 ///
-/// The 32-byte quantization header sits at `vb_va - 0x20`:
-/// - `vb - 0x20`: `bias: [f32; 3]`, `swizzle: u32`
-/// - `vb - 0x10`: `scale: [f32; 3]`
-pub(super) fn decode_title_quant24_vb(
-    vb_va: u64,
-    vcount: u32,
-    stride: u64,
-    stage: &mut Vec<u8>,
-) -> Option<(u64, [f32; 3], [f32; 3], u32, [f32; 3])> {
+/// Fails closed (`None`) if `vb_va < 0x20`, `vcount == 0`, or either the source
+/// byte span (`vbytes`) or decoded staging size (`vcount * 12`) overflows or
+/// exceeds `MAX_DECODE_READ_BYTES`.
+pub(super) fn quant24_bounds(vb_va: u64, vcount: u32, stride: u64) -> Option<(u64, u64)> {
     let actual_stride = (stride & 0x7FFF).max(8);
     if vb_va < 0x20 || vcount == 0 {
         return None;
     }
-    let vbytes = usize::try_from(
-        u64::from(vcount.saturating_sub(1))
-            .checked_mul(actual_stride)?
-            .checked_add(8)?,
-    )
-    .ok()?;
+    let vbytes = u64::from(vcount.saturating_sub(1))
+        .checked_mul(actual_stride)?
+        .checked_add(8)?;
     let stage_bytes = (vcount as usize).checked_mul(12)?;
-    if stage_bytes > MAX_DECODE_READ_BYTES {
+    if vbytes > MAX_DECODE_READ_BYTES as u64 || stage_bytes > MAX_DECODE_READ_BYTES {
         return None;
     }
+    Some((actual_stride, vbytes))
+}
+
+/// Validated 32-byte quantization header at `vb_va - 0x20` plus bounded byte
+/// dimensions for packed 24-24-16 vertex buffers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Quant24Header {
+    bias: [f32; 3],
+    scale: [f32; 3],
+    swizzle: u32,
+    actual_stride: u64,
+    vbytes: u64,
+}
+
+/// Reads and validates the 32-byte quantization header at `vb_va - 0x20`:
+/// - `vb - 0x20`: `bias: [f32; 3]`, `swizzle: u32`
+/// - `vb - 0x10`: `scale: [f32; 3]`
+///
+/// Fails closed (`None`) if `vb_va < 0x20`, `vcount == 0`, byte sizes overflow
+/// or exceed `MAX_DECODE_READ_BYTES`, the header cannot be read, or any
+/// `bias`/`scale` component is non-finite.
+fn read_quant24_header(vb_va: u64, vcount: u32, stride: u64) -> Option<Quant24Header> {
+    let (actual_stride, vbytes) = quant24_bounds(vb_va, vcount, stride)?;
     let mut hdr = [0u8; 32];
     if !crate::host::read_into((vb_va - 0x20) as *const u8, &mut hdr) {
         return None;
@@ -489,8 +503,30 @@ pub(super) fn decode_title_quant24_vb(
     if !bias.iter().all(|f| f.is_finite()) || !scale.iter().all(|f| f.is_finite()) {
         return None;
     }
+    Some(Quant24Header {
+        bias,
+        scale,
+        swizzle,
+        actual_stride,
+        vbytes,
+    })
+}
 
-    let stride_usize = actual_stride as usize;
+/// CPU fallback decoder for a console 24-24-16 quantized 3D vertex buffer using a
+/// pre-validated [`Quant24Header`]. Appends decoded `DXGI_FORMAT_R32G32B32_FLOAT`
+/// vertices (`stride = 12`) into `stage` and returns `(stage_off, first_pos)`.
+fn decode_title_quant24_vb_with_header(
+    vb_va: u64,
+    vcount: u32,
+    hdr: &Quant24Header,
+    stage: &mut Vec<u8>,
+) -> Option<(u64, [f32; 3])> {
+    let vbytes = usize::try_from(hdr.vbytes).ok()?;
+    let stage_bytes = (vcount as usize).checked_mul(12)?;
+    if stage_bytes > MAX_DECODE_READ_BYTES {
+        return None;
+    }
+    let stride_usize = usize::try_from(hdr.actual_stride).ok()?;
     with_scan_scratch(vbytes, |vb_bytes| {
         if !crate::host::read_into(vb_va as *const u8, vb_bytes) {
             return None;
@@ -500,14 +536,38 @@ pub(super) fn decode_title_quant24_vb(
         let start = stage.len();
         stage.resize(start + stage_bytes, 0);
         let dst = &mut stage[start..start + stage_bytes];
-        let first_pos = match swizzle {
-            0 => decode_quant24_loop(vb_bytes, stride_usize, bias, scale, dst, |a, b, c| [c, b, a]),
-            1 => decode_quant24_loop(vb_bytes, stride_usize, bias, scale, dst, |a, b, c| [b, c, a]),
-            _ => decode_quant24_loop(vb_bytes, stride_usize, bias, scale, dst, |a, b, c| [a, b, c]),
+        let first_pos = match hdr.swizzle {
+            0 => decode_quant24_loop(vb_bytes, stride_usize, hdr.bias, hdr.scale, dst, |a, b, c| {
+                [c, b, a]
+            }),
+            1 => decode_quant24_loop(vb_bytes, stride_usize, hdr.bias, hdr.scale, dst, |a, b, c| {
+                [b, c, a]
+            }),
+            _ => decode_quant24_loop(vb_bytes, stride_usize, hdr.bias, hdr.scale, dst, |a, b, c| {
+                [a, b, c]
+            }),
         };
-        Some((stage_off, bias, scale, swizzle, first_pos))
+        Some((stage_off, first_pos))
     })
     .flatten()
+}
+
+/// Decodes a console 24-24-16 quantized 3D vertex buffer (`VertexFormat == 16`,
+/// `DXGI_FORMAT_R32G32_FLOAT`, 8 bytes/vertex) into `DXGI_FORMAT_R32G32B32_FLOAT`
+/// (`stride = 12`) appended into `stage`.
+///
+/// The 32-byte quantization header sits at `vb_va - 0x20`:
+/// - `vb - 0x20`: `bias: [f32; 3]`, `swizzle: u32`
+/// - `vb - 0x10`: `scale: [f32; 3]`
+pub(super) fn decode_title_quant24_vb(
+    vb_va: u64,
+    vcount: u32,
+    stride: u64,
+    stage: &mut Vec<u8>,
+) -> Option<(u64, [f32; 3], [f32; 3], u32, [f32; 3])> {
+    let hdr = read_quant24_header(vb_va, vcount, stride)?;
+    let (stage_off, first_pos) = decode_title_quant24_vb_with_header(vb_va, vcount, &hdr, stage)?;
+    Some((stage_off, hdr.bias, hdr.scale, hdr.swizzle, first_pos))
 }
 
 #[cfg(test)]
@@ -684,5 +744,56 @@ mod tests {
         // Extreme vertex count must cleanly return None before allocating staging.
         assert!(decode_title_quant24_vb(0x1000, u32::MAX, 8, &mut stage).is_none());
         assert!(read_prefix_into(0x1000, usize::MAX).is_empty());
+    }
+
+    #[test]
+    fn read_quant24_header_validates_bounds_stride_and_finite_coefficients() {
+        let mut words = [
+            1.25f32.to_bits(),
+            (-2.5f32).to_bits(),
+            3.75f32.to_bits(),
+            1u32,
+            0.5f32.to_bits(),
+            0.25f32.to_bits(),
+            0.125f32.to_bits(),
+            0u32,
+            0u32,
+            0u32,
+        ];
+        let vb_va = words.as_ptr() as u64 + 0x20;
+
+        // Flip-winding bit 0x8000 is masked off; tiny strides clamp up to 8 bytes.
+        let hdr = read_quant24_header(vb_va, 4, 0x8010).unwrap();
+        assert_eq!(hdr.bias, [1.25, -2.5, 3.75]);
+        assert_eq!(hdr.scale, [0.5, 0.25, 0.125]);
+        assert_eq!(hdr.swizzle, 1);
+        assert_eq!(hdr.actual_stride, 16);
+        assert_eq!(hdr.vbytes, 3 * 16 + 8);
+
+        let clamped = read_quant24_header(vb_va, 2, 4).unwrap();
+        assert_eq!(clamped.actual_stride, 8);
+        assert_eq!(clamped.vbytes, 16);
+
+        // Invalid counts / addresses / byte bounds rejected.
+        assert!(read_quant24_header(0x10, 1, 8).is_none());
+        assert!(read_quant24_header(vb_va, 0, 8).is_none());
+        assert!(read_quant24_header(vb_va, (MAX_DECODE_READ_BYTES / 12 + 1) as u32, 8).is_none());
+        // Stride-amplified `vbytes > MAX_DECODE_READ_BYTES` rejected even when `stage_bytes` fits.
+        assert!(quant24_bounds(vb_va, 10_000, 0x7FFC).is_none());
+        assert!(read_quant24_header(vb_va, 10_000, 0x7FFC).is_none());
+        assert_eq!(quant24_bounds(vb_va, 10_000, 8), Some((8, 9_999 * 8 + 8)));
+
+        // Non-finite bias or scale components rejected.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for idx in [0usize, 1, 2, 4, 5, 6] {
+                let saved = words[idx];
+                words[idx] = bad.to_bits();
+                assert!(
+                    read_quant24_header(vb_va, 1, 8).is_none(),
+                    "expected non-finite header word {idx} ({bad:?}) to be rejected"
+                );
+                words[idx] = saved;
+            }
+        }
     }
 }

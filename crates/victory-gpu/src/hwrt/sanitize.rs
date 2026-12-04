@@ -413,16 +413,25 @@ pub(super) fn sane_triangle(t: [u32; 3], vertex_count: u32) -> [u32; 3] {
     }
 }
 
-/// GPU compute shaders that sanitize untrusted title index/vertex buffers before
-/// BLAS builds (`clamp_ib` clamps out-of-range indices to 0; `copy_vb` filters NaN/Inf/huge floats).
+/// GPU compute shaders that sanitize and decode untrusted title index/vertex buffers before
+/// BLAS builds (`clamp_ib` clamps out-of-range indices to 0; `copy_vb` filters NaN/Inf/huge floats;
+/// `decode_quant24_vb` unpacks 24-24-16 quantized vertex buffers directly from shadow SRVs into
+/// sanitized `R32G32B32_FLOAT` UAV buffers).
 pub(super) const SANITIZE_HLSL: &str = r#"
 #define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), UAV(u0)"
+#define RS_QUANT24 "RootConstants(num32BitConstants=4, b1), SRV(t0), UAV(u0)"
 
 cbuffer Params : register(b0) {
     uint count;     // triangles (clamp_ib) or vertices (copy_vb)
     uint limit;     // vertex count (clamp_ib) or source stride in bytes (copy_vb)
     uint src_bias;
     uint mode;      // clamp_ib: 1 for 32-bit indices; copy_vb: components (2 or 3)
+};
+cbuffer Quant24Params : register(b1) {
+    uint q_count;
+    uint q_stride;
+    uint q_hdr_bias;
+    uint q_vb_offset;
 };
 ByteAddressBuffer g_src : register(t0);
 RWByteAddressBuffer g_dst : register(u0);
@@ -465,7 +474,98 @@ void copy_vb(uint3 tid : SV_DispatchThreadID) {
     }
     g_dst.Store3(v * 12, p);
 }
+
+[RootSignature(RS_QUANT24)]
+[numthreads(64, 1, 1)]
+void decode_quant24_vb(uint3 tid : SV_DispatchThreadID) {
+    uint v = tid.x;
+    if (v >= q_count) {
+        return;
+    }
+    uint4 h0 = g_src.Load4(q_hdr_bias);
+    uint3 h1 = g_src.Load3(q_hdr_bias + 16u);
+    uint3 b_mag = h0.xyz & 0x7FFFFFFFu;
+    uint3 s_mag = h1 & 0x7FFFFFFFu;
+    if (b_mag.x >= 0x7F800000u || b_mag.y >= 0x7F800000u || b_mag.z >= 0x7F800000u ||
+        s_mag.x >= 0x7F800000u || s_mag.y >= 0x7F800000u || s_mag.z >= 0x7F800000u) {
+        g_dst.Store3(v * 12u, uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u));
+        return;
+    }
+    uint at = q_vb_offset + v * q_stride;
+    uint2 w = g_src.Load2(at);
+    uint q0 = w.x >> 8u;
+    uint q1 = ((w.y & 0xFFFFu) << 8u) | (w.x & 0xFFu);
+    uint q2 = w.y >> 16u;
+    float3 q_bias = asfloat(h0.xyz);
+    float3 q_scale = asfloat(h1);
+    uint q_swizzle = h0.w;
+    float a = mad(q_scale.x, (float)q0, q_bias.x);
+    float b = mad(q_scale.y, (float)q1, q_bias.y);
+    float c = mad(q_scale.z, (float)q2, q_bias.z);
+    float3 pos;
+    if (q_swizzle == 0u) {
+        pos = float3(c, b, a);
+    } else if (q_swizzle == 1u) {
+        pos = float3(b, c, a);
+    } else {
+        pos = float3(a, b, c);
+    }
+    uint3 p = asuint(pos);
+    uint3 m = p & 0x7FFFFFFFu;
+    if (m.x > 0x501502F9u || m.y > 0x501502F9u || m.z > 0x501502F9u) {
+        p = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
+    }
+    g_dst.Store3(v * 12u, p);
+}
 "#;
+
+/// Builds the 4 root-constant dwords for `decode_quant24_vb` (`Quant24Params` at `b1`).
+pub(super) fn quant24_root_params(
+    batch: u32,
+    stride: u32,
+    hdr_bias: u32,
+    vb_offset: u32,
+) -> [u32; 4] {
+    [batch, stride, hdr_bias, vb_offset]
+}
+
+/// Checks whether a shadow buffer covering `[sh_start, sh_start + sh_len)` with resolved
+/// header GPU VA `host_hdr` is eligible for direct GPU `decode_quant24_vb` dispatch.
+///
+/// Fails closed (returns `false`, triggering the CPU fallback) if `vb_va < 0x20`,
+/// `host_hdr == 0`, `host_hdr` or `actual_stride` is not 4-byte aligned for
+/// `ByteAddressBuffer::Load2`/`Load3`/`Load4`, `actual_stride < 8`, `vbytes == 0`,
+/// byte offsets exceed `u32` addressing, or the shadow buffer does not cover the full
+/// `[vb_va - 0x20, vb_va + vbytes)` byte range (header + packed vertices).
+pub(super) fn quant24_shadow_eligible(
+    vb_va: u64,
+    vbytes: u64,
+    actual_stride: u64,
+    sh_start: u64,
+    sh_len: u64,
+    host_hdr: u64,
+) -> bool {
+    let Some(hdr_va) = vb_va.checked_sub(0x20) else {
+        return false;
+    };
+    if host_hdr == 0
+        || !host_hdr.is_multiple_of(4)
+        || actual_stride < 8
+        || !actual_stride.is_multiple_of(4)
+        || actual_stride > u64::from(u32::MAX)
+        || vbytes == 0
+        || vbytes > u64::from(u32::MAX) - 0x30
+    {
+        return false;
+    }
+    let Some(vb_end) = vb_va.checked_add(vbytes) else {
+        return false;
+    };
+    let Some(sh_end) = sh_start.checked_add(sh_len) else {
+        return false;
+    };
+    hdr_va >= sh_start && vb_end <= sh_end
+}
 
 /// 1-thread compute shader that writes an 8-byte size (`mode == 0`) or copies
 /// `mode` dwords from `g_pb` into a shadow buffer UAV so `Shadow::buffer` stays
@@ -603,11 +703,16 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_hlsl_compiles_for_both_entry_points() {
+    fn sanitize_hlsl_compiles_for_all_entry_points() {
         assert!(SANITIZE_HLSL.contains("0x501502F9u"));
+        assert!(SANITIZE_HLSL.contains("0x7F800000u"));
         assert!(SANITIZE_HLSL.contains("0x7FC00000u"));
         assert!(SANITIZE_HLSL.contains("tri.x >= limit || tri.y >= limit || tri.z >= limit"));
-        for entry in [windows::core::s!("clamp_ib"), windows::core::s!("copy_vb")] {
+        for entry in [
+            windows::core::s!("clamp_ib"),
+            windows::core::s!("copy_vb"),
+            windows::core::s!("decode_quant24_vb"),
+        ] {
             let code = crate::host::compile(SANITIZE_HLSL, entry, windows::core::s!("cs_5_1"));
             assert!(code.is_ok_and(|c| !c.is_empty()), "SANITIZE_HLSL compiles");
         }
@@ -617,6 +722,44 @@ mod tests {
             windows::core::s!("cs_5_1"),
         );
         assert!(pb_code.is_ok_and(|c| !c.is_empty()), "POSTBUILD_HLSL compiles");
+    }
+
+    #[test]
+    fn quant24_shadow_eligibility_enforces_alignment_and_full_range() {
+        // Exact full coverage of `[vb_va - 0x20, vb_va + vbytes)` with 4-byte aligned VA and stride passes.
+        assert!(quant24_shadow_eligible(0x2000, 100, 8, 0x1000, 0x2000, 0x8000_1FE0));
+        assert!(quant24_shadow_eligible(0x1024, 16, 12, 0x1000, 0x34, 0x8000_1004));
+        // Header at `vb_va - 0x20` starting before `sh_start` fails closed even when vertices fit.
+        assert!(!quant24_shadow_eligible(0x1004, 16, 12, 0x1000, 0x100, 0x8000_0FE4));
+        assert!(!quant24_shadow_eligible(0x101C, 16, 8, 0x1000, 0x100, 0x8000_0FFC));
+        // `vb_va < 0x20` underflows header address and fails closed.
+        assert!(!quant24_shadow_eligible(0x1C, 16, 8, 0, 0x100, 0x8000_0000));
+        // Zero host VA or unaligned host VA fails closed to CPU decode.
+        assert!(!quant24_shadow_eligible(0x2000, 100, 8, 0x1000, 0x2000, 0));
+        assert!(!quant24_shadow_eligible(0x2002, 100, 8, 0x1000, 0x2000, 0x8000_1FE2));
+        // Unaligned stride or stride < 8 fails closed.
+        assert!(!quant24_shadow_eligible(0x2000, 100, 4, 0x1000, 0x2000, 0x8000_1FE0));
+        assert!(!quant24_shadow_eligible(0x2000, 100, 10, 0x1000, 0x2000, 0x8000_1FE0));
+        assert!(!quant24_shadow_eligible(0x2000, 100, 14, 0x1000, 0x2000, 0x8000_1FE0));
+        // Shadow shorter by even 1 byte at the tail fails closed.
+        assert!(!quant24_shadow_eligible(0x1024, 16, 8, 0x1000, 0x33, 0x8000_1004));
+        // Zero vbytes, u32 offset overflow, or address overflow fails closed.
+        assert!(!quant24_shadow_eligible(0x2000, 0, 8, 0x1000, 0x2000, 0x8000_1FE0));
+        assert!(!quant24_shadow_eligible(
+            0x2000,
+            u64::from(u32::MAX),
+            8,
+            0x1000,
+            u64::from(u32::MAX) + 0x2000,
+            0x8000_1FE0,
+        ));
+        assert!(!quant24_shadow_eligible(u64::MAX - 4, 16, 8, 0, u64::MAX, 0x8000_0000));
+    }
+
+    #[test]
+    fn quant24_root_params_pack_four_dwords_matching_hlsl_cbuffer() {
+        let p = quant24_root_params(128, 12, 4, 0x24);
+        assert_eq!(p, [128, 12, 4, 0x24]);
     }
 
     #[test]
