@@ -9602,6 +9602,9 @@ impl<'a> Lower<'a> {
             139,
             &[h, byte, iu, mask, align],
         );
+        // `SLOT_STRIDES`/`SLOT_TABLE_STRIDES` are host-immutable runtime tables,
+        // so stores and barriers cannot invalidate them for cross-block CSE.
+        self.s.m.mark_pure(r);
         let f = self.s.m.extract(c, r, 0);
         let v = self.as_int(f);
         self.strides.insert(key, v);
