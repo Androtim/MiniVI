@@ -62,6 +62,7 @@ const TRANSLATOR_ENV_KEYS: &[&str] = &[
     "VICTORY_THREAD_TICKET",
     "VICTORY_LDS_LOOP_ATOMICS",
     "VICTORY_LDS_BOUNDS",
+    "VICTORY_LDS_BOUNDS_EXEMPT",
     "VICTORY_HDR_CLAMP",
     "VICTORY_NAN_SCRUB",
     "VICTORY_NAN_SCRUB_INF",
@@ -247,9 +248,10 @@ struct Translate<F> {
 ///
 /// Bump whenever translator codegen or cache-key semantics change so older
 /// cached DXIL blobs (for example from pre-`#370` / `#356` / `#358`,
-/// pre-image-store-`VICTORY_NAN_SCRUB`, or pre-`#401` loop-header-pinning builds)
-/// are never reused even if env defaults match.
-pub(crate) const SHADER_CACHE_VERSION: u32 = 4;
+/// pre-image-store-`VICTORY_NAN_SCRUB`, pre-`#401` loop-header-pinning, or
+/// pre-`VICTORY_LDS_BOUNDS_EXEMPT` builds) are never reused even if env
+/// defaults match.
+pub(crate) const SHADER_CACHE_VERSION: u32 = 5;
 
 impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
     fn id(&self) -> &'static str {
@@ -685,14 +687,28 @@ mod tests {
     }
 
     #[test]
-    fn shader_cache_version_auto_invalidates_v1_entries() {
-        const { assert!(SHADER_CACHE_VERSION >= 2) };
+    fn shader_cache_version_auto_invalidates_prior_entries() {
+        const { assert!(SHADER_CACHE_VERSION >= 5) };
         let t = Translate {
             translate: |_: &[u8]| Ok(shader()),
             ran: AtomicBool::new(false),
         };
         assert_eq!(t.version(), SHADER_CACHE_VERSION);
         assert_ne!(t.version(), 1);
+        assert_ne!(t.version(), 2);
+        assert_ne!(t.version(), 3);
+        assert_ne!(t.version(), 4);
+    }
+
+    #[test]
+    fn lds_bounds_exempt_env_changes_shader_cache_key() {
+        assert!(TRANSLATOR_ENV_KEYS.contains(&"VICTORY_LDS_BOUNDS_EXEMPT"));
+        let unset = translator_env_key_for("VICTORY_LDS_BOUNDS_EXEMPT", None);
+        let zero = translator_env_key_for("VICTORY_LDS_BOUNDS_EXEMPT", Some("0"));
+        let all = translator_env_key_for("VICTORY_LDS_BOUNDS_EXEMPT", Some("all"));
+        assert_ne!(unset, zero);
+        assert_ne!(unset, all);
+        assert_ne!(zero, all);
     }
 
     #[test]

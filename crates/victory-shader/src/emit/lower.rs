@@ -793,9 +793,11 @@ pub(super) fn loop_branches(p: &Program, st: &Structured) -> HashSet<usize> {
 }
 
 /// Whether accesses outside a program's own shared memory are done as the console does them
-/// (reads give 0, writes are dropped; `VICTORY_LDS_BOUNDS=0`: taken as inside, as before).
+/// (reads give 0, writes are dropped; `VICTORY_LDS_BOUNDS=0`: taken as inside, as before),
+/// unless exempted by [`super::lds_bounds_exempt`].
 fn lds_bounds() -> bool {
     !std::env::var("VICTORY_LDS_BOUNDS").is_ok_and(|v| v.trim() == "0")
+        && !super::lds_bounds_exempt()
 }
 
 /// Whether a refusal is of code that needs every lane of the wave where it stands (two host

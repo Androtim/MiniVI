@@ -689,6 +689,63 @@ fn exact64() -> bool {
 #[cfg(test)]
 thread_local! {
     static TEST_EXACT64: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    pub(super) static TEST_LDS_BOUNDS_EXEMPT: std::cell::RefCell<Option<Option<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Face network matrix/dot/reduction kernels and blend-shape normal reconstruction
+/// compute shaders that index group-shared memory beyond the size declared in their
+/// native headers; clamping them to `title_lds_dwords` zeroes their results and leaves
+/// cutscene faces missing except for eyes and teeth (adapted from `TrustNo1/Darner`, GPL-3.0).
+const FACE_PROGRAMS: [&str; 25] = [
+    "38a65783327c30b6", "60c4f9d76c3aed89", "3eed5349508763fb", "25c0eac2493ca478",
+    "f8425d3c03df62a0", "44679bc29abcf17a", "d603b4c3b6505026", "3931481a3e2ff49f",
+    "7031554d409c394f", "e72489e94f2e167a", "e52a6557e730c889", "c41ee78453b1eed8",
+    "fcbb2e25040a325b", "24a83bd1f400880f", "6b1ec09dad51d662", "95efe597345a9e17",
+    "e45172602f6280b6", "0709e8356abd9082", "e4576c6eca0f8ce3", "6831220e1ed5878f",
+    "433e7b2c5496ceea", "7de0f9db96ddd295", "3d65925d7cd4a39a", "7ae4af7c4309b836",
+    "e4a7e088c7780ce8",
+];
+
+/// Parses `VICTORY_LDS_BOUNDS_EXEMPT` (`None`: default [`FACE_PROGRAMS`]; `Some("0"|"")`:
+/// none; `Some("all")`: every shader; else exact 16-hex-digit container hashes). Returns
+/// `(accepted, ignored)` so prefixes or malformed entries cannot broaden the exemption.
+fn parse_lds_bounds_exempt(value: Option<&str>) -> (Vec<String>, Vec<String>) {
+    let Some(value) = value else {
+        return (FACE_PROGRAMS.map(String::from).into(), Vec::new());
+    };
+    value
+        .split(',')
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| !h.is_empty() && h != "0")
+        .partition(|h| h == "all" || (h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit())))
+}
+
+fn lds_bounds_exempt_matches(list: &[String], program: &str) -> bool {
+    list.iter()
+        .any(|h| h == "all" || program.eq_ignore_ascii_case(h))
+}
+
+/// Whether the container being translated ([`with_program`]) is exempt from
+/// [`lower::lds_bounds`] clamping (`VICTORY_LDS_BOUNDS_EXEMPT`).
+pub(super) fn lds_bounds_exempt() -> bool {
+    #[cfg(test)]
+    if let Some(override_v) = TEST_LDS_BOUNDS_EXEMPT.with(|c| c.borrow().clone()) {
+        let (list, _) = parse_lds_bounds_exempt(override_v.as_deref());
+        return PROGRAM.with_borrow(|p| lds_bounds_exempt_matches(&list, p));
+    }
+    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        let value = std::env::var("VICTORY_LDS_BOUNDS_EXEMPT").ok();
+        let (list, ignored) = parse_lds_bounds_exempt(value.as_deref());
+        if !ignored.is_empty() {
+            eprintln!(
+                "VICTORY_LDS_BOUNDS_EXEMPT: ignored {ignored:?} (each entry is a program's 16 hex \
+                 digits, `all`, or `0`)"
+            );
+        }
+        list
+    });
+    PROGRAM.with_borrow(|p| lds_bounds_exempt_matches(list, p))
 }
 
 /// Translates the vertex, pixel, compute or mesh program of a console
@@ -4746,6 +4803,48 @@ mod barycentric_tests {
             super::PROGRAM.with_borrow(|p| assert_eq!(p, "71883e40620a567a"));
         });
         super::PROGRAM.with_borrow(|p| assert!(p.is_empty()));
+    }
+
+    #[test]
+    fn lds_bounds_exempt_parsing_and_matching() {
+        const FACE: &str = "38a65783327c30b6";
+        let (list, ignored) = super::parse_lds_bounds_exempt(Some(" 38A65783327C30B6 ,38a6,38a65783327c30bz"));
+        assert_eq!(list, [FACE]);
+        assert_eq!(ignored, ["38a6", "38a65783327c30bz"]);
+        assert!(super::lds_bounds_exempt_matches(&list, FACE));
+        assert!(super::lds_bounds_exempt_matches(&list, &FACE.to_uppercase()));
+        assert!(!super::lds_bounds_exempt_matches(&list, "38a65783327c30b7"));
+        assert!(!super::lds_bounds_exempt_matches(&list, ""));
+        for prefix in ["38a6", "3", "38a65783327c30b"] {
+            let (list, ignored) = super::parse_lds_bounds_exempt(Some(prefix));
+            assert!(list.is_empty() && ignored == [prefix], "{prefix}");
+            assert!(!super::lds_bounds_exempt_matches(&list, FACE), "{prefix}");
+        }
+
+        for value in ["0", "", " , 0 "] {
+            let (list, ignored) = super::parse_lds_bounds_exempt(Some(value));
+            assert!(list.is_empty() && ignored.is_empty(), "{value:?}");
+            assert!(!super::lds_bounds_exempt_matches(&list, FACE), "{value:?}");
+        }
+        let (faces, ignored) = super::parse_lds_bounds_exempt(None);
+        assert_eq!(faces.len(), 25);
+        assert!(ignored.is_empty());
+        assert!(faces.iter().all(|h| super::lds_bounds_exempt_matches(&faces, h)));
+        assert!(!super::lds_bounds_exempt_matches(&faces, "0123456789abcdef"));
+
+        let (all, ignored) = super::parse_lds_bounds_exempt(Some("ALL"));
+        assert!(ignored.is_empty());
+        assert!(
+            super::lds_bounds_exempt_matches(&all, "0123456789abcdef")
+                && super::lds_bounds_exempt_matches(&all, "")
+        );
+
+        let was = super::TEST_LDS_BOUNDS_EXEMPT.with(|c| c.replace(Some(None)));
+        super::with_program(FACE, || assert!(super::lds_bounds_exempt()));
+        super::with_program("0123456789abcdef", || assert!(!super::lds_bounds_exempt()));
+        super::TEST_LDS_BOUNDS_EXEMPT.with(|c| *c.borrow_mut() = Some(Some("0".to_owned())));
+        super::with_program(FACE, || assert!(!super::lds_bounds_exempt()));
+        super::TEST_LDS_BOUNDS_EXEMPT.with(|c| *c.borrow_mut() = was);
     }
 
     #[test]

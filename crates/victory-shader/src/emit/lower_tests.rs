@@ -2565,6 +2565,55 @@ fn vcc_branch_fed_by_s_and_exec_across_scalar_branch_does_not_widen() {
 }
 
 #[test]
+fn lds_bounds_exempts_face_programs_from_clamping() {
+    let body = [
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0xD8D8_0000,
+        0x0300_0001, // ds_read_b32 v3, v1
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xE070_0000,
+        0x8002_0300, // buffer_store_dword v3, off, s[8:11], 0
+    ];
+    let native = pr2_cs_program(false, &body, [64, 1, 1], 1);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+    let parts = Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+    };
+    let select_idx = super::super::bitcode::census::KINDS
+        .iter()
+        .position(|&k| k == "select")
+        .expect("select opcode tracked");
+
+    let count_selects = |program: &str, exempt_override: Option<&str>| {
+        let was = super::super::TEST_LDS_BOUNDS_EXEMPT
+            .with(|c| c.replace(Some(exempt_override.map(str::to_owned))));
+        let lowered = super::super::with_program(program, || {
+            super::super::bitcode::census::counting(|| lower(&parts))
+        })
+        .expect("lower");
+        super::super::TEST_LDS_BOUNDS_EXEMPT.with(|c| *c.borrow_mut() = was);
+        super::super::bitcode::census::take(&lowered.dxil)
+            .expect("census recorded")
+            .counts[select_idx]
+    };
+
+    assert_eq!(count_selects("38a65783327c30b6", None), 0);
+    assert_eq!(count_selects("0123456789abcdef", None), 2);
+    assert_eq!(count_selects("38a65783327c30b6", Some("0")), 2);
+}
+
+#[test]
 fn post_dom_matches_reference_bitset_across_cfgs() {
     fn reference_pdom(succ: &[Vec<usize>]) -> Vec<Vec<bool>> {
         let n = succ.len();
