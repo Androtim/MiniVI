@@ -142,7 +142,7 @@ const GIB: u64 = 1 << 30;
 /// `VICTORY_HW_RT_BLAS_BUDGET_MB` is unset.
 pub(super) const BLAS_BUDGET_DEFAULT_LOW: u64 = 512 << 20;
 pub(super) const BLAS_BUDGET_DEFAULT_MID: u64 = 768 << 20;
-pub(super) const BLAS_BUDGET_DEFAULT_HIGH: u64 = 1024 << 20;
+pub(super) const BLAS_BUDGET_DEFAULT_HIGH: u64 = 1536 << 20;
 pub(super) const BLAS_BUDGET_DEFAULT_ULTRA: u64 = 2048 << 20;
 pub(super) const BLAS_EVICT_DOWN_TO: u64 = 90;
 pub(super) const BLAS_KEEP_FRAMES: u64 = 120;
@@ -166,7 +166,7 @@ pub(super) fn parse_blas_budget_override(raw: Option<&str>) -> Option<u64> {
 /// DXGI local budget bytes when `VICTORY_HW_RT_BLAS_BUDGET_MB` is unset:
 /// - `<= 8 GiB` (or unknown): `512 MiB`
 /// - `9-12 GiB`: `768 MiB`
-/// - `13-16 GiB`: `1024 MiB`
+/// - `13-16 GiB`: `1536 MiB`
 /// - `> 16 GiB`: `2048 MiB`
 pub(super) fn blas_budget_for_vram(
     dedicated_bytes: Option<u64>,
@@ -1285,8 +1285,8 @@ mod tests {
         assert_eq!(blas_budget_for_vram(None, Some(10_700 << 20)), 768 << 20);
 
         // 13-16 GiB tier (e.g. 16 GiB card).
-        assert_eq!(blas_budget_for_vram(Some(16 * GIB), Some(14_800 << 20)), 1024 << 20);
-        assert_eq!(blas_budget_for_vram(None, Some(14_800 << 20)), 1024 << 20);
+        assert_eq!(blas_budget_for_vram(Some(16 * GIB), Some(14_800 << 20)), 1536 << 20);
+        assert_eq!(blas_budget_for_vram(None, Some(14_800 << 20)), 1536 << 20);
 
         // > 16 GiB tier (e.g. 24 GiB card).
         assert_eq!(blas_budget_for_vram(Some(24 * GIB), Some(22_500 << 20)), 2048 << 20);
@@ -1322,7 +1322,7 @@ mod tests {
         // Unset override falls back to VRAM-tier default.
         assert_eq!(resolve_blas_budget(None, Some(8 * GIB), Some(6742 << 20)), 512 << 20);
         assert_eq!(resolve_blas_budget(None, Some(12 * GIB), Some(10_700 << 20)), 768 << 20);
-        assert_eq!(resolve_blas_budget(None, Some(16 * GIB), Some(14_800 << 20)), 1024 << 20);
+        assert_eq!(resolve_blas_budget(None, Some(16 * GIB), Some(14_800 << 20)), 1536 << 20);
         assert_eq!(resolve_blas_budget(None, Some(24 * GIB), Some(22_500 << 20)), 2048 << 20);
     }
 

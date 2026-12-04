@@ -488,10 +488,13 @@ fn settings_with_vram(
             set("VICTORY_SLOT_EVICT_PERCENT", "79");
             set("VICTORY_SLOT_EVICT_LOW_PERCENT", "75");
         }
-        if rt_on {
+        if rt_on && vram_mb.is_some_and(|mb| mb <= 13 * 1024) {
+            // Mid-VRAM GPUs (~10-12 GiB): cap RT arena memory while letting
+            // `shadow.rs`'s `resolve_card_limits()` manage buffer VRAM by tier.
+            // High-VRAM GPUs (>= 14 GiB) leave both unset so `memory.rs` and
+            // `shadow.rs` use their natural VRAM-scaled budgets.
             set("VICTORY_RT_MEMORY_MB", "1024");
             set("VICTORY_BVH_FAULTS_ALL", "8192");
-            set("VICTORY_CARD_BUFFERS_MB", "512");
         }
     }
 
@@ -1477,19 +1480,32 @@ mod tests {
         assert_eq!(low.get("VICTORY_RT_MEMORY_MB").map(String::as_str), Some("768"));
         assert_eq!(low.get("VICTORY_BVH_FAULTS_ALL").map(String::as_str), Some("8192"));
 
-        // 12 GiB card: bounded card buffers and 1024 MiB RT memory cap.
+        // 12 GiB card: keep 1024 MiB RT memory cap without overriding card buffer VRAM tier.
         let (mid, _) = settings_with_vram(&o, &[], Some(Path::new("x")), Some(12288));
-        assert_eq!(mid.get("VICTORY_CARD_BUFFERS_MB").map(String::as_str), Some("512"));
+        assert_eq!(mid.get("VICTORY_CARD_BUFFERS_MB"), None);
         assert_eq!(mid.get("VICTORY_RT_MEMORY_MB").map(String::as_str), Some("1024"));
         assert_eq!(mid.get("VICTORY_BVH_FAULTS_ALL").map(String::as_str), Some("8192"));
 
-        // Explicit --set overrides still win over automatic caps.
+        // 16 GiB+ card: leave card buffer and RT memory caps unset so adapter-scaled defaults apply.
+        let (high, _) = settings_with_vram(&o, &[], Some(Path::new("x")), Some(16384));
+        assert_eq!(high.get("VICTORY_CARD_BUFFERS_MB"), None);
+        assert_eq!(high.get("VICTORY_RT_MEMORY_MB"), None);
+        assert_eq!(high.get("VICTORY_BVH_FAULTS_ALL"), None);
+
+        // Explicit --set overrides still win on both low- and high-VRAM cards.
         let mut custom = o.clone();
         custom.more.push("VICTORY_RT_MEMORY_MB=512".to_owned());
         custom.more.push("VICTORY_HW_RT_BLAS_BUDGET_MB=0".to_owned());
         let (overridden, _) = settings_with_vram(&custom, &[], Some(Path::new("x")), Some(8018));
         assert_eq!(overridden.get("VICTORY_RT_MEMORY_MB").map(String::as_str), Some("512"));
         assert_eq!(overridden.get("VICTORY_HW_RT_BLAS_BUDGET_MB").map(String::as_str), Some("0"));
+
+        let mut high_custom = o.clone();
+        high_custom.more.push("VICTORY_CARD_BUFFERS_MB=1024".to_owned());
+        high_custom.more.push("VICTORY_RT_MEMORY_MB=2048".to_owned());
+        let (high_overridden, _) = settings_with_vram(&high_custom, &[], Some(Path::new("x")), Some(16384));
+        assert_eq!(high_overridden.get("VICTORY_CARD_BUFFERS_MB").map(String::as_str), Some("1024"));
+        assert_eq!(high_overridden.get("VICTORY_RT_MEMORY_MB").map(String::as_str), Some("2048"));
 
         // Explicit VICTORY_HW_RT=0 via --set cancels a menu-saved VICTORY_HW_RT=1.
         let mut off = options();
