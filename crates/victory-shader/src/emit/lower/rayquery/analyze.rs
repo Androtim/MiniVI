@@ -4327,8 +4327,11 @@ fn find_triangle_hit_info(
                     .is_some_and(|&(b, _)| cb_block_set.contains(&b) && b != tri_merge_block);
             let mut work = vec![(start_val, start_in_cb)];
             while let Some((v, in_cb_phase)) = work.pop() {
-                if !chain_vals.insert(v) || chain_vals.len() > 256 {
+                if !chain_vals.insert(v) {
                     continue;
+                }
+                if chain_vals.len() > 256 {
+                    return Err("post-merge commit flow exceeded traversal limit".to_owned());
                 }
                 if target_hp == Some(v) {
                     reached_target = true;
@@ -4349,7 +4352,8 @@ fn find_triangle_hit_info(
                             continue;
                         }
                         let ui = ir.inst(u);
-                        if target_hp.is_none()
+                        if !in_cb
+                            && target_hp.is_none()
                             && matches!(ui.name(), "v_cmpx_ne_u32" | "v_cmp_ne_u32")
                             && matches!(&ui.fields, Fields::Valu(uval)
                                 if uval.src.len() >= 2
@@ -4404,20 +4408,20 @@ fn find_triangle_hit_info(
                                         )
                                 }
                                 None => {
-                                    search_exec.is_none()
-                                        && ui.read(Reg::S(crate::ir::EXEC)).is_some_and(|elo| {
-                                            let target_elo = ni_inst
-                                                .read(Reg::S(crate::ir::EXEC))
+                                    let exec_reg_matches = |reg: Reg| {
+                                        ui.read(reg).is_some_and(|ev0| {
+                                            let target_e = ni_inst
+                                                .read(reg)
                                                 .map(|x| strip_plain_mov(ir, st, x));
                                             let mut seen = HashSet::new();
-                                            let mut ework = vec![elo];
+                                            let mut ework = vec![ev0];
                                             let mut all_ok = true;
                                             while let Some(ev) = ework.pop() {
                                                 let ev = strip_plain_mov(ir, st, ev);
                                                 if !seen.insert(ev) {
                                                     continue;
                                                 }
-                                                if Some(ev) == target_elo {
+                                                if Some(ev) == target_e {
                                                     continue;
                                                 }
                                                 if let Some(&(pb, pi)) = ir.def_phi.get(&ev) {
@@ -4431,6 +4435,11 @@ fn find_triangle_hit_info(
                                             }
                                             all_ok
                                         })
+                                    };
+                                    search_exec.is_none()
+                                        && exec_reg_matches(Reg::S(crate::ir::EXEC))
+                                        && (!p.wave64
+                                            || exec_reg_matches(Reg::S(crate::ir::EXEC + 1)))
                                 }
                             };
                             if st.guards[u.0][u.1].is_some() || !exec_ok {
@@ -4729,8 +4738,12 @@ fn find_triangle_hit_info(
                 let mut work = vec![w];
                 let mut reaches_expected = false;
                 while let Some(v) = work.pop() {
-                    if !seen.insert(v) || seen.len() > 256 {
+                    if !seen.insert(v) {
                         continue;
+                    }
+                    if seen.len() > 256 {
+                        reaches_expected = true;
+                        break;
                     }
                     if let Some(puses) = ir.phi_uses.get(&v) {
                         for &(pb, pi) in puses {
@@ -5419,12 +5432,13 @@ fn find_triangle_hit_info(
                         );
                     }
                 }
+                validated_state_merge_phis.insert(phi.value);
             }
         }
     }
 
-    // Ensure no callback non-plain `v_mov_b32`, `v_state = 0`, or non-`v_mov_b32` (including
-    // unrecognized `v_cndmask_b32`) abort-state write in `cb_inst_sites` bypasses Pattern A/B/C
+    // Ensure no callback or post-merge non-plain `v_mov_b32`, `v_state = 0`, or non-`v_mov_b32`
+    // (including unrecognized `v_cndmask_b32`) abort-state write bypasses Pattern A/B/C
     // validation even when another attribute commits.
     let state_write_reaches_unhandled_latch = |start: Value| -> bool {
         let mut seen = HashSet::new();
@@ -5470,7 +5484,10 @@ fn find_triangle_hit_info(
         }
         false
     };
-    for &site in &cb_inst_sites {
+    let state_audit_sites = cb_inst_sites.iter().copied().chain(
+        (merge_start..p.blocks[tri_merge_block].insts.len()).map(|j| (tri_merge_block, j)),
+    );
+    for site in state_audit_sites {
         let inst = ir.inst(site);
         let Some(w) = primary_write(inst) else { continue };
         if inst.name() == "v_mov_b32" {
@@ -5496,12 +5513,21 @@ fn find_triangle_hit_info(
                         || validated_state_merge_phis.contains(&ov)
                         || validated_state_merge_phis.contains(&sov)
                 });
-            let forwards_validated_state = is_cb_entry_guard(site, inst, st.guards[site.0][site.1])
+            let exec_ok = if cb_site_set.contains(&site) {
+                is_cb_entry_guard(site, inst, st.guards[site.0][site.1])
+            } else {
+                check_tri_merge_exec_reach(site, inst, true).is_ok()
+            };
+            let forwards_validated_state = exec_ok
                 && read_op(inst, &v.src[0]).is_some_and(|sv| {
-                    let ssv = strip_cand_mov(sv);
-                    handled_state_writes.contains(&ssv)
-                        || pattern_b_state_cndmasks.contains(&ssv)
-                        || validated_state_merge_phis.contains(&ssv)
+                    let ssv_cand = strip_cand_mov(sv);
+                    let ssv_plain = strip_plain_mov(ir, st, sv);
+                    handled_state_writes.contains(&ssv_cand)
+                        || handled_state_writes.contains(&ssv_plain)
+                        || pattern_b_state_cndmasks.contains(&ssv_cand)
+                        || pattern_b_state_cndmasks.contains(&ssv_plain)
+                        || validated_state_merge_phis.contains(&ssv_cand)
+                        || validated_state_merge_phis.contains(&ssv_plain)
                 });
             if feeds_latch_state_check(ir, st, w, loop_blocks)
                 && state_write_reaches_unhandled_latch(w)

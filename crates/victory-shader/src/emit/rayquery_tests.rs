@@ -4444,6 +4444,10 @@ fn callback_non_zero_non_three_and_modified_state_writes_bail() {
         CbMovStatePreloopReg,
         CbNegMovStateHdr,
         PostMergeCndmaskStateOne,
+        PostMergeMovStateOne,
+        PostMergeMovStatePreloopReg,
+        PostMergeAndState,
+        PostMergeAndCbCndmaskState,
         BlocksTriMergePhiStateOne,
     }
 
@@ -4469,7 +4473,17 @@ fn callback_non_zero_non_three_and_modified_state_writes_bail() {
             w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
         } else {
             // Inline callback: commits v_t so `(None, None, None)` `leaks_commit` is skipped!
-            w.push(vop1(0x01, 3, vgpr(28)));
+            match mode {
+                Mode::PostMergeAndCbCndmaskState => {
+                    w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0))); // vcc_lo = (v0 != 0)
+                    w.push(vop2(0x01, 3, vgpr(3), 28)); // v_cndmask_b32 v3, v3, v28, vcc_lo
+                    w.push(vop1(0x01, 40, c_int(0))); // v40 = 0
+                    w.push(vop2(0x01, 32, c_int(3), 40)); // v_cndmask_b32 v32, 3, 0, vcc_lo
+                }
+                _ => {
+                    w.push(vop1(0x01, 3, vgpr(28)));
+                }
+            }
             match mode {
                 Mode::CbMovStateOne => {
                     w.push(vop1(0x01, 32, c_int(1))); // v_mov_b32 v32, 1 (!= 3 -> aborts!)
@@ -4480,14 +4494,31 @@ fn callback_non_zero_non_three_and_modified_state_writes_bail() {
                 Mode::CbNegMovStateHdr => {
                     w.extend(vop3_mov_neg(32, vgpr(32))); // v_mov_b32_e64 v32, -v32_hdr (0x80000003 != 3!)
                 }
-                Mode::PostMergeCndmaskStateOne => {}
+                Mode::PostMergeCndmaskStateOne
+                | Mode::PostMergeMovStateOne
+                | Mode::PostMergeMovStatePreloopReg
+                | Mode::PostMergeAndState
+                | Mode::PostMergeAndCbCndmaskState => {}
                 Mode::BlocksTriMergePhiStateOne => unreachable!(),
             }
             w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18 (`end`)
-            if matches!(mode, Mode::PostMergeCndmaskStateOne) {
-                w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0))); // vcc_lo = (v0 != 0)
-                w.push(vop1(0x01, 40, c_int(1))); // v40 = 1
-                w.push(vop2(0x01, 32, c_int(3), 40)); // post-merge v_cndmask_b32 v32, 3, 1, vcc_lo!
+            match mode {
+                Mode::PostMergeCndmaskStateOne => {
+                    w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0))); // vcc_lo = (v0 != 0)
+                    w.push(vop1(0x01, 40, c_int(1))); // v40 = 1
+                    w.push(vop2(0x01, 32, c_int(3), 40)); // post-merge v_cndmask_b32 v32, 3, 1, vcc_lo!
+                }
+                Mode::PostMergeMovStateOne => {
+                    w.push(vop1(0x01, 32, c_int(1))); // post-merge v_mov_b32 v32, 1
+                }
+                Mode::PostMergeMovStatePreloopReg => {
+                    w.push(vop1(0x01, 32, vgpr(0))); // post-merge v_mov_b32 v32, v0
+                }
+                Mode::PostMergeAndState | Mode::PostMergeAndCbCndmaskState => {
+                    w.push(vop1(0x01, 40, vgpr(0))); // v40 = v0
+                    w.push(vop2(0x1B, 32, vgpr(32), 40)); // post-merge v_and_b32 v32, v32, v40
+                }
+                _ => {}
             }
         }
 
@@ -4516,6 +4547,13 @@ fn callback_non_zero_non_three_and_modified_state_writes_bail() {
         ("callback v_mov_b32 v_state, v_preloop", Mode::CbMovStatePreloopReg),
         ("callback negated v_mov_b32_e64 v_state, -v_state_hdr", Mode::CbNegMovStateHdr),
         ("post-merge v_cndmask_b32 v_state, 3, 1, cond", Mode::PostMergeCndmaskStateOne),
+        ("post-merge v_mov_b32 v_state, 1", Mode::PostMergeMovStateOne),
+        ("post-merge v_mov_b32 v_state, v_preloop", Mode::PostMergeMovStatePreloopReg),
+        ("post-merge v_and_b32 v_state, v_state, v40", Mode::PostMergeAndState),
+        (
+            "post-merge v_and_b32 v_state, v_state, v40 after callback v_cndmask_b32",
+            Mode::PostMergeAndCbCndmaskState,
+        ),
         ("Blocks tri_merge_block PHI carrying v_state = 1", Mode::BlocksTriMergePhiStateOne),
     ] {
         let prog = make_prog(mode);
