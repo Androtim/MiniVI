@@ -4148,9 +4148,11 @@ fn find_triangle_hit_info(
     };
     let is_plain_cand_kind = |x: Value, k: u8| -> bool {
         let xs = strip_plain_mov(ir, st, x);
-        !ir.def_inst.get(&x).is_some_and(|s| cb_site_set.contains(s))
+        !ir.def_inst
+            .get(&x)
+            .is_some_and(|s| cb_site_set.contains(s) || st.guards[s.0][s.1].is_some())
             && !ir.def_inst.get(&xs).is_some_and(|s| cb_site_set.contains(s))
-            && cand_kind_of(xs) == Some(k)
+            && (cand_kind_of(x) == Some(k) || cand_kind_of(xs) == Some(k))
     };
     let is_valid_opaque_hit_old = |ov: Value, phi_v: Value, k: u8| -> bool {
         if is_old_val(ov, phi_v, k) || is_plain_cand_kind(ov, k) {
@@ -4181,6 +4183,38 @@ fn find_triangle_hit_info(
             .find(|&&(_, wv)| wv == w)
             .and_then(|&(r, _)| inst.read(r))
     };
+    let guarded_cb_mov_chain_preserves_opaque =
+        |mut v: Value, check_old: &dyn Fn(Value) -> bool| -> bool {
+            for _ in 0..16 {
+                let Some(&ds) = ir.def_inst.get(&v) else {
+                    break;
+                };
+                if !cb_site_set.contains(&ds) {
+                    break;
+                }
+                let di = ir.inst(ds);
+                let Fields::Valu(dv) = &di.fields else {
+                    break;
+                };
+                if di.name() != "v_mov_b32"
+                    || dv.src.len() != 1
+                    || !is_plain_valu(dv)
+                    || !is_cb_entry_guard(ds, di, st.guards[ds.0][ds.1])
+                {
+                    break;
+                }
+                if st.guards[ds.0][ds.1].is_some()
+                    && !read_old_dst(di, v).is_some_and(check_old)
+                {
+                    return false;
+                }
+                let Some(next) = read_op(di, &dv.src[0]) else {
+                    break;
+                };
+                v = next;
+            }
+            true
+        };
     let cb_val_reaches = |start: Value, check_zero_state: bool| -> bool {
         let mut visited = HashSet::new();
         let mut work = vec![start];
@@ -4352,7 +4386,8 @@ fn find_triangle_hit_info(
     }
 
     let verify_post_merge_flow_unconditional =
-        |start_val: Value, target_hp: Option<Value>| -> Result<(), String> {
+        |start_val: Value, target: Option<(Value, Option<u8>)>| -> Result<(), String> {
+            let target_hp = target.map(|(hp, _)| hp);
             let feeds_target = |v: Value| -> bool {
                 match target_hp {
                     Some(hp) => {
@@ -4436,6 +4471,20 @@ fn find_triangle_hit_info(
                                     "in-callback commit forwarding move is guarded or non-dominating"
                                         .to_owned(),
                                 );
+                            }
+                            if st.guards[u.0][u.1].is_some() {
+                                let old_ok = match target {
+                                    None => read_old_dst(ui, nw).is_some_and(is_valid_opaque_state),
+                                    Some((hp, Some(k))) => read_old_dst(ui, nw)
+                                        .is_some_and(|ov| is_valid_opaque_hit_old(ov, hp, k)),
+                                    Some((_, None)) => false,
+                                };
+                                if !old_ok {
+                                    return Err(
+                                        "guarded in-callback commit forwarding move does not preserve opaque value"
+                                            .to_owned(),
+                                    );
+                                }
                             }
                         } else if u.0 == tri_merge_block {
                             check_tri_merge_exec_reach(u, ui, true)?;
@@ -4597,6 +4646,16 @@ fn find_triangle_hit_info(
                         }
                     }
                     if let Some(k) = cand_kind_of(arg) {
+                        if let Some(hp) = updated_hp
+                            && !guarded_cb_mov_chain_preserves_opaque(arg, &|ov| {
+                                is_valid_opaque_hit_old(ov, hp, k)
+                            })
+                        {
+                            return Err(
+                                "guarded callback arm in tri_merge_block PHI does not preserve opaque value"
+                                    .to_owned(),
+                            );
+                        }
                         if let Some(prev_k) = phi_kind
                             && prev_k != k
                         {
@@ -4632,6 +4691,15 @@ fn find_triangle_hit_info(
                     abort_on_commit = true;
                 }
                 if let (Some(k), Some(hp)) = (phi_kind, updated_hp) {
+                    for (&pred, &arg) in p.blocks[*merge_block].preds.iter().zip(&phi.args) {
+                        if !cb_block_set.contains(&pred)
+                            && !is_valid_opaque_hit_old(arg, hp, k)
+                        {
+                            return Err(
+                                "unrecognized non-callback arm in tri_merge_block PHI".to_owned(),
+                            );
+                        }
+                    }
                     match k {
                         0 if tmax_phi != Some(hp) => {
                             return Err("callback merge PHI routes cand_t to non-tmax PHI".to_owned());
@@ -4672,7 +4740,7 @@ fn find_triangle_hit_info(
                 }
 
                 if let Some(hp) = updated_hp {
-                    verify_post_merge_flow_unconditional(phi.value, Some(hp))?;
+                    verify_post_merge_flow_unconditional(phi.value, Some((hp, phi_kind)))?;
                 }
                 if is_abort_phi {
                     verify_post_merge_flow_unconditional(phi.value, None)?;
@@ -4883,7 +4951,7 @@ fn find_triangle_hit_info(
                 return Err("conflicting commit masks across callback hit attributes".to_owned());
             }
         }
-        verify_post_merge_flow_unconditional(w, Some(phi_v))?;
+        verify_post_merge_flow_unconditional(w, Some((phi_v, Some(cand_k))))?;
         pattern_b_cndmasks.insert((w, cand_k));
         match cand_k {
             0 => {}
@@ -5098,9 +5166,25 @@ fn find_triangle_hit_info(
                         if cndmask_kind_of(arg) == Some(k)
                             || guarded_cb_mov_kind_of(arg) == Some(k)
                         {
+                            if !guarded_cb_mov_chain_preserves_opaque(arg, &|ov| {
+                                is_valid_opaque_hit_old(ov, phi_v, k)
+                            }) {
+                                return Err(
+                                    "guarded callback arm in tri_merge_block PHI does not preserve opaque value"
+                                        .to_owned(),
+                                );
+                            }
                             // Validated Pattern B cndmask or Pattern C EXEC-guarded move.
                             saw_masked_cb_arm = true;
                         } else if cand_kind_of(arg) == Some(k) {
+                            if !guarded_cb_mov_chain_preserves_opaque(arg, &|ov| {
+                                is_valid_opaque_hit_old(ov, phi_v, k)
+                            }) {
+                                return Err(
+                                    "guarded callback arm in tri_merge_block PHI does not preserve opaque value"
+                                        .to_owned(),
+                                );
+                            }
                             cb_arm_raw_cand = true;
                         } else if is_old_val(arg, phi_v, k) {
                             // Callback skip arm preserving old committed value.
@@ -5110,7 +5194,7 @@ fn find_triangle_hit_info(
                                 "unrecognized callback arm in tri_merge_block PHI".to_owned(),
                             );
                         }
-                    } else if cand_kind_of(arg) == Some(k) || is_old_val(arg, phi_v, k) {
+                    } else if is_valid_opaque_hit_old(arg, phi_v, k) {
                         // Non-callback arm either stages candidate value or preserves old committed value.
                     } else {
                         return Err(
@@ -5424,7 +5508,7 @@ fn find_triangle_hit_info(
             _ => {}
         }
         let site_decision = compute_site_decision()?;
-        verify_post_merge_flow_unconditional(w, Some(phi_v))?;
+        verify_post_merge_flow_unconditional(w, Some((phi_v, Some(k))))?;
         match site_decision {
             SiteDecision::Commit(CommitDecision::Always) if from_merge_phi => {}
             SiteDecision::Commit(dec) => {
@@ -5494,8 +5578,8 @@ fn find_triangle_hit_info(
                 continue;
             }
             if let Some(hp) = updated_hp {
-                let _ = validate_tri_merge_phi(phi, hp)?;
-                verify_post_merge_flow_unconditional(phi.value, Some(hp))?;
+                let res = validate_tri_merge_phi(phi, hp)?;
+                verify_post_merge_flow_unconditional(phi.value, Some((hp, res.map(|(k, _)| k))))?;
             }
             if is_state {
                 verify_post_merge_flow_unconditional(phi.value, None)?;
@@ -5503,12 +5587,13 @@ fn find_triangle_hit_info(
                     if cb_block_set.contains(&pred) {
                         let s_arg_cand = strip_cand_mov(arg);
                         let s_arg_plain = strip_plain_mov(ir, st, arg);
-                        if !pattern_b_state_cndmasks.contains(&s_arg_cand)
-                            && !pattern_b_state_cndmasks.contains(&s_arg_plain)
-                            && !handled_state_writes.contains(&s_arg_cand)
-                            && !handled_state_writes.contains(&s_arg_plain)
-                            && plain_const_val_with(ir, st, arg, pattern_b_guard_ok) != Some(3)
-                            && !is_old_state_val(arg)
+                        if !guarded_cb_mov_chain_preserves_opaque(arg, &is_valid_opaque_state)
+                            || (!pattern_b_state_cndmasks.contains(&s_arg_cand)
+                                && !pattern_b_state_cndmasks.contains(&s_arg_plain)
+                                && !handled_state_writes.contains(&s_arg_cand)
+                                && !handled_state_writes.contains(&s_arg_plain)
+                                && plain_const_val_with(ir, st, arg, pattern_b_guard_ok) != Some(3)
+                                && !is_old_state_val(arg))
                         {
                             return Err(
                                 "unrecognized abort state flow through tri_merge_block PHI"
@@ -5615,6 +5700,9 @@ fn find_triangle_hit_info(
                 check_tri_merge_exec_reach(site, inst, true).is_ok()
             };
             let forwards_validated_state = exec_ok
+                && (!in_cb
+                    || st.guards[site.0][site.1].is_none()
+                    || read_old_dst(inst, w).is_some_and(is_valid_opaque_state))
                 && read_op(inst, &v.src[0]).is_some_and(|sv| {
                     let ssv_cand = strip_cand_mov(sv);
                     let ssv_plain = strip_plain_mov(ir, st, sv);

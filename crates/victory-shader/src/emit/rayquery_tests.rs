@@ -4808,3 +4808,329 @@ fn inline_guarded_pattern_b_c_scratch_hit_attr_clobbers_opaque_bails() {
         assert!(!dxil.is_empty());
     }
 }
+
+#[test]
+fn inline_guarded_multihop_forwarding_clobbers_opaque_bails() {
+    let _g = HwRt::on(true);
+
+    // Counterexample 1a: Pattern B state cndmask has valid opaque old_dst = 3, but forwards
+    // through an entry-guarded `v_mov_b32 v41, v40` whose opaque old_dst is 1 (aborting opaque hits).
+    {
+        let mut w = Vec::new();
+        push_bvh64_preheader(&mut w);
+        w.push(vop1(0x01, 32, c_int(3))); // v32 = v_state = 3
+        w.push(s_mov_b32(20, 128));
+        let (loop_hdr_word, br_miss) = push_bvh64_loop_to_tri_hit(&mut w);
+
+        w.push(vop1(0x01, 40, c_int(3))); // v40_pre = 3 (valid opaque state)
+        w.push(vop1(0x01, 41, c_int(1))); // v41_pre = 1 (invalid opaque state)
+        w.push(sop1(0x03, 18, 126)); // s18 = exec_lo
+        w.push(vopc(0xD5, c_int(1), 34)); // v_cmpx_ne_u32 exec_lo, 1, v34
+        w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0))); // vcc_lo = (v0 != 0)
+        w.push(vop2(0x01, 3, vgpr(3), 28)); // v_cndmask_b32 v3, v3, v28, vcc_lo
+        w.push(vop1(0x01, 42, c_int(0))); // v42 = 0
+        w.push(vop2(0x01, 40, c_int(3), 42)); // w1: v_cndmask_b32 v40, 3, 0, vcc_lo (old_dst = 3)
+        w.push(vop1(0x01, 41, vgpr(40))); // w2: guarded v_mov_b32 v41, v40 (old_dst = 1!)
+        w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+        w.push(vop1(0x01, 32, vgpr(41))); // post-merge v32 = v41
+
+        let miss_word = w.len();
+        patch_branch_rel(&mut w, br_miss, 0x08, miss_word);
+        w.push(sop1(0x03, 126, 17));
+        w.push(vopc(0xC5, c_int(3), 32)); // v_cmp_ne_u32 vcc_lo, 3, v32
+        w.push(vop1(0x01, 14, vgpr(14)));
+        w.push(vop1(0x01, 15, vgpr(15)));
+        w.push(vop1(0x01, 13, vgpr(13)));
+        w.push(vop1(0x01, 3, vgpr(3)));
+        w.push(vop1(0x01, 32, vgpr(32)));
+        w.push(vop1(0x01, 33, vgpr(33)));
+        w.push(sop2(0x00, 20, 20, 128 + 1));
+        w.push(sopc(0x0A, 20, 128 + 2));
+        emit_branch_rel(&mut w, 0x05, loop_hdr_word);
+
+        w.extend(buffer_store_dword(3, 12));
+        w.push(0xBF81_0000);
+        let prog = NativeProgram { vgprs: 48, ..native(&w) };
+        let (dxil, rq) = lowered_native(&prog);
+        assert_eq!(
+            rq.lifted, [0, 0],
+            "multi-hop guarded state forwarding with invalid opaque old_dst must bail, why={:?}",
+            rq.why
+        );
+        assert!(
+            rq.why
+                .as_deref()
+                .is_some_and(|s| s.contains("guarded in-callback commit forwarding move does not preserve opaque value")),
+            "expected guarded forwarding opaque bail, got {:?}",
+            rq.why
+        );
+        assert!(!dxil.is_empty());
+    }
+
+    // Counterexample 1b: Pattern B hit-attr cndmask has valid opaque old_dst, but forwards
+    // through an entry-guarded `v_mov_b32 v41, v40` whose opaque old_dst is 0.0f.
+    {
+        let mut w = Vec::new();
+        push_bvh64_preheader(&mut w);
+        w.push(s_mov_b32(20, 128));
+        let (loop_hdr_word, br_miss) = push_bvh64_loop_to_tri_hit(&mut w);
+
+        w.push(vop1(0x01, 42, vgpr(3))); // v42 = v3_hdr
+        w.extend(vop3(0x0C2, 106, c_int(1), vgpr(34), c_int(0))); // opaque == 1
+        w.push(vop2(0x01, 3, vgpr(3), 28)); // opaque commit to v3
+        w.push(vop1(0x01, 40, vgpr(3))); // v40_pre = v3_op (valid opaque hit old)
+        w.push(vop1(0x01, 41, c_int(0))); // v41_pre = 0.0f (invalid opaque hit old)
+        w.push(sop1(0x03, 18, 126)); // s18 = exec_lo
+        w.push(vopc(0xD5, c_int(1), 34)); // v_cmpx_ne_u32 exec_lo, 1, v34
+        w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0))); // vcc_lo = (v0 != 0)
+        w.push(vop2(0x01, 40, vgpr(42), 28)); // w1: v_cndmask_b32 v40, v42, v28, vcc_lo
+        w.push(vop1(0x01, 41, vgpr(40))); // w2: guarded v_mov_b32 v41, v40 (old_dst = 0.0f!)
+        w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+        w.push(vop1(0x01, 3, vgpr(41))); // post-merge v3 = v41
+
+        push_bvh64_latch(&mut w, loop_hdr_word, br_miss);
+        w.extend(buffer_store_dword(3, 12));
+        w.push(0xBF81_0000);
+        let prog = NativeProgram { vgprs: 48, ..native(&w) };
+        let (dxil, rq) = lowered_native(&prog);
+        assert_eq!(
+            rq.lifted, [0, 0],
+            "multi-hop guarded hit-attr forwarding with invalid opaque old_dst must bail, why={:?}",
+            rq.why
+        );
+        assert!(
+            rq.why
+                .as_deref()
+                .is_some_and(|s| s.contains("guarded in-callback commit forwarding move does not preserve opaque value")),
+            "expected guarded forwarding opaque bail, got {:?}",
+            rq.why
+        );
+        assert!(!dxil.is_empty());
+    }
+}
+
+#[test]
+fn pattern_a_hit_attr_non_cb_arm_clobbers_opaque_bails() {
+    let _g = HwRt::on(true);
+
+    let mut w = Vec::new();
+    push_bvh64_preheader(&mut w);
+    w.push(s_mov_b32(20, 128));
+    let (loop_hdr_word, br_miss) = push_bvh64_loop_to_tri_hit(&mut w);
+
+    // Non-callback arm clobbers v3 = 0.0f before branching around the Pattern A callback.
+    w.push(vop1(0x01, 41, vgpr(3))); // v41 = v3_hdr
+    w.push(vop1(0x01, 3, c_int(0))); // clobber v3 = 0.0f on non-callback arm!
+    w.push(sop1(0x03, 18, 126)); // s18 = exec_lo
+    w.push(vopc(0xD5, c_int(1), 34)); // v_cmpx_ne_u32 exec_lo, 1, v34
+    let br_merge = w.len();
+    w.push(sopp(0x08, 0)); // s_cbranch_execz -> tri_merge_block
+
+    // B_cb_entry:
+    w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0))); // vcc_lo = (v0 != 0)
+    let br_skip = w.len();
+    w.push(sopp(0x06, 0)); // s_cbranch_vccz -> B_skip
+    // B_commit:
+    w.push(vop1(0x01, 3, vgpr(28))); // v3 = cand_t
+    let br_done = w.len();
+    w.push(sopp(0x02, 0)); // s_branch -> tri_merge_block
+    // B_skip:
+    let skip_word = w.len();
+    patch_branch_rel(&mut w, br_skip, 0x06, skip_word);
+    w.push(vop1(0x01, 3, vgpr(41))); // v3 = v3_hdr
+
+    // tri_merge_block: v3_phi = phi(search_blk: 0.0f, B_commit: v28, B_skip: v41)
+    let merge_word = w.len();
+    patch_branch_rel(&mut w, br_merge, 0x08, merge_word);
+    patch_branch_rel(&mut w, br_done, 0x02, merge_word);
+    w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+
+    push_bvh64_latch(&mut w, loop_hdr_word, br_miss);
+    w.extend(buffer_store_dword(3, 12));
+    w.push(0xBF81_0000);
+    let prog = NativeProgram { vgprs: 48, ..native(&w) };
+    let (dxil, rq) = lowered_native(&prog);
+    assert_eq!(
+        rq.lifted, [0, 0],
+        "Pattern A hit-attr tri_merge_block PHI with clobbered non-cb arm must bail, why={:?}",
+        rq.why
+    );
+    assert!(
+        rq.why
+            .as_deref()
+            .is_some_and(|s| s.contains("unrecognized non-callback arm in tri_merge_block PHI")),
+        "expected Pattern A non-callback arm bail, got {:?}",
+        rq.why
+    );
+    assert!(!dxil.is_empty());
+}
+
+#[test]
+fn case_1b_guarded_cb_mov_feeding_tri_merge_phi_clobbers_opaque_bails() {
+    let _g = HwRt::on(true);
+
+    let lower_case1b = |w: &[u32]| -> (Vec<u8>, super::RayQueries) {
+        let n_prog = NativeProgram { vgprs: 48, ..native(w) };
+        let mut p = ir::build(&n_prog.code, n_prog.wave64, n_prog.vgprs).expect("ir");
+        let search_b = p
+            .blocks
+            .iter()
+            .position(|b| {
+                b.insts.len() >= 2
+                    && b.insts[b.insts.len() - 2].name() == "v_cmpx_ne_u32"
+                    && b.insts[b.insts.len() - 1].name() == "s_cbranch_execz"
+            })
+            .expect("search_blk with v_cmpx_ne_u32 + s_cbranch_execz");
+        let crate::ir::Exit::Branch { taken: merge_b, not_taken: cb_entry_b } = p.blocks[search_b].exit
+        else {
+            panic!("expected Branch exit in search_blk");
+        };
+        p.blocks[search_b].insts.pop();
+        p.blocks[search_b].exit = crate::ir::Exit::Jump(cb_entry_b);
+        if let Some(pos) = p.blocks[merge_b].preds.iter().position(|&pr| pr == search_b) {
+            p.blocks[merge_b].preds.remove(pos);
+            for phi in &mut p.blocks[merge_b].phis {
+                phi.args.remove(pos);
+            }
+        }
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &n_prog.layout, n_prog.stage, Some(&st)).expect("resources");
+        let io = io::raise(&p, &n_prog).expect("io");
+        let l = lower::lower(&lower::Parts {
+            native: &n_prog,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        (l.dxil, l.ray_queries)
+    };
+
+    // Counterexample 3a: Case 1b (`without_execz_skips`) guarded `v40 = 3` in two callback
+    // blocks with `old_dst = 1` feeding `tri_merge_block` state PHI.
+    {
+        let mut w = Vec::new();
+        push_bvh64_preheader(&mut w);
+        w.push(vop1(0x01, 32, c_int(3))); // v32 = v_state = 3
+        w.push(s_mov_b32(20, 128));
+        let (loop_hdr_word, br_miss) = push_bvh64_loop_to_tri_hit(&mut w);
+
+        w.push(vop1(0x01, 40, c_int(1))); // v40_pre = 1 (invalid opaque state)
+        w.push(sop1(0x03, 18, 126)); // s18 = exec_lo
+        w.push(vopc(0xD5, c_int(1), 34)); // v_cmpx_ne_u32 exec_lo, 1, v34
+        let br_skip_merge = w.len();
+        w.push(sopp(0x08, 0)); // s_cbranch_execz -> tri_merge_block (stripped for Case 1b)
+
+        // cb_head:
+        w.push(vop1(0x01, 3, vgpr(28))); // commit v_t (Always)
+        w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0))); // vcc_lo = (v0 != 0)
+        let br_b2 = w.len();
+        w.push(sopp(0x06, 0)); // s_cbranch_vccz -> B2
+        // B1:
+        w.push(vop1(0x01, 40, c_int(3))); // guarded v40 = 3 (old_dst = 1!)
+        let br_merge = w.len();
+        w.push(sopp(0x02, 0)); // s_branch -> tri_merge_block
+        // B2:
+        let b2_word = w.len();
+        patch_branch_rel(&mut w, br_b2, 0x06, b2_word);
+        w.push(vop1(0x01, 40, c_int(3))); // guarded v40 = 3 (old_dst = 1!)
+
+        // tri_merge_block:
+        let merge_word = w.len();
+        patch_branch_rel(&mut w, br_skip_merge, 0x08, merge_word);
+        patch_branch_rel(&mut w, br_merge, 0x02, merge_word);
+        w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+        w.push(vop1(0x01, 32, vgpr(40))); // post-merge v32 = v40_phi
+
+        let miss_word = w.len();
+        patch_branch_rel(&mut w, br_miss, 0x08, miss_word);
+        w.push(sop1(0x03, 126, 17));
+        w.push(vopc(0xC5, c_int(3), 32)); // v_cmp_ne_u32 vcc_lo, 3, v32
+        w.push(vop1(0x01, 14, vgpr(14)));
+        w.push(vop1(0x01, 15, vgpr(15)));
+        w.push(vop1(0x01, 13, vgpr(13)));
+        w.push(vop1(0x01, 3, vgpr(3)));
+        w.push(vop1(0x01, 32, vgpr(32)));
+        w.push(vop1(0x01, 33, vgpr(33)));
+        w.push(sop2(0x00, 20, 20, 128 + 1));
+        w.push(sopc(0x0A, 20, 128 + 2));
+        emit_branch_rel(&mut w, 0x05, loop_hdr_word);
+
+        w.extend(buffer_store_dword(3, 12));
+        w.push(0xBF81_0000);
+        let (dxil, rq) = lower_case1b(&w);
+        assert_eq!(
+            rq.lifted, [0, 0],
+            "Case 1b guarded v40 = 3 feeding tri_merge_block state PHI with old_dst = 1 must bail, why={:?}",
+            rq.why
+        );
+        assert!(
+            rq.why
+                .as_deref()
+                .is_some_and(|s| s.contains("unrecognized abort state flow through tri_merge_block PHI")),
+            "expected Case 1b guarded state PHI bail, got {:?}",
+            rq.why
+        );
+        assert!(!dxil.is_empty());
+    }
+
+    // Counterexample 3b: Case 1b (`without_execz_skips`) guarded `v40 = v28` in two non-dominating
+    // callback blocks with `old_dst = 0.0f` feeding `tri_merge_block` hit-attr PHI.
+    {
+        let mut w = Vec::new();
+        push_bvh64_preheader(&mut w);
+        w.push(s_mov_b32(20, 128));
+        let (loop_hdr_word, br_miss) = push_bvh64_loop_to_tri_hit(&mut w);
+
+        w.extend(vop3(0x0C2, 106, c_int(1), vgpr(34), c_int(0))); // opaque == 1
+        w.push(vop2(0x01, 3, vgpr(3), 28)); // opaque commit to v3
+        w.push(vop1(0x01, 40, c_int(0))); // v40_pre = 0.0f (invalid opaque hit old)
+        w.push(sop1(0x03, 18, 126)); // s18 = exec_lo
+        w.push(vopc(0xD5, c_int(1), 34)); // v_cmpx_ne_u32 exec_lo, 1, v34
+        let br_skip_merge = w.len();
+        w.push(sopp(0x08, 0)); // s_cbranch_execz -> tri_merge_block (stripped for Case 1b)
+
+        // cb_head:
+        w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0))); // vcc_lo = (v0 != 0)
+        let br_b2 = w.len();
+        w.push(sopp(0x06, 0)); // s_cbranch_vccz -> B2
+        // B1:
+        w.push(vop1(0x01, 40, vgpr(28))); // guarded v40 = v28 (old_dst = 0.0f!)
+        let br_merge = w.len();
+        w.push(sopp(0x02, 0)); // s_branch -> tri_merge_block
+        // B2:
+        let b2_word = w.len();
+        patch_branch_rel(&mut w, br_b2, 0x06, b2_word);
+        w.push(vop1(0x01, 40, vgpr(28))); // guarded v40 = v28 (old_dst = 0.0f!)
+
+        // tri_merge_block:
+        let merge_word = w.len();
+        patch_branch_rel(&mut w, br_skip_merge, 0x08, merge_word);
+        patch_branch_rel(&mut w, br_merge, 0x02, merge_word);
+        w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+        w.push(vop1(0x01, 3, vgpr(40))); // post-merge v3 = v40_phi
+
+        push_bvh64_latch(&mut w, loop_hdr_word, br_miss);
+        w.extend(buffer_store_dword(3, 12));
+        w.push(0xBF81_0000);
+        let (dxil, rq) = lower_case1b(&w);
+        assert_eq!(
+            rq.lifted, [0, 0],
+            "Case 1b guarded v40 = v28 feeding tri_merge_block hit-attr PHI with old_dst = 0.0f must bail, why={:?}",
+            rq.why
+        );
+        assert!(
+            rq.why
+                .as_deref()
+                .is_some_and(|s| s.contains("guarded callback arm in tri_merge_block PHI does not preserve opaque value")),
+            "expected Case 1b guarded hit-attr PHI bail, got {:?}",
+            rq.why
+        );
+        assert!(!dxil.is_empty());
+    }
+}
