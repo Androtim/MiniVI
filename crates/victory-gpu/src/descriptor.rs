@@ -571,14 +571,10 @@ pub(crate) fn sync_heaps() {
         let began = std::time::Instant::now();
         let taken = written.take(start as usize, end as usize);
         spent[0] += since(began);
-        let mut parts: Vec<(usize, usize)> = Vec::new();
-        for (range_from, range_end) in taken {
-            let mut page = range_from & !(crate::watch::PAGE - 1);
-            while page < range_end {
-                parts.push((page.max(range_from), (page + crate::watch::PAGE).min(range_end)));
-                page += crate::watch::PAGE;
-            }
-        }
+        // Whole records, each in one part only (ported from TrustNo1/Darner
+        // PR #163 / commit bc1e3fd, originally readmet3xt-lab/foxhound PR #504,
+        // GPL-3.0).
+        let parts = sync_record_parts(taken, start as usize, step, mirrored_count);
         // A few pages a thread at a time: read, compared with what was last
         // seen there and sorted out, beside one another (14 ms a frame of one
         // thread at 160 pages, run faults-6).
@@ -594,10 +590,18 @@ pub(crate) fn sync_heaps() {
             let mut bits: Vec<u64> = Vec::new();
             for &(from, to) in chunk {
                 let slots = changed_slots(from, to, start as usize, step, mirrored_count);
-                // A record that straddles the range's ends is left
-                // to the range that holds its first byte.
-                let first = ((from - start as usize) as u64).div_ceil(step).max(slots.start);
-                let lead = (start + first * step) as usize;
+                if slots.is_empty() {
+                    continue;
+                }
+                // The parts are whole records (`sync_record_parts`): the first
+                // record starts the part, and a record across a watch-page
+                // boundary is a part of its own. (Before, a record that
+                // straddled a page's start was left to the page holding its
+                // first byte, which was skipped when only the second page was
+                // written: TrustNo1/Darner PR #163 / bc1e3fd, foxhound #504.)
+                let first = slots.start;
+                let lead = from;
+                let to = (start + slots.end * step) as usize;
                 let records: &[u8] = if in_place {
                     // Read where they are, each record once, and compared
                     // as it is read (`host::Copied::changes_in_place`).
@@ -923,6 +927,44 @@ pub(crate) fn sync_line(frames: f64) {
         split[3] / 1e6 / frames,
         split[4] / 1e6 / frames
     );
+}
+
+/// The parts of a heap to look at for the written byte ranges `taken`: the
+/// records (of `step` bytes from `start`, the first `count`) any of them
+/// touches, each in exactly one part. A part is a run of whole records within
+/// one watch page, or a single record that crosses a page boundary, so that a
+/// failed read of one page cannot hide the records of its neighbour.
+/// Ported from TrustNo1/Darner PR #163 (commit bc1e3fd, originally
+/// readmet3xt-lab/foxhound PR #504, GPL-3.0).
+#[cfg(windows)]
+fn sync_record_parts(
+    mut taken: Vec<(usize, usize)>,
+    start: usize,
+    step: u64,
+    count: u32,
+) -> Vec<(usize, usize)> {
+    if !taken.is_sorted_by_key(|part| part.0) {
+        taken.sort_unstable();
+    }
+    let mut parts = Vec::new();
+    // The first record no part has yet: written ranges may overlap.
+    let mut next = 0;
+    for (from, to) in taken {
+        if from >= to {
+            continue;
+        }
+        let slots = changed_slots(from, to, start, step, count);
+        let mut index = slots.start.max(next);
+        while index < slots.end {
+            let at = start + (index * step) as usize;
+            let left = crate::watch::PAGE - at % crate::watch::PAGE;
+            let n = (left as u64 / step).max(1).min(slots.end - index);
+            parts.push((at, at + (n * step) as usize));
+            index += n;
+        }
+        next = next.max(slots.end);
+    }
+    parts
 }
 
 /// Title descriptor slots in a changed byte range that have host counterparts.
@@ -2915,6 +2957,51 @@ mod tests {
         );
     }
 
+    /// Written ranges become parts of whole records, each record touched in
+    /// exactly one part, none across a watch page unless it is one record
+    /// (TrustNo1/Darner PR #163 / bc1e3fd, foxhound #504, GPL-3.0).
+    #[cfg(windows)]
+    #[test]
+    fn dirty_parts_cover_only_touched_records_once() {
+        let page = crate::watch::PAGE;
+        for step in [16usize, 32] {
+            for offset in [0usize, 1, 8, step - 1] {
+                let start = page - offset;
+                let count = page / step + 3;
+                let end = start + count * step;
+                let dirty = vec![
+                    (end - 1, end + 1),
+                    (start + 1, start + 2),
+                    (start + 5, start + 8),
+                    (2 * page - 1, 2 * page + 1),
+                ];
+                let expected: Vec<_> = (0..count)
+                    .filter(|i| {
+                        dirty
+                            .iter()
+                            .any(|&(a, b)| a < start + (i + 1) * step && start + i * step < b)
+                    })
+                    .collect();
+                let mut seen = Vec::new();
+                for (a, b) in sync_record_parts(dirty, start, step as u64, count as u32) {
+                    assert_eq!(((a - start) % step, (b - start) % step), (0, 0));
+                    assert!(a / page == (b - 1) / page || b - a == step);
+                    seen.extend((a - start) / step..(b - start) / step);
+                }
+                assert_eq!(seen, expected);
+            }
+        }
+        // A write limited to the first byte of the second page: only the
+        // record that crosses into it, once.
+        for step in [16usize, 32] {
+            let start = page - 8;
+            assert_eq!(
+                sync_record_parts(vec![(page, page + 1)], start, step as u64, 4),
+                vec![(start, start + step)]
+            );
+        }
+    }
+
     #[test]
     fn heaps_hold_count_descriptors_from_their_start() {
         let null = std::ptr::null();
@@ -2941,11 +3028,18 @@ mod tests {
         assert_eq!(create(bad, none, &mut h), E_INVALIDARG);
     }
 
+    /// Serializes unit tests that drive [`sync_heaps`] directly so one test's
+    /// `sync_heaps` round cannot consume another test's `MEM_WRITE_WATCH` bits
+    /// before its own assertions run.
+    #[cfg(windows)]
+    static SYNC_HEAPS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// A descriptor copied into a placed heap as bytes is mirrored before
     /// the next submission, even though no descriptor method saw the copy.
     #[cfg(windows)]
     #[test]
     fn records_copied_as_bytes_are_made_at_the_next_sync() {
+        let _sync_guard = SYNC_HEAPS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
@@ -2987,6 +3081,61 @@ mod tests {
             assert!(!host.made(5));
             sync_heaps();
             assert!(host.made(5));
+        }
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+        // SAFETY: this allocation belongs to the test.
+        unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
+    }
+
+    /// A sampler written as bytes across a watch-page boundary (eight bytes
+    /// each side) is mirrored at the next sync, and its neighbour is not
+    /// (TrustNo1/Darner PR #163 / bc1e3fd, foxhound #504, GPL-3.0: before,
+    /// the record was left to the unwritten first page and never made).
+    #[cfg(windows)]
+    #[test]
+    fn dirty_sampler_across_two_watch_pages_is_mirrored() {
+        let _sync_guard = SYNC_HEAPS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        let page = crate::watch::PAGE;
+        let memory = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                2 * page,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!memory.is_null());
+        // SAFETY: inside the two pages just allocated.
+        let at = unsafe { memory.cast::<u8>().add(page - 8) };
+        let desc = HeapDesc {
+            kind: SAMPLERS,
+            count: 2,
+            flags: SHADER_VISIBLE,
+            nodes: 1,
+        };
+        let placement = Placement {
+            address: at as u64,
+            size: 32,
+        };
+        let mut h: This = std::ptr::null();
+        assert_eq!(create(desc, placement, &mut h), S_OK);
+        if let Some(host) = heap(h).host() {
+            let mut source = [0u64; 2];
+            let sampler = [21, 3, 3, 3, 0, 1, 0, 0, 0, 0, 0, 0x7f7f_ffff, 0];
+            create_sampler(std::ptr::null(), &sampler, source.as_mut_ptr() as u64);
+            // SAFETY: the heap's slot 0 and the source both hold 16 bytes.
+            unsafe { std::ptr::copy_nonoverlapping(source.as_ptr().cast::<u8>(), at, 16) };
+            assert!(!host.made(0));
+            sync_heaps();
+            assert_eq!((host.made(0), host.made(1)), (true, false));
+        } else {
+            // Without a host GPU the heap has no host side to mirror into, and the test has
+            // checked nothing (shown with `-- --nocapture`).
+            eprintln!("skipped: no hardware heap here");
         }
         slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
         // SAFETY: this allocation belongs to the test.
