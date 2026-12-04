@@ -4567,3 +4567,244 @@ fn callback_non_zero_non_three_and_modified_state_writes_bail() {
         assert!(!dxil.is_empty());
     }
 }
+
+#[test]
+fn inline_guarded_scratch_state_three_clobbers_opaque_bails() {
+    let _g = HwRt::on(true);
+
+    let mut w = Vec::new();
+    push_bvh64_preheader(&mut w);
+    w.push(vop1(0x01, 32, c_int(3))); // v32 = v_state = 3
+    w.push(s_mov_b32(20, 128));
+    let (loop_hdr_word, br_miss) = push_bvh64_loop_to_tri_hit(&mut w);
+
+    // Opaque lanes get v40 = 1 before `v_cmpx_ne_u32`; callback overwrites v40 = 3 only on
+    // non-opaque lanes, then post-merge copies v32 = v40 (aborting traversal for opaque hits).
+    w.push(vop1(0x01, 40, c_int(1))); // v40 = 1
+    w.push(sop1(0x03, 18, 126)); // s18 = exec_lo
+    w.push(vopc(0xD5, c_int(1), 34)); // v_cmpx_ne_u32 exec_lo, 1, v34
+    w.push(vop1(0x01, 3, vgpr(28))); // commit v_t
+    w.push(vop1(0x01, 40, c_int(3))); // guarded v40 = 3 (opaque lanes keep 1)
+    w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+    w.push(vop1(0x01, 32, vgpr(40))); // post-merge v32 = v40
+
+    let miss_word = w.len();
+    patch_branch_rel(&mut w, br_miss, 0x08, miss_word);
+    w.push(sop1(0x03, 126, 17));
+    w.push(vopc(0xC5, c_int(3), 32)); // v_cmp_ne_u32 vcc_lo, 3, v32
+    w.push(vop1(0x01, 14, vgpr(14)));
+    w.push(vop1(0x01, 15, vgpr(15)));
+    w.push(vop1(0x01, 13, vgpr(13)));
+    w.push(vop1(0x01, 3, vgpr(3)));
+    w.push(vop1(0x01, 32, vgpr(32)));
+    w.push(vop1(0x01, 33, vgpr(33)));
+    w.push(sop2(0x00, 20, 20, 128 + 1));
+    w.push(sopc(0x0A, 20, 128 + 2));
+    emit_branch_rel(&mut w, 0x05, loop_hdr_word);
+
+    w.extend(buffer_store_dword(3, 12));
+    w.push(0xBF81_0000);
+    let prog = NativeProgram { vgprs: 48, ..native(&w) };
+    let (dxil, rq) = lowered_native(&prog);
+    assert_eq!(
+        rq.lifted, [0, 0],
+        "entry-guarded v40 = 3 forwarded to v_state must bail, why={:?}",
+        rq.why
+    );
+    assert!(rq.why.is_some());
+    assert!(!dxil.is_empty());
+}
+
+#[test]
+fn inline_guarded_pattern_b_c_scratch_state_clobbers_opaque_bails() {
+    let _g = HwRt::on(true);
+
+    for (label, use_cndmask) in [
+        ("Pattern B guarded v_cndmask_b32 v40, 3, 0, vcc_lo", true),
+        ("Pattern C guarded Always v_mov_b32 v40, 0", false),
+    ] {
+        let mut w = Vec::new();
+        push_bvh64_preheader(&mut w);
+        w.push(vop1(0x01, 32, c_int(3))); // v32 = v_state = 3
+        w.push(s_mov_b32(20, 128));
+        let (loop_hdr_word, br_miss) = push_bvh64_loop_to_tri_hit(&mut w);
+
+        // Opaque lanes get v40 = 1 before `v_cmpx_ne_u32`; callback writes v40 only on
+        // non-opaque lanes, then post-merge forwards v32 = v40.
+        w.push(vop1(0x01, 40, c_int(1))); // v40 = 1
+        w.push(sop1(0x03, 18, 126)); // s18 = exec_lo
+        w.push(vopc(0xD5, c_int(1), 34)); // v_cmpx_ne_u32 exec_lo, 1, v34
+        if use_cndmask {
+            w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0))); // vcc_lo = (v0 != 0)
+            w.push(vop2(0x01, 3, vgpr(3), 28)); // v_cndmask_b32 v3, v3, v28, vcc_lo
+            w.push(vop1(0x01, 41, c_int(0))); // v41 = 0
+            w.push(vop2(0x01, 40, c_int(3), 41)); // v_cndmask_b32 v40, 3, 0, vcc_lo
+        } else {
+            w.push(vop1(0x01, 3, vgpr(28))); // commit v_t
+            w.push(vop1(0x01, 40, c_int(0))); // v_mov_b32 v40, 0 (Always)
+        }
+        w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+        w.push(vop1(0x01, 32, vgpr(40))); // post-merge v32 = v40
+
+        let miss_word = w.len();
+        patch_branch_rel(&mut w, br_miss, 0x08, miss_word);
+        w.push(sop1(0x03, 126, 17));
+        w.push(vopc(0xC5, c_int(3), 32)); // v_cmp_ne_u32 vcc_lo, 3, v32
+        w.push(vop1(0x01, 14, vgpr(14)));
+        w.push(vop1(0x01, 15, vgpr(15)));
+        w.push(vop1(0x01, 13, vgpr(13)));
+        w.push(vop1(0x01, 3, vgpr(3)));
+        w.push(vop1(0x01, 32, vgpr(32)));
+        w.push(vop1(0x01, 33, vgpr(33)));
+        w.push(sop2(0x00, 20, 20, 128 + 1));
+        w.push(sopc(0x0A, 20, 128 + 2));
+        emit_branch_rel(&mut w, 0x05, loop_hdr_word);
+
+        w.extend(buffer_store_dword(3, 12));
+        w.push(0xBF81_0000);
+        let prog = NativeProgram { vgprs: 48, ..native(&w) };
+        let (dxil, rq) = lowered_native(&prog);
+        assert_eq!(
+            rq.lifted, [0, 0],
+            "{label} must bail when opaque old dst is 1, why={:?}",
+            rq.why
+        );
+        assert!(rq.why.is_some());
+        assert!(!dxil.is_empty());
+    }
+}
+
+#[test]
+fn blocks_tri_merge_state_phi_non_cb_opaque_abort_bails() {
+    let _g = HwRt::on(true);
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        SingleCbThree,
+        SingleCbZero,
+        PatternATwoCbPreds,
+    }
+
+    for (label, mode) in [
+        ("Blocks single cb pred v40 = 3 with search_blk arm 1", Mode::SingleCbThree),
+        ("Blocks single cb pred v40 = 0 with search_blk arm 1", Mode::SingleCbZero),
+        ("Blocks Pattern A two cb preds with search_blk arm 1", Mode::PatternATwoCbPreds),
+    ] {
+        let mut w = Vec::new();
+        push_bvh64_preheader(&mut w);
+        w.push(vop1(0x01, 32, c_int(3))); // v32 = v_state = 3
+        w.push(s_mov_b32(20, 128));
+        let (loop_hdr_word, br_miss) = push_bvh64_loop_to_tri_hit(&mut w);
+
+        // Non-callback arm sets v40 = 1 before skipping to `tri_merge_block`.
+        w.push(vop1(0x01, 40, c_int(1))); // v40 = 1
+        w.push(sop1(0x03, 18, 126)); // s18 = exec_lo
+        w.push(vopc(0xD5, c_int(1), 34)); // v_cmpx_ne_u32 exec_lo, 1, v34
+        let br_merge = w.len();
+        w.push(sopp(0x08, 0)); // s_cbranch_execz -> tri_merge_block
+
+        match mode {
+            Mode::SingleCbThree => {
+                w.push(vop1(0x01, 3, vgpr(28)));
+                w.push(vop1(0x01, 40, c_int(3)));
+            }
+            Mode::SingleCbZero => {
+                w.push(vop1(0x01, 3, vgpr(28)));
+                w.push(vop1(0x01, 40, c_int(0)));
+            }
+            Mode::PatternATwoCbPreds => {
+                w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0))); // vcc_lo = (v0 != 0)
+                let br_skip = w.len();
+                w.push(sopp(0x06, 0)); // s_cbranch_vccz -> B_skip
+                // B_commit:
+                w.push(vop1(0x01, 3, vgpr(28)));
+                w.push(vop1(0x01, 40, c_int(0)));
+                let br_done = w.len();
+                w.push(sopp(0x02, 0)); // s_branch -> tri_merge_block
+                // B_skip:
+                let skip_word = w.len();
+                patch_branch_rel(&mut w, br_skip, 0x06, skip_word);
+                w.push(vop1(0x01, 40, c_int(3)));
+                let merge_target = w.len();
+                patch_branch_rel(&mut w, br_done, 0x02, merge_target);
+            }
+        }
+
+        // tri_merge_block: v40_phi = phi(cb: 3_or_0, search_blk: 1); v32 = v40_phi
+        let merge_word = w.len();
+        patch_branch_rel(&mut w, br_merge, 0x08, merge_word);
+        w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+        w.push(vop1(0x01, 32, vgpr(40)));
+
+        let miss_word = w.len();
+        patch_branch_rel(&mut w, br_miss, 0x08, miss_word);
+        w.push(sop1(0x03, 126, 17));
+        w.push(vopc(0xC5, c_int(3), 32)); // v_cmp_ne_u32 vcc_lo, 3, v32
+        w.push(vop1(0x01, 14, vgpr(14)));
+        w.push(vop1(0x01, 15, vgpr(15)));
+        w.push(vop1(0x01, 13, vgpr(13)));
+        w.push(vop1(0x01, 3, vgpr(3)));
+        w.push(vop1(0x01, 32, vgpr(32)));
+        w.push(vop1(0x01, 33, vgpr(33)));
+        w.push(sop2(0x00, 20, 20, 128 + 1));
+        w.push(sopc(0x0A, 20, 128 + 2));
+        emit_branch_rel(&mut w, 0x05, loop_hdr_word);
+
+        w.extend(buffer_store_dword(3, 12));
+        w.push(0xBF81_0000);
+        let prog = NativeProgram { vgprs: 48, ..native(&w) };
+        let (dxil, rq) = lowered_native(&prog);
+        assert_eq!(
+            rq.lifted, [0, 0],
+            "{label} must bail cleanly, why={:?}",
+            rq.why
+        );
+        assert!(rq.why.is_some());
+        assert!(!dxil.is_empty());
+    }
+}
+
+#[test]
+fn inline_guarded_pattern_b_c_scratch_hit_attr_clobbers_opaque_bails() {
+    let _g = HwRt::on(true);
+
+    for (label, use_cndmask) in [
+        ("Pattern C guarded Always v_mov_b32 v40, v28", false),
+        ("Pattern B guarded v_cndmask_b32 v40, v3, v28, vcc_lo", true),
+    ] {
+        let mut w = Vec::new();
+        push_bvh64_preheader(&mut w);
+        w.push(s_mov_b32(20, 128));
+        let (loop_hdr_word, br_miss) = push_bvh64_loop_to_tri_hit(&mut w);
+
+        // Opaque hit commits v3, while scratch v40 is zeroed before `v_cmpx_ne_u32`.
+        // Callback writes v40 only for non-opaque lanes, then post-merge copies v3 = v40,
+        // clobbering opaque hits with 0.0f.
+        w.extend(vop3(0x0C2, 106, c_int(1), vgpr(34), c_int(0))); // opaque == 1
+        w.push(vop2(0x01, 3, vgpr(3), 28)); // opaque commit to v3
+        w.push(vop1(0x01, 40, c_int(0))); // scratch v40 = 0.0f
+        w.push(sop1(0x03, 18, 126)); // s18 = exec_lo
+        w.push(vopc(0xD5, c_int(1), 34)); // v_cmpx_ne_u32 exec_lo, 1, v34
+        if use_cndmask {
+            w.extend(vop3(0x0C5, 106, c_int(0), vgpr(0), c_int(0))); // vcc_lo = (v0 != 0)
+            w.push(vop2(0x01, 40, vgpr(3), 28)); // v_cndmask_b32 v40, v3, v28, vcc_lo
+        } else {
+            w.push(vop1(0x01, 40, vgpr(28))); // v_mov_b32 v40, v28
+        }
+        w.push(sop1(0x03, 126, 18)); // s_mov_b32 exec_lo, s18
+        w.push(vop1(0x01, 3, vgpr(40))); // post-merge v3 = v40
+
+        push_bvh64_latch(&mut w, loop_hdr_word, br_miss);
+        w.extend(buffer_store_dword(3, 12));
+        w.push(0xBF81_0000);
+        let prog = NativeProgram { vgprs: 48, ..native(&w) };
+        let (dxil, rq) = lowered_native(&prog);
+        assert_eq!(
+            rq.lifted, [0, 0],
+            "{label} must bail cleanly when opaque old dst is 0.0f, why={:?}",
+            rq.why
+        );
+        assert!(rq.why.is_some());
+        assert!(!dxil.is_empty());
+    }
+}
