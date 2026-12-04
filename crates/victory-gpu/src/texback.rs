@@ -53,8 +53,61 @@ fn kinds() -> &'static [(u64, u32, u32)] {
 /// Whether title texture `resource` is of a kind copied back.
 pub(crate) fn wanted(resource: This) -> bool {
     let kinds = kinds();
-    !kinds.is_empty()
-        && crate::resource::texture_kind(resource).is_some_and(|k| kinds.contains(&k))
+    if kinds.is_empty() {
+        return false;
+    }
+    crate::resource::is_linear_2d_capture_rt(resource)
+        || crate::resource::texture_kind(resource).is_some_and(|k| kinds.contains(&k))
+}
+
+/// For a single-mip, single-slice uncompressed linear 2D texture, returns its
+/// tightly-packed byte size (`width * height * element_bytes`).
+///
+/// Ported from `ReTerryDavis/ReVIctory` `fdc4843` (GPL-3.0).
+fn packed_linear_size(layout: &victory_formats::texture::Layout) -> Option<usize> {
+    if layout.desc.swizzle != victory_formats::texture::Swizzle::LINEAR
+        || layout.desc.mips != 1
+        || layout.slices != 1
+        || layout.desc.block != 1
+    {
+        return None;
+    }
+    let row = (layout.desc.width as usize).checked_mul(layout.desc.element_bytes as usize)?;
+    row.checked_mul(layout.desc.height as usize)
+}
+
+/// Copies rows from a D3D12 pitched readback buffer (`src_pitch`) into a
+/// tightly-packed linear destination (`width * element_bytes` per row).
+///
+/// Ported from `ReTerryDavis/ReVIctory` `fdc4843` (GPL-3.0).
+fn pack_linear_rows(
+    layout: &victory_formats::texture::Layout,
+    linear: &[u8],
+    src_pitch: usize,
+    dst: &mut [u8],
+) -> bool {
+    let Some(row_bytes) = (layout.desc.width as usize).checked_mul(layout.desc.element_bytes as usize) else {
+        return false;
+    };
+    let height = layout.desc.height as usize;
+    if row_bytes == 0 || src_pitch < row_bytes {
+        return false;
+    }
+    for y in 0..height {
+        let dst_off = y * row_bytes;
+        if dst_off >= dst.len() {
+            break;
+        }
+        let copy_len = row_bytes.min(dst.len() - dst_off);
+        let Some(src_off) = y.checked_mul(src_pitch) else {
+            return false;
+        };
+        let Some(src_row) = linear.get(src_off..src_off + copy_len) else {
+            return false;
+        };
+        dst[dst_off..dst_off + copy_len].copy_from_slice(src_row);
+    }
+    true
 }
 
 /// An outstanding write to a specific allocation. Mapping and resource
@@ -108,17 +161,86 @@ pub(crate) struct Target {
     pub(crate) copy: Arc<crate::resource::HostTexture>,
     layout: victory_formats::texture::Layout,
     ticket: Arc<Ticket>,
+    packed_linear: bool,
 }
 
 impl Target {
     pub(crate) fn new(resource: This) -> Option<Self> {
         // Keep the host copy independently of the title's resource lifetime.
         let copy = crate::resource::host_copy(resource)?;
+        let linear_capture = crate::resource::is_linear_2d_capture_rt(resource);
         let _mapping = crate::watch::title_memory_reading();
         let (layout, at, size) = crate::resource::title_texture(resource)?;
-        let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
+        let (write_size, packed_linear) = if linear_capture {
+            match packed_linear_size(&layout) {
+                Some(tight) => (tight, true),
+                None => (size, false),
+            }
+        } else {
+            (size, false)
+        };
+        let end = at.checked_add(write_size).filter(|&end| at != 0 && end > at)?;
         let ticket = track(resource as usize, at, end);
-        Some(Self { copy, layout, ticket })
+        if linear_capture {
+            static LINEAR_COUNT: AtomicU64 = AtomicU64::new(0);
+            let n = LINEAR_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                tracing::info!(
+                    n,
+                    width = layout.desc.width,
+                    height = layout.desc.height,
+                    element_bytes = layout.desc.element_bytes,
+                    at = format_args!("{at:#x}"),
+                    bytes = write_size,
+                    packed_linear,
+                    "linear 2D texture readback scheduled"
+                );
+            }
+        }
+        Some(Self { copy, layout, ticket, packed_linear })
+    }
+
+    /// Readback of `copy` into an explicit title destination buffer `[dst, dst + len)`
+    /// (for `CopyMemoryToMemoryX` copying a GPU-rendered texture into CPU memory).
+    ///
+    /// Ported from `ReTerryDavis/ReVIctory` `fdc4843` (GPL-3.0).
+    pub(crate) fn new_to(
+        copy: Arc<crate::resource::HostTexture>,
+        layout: victory_formats::texture::Layout,
+        is_rt: bool,
+        dst: usize,
+        len: usize,
+    ) -> Option<Self> {
+        if dst == 0 || len == 0 {
+            return None;
+        }
+        let packed = packed_linear_size(&layout)
+            .filter(|&tight| is_rt || len == tight || tight == layout.size as usize);
+        let (full_size, packed_linear) = match packed {
+            Some(tight) => (tight, true),
+            None => (layout.size as usize, false),
+        };
+        let write_len = len.min(full_size);
+        let end = dst.checked_add(write_len).filter(|&end| end > dst)?;
+        // `owner = 0` so releasing the source texture resource after
+        // `CopyMemoryToMemoryX` does not invalidate landing into `dst`.
+        let _mapping = crate::watch::title_memory_reading();
+        let ticket = track(0, dst, end);
+        static COPY_MEM_COUNT: AtomicU64 = AtomicU64::new(0);
+        let n = COPY_MEM_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 8 || n.is_power_of_two() {
+            tracing::info!(
+                n,
+                width = layout.desc.width,
+                height = layout.desc.height,
+                element_bytes = layout.desc.element_bytes,
+                dst = format_args!("{dst:#x}"),
+                bytes = write_len,
+                packed_linear,
+                "CopyMemoryToMemoryX GPU texture readback scheduled"
+            );
+        }
+        Some(Self { copy, layout, ticket, packed_linear })
     }
 
     pub(crate) fn owner(&self) -> usize { self.ticket.owner }
@@ -132,11 +254,16 @@ pub(crate) struct Back {
     mips: u32,
     layout: victory_formats::texture::Layout,
     ticket: Arc<Ticket>,
+    packed_linear: bool,
 }
 
 impl Back {
     pub(crate) fn range(&self) -> (usize, usize) {
         (self.ticket.at, self.ticket.end)
+    }
+
+    pub(crate) fn is_packed_linear(&self) -> bool {
+        self.packed_linear
     }
 }
 
@@ -194,7 +321,15 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         // SAFETY: an open list; the texture is in the copy-source state.
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
-    Some(Back { buffer, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
+    Some(Back {
+        buffer,
+        footprints,
+        rows,
+        mips,
+        layout: target.layout,
+        ticket: target.ticket,
+        packed_linear: target.packed_linear,
+    })
 }
 
 const SCRATCH_CAP: usize = 4 << 20;
@@ -249,13 +384,21 @@ pub(crate) fn land(back: &Back) {
     }
     let (at, end) = back.range();
     let size = end - at;
-    let Some((from, to)) = with_scratch(size, same(), |tiled, mut title| {
-        // Keep title bytes the subresources do not cover.
-        if !crate::host::read_into(at as *const u8, tiled) {
-            return None;
-        }
-        if let Some(title) = title.as_deref_mut() {
-            title.copy_from_slice(tiled);
+    let scratch_size = if back.packed_linear {
+        size
+    } else {
+        (back.layout.size as usize).max(size)
+    };
+    let need_title = !back.packed_linear && same();
+    let Some((from, to)) = with_scratch(scratch_size, need_title, |tiled, mut title| {
+        if !back.packed_linear {
+            // Keep title bytes the subresources do not cover.
+            if !crate::host::read_into(at as *const u8, &mut tiled[..size]) {
+                return None;
+            }
+            if let Some(title) = title.as_deref_mut() {
+                title[..size].copy_from_slice(&tiled[..size]);
+            }
         }
         let mut data = std::ptr::null_mut();
         // SAFETY: our read-back buffer, written by the list that has run.
@@ -263,6 +406,48 @@ pub(crate) fn land(back: &Back) {
             if back.buffer.resource().Map(0, None, Some(&mut data)).is_err() || data.is_null() {
                 return None;
             }
+        }
+        if back.packed_linear {
+            let ok = if let (Some(footprint), Some(&rows)) = (back.footprints.first(), back.rows.first()) {
+                let f = footprint.Footprint;
+                let pitch = f.RowPitch as usize;
+                let len = pitch * rows as usize * f.Depth as usize;
+                // SAFETY: the subresource's part of the mapped buffer.
+                let linear = unsafe { std::slice::from_raw_parts(data.cast::<u8>().add(footprint.Offset as usize), len) };
+                pack_linear_rows(&back.layout, linear, pitch, &mut tiled[..size])
+            } else {
+                false
+            };
+            // SAFETY: mapped above.
+            unsafe { back.buffer.resource().Unmap(0, None) };
+            if !ok {
+                return None;
+            }
+            // Use `write_mapped` so writes into soft-paged/aliased capture targets
+            // materialize and land into the shared physical pages (adapted from
+            // `ReTerryDavis/ReVIctory` `fdc4843`, GPL-3.0).
+            crate::watch::writing(at, size);
+            crate::host::write_mapped(at as *mut u8, tiled.as_ptr(), size);
+            let non_zero = tiled[..size].iter().filter(|&&b| b != 0).count();
+            let center_off = (size / 2) & !3;
+            let center_rgba = tiled[..size].get(center_off..center_off + 4).unwrap_or(&[]);
+            let mut check = [0u8; 16];
+            let verify_len = size.min(check.len());
+            let verify_off = center_off.min(size.saturating_sub(verify_len));
+            let verify_ok = verify_len > 0
+                && crate::host::read_into((at + verify_off) as *const u8, &mut check[..verify_len])
+                && check[..verify_len] == tiled[verify_off..verify_off + verify_len];
+            tracing::info!(
+                width = back.layout.desc.width,
+                height = back.layout.desc.height,
+                at = format_args!("{at:#x}"),
+                bytes = size,
+                non_zero,
+                center_rgba = ?center_rgba,
+                verify_ok,
+                "linear RT texture readback landed"
+            );
+            return Some((0, size));
         }
         for (i, (footprint, &rows)) in back.footprints.iter().zip(&back.rows).enumerate() {
             let (mip, slice) = (i as u32 % back.mips, i as u32 / back.mips);
@@ -284,7 +469,7 @@ pub(crate) fn land(back: &Back) {
         // With `same`: only from the first to the last byte that differs from
         // title memory, and nothing when none does.
         let (from, to) = match title.as_deref() {
-            Some(title) => diff_range(tiled, title),
+            Some(title) => diff_range(&tiled[..size], &title[..size]),
             None => (0, size),
         };
         if to > from {
@@ -511,6 +696,7 @@ pub(crate) fn buffer_back_for_test(buffer: crate::host::TextureReadback, dst: &m
         mips: 1,
         layout,
         ticket: track(at, at, at + dst.len()),
+        packed_linear: false,
     }
 }
 
@@ -619,5 +805,98 @@ mod tests {
         });
         assert_eq!(trimmed_tiled, 0);
         assert_eq!(trimmed_title, 0);
+    }
+
+    #[test]
+    fn packed_linear_size_matches_single_subresource_uncompressed_linear_only() {
+        use victory_formats::texture::{Dimension, Swizzle, Texture, TextureDesc};
+
+        let make = |width, height, mips, depth_or_array, format, swizzle| {
+            Texture::new(&TextureDesc {
+                dimension: Dimension::Tex2d,
+                width,
+                height,
+                depth_or_array,
+                mips,
+                format,
+                samples: 1,
+                swizzle,
+            })
+            .unwrap()
+            .planes
+            .into_iter()
+            .next()
+            .unwrap()
+            .layout
+        };
+
+        // 16:9 linear capture RT (960x536 R8G8B8A8_UNORM, linear)
+        let capture_16_9 = make(960, 536, 1, 1, 28, Swizzle::LINEAR);
+        assert_eq!(packed_linear_size(&capture_16_9), Some(960 * 536 * 4));
+        assert_eq!(capture_16_9.size as usize, 960 * 536 * 4);
+
+        // 16:10 linear capture RT (864x536 R8G8B8A8_UNORM, linear): tightly packed
+        // is smaller than the 256-byte row-aligned console surface size.
+        let capture_16_10 = make(864, 536, 1, 1, 28, Swizzle::LINEAR);
+        assert_eq!(packed_linear_size(&capture_16_10), Some(864 * 536 * 4));
+        assert!(capture_16_10.size as usize > 864 * 536 * 4);
+
+        // Tiled, multi-mip, array, and BC-compressed textures are NOT packed linear.
+        let tiled = make(256, 256, 1, 1, 41, Swizzle::SW_64KB_S_X);
+        assert_eq!(packed_linear_size(&tiled), None);
+        let mipped = make(64, 64, 2, 1, 28, Swizzle::LINEAR);
+        assert_eq!(packed_linear_size(&mipped), None);
+        let array = make(64, 64, 1, 2, 28, Swizzle::LINEAR);
+        assert_eq!(packed_linear_size(&array), None);
+        let bc1 = make(64, 64, 1, 1, 71, Swizzle::LINEAR);
+        assert_eq!(packed_linear_size(&bc1), None);
+    }
+
+    #[test]
+    fn pack_linear_rows_strips_d3d12_row_pitch_padding() {
+        use victory_formats::texture::{Dimension, Swizzle, Texture, TextureDesc};
+
+        let layout = Texture::new(&TextureDesc {
+            dimension: Dimension::Tex2d,
+            width: 6,
+            height: 3,
+            depth_or_array: 1,
+            mips: 1,
+            format: 28, // R8G8B8A8_UNORM (4 Bpp -> 24 bytes/row)
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        })
+        .unwrap()
+        .planes
+        .into_iter()
+        .next()
+        .unwrap()
+        .layout;
+
+        let src_pitch = 256usize;
+        let mut src = vec![0xEEu8; src_pitch * 3];
+        for y in 0..3usize {
+            for x in 0..24usize {
+                src[y * src_pitch + x] = (y as u8) * 32 + (x as u8);
+            }
+        }
+
+        let mut dst = vec![0u8; 6 * 3 * 4];
+        assert!(pack_linear_rows(&layout, &src, src_pitch, &mut dst));
+        for y in 0..3usize {
+            for x in 0..24usize {
+                assert_eq!(dst[y * 24 + x], (y as u8) * 32 + (x as u8));
+            }
+        }
+
+        // Clamps cleanly when destination buffer is shorter than full height.
+        let mut short = vec![0u8; 30];
+        assert!(pack_linear_rows(&layout, &src, src_pitch, &mut short));
+        assert_eq!(&short[..24], &dst[..24]);
+        assert_eq!(&short[24..30], &dst[24..30]);
+
+        // Rejects pitch smaller than row_bytes or truncated source.
+        assert!(!pack_linear_rows(&layout, &src, 16, &mut dst));
+        assert!(!pack_linear_rows(&layout, &src[..src_pitch], src_pitch, &mut dst));
     }
 }

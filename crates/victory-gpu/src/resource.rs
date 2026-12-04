@@ -4538,6 +4538,71 @@ pub(crate) fn texture_kind(this: This) -> Option<(u64, u32, u32)> {
         .then_some((r.desc.width, r.desc.height, r.desc.format))
 }
 
+/// Whether `this` is a single-mip, single-slice, single-sample 2D RGBA8/BGRA8
+/// render target explicitly created with a linear layout
+/// (`D3D12_TEXTURE_LAYOUT_ROW_MAJOR = 1` or console `Swizzle::LINEAR = 0x100`)
+/// outside write-combined GPU-only pools. In-game camera/photo and script
+/// screenshot capture targets have this shape so CPU code can read pixels back,
+/// whereas per-frame GPU-only linear render targets live in write-combined
+/// pools or use non-RGBA8 formats.
+///
+/// Ported from `ReTerryDavis/ReVIctory` `fdc4843` (GPL-3.0).
+#[cfg(windows)]
+pub(crate) fn is_linear_2d_capture_rt(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let r = resource(this);
+    const TEXTURE_2D: u32 = 3;
+    const ALLOW_RENDER_TARGET: u32 = 1;
+    const R8G8B8A8_UNORM: u32 = 28;
+    const R8G8B8A8_UNORM_SRGB: u32 = 29;
+    const B8G8R8A8_UNORM: u32 = 87;
+    const B8G8R8A8_UNORM_SRGB: u32 = 91;
+    if r.desc.dimension != TEXTURE_2D
+        || r.desc.sample_count > 1
+        || r.desc.mip_levels != 1
+        || r.desc.depth_or_array_size != 1
+        || r.desc.flags & ALLOW_RENDER_TARGET == 0
+        || !matches!(r.desc.layout, 1 | 0x100)
+        || !matches!(
+            r.desc.format,
+            R8G8B8A8_UNORM | R8G8B8A8_UNORM_SRGB | B8G8R8A8_UNORM | B8G8R8A8_UNORM_SRGB
+        )
+    {
+        return false;
+    }
+    let at = r.data() as usize;
+    at != 0 && !crate::shadow::is_write_combined(at as u64, 1)
+}
+
+/// Looks up a live render/depth/UAV target placed at `address` that already has
+/// a host GPU texture materialized, returning `(this, host_copy, layout, is_rt)`
+/// while holding `TARGETS_AT` so the resource cannot be dropped concurrently.
+/// Used by `CopyMemoryToMemoryX` when the title copies a GPU-rendered texture
+/// into a CPU staging buffer (e.g. photo/screenshot readback).
+///
+/// Ported from `ReTerryDavis/ReVIctory` `fdc4843` (GPL-3.0).
+#[cfg(windows)]
+pub(crate) fn target_copy_at(
+    address: u64,
+) -> Option<(This, std::sync::Arc<HostTexture>, victory_formats::texture::Layout, bool)> {
+    if address == 0 {
+        return None;
+    }
+    let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let this = *targets.get(&address)? as This;
+    let r = resource(this);
+    let copy = r.host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.clone();
+    let t = texture_layout(&r.desc)?;
+    let [plane] = &t.planes[..] else {
+        return None;
+    };
+    const ALLOW_RENDER_TARGET: u32 = 1;
+    let is_rt = r.desc.flags & ALLOW_RENDER_TARGET != 0;
+    Some((this, copy, plane.layout.clone(), is_rt))
+}
+
 /// Texture `this`'s console layout (one plane), where it lies in title
 /// memory and the bytes that layout takes, for `crate::texback`; `None` for
 /// a buffer or a texture with planes.
