@@ -25,9 +25,8 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::cell::UnsafeCell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Mutex, OnceLock};
 use std::thread::JoinHandle;
@@ -137,10 +136,16 @@ pub struct StreamDesc {
 /// The status block a stream's owner polls.
 #[repr(C)]
 pub struct Status {
-    submitted: u32,
-    completed: u32,
+    submitted: AtomicU32,
+    completed: AtomicU32,
     reserved: u32,
-    result: HRESULT,
+    result: AtomicI32,
+}
+
+/// Returns whether half-open byte ranges `[a_start, a_end)` and
+/// `[b_start, b_end)` overlap.
+fn ranges_overlap(a_start: usize, a_end: usize, b_start: usize, b_end: usize) -> bool {
+    a_start < b_end && b_start < a_end
 }
 
 pub struct Stream {
@@ -149,14 +154,20 @@ pub struct Stream {
     frames: u32,
     channels: u32,
     /// Read by the title; `submitted` written by the submitting thread,
-    /// `result` and `completed` written by whichever thread runs the command.
-    status: Box<UnsafeCell<Status>>,
+    /// `result` and `completed` written atomically by whichever thread runs
+    /// the command.
+    status: Box<Status>,
     /// Whether this stream has an active convolver.
     has_convolver: bool,
     /// Commands run on worker threads ([`asynchronous`]: convolved streams).
     asynchronous: bool,
     /// Commands submitted to worker threads and not yet completed.
     in_flight: AtomicU32,
+    /// Active output byte ranges `(ticket, start, end)` for in-flight async
+    /// jobs on this stream. Checked only on the overrun path (`in_flight > 0`)
+    /// so a late in-place submission (`input == prev.output`) waits for the
+    /// worker's write to finish instead of aliasing `&[f32]` with `&mut [f32]`.
+    active_outputs: Mutex<Vec<(u32, usize, usize)>>,
     /// Set for a stream whose convolution is computed; accessed by one worker
     /// shard in FIFO order so lock contention is zero.
     convolver: Mutex<Option<convolve::Convolver>>,
@@ -376,21 +387,22 @@ pub extern "system" fn XDspActivate(
         id,
         frames: desc.frames,
         channels: desc.channels,
-        status: Box::new(UnsafeCell::new(Status {
-            submitted: 0,
-            completed: 0,
+        status: Box::new(Status {
+            submitted: AtomicU32::new(0),
+            completed: AtomicU32::new(0),
             reserved: 0,
-            result: S_OK,
-        })),
+            result: AtomicI32::new(S_OK),
+        }),
         has_convolver,
         asynchronous: has_convolver && asynchronous(),
         in_flight: AtomicU32::new(0),
+        active_outputs: Mutex::new(Vec::new()),
         convolver: Mutex::new(convolver),
         spare: Mutex::new(spare),
     });
     // SAFETY: checked non-null.
     unsafe {
-        status.write(new.status.get().cast_const());
+        status.write(std::ptr::from_ref(new.status.as_ref()));
         stream.write(Box::into_raw(new));
     }
     S_OK
@@ -448,13 +460,39 @@ pub extern "system" fn XDspSubmitCommand(
     // SAFETY: a stream from `XDspActivate`, the title's command. Shared ref
     // because a worker thread may still be finishing the previous block.
     let (s, command) = unsafe { (&*stream, &*command) };
-    let status = s.status.get();
-    // SAFETY: only the title's submitting thread writes `submitted`.
-    let next = unsafe { std::ptr::read_volatile(&raw const (*status).submitted) }.wrapping_add(1);
+    let next = s.status.submitted.load(Ordering::Relaxed).wrapping_add(1);
     let samples = (s.frames * s.channels) as usize;
+    let byte_len = samples * std::mem::size_of::<f32>();
     let input = if s.has_convolver && !command.output.is_null() && !command.input.is_null() {
-        // SAFETY: the title's input buffer holds one block of the stream;
-        // copy now so in-place convolution (`input == output`) never aliases.
+        // Fast path: skip when no async job is in flight (`Acquire` pairs with
+        // the worker's `AcqRel` `in_flight` decrement after output writes).
+        // On an overrun (`in_flight > 0`), wait if `command.input` overlaps any
+        // active worker output buffer so `&[f32]` never aliases `&mut [f32]`.
+        if s.asynchronous && s.in_flight.load(Ordering::Acquire) != 0 {
+            let in_start = command.input as usize;
+            let in_end = in_start.saturating_add(byte_len);
+            let mut spins = 0u32;
+            loop {
+                let overlaps = {
+                    let active = s.active_outputs.lock().unwrap_or_else(|e| e.into_inner());
+                    active
+                        .iter()
+                        .any(|&(_, out_start, out_end)| ranges_overlap(in_start, in_end, out_start, out_end))
+                };
+                if !overlaps {
+                    break;
+                }
+                spins = spins.saturating_add(1);
+                if spins <= 64 {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_micros(50));
+                }
+            }
+        }
+        // SAFETY: the title's input buffer holds one block of the stream and
+        // does not overlap any in-flight worker output buffer; copy now so
+        // in-place convolution (`input == output`) never aliases.
         let raw_in = unsafe { std::slice::from_raw_parts(command.input, samples) };
         let mut block = s
             .spare
@@ -475,13 +513,20 @@ pub extern "system" fn XDspSubmitCommand(
         output: command.output,
         ticket: next,
     };
-    // SAFETY: the status block is read by title code on other threads.
-    unsafe { std::ptr::write_volatile(&raw mut (*status).submitted, next) };
+    s.status.submitted.store(next, Ordering::Release);
     if !ticket.is_null() {
         // SAFETY: optional out parameter.
         unsafe { ticket.write(next) };
     }
     if s.asynchronous {
+        if !command.output.is_null() {
+            let out_start = command.output as usize;
+            let out_end = out_start.saturating_add(byte_len);
+            s.active_outputs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((next, out_start, out_end));
+        }
         if s.in_flight.fetch_add(1, Ordering::AcqRel) != 0 {
             let late = LATE.fetch_add(1, Ordering::Relaxed);
             if late < 5 {
@@ -540,21 +585,20 @@ fn run_job(job: Job) {
         }
         job_result = E_FAIL;
     }
+    if s.asynchronous && !output.is_null() {
+        let mut active = s.active_outputs.lock().unwrap_or_else(|e| e.into_inner());
+        active.retain(|&(t, _, _)| t != ticket);
+    }
     if let Some(block) = input {
         let mut spare = s.spare.lock().unwrap_or_else(|e| e.into_inner());
         if spare.len() < MAX_SPARE_BUFFERS {
             spare.push(block);
         }
     }
-    let status = s.status.get();
-    // SAFETY: the status block is read by title code on other threads; the
-    // `Release` fence guarantees all output samples and `result` are visible
-    // before `completed` advances to `ticket`.
-    unsafe {
-        std::ptr::write_volatile(&raw mut (*status).result, job_result);
-        std::sync::atomic::fence(Ordering::Release);
-        std::ptr::write_volatile(&raw mut (*status).completed, ticket);
-    }
+    // Atomic `Release` store on `completed` guarantees all output samples and
+    // `result` are visible to title threads polling `completed` with `Acquire`.
+    s.status.result.store(job_result, Ordering::Relaxed);
+    s.status.completed.store(ticket, Ordering::Release);
     if s.asynchronous {
         s.in_flight.fetch_sub(1, Ordering::AcqRel);
     }
@@ -616,7 +660,12 @@ mod tests {
         let mut ticket = 0;
         assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
         // SAFETY: the stream's status block.
-        let (completed, result) = unsafe { ((*status).completed, (*status).result) };
+        let (completed, result) = unsafe {
+            (
+                (*status).completed.load(Ordering::Acquire),
+                (*status).result.load(Ordering::Relaxed),
+            )
+        };
         assert_eq!((completed, result), (ticket, S_OK));
         assert!(output.iter().all(|&s| s == 0.0));
         assert_eq!(XDspDeactivate(stream), S_OK);
@@ -733,14 +782,14 @@ mod tests {
                 assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
                 assert_eq!(ticket, b as u32 + 1);
                 let since = std::time::Instant::now();
-                // SAFETY: the stream's status block.
-                while unsafe { std::ptr::read_volatile(&(*status).completed) } != ticket {
+                // SAFETY: the stream's status block (`Acquire` pairs with the
+                // worker's `Release` store on `completed`).
+                while unsafe { (*status).completed.load(Ordering::Acquire) } != ticket {
                     assert!(since.elapsed().as_secs() < 10, "block {b} never completed");
                     std::thread::yield_now();
                 }
-                std::sync::atomic::fence(Ordering::Acquire);
-                // SAFETY: `completed == ticket` observed with `Acquire` fence.
-                let res = unsafe { std::ptr::read_volatile(&(*status).result) };
+                // SAFETY: `completed == ticket` observed with `Acquire`.
+                let res = unsafe { (*status).result.load(Ordering::Relaxed) };
                 assert_eq!(res, S_OK);
                 all.extend_from_slice(&block);
             }
@@ -794,13 +843,13 @@ mod tests {
         };
         let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
         assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
+        // SAFETY: freshly activated stream, mutated before any shared borrow.
+        unsafe { (*stream).asynchronous = true };
         // SAFETY: freshly activated stream.
         let s = unsafe { &*stream };
         let pool = WorkerPool::new(2, 8);
         let mut out = vec![0.0f32; 0x400];
         s.in_flight.fetch_add(1, Ordering::AcqRel);
-        // SAFETY: stream has not been used yet.
-        unsafe { (*stream).asynchronous = true };
         let job = Job {
             stream: s,
             input: Some(vec![1.0f32; 0x400]),
@@ -811,13 +860,12 @@ mod tests {
         assert!(pool.submit(s.id as usize, job).is_ok());
         pool.shutdown();
 
-        std::sync::atomic::fence(Ordering::Acquire);
         // SAFETY: `pool.shutdown()` joined all workers.
-        assert_eq!(unsafe { std::ptr::read_volatile(&(*status).completed) }, 1);
+        assert_eq!(unsafe { (*status).completed.load(Ordering::Acquire) }, 1);
         assert_eq!(s.in_flight.load(Ordering::Acquire), 0);
         assert!((out[1] - 0.5).abs() < 1e-4);
 
-        // After shutdown, submit returns Err(job) so caller can run inline.
+        // After shutdown, submit returns Err(job) so the caller can run inline.
         s.in_flight.fetch_add(1, Ordering::AcqRel);
         let fallback_job = Job {
             stream: s,
@@ -830,10 +878,190 @@ mod tests {
             .submit(s.id as usize, fallback_job)
             .expect_err("expected closed pool");
         run_job(returned);
-        assert_eq!(unsafe { std::ptr::read_volatile(&(*status).completed) }, 2);
+        assert_eq!(unsafe { (*status).completed.load(Ordering::Acquire) }, 2);
         assert_eq!(s.in_flight.load(Ordering::Acquire), 0);
 
         assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn status_abi_layout_is_16_bytes_atomic() {
+        assert_eq!(std::mem::size_of::<Status>(), 16);
+        assert_eq!(std::mem::align_of::<Status>(), 4);
+        assert_eq!(std::mem::offset_of!(Status, submitted), 0);
+        assert_eq!(std::mem::offset_of!(Status, completed), 4);
+        assert_eq!(std::mem::offset_of!(Status, reserved), 8);
+        assert_eq!(std::mem::offset_of!(Status, result), 12);
+    }
+
+    /// Late in-place overrun (`command.input == prev.output` while `in_flight > 0`)
+    /// waits for the overlapping worker write to finish (producing bit-for-bit
+    /// identical results to sync), while a disjoint double-buffered overrun
+    /// submits without blocking.
+    #[test]
+    fn late_in_place_overrun_waits_for_overlap_and_allows_disjoint_pipelining() {
+        let mut base = vec![0u8; 0x10_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(
+                base.as_mut_ptr().cast(),
+                0x10_0000,
+                24,
+                8,
+                1,
+                &mut dsp
+            ),
+            S_OK
+        );
+        let p = 0x400usize;
+        let ir = convolve::layout(&[0.0, 0.0, 0.5]);
+        let desc = StreamDesc {
+            kind: CONVOLUTION,
+            options: 0,
+            frames: p as u32,
+            channels: 1,
+            ir_floats: ir.len() as u32,
+            ir: ir.as_ptr(),
+        };
+        let input1: Vec<f32> = (0..p).map(|i| ((i % 11) as f32 - 5.0) / 10.0).collect();
+
+        // Compute synchronous reference: Block 1 (`input1 -> buf`), then
+        // Block 2 (`buf -> buf`, using Block 1's output as Block 2's input).
+        let mut expected_buf = vec![0.0f32; p];
+        {
+            let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
+            assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
+            // SAFETY: freshly activated stream.
+            unsafe { (*stream).asynchronous = false };
+            let c1 = Command {
+                gains: [1.0, 1.0],
+                input: input1.as_ptr(),
+                output: expected_buf.as_mut_ptr(),
+                reserved: 0,
+            };
+            let c2 = Command {
+                gains: [1.0, 1.0],
+                input: expected_buf.as_ptr(),
+                output: expected_buf.as_mut_ptr(),
+                reserved: 0,
+            };
+            assert_eq!(XDspSubmitCommand(stream, &c1, std::ptr::null_mut()), S_OK);
+            assert_eq!(XDspSubmitCommand(stream, &c2, std::ptr::null_mut()), S_OK);
+            assert_eq!(XDspDeactivate(stream), S_OK);
+        }
+
+        // Now run asynchronously: stall Block 1 by holding `convolver` lock
+        // on a helper thread so Block 2 (overlapping `buf`) is guaranteed to
+        // hit the `in_flight > 0` overlap wait path, and verify a disjoint
+        // Block 1b (`disjoint_in -> disjoint_out`) does NOT block.
+        let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
+        assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
+        // SAFETY: freshly activated stream, before any shared borrow.
+        unsafe { (*stream).asynchronous = true };
+        // SAFETY: valid activated stream.
+        let s = unsafe { &*stream };
+
+        let mut buf = vec![0.0f32; p];
+        let disjoint_in = vec![0.25f32; p];
+        let mut disjoint_out = vec![0.0f32; p];
+
+        // Acquire the convolver lock on the main thread first so Block 1 is
+        // guaranteed to stall on the worker thread while we test disjoint
+        // pipelining, then release it from a timed helper thread before
+        // submitting the overlapping Block 2.
+        let guard = s.convolver.lock().unwrap();
+        let c1 = Command {
+            gains: [1.0, 1.0],
+            input: input1.as_ptr(),
+            output: buf.as_mut_ptr(),
+            reserved: 0,
+        };
+        let mut t1 = 0;
+        assert_eq!(XDspSubmitCommand(stream, &c1, &mut t1), S_OK);
+        assert_eq!(t1, 1);
+        assert_eq!(s.in_flight.load(Ordering::Acquire), 1);
+
+        // Disjoint double-buffered submission must NOT block even while Block 1
+        // is stalled holding `convolver`!
+        let c_disjoint = Command {
+            gains: [1.0, 1.0],
+            input: disjoint_in.as_ptr(),
+            output: disjoint_out.as_mut_ptr(),
+            reserved: 0,
+        };
+        let mut t_disjoint = 0;
+        assert_eq!(XDspSubmitCommand(stream, &c_disjoint, &mut t_disjoint), S_OK);
+        assert_eq!(t_disjoint, 2);
+        assert_eq!(s.in_flight.load(Ordering::Acquire), 2);
+
+        // Release `convolver` so Blocks 1 and 2 drain, then wait for ticket 2
+        // to finish cleanly.
+        drop(guard);
+        let since = std::time::Instant::now();
+        while unsafe { (*status).completed.load(Ordering::Acquire) } != t_disjoint {
+            assert!(since.elapsed().as_secs() < 5, "disjoint block never completed");
+            std::thread::yield_now();
+        }
+        assert_eq!(XDspDeactivate(stream), S_OK);
+
+        // Now test overlapping late in-place overrun on a fresh stream so its
+        // convolver state matches the 2-block sync reference bit-for-bit.
+        let (mut status2, mut stream2) = (std::ptr::null(), std::ptr::null_mut());
+        assert_eq!(XDspActivate(dsp, &desc, &mut status2, &mut stream2), S_OK);
+        // SAFETY: freshly activated stream, before any shared borrow.
+        unsafe { (*stream2).asynchronous = true };
+
+        let stream2_addr = stream2 as usize;
+        let ready = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let ready_worker = ready.clone();
+        let release_thread = std::thread::spawn(move || {
+            // SAFETY: stream2 stays alive until `XDspDeactivate` after join.
+            let s2 = unsafe { &*(stream2_addr as *const Stream) };
+            let _g = s2.convolver.lock().unwrap();
+            ready_worker.wait();
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        });
+        ready.wait();
+
+        let mut async_buf = vec![0.0f32; p];
+        let c1 = Command {
+            gains: [1.0, 1.0],
+            input: input1.as_ptr(),
+            output: async_buf.as_mut_ptr(),
+            reserved: 0,
+        };
+        let c2 = Command {
+            gains: [1.0, 1.0],
+            input: async_buf.as_ptr(),
+            output: async_buf.as_mut_ptr(),
+            reserved: 0,
+        };
+        let mut t1 = 0;
+        let mut t2 = 0;
+        assert_eq!(XDspSubmitCommand(stream2, &c1, &mut t1), S_OK);
+        // Block 2 reads `async_buf` while Block 1 is still writing `async_buf`;
+        // `XDspSubmitCommand` must wait for Block 1 to finish writing before
+        // copying `async_buf`.
+        assert_eq!(XDspSubmitCommand(stream2, &c2, &mut t2), S_OK);
+        assert_eq!((t1, t2), (1, 2));
+        release_thread.join().unwrap();
+
+        let since = std::time::Instant::now();
+        while unsafe { (*status2).completed.load(Ordering::Acquire) } != t2 {
+            assert!(since.elapsed().as_secs() < 5, "block 2 never completed");
+            std::thread::yield_now();
+        }
+        assert_eq!(unsafe { (*status2).result.load(Ordering::Relaxed) }, S_OK);
+        assert!(
+            async_buf
+                .iter()
+                .map(|v| v.to_bits())
+                .eq(expected_buf.iter().map(|v| v.to_bits())),
+            "late in-place overrun output differs from synchronous reference"
+        );
+
+        assert_eq!(XDspDeactivate(stream2), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
     }
 }

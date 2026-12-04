@@ -167,6 +167,11 @@ struct Shared {
     /// One stream state per stream; a stream's commands run on one thread in
     /// order (`stream % threads`), so its lock is never contended.
     streams: Vec<Mutex<Option<Stream>>>,
+    /// FIFO queue of `(slot, signal)` pairs mirroring `state.results` when
+    /// `event != 0`, so `SetEvent` fires only once the contiguous completed
+    /// FIFO prefix covers a `SIGNAL` command. Never held across decoding or
+    /// channel send.
+    pending_signals: Mutex<VecDeque<(Arc<Slot>, bool)>>,
     /// Commands queued and not yet finished.
     in_flight: AtomicU32,
 }
@@ -210,7 +215,6 @@ struct Job {
     process: u32,
     chunk: usize,
     stream: usize,
-    signal: bool,
     command: Command,
     slot: Arc<Slot>,
 }
@@ -343,7 +347,6 @@ fn run_job(job: Job) {
         process: process_kind,
         chunk,
         stream,
-        signal,
         command,
         slot,
     } = job;
@@ -401,9 +404,23 @@ fn run_job(job: Job) {
     }
     *slot.result.lock().unwrap_or_else(|e| e.into_inner()) = result;
     slot.done.store(true, Ordering::Release);
-    if signal && shared.event != 0 {
-        // SAFETY: the connection's event, closed only once `in_flight` hits 0.
-        unsafe { SetEvent(shared.event as HANDLE) };
+    if shared.event != 0 {
+        let mut should_signal = false;
+        {
+            let mut pending = shared
+                .pending_signals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            while pending.front().is_some_and(|(s, _)| s.is_done()) {
+                if let Some((_, sig)) = pending.pop_front() {
+                    should_signal |= sig;
+                }
+            }
+        }
+        if should_signal {
+            // SAFETY: the connection's event, closed only once `in_flight` hits 0.
+            unsafe { SetEvent(shared.event as HANDLE) };
+        }
     }
     shared.in_flight.fetch_sub(1, Ordering::AcqRel);
 }
@@ -472,6 +489,7 @@ pub extern "system" fn XApuConnect(
         shared: Arc::new(Shared {
             event: event as usize,
             streams: (0..streams).map(|_| Mutex::new(None)).collect(),
+            pending_signals: Mutex::new(VecDeque::new()),
             in_flight: AtomicU32::new(0),
         }),
         state: Mutex::new(State {
@@ -579,26 +597,35 @@ pub extern "system" fn XApuEnqueueCommand(
         done: AtomicBool::new(false),
         result: Mutex::new(result),
     });
+    let signal = id.options & SIGNAL != 0;
     let job = Job {
         shared: connection.shared.clone(),
         options: connection.options,
         process: connection.process,
         chunk: connection.chunk,
         stream,
-        signal: id.options & SIGNAL != 0,
         command,
         slot: slot.clone(),
     };
     state.queued[stream] += 1;
     state.commands = state.commands.wrapping_add(1);
-    state.results.push_back(slot);
+    state.results.push_back(slot.clone());
+    if connection.shared.event != 0 {
+        connection
+            .shared
+            .pending_signals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back((slot, signal));
+    }
     if !total.is_null() {
         // SAFETY: optional out parameter.
         unsafe { total.write(state.commands) };
     }
     connection.shared.in_flight.fetch_add(1, Ordering::AcqRel);
-    // Drop the queue lock before submitting: worker threads never take it.
-    drop(state);
+    // Keep `state` locked across submission so worker shard queue order (and
+    // inline execution order) strictly matches `state.results` FIFO order
+    // across concurrent callers. Worker threads never acquire `connection.state`.
     if connection.asynchronous {
         if let Err(job) = workers().submit(stream, job) {
             run_job(job);
@@ -606,6 +633,7 @@ pub extern "system" fn XApuEnqueueCommand(
     } else {
         run_job(job);
     }
+    drop(state);
     S_OK
 }
 
@@ -1409,6 +1437,7 @@ mod tests {
         let shared = Arc::new(Shared {
             event: 0,
             streams: (0..4).map(|_| Mutex::new(None)).collect(),
+            pending_signals: Mutex::new(VecDeque::new()),
             in_flight: AtomicU32::new(0),
         });
         let make_job = |stream: usize| {
@@ -1437,7 +1466,6 @@ mod tests {
                     process: DECODE_OPUS,
                     chunk: 0,
                     stream,
-                    signal: false,
                     command: Command::Notify,
                     slot,
                 },
@@ -1459,5 +1487,223 @@ mod tests {
         run_job(returned);
         assert!(slot.is_done());
         assert_eq!(shared.in_flight.load(Ordering::Acquire), 0);
+    }
+
+    /// Out-of-order completion across worker shards must not prematurely
+    /// `SetEvent` for a later `SIGNAL` command before earlier FIFO commands
+    /// finish, and must deliver the wakeup once the FIFO prefix completes.
+    #[test]
+    fn result_event_waits_for_fifo_prefix_on_out_of_order_completion() {
+        use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+        let input = ConnectInput {
+            process: DECODE_OPUS,
+            streams: 2,
+            commands_per_stream: 4,
+            memory: 0x1_0000,
+            frames_per_output: 0,
+            options: RESULT_EVENT,
+        };
+        let mut output = ConnectOutput {
+            memory: std::ptr::null_mut(),
+            result_event: std::ptr::null_mut(),
+        };
+        let mut handle = std::ptr::null_mut();
+        assert_eq!(XApuConnect(&input, &mut output, &mut handle), S_OK);
+        assert!(!output.result_event.is_null());
+        // SAFETY: freshly created connection before any commands are enqueued.
+        unsafe { (*handle).asynchronous = true };
+
+        // Hold stream 0's mutex so shard 0 stalls on Cmd 1 while shard 1
+        // finishes Cmd 2 (`SIGNAL`) out of order.
+        let shared = unsafe { (*handle).shared.clone() };
+        let stream0_guard = shared.streams[0].lock().unwrap();
+
+        let cmd1 = CommandId {
+            kind: NOTIFY,
+            stream: 0,
+            sequence: 1,
+            options: 0,
+            context: 0xAA,
+        };
+        let cmd2 = CommandId {
+            kind: NOTIFY,
+            stream: 1,
+            sequence: 2,
+            options: SIGNAL,
+            context: 0xBB,
+        };
+        assert_eq!(
+            XApuEnqueueCommand(handle, &cmd1, std::ptr::null_mut()),
+            S_OK
+        );
+        assert_eq!(
+            XApuEnqueueCommand(handle, &cmd2, std::ptr::null_mut()),
+            S_OK
+        );
+
+        // Wait until shard 1 has finished Cmd 2 (`in_flight` drops from 2 to 1).
+        let started = std::time::Instant::now();
+        while shared.in_flight.load(Ordering::Acquire) != 1 {
+            assert!(started.elapsed().as_secs() < 5, "cmd2 never finished");
+            std::thread::yield_now();
+        }
+
+        // Event must NOT be signaled yet, because Cmd 1 at FIFO front is still
+        // pending (otherwise the auto-reset event would be consumed early and
+        // lost forever).
+        // SAFETY: valid event handle owned by connection.
+        assert_eq!(
+            unsafe { WaitForSingleObject(output.result_event, 0) },
+            WAIT_TIMEOUT,
+            "result_event must not fire before earlier FIFO commands finish"
+        );
+        assert_eq!(XApuGetResultCount(handle, std::ptr::null_mut()), 0);
+        let mut res = std::mem::MaybeUninit::<ApuResult>::zeroed();
+        assert_eq!(XApuDequeueResult(handle, res.as_mut_ptr()), PENDING_RESULTS);
+
+        // Release stream 0 so Cmd 1 completes; its completion must carry Cmd 2's
+        // deferred `SIGNAL` bit and wake the waiter.
+        drop(stream0_guard);
+        // SAFETY: valid event handle owned by connection.
+        assert_eq!(
+            unsafe { WaitForSingleObject(output.result_event, 5000) },
+            WAIT_OBJECT_0,
+            "result_event must fire once FIFO prefix covering SIGNAL completes"
+        );
+        assert_eq!(XApuGetResultCount(handle, std::ptr::null_mut()), 2);
+
+        assert_eq!(XApuDequeueResult(handle, res.as_mut_ptr()), S_OK);
+        // SAFETY: written by `XApuDequeueResult`.
+        let r1 = unsafe { res.assume_init() };
+        assert_eq!((r1.id.stream, r1.id.sequence, r1.id.context), (0, 1, 0xAA));
+
+        assert_eq!(XApuDequeueResult(handle, res.as_mut_ptr()), S_OK);
+        // SAFETY: written by `XApuDequeueResult`.
+        let r2 = unsafe { res.assume_init() };
+        assert_eq!((r2.id.stream, r2.id.sequence, r2.id.context), (1, 2, 0xBB));
+
+        assert_eq!(XApuDisconnect(handle), S_OK);
+    }
+
+    /// Concurrent `XApuEnqueueCommand` calls targeting the same stream must
+    /// submit to the worker shard in the exact FIFO order recorded in
+    /// `state.results` (e.g., `ACTIVATE` before `PROCESS`, never reordered).
+    #[test]
+    fn concurrent_enqueue_preserves_fifo_order_on_same_stream() {
+        let input = ConnectInput {
+            process: DECODE_OPUS,
+            streams: 1,
+            commands_per_stream: 16,
+            memory: 0x2_0000,
+            frames_per_output: 0,
+            options: 0,
+        };
+        let mut output = ConnectOutput {
+            memory: std::ptr::null_mut(),
+            result_event: std::ptr::null_mut(),
+        };
+        let mut handle = std::ptr::null_mut();
+        assert_eq!(XApuConnect(&input, &mut output, &mut handle), S_OK);
+        // SAFETY: freshly created connection before any commands are enqueued.
+        unsafe { (*handle).asynchronous = true };
+
+        let handle_addr = handle as usize;
+        // Run multiple rounds of concurrent Activate / Deactivate / Notify
+        // enqueues on stream 0 and verify that every dequeued result's
+        // `ACTIVATE` / `ALREADY_ACTIVE` error matches the exact `total` FIFO
+        // order assigned at enqueue time.
+        for round in 0..32u32 {
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let b1 = barrier.clone();
+            let t1 = std::thread::spawn(move || {
+                let h = handle_addr as *mut Connection;
+                let act = Activate {
+                    id: CommandId {
+                        kind: ACTIVATE,
+                        stream: 0,
+                        sequence: round * 2,
+                        options: 0,
+                        context: 1,
+                    },
+                    channels: 1,
+                    init_length: 0,
+                    init: std::ptr::null(),
+                    start_pitch: 1.0,
+                    processing_length: 0,
+                    processing: std::ptr::null_mut(),
+                };
+                b1.wait();
+                let mut tot = 0u32;
+                assert_eq!(
+                    XApuEnqueueCommand(h, (&raw const act).cast(), &mut tot),
+                    S_OK
+                );
+                tot
+            });
+            let act2 = Activate {
+                id: CommandId {
+                    kind: ACTIVATE,
+                    stream: 0,
+                    sequence: round * 2 + 1,
+                    options: 0,
+                    context: 2,
+                },
+                channels: 1,
+                init_length: 0,
+                init: std::ptr::null(),
+                start_pitch: 1.0,
+                processing_length: 0,
+                processing: std::ptr::null_mut(),
+            };
+            barrier.wait();
+            let mut tot2 = 0u32;
+            assert_eq!(
+                XApuEnqueueCommand(handle, (&raw const act2).cast(), &mut tot2),
+                S_OK
+            );
+            let tot1 = t1.join().unwrap();
+            assert_ne!(tot1, tot2);
+
+            // First enqueued Activate must succeed (`S_OK`), second must see
+            // `ALREADY_ACTIVE`. If submission order ever inverted relative to
+            // `state.results`, the first dequeued slot would have
+            // `ALREADY_ACTIVE` and the second `S_OK`.
+            let dequeue_one = |h: *mut Connection| {
+                let started = std::time::Instant::now();
+                loop {
+                    let mut res = std::mem::MaybeUninit::<ApuResult>::zeroed();
+                    match XApuDequeueResult(h, res.as_mut_ptr()) {
+                        S_OK => return unsafe { res.assume_init() },
+                        PENDING_RESULTS => {
+                            assert!(started.elapsed().as_secs() < 5, "timeout");
+                            std::thread::yield_now();
+                        }
+                        other => panic!("unexpected dequeue status {other:#x}"),
+                    }
+                }
+            };
+            let r_first = dequeue_one(handle);
+            let r_second = dequeue_one(handle);
+            let (e1, e2) = (r_first.error, r_second.error);
+            assert_eq!(
+                (e1, e2),
+                (S_OK, ALREADY_ACTIVE),
+                "round {round}: shard submission reordered relative to FIFO queue"
+            );
+
+            // Deactivate stream 0 for the next round.
+            let deact = id(DEACTIVATE, 0);
+            assert_eq!(
+                XApuEnqueueCommand(handle, &deact, std::ptr::null_mut()),
+                S_OK
+            );
+            let r_deact = dequeue_one(handle);
+            let err_deact = r_deact.error;
+            assert_eq!(err_deact, S_OK);
+        }
+
+        assert_eq!(XApuDisconnect(handle), S_OK);
     }
 }
