@@ -1,0 +1,893 @@
+//! Compatibility layer for `MiniVI.exe play` (`MiniVI-Launcher` and `GTAVI-Bench`).
+//!
+//! Translates MiniVI v1 flags (`--series-s`, `--res`, `--dlss`, `--framegen`,
+//! `--framegen-ready`, `--fg-type`, `--fps`, `--preload`, `--stream-budget`,
+//! repeatable `--set KEY=VAL`) and `VICTORY_*` environment variables into native
+//! `LARP_*` settings when explicit `LARP_*` overrides are unset, opens a
+//! `minivi-play-YYYYMMDD-HHMMSS.log` session log, and stamps `MiniVI v2.0 (<sha>)`.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use clap::Args;
+
+use crate::Console;
+
+/// Arguments accepted by `MiniVI.exe play`.
+#[derive(Args, Debug, Clone)]
+pub struct PlayArgs {
+    /// Path to the title executable (`LARP_GAME_DIR` / `VICTORY_HOME` searched if omitted).
+    pub exe: Option<PathBuf>,
+    /// Run using the Series S hardware profile (`1920x1080` base output).
+    #[arg(long)]
+    pub series_s: bool,
+    /// Output resolution preset (`4k`, `1440p`, `1440`, `1080to1440`, `1080p`, `900p`, `720p`, or `WxH`).
+    #[arg(long, value_name = "PRESET")]
+    pub res: Option<String>,
+    /// Upscaler preset (`dlaa`, `quality`, `balanced`, `performance`, `ultra-quality`, `ultra-performance`, `off`).
+    #[arg(long, value_name = "MODE")]
+    pub dlss: Option<String>,
+    /// Frame generation multiplier (`2`, `3`, `4`, `2x`, `3x`, `4x`, `off`).
+    #[arg(long, value_name = "N")]
+    pub framegen: Option<String>,
+    /// Prepare frame generation hooks without forcing a multiplier on startup.
+    #[arg(long, conflicts_with = "no_framegen_ready")]
+    pub framegen_ready: bool,
+    /// Disable automatic frame generation hook preparation override.
+    #[arg(long, hide = true)]
+    pub no_framegen_ready: bool,
+    /// Frame generation backend (`dlss`, `fsr`, `mvfg`, `ditto`, `auto`).
+    #[arg(long, value_name = "BACKEND")]
+    pub fg_type: Option<String>,
+    /// Frame-rate cap (`30`, `40`, `60`, etc.).
+    #[arg(long, value_name = "FPS")]
+    pub fps: Option<u32>,
+    /// Warm shader pipelines (`LARP_PRELOAD=1`) and exit cleanly.
+    #[arg(long)]
+    pub preload: bool,
+    /// Streamed memory pool budget in MiB.
+    #[arg(long, value_name = "MB")]
+    pub stream_budget: Option<u64>,
+    /// GPU memory budget limit in MiB.
+    #[arg(long, value_name = "MB")]
+    pub card_budget: Option<u64>,
+    /// Repeatable `KEY=VAL` environment overrides (`VICTORY_*` or `LARP_*`).
+    #[arg(long = "set", value_name = "KEY=VAL")]
+    pub sets: Vec<String>,
+    /// Arguments passed through to the title executable after `--`.
+    #[arg(last = true)]
+    pub title_args: Vec<String>,
+}
+
+/// Resolved startup plan computed before initializing logging and launching.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayPlan {
+    pub console: Option<Console>,
+    pub stream_budget: Option<u64>,
+    pub card_budget: Option<u64>,
+    pub updates: BTreeMap<String, String>,
+    pub keys_file: Option<PathBuf>,
+    pub live_file: Option<PathBuf>,
+}
+
+/// Path updated by `LARP_LIVE_FILE` callbacks when configured.
+static LIVE_FILE_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+/// Active play session summary written into `LARP_LIVE_FILE` heartbeats.
+static LIVE_HEADER: OnceLock<String> = OnceLock::new();
+
+/// Returns `"MiniVI v2.0 (<short-sha>)"` compiled into this binary.
+pub fn build_stamp() -> String {
+    format!("MiniVI v2.0 ({})", env!("MINIVI_GIT_SHA"))
+}
+
+/// Applies `VICTORY_*` -> `LARP_*` translations for non-`play` invocations too.
+pub fn apply_victory_env_process() {
+    let snapshot: BTreeMap<String, String> = std::env::vars().collect();
+    let translated = translate_victory_vars(&snapshot);
+    for (k, v) in translated {
+        if snapshot.get(&k).map(String::as_str) != Some(v.as_str()) {
+            // SAFETY: invoked at process startup before spawning worker threads.
+            unsafe { std::env::set_var(&k, &v) };
+        }
+    }
+}
+
+/// Resolves `--set` overrides, `VICTORY_*` translations, CLI flags, session log
+/// file creation, and `Log: <path>` output before `logging::init()` runs.
+pub fn prepare_before_logging(args: &PlayArgs) -> Result<PlayPlan> {
+    let base: BTreeMap<String, String> = std::env::vars().collect();
+    let mut plan = build_play_plan(args, &base)?;
+
+    // Convert VICTORY_KEYS_FILE into LARP_INPUT_SCRIPT when explicit LARP_INPUT_SCRIPT is unset.
+    if !base.contains_key("LARP_INPUT_SCRIPT")
+        && !plan.updates.contains_key("LARP_INPUT_SCRIPT")
+        && let Some(keys_path) = &plan.keys_file
+        && let Some(script_path) = maybe_convert_keys_file(keys_path)?
+    {
+        plan.updates.insert(
+            "LARP_INPUT_SCRIPT".to_owned(),
+            script_path.to_string_lossy().into_owned(),
+        );
+    }
+
+    for (k, v) in &plan.updates {
+        // SAFETY: invoked synchronously before tracing/runtime threads start.
+        unsafe { std::env::set_var(k, v) };
+    }
+
+    let log_dir = resolve_log_dir(&plan.updates, &base);
+    let log_path = log_dir.join(format_play_log_filename(local_timestamp()));
+    larp_core::logging::open_log_file(&log_path)
+        .with_context(|| format!("opening session log {}", log_path.display()))?;
+
+    let stamp = build_stamp();
+    let console_label = if matches!(plan.console, Some(Console::SeriesS)) {
+        "series-s"
+    } else {
+        "series-x"
+    };
+    let switches = summarize_switches(args, &plan.updates);
+    let header = format!("# version={stamp} console={console_label} build=release switches: {switches}");
+    larp_core::logging::write_log_line(&header);
+
+    // Keep explicit `Log: <path>` line on stdout for MiniVI-Launcher & GTAVI-Bench.
+    println!("{stamp} | Log: {}", log_path.display());
+
+    if let Some(live) = &plan.live_file {
+        let _ = LIVE_FILE_PATH.set(live.clone());
+        let _ = LIVE_HEADER.set(format!("version={stamp}\nconsole={console_label}\nlog={}", log_path.display()));
+        write_live_snapshot("starting");
+        larp_hle::on_every_report(on_live_report);
+    }
+
+    Ok(plan)
+}
+
+/// Resolves the target executable for `play`, checking `--exe`, `LARP_GAME_DIR`,
+/// or `<VICTORY_HOME>/game-dir.txt`.
+pub fn resolve_play_exe(args: &PlayArgs) -> Result<PathBuf> {
+    if let Some(exe) = &args.exe {
+        return Ok(exe.clone());
+    }
+    if let Some(dir) = std::env::var_os("LARP_GAME_DIR").filter(|s| !s.is_empty()) {
+        let dir = PathBuf::from(dir);
+        if dir.is_file() {
+            return Ok(dir);
+        }
+        if let Some(found) = first_manifest_executable(&dir) {
+            return Ok(found);
+        }
+        bail!("LARP_GAME_DIR ({}) does not name an executable or MicrosoftGame.config target", dir.display());
+    }
+    if let Some(home) = victory_home_dir(&std::env::vars().collect()) {
+        let game_dir_txt = home.join("game-dir.txt");
+        if let Ok(raw) = std::fs::read_to_string(&game_dir_txt) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                if p.is_file() {
+                    return Ok(p);
+                }
+                if let Some(found) = first_manifest_executable(&p) {
+                    return Ok(found);
+                }
+            }
+        }
+    }
+    bail!(
+        "no title executable specified and LARP_GAME_DIR / VICTORY_HOME game-dir.txt resolved none"
+    )
+}
+
+fn first_manifest_executable(dir: &Path) -> Option<PathBuf> {
+    let manifest = std::fs::read_to_string(dir.join("MicrosoftGame.config")).ok()?;
+    let needle = "Name=\"";
+    let start = manifest.find("<Executable")?.checked_add(1)?;
+    let attr = manifest[start..].find(needle)? + start + needle.len();
+    let end = manifest[attr..].find('"')? + attr;
+    let exe_name = manifest[attr..end].trim();
+    (!exe_name.is_empty()).then(|| dir.join(exe_name))
+}
+
+/// Pure planner translating `--set`, `VICTORY_*`, and `play` flags cleanly.
+pub fn build_play_plan(args: &PlayArgs, base_env: &BTreeMap<String, String>) -> Result<PlayPlan> {
+    let mut working = base_env.clone();
+    let mut explicit_set = BTreeMap::new();
+
+    for item in &args.sets {
+        let Some((k, v)) = item.split_once('=') else {
+            bail!("invalid --set argument '{item}': expected KEY=VAL");
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            bail!("invalid --set argument '{item}': empty variable name");
+        }
+        let val = v.trim();
+        working.insert(key.to_owned(), val.to_owned());
+        explicit_set.insert(key.to_owned(), val.to_owned());
+    }
+
+    let mut translated = translate_victory_vars(&working);
+    for (k, v) in &translated {
+        working.insert(k.clone(), v.clone());
+    }
+
+    // Apply CLI flags; explicit `LARP_*` passed via base env or `--set` wins for `LARP_UPSCALER`.
+    if let Some(res) = args.res.as_deref()
+        && let Some((larp_res, implied_scale)) = map_resolution_preset(res)?
+    {
+        if !base_env.contains_key("LARP_RESOLUTION") && !explicit_set.contains_key("LARP_RESOLUTION")
+        {
+            translated.insert("LARP_RESOLUTION".to_owned(), larp_res.to_owned());
+        }
+        if let Some(scale) = implied_scale
+            && args.dlss.is_none()
+            && !base_env.contains_key("LARP_UPSCALER_SCALE")
+            && !explicit_set.contains_key("LARP_UPSCALER_SCALE")
+        {
+            translated.insert("LARP_UPSCALER_SCALE".to_owned(), scale.to_owned());
+        }
+    }
+
+    if let Some(dlss) = args.dlss.as_deref() {
+        let (upscaler, scale) = map_dlss_mode(dlss)?;
+        if !base_env.contains_key("LARP_UPSCALER") && !explicit_set.contains_key("LARP_UPSCALER") {
+            translated.insert("LARP_UPSCALER".to_owned(), upscaler.to_owned());
+        }
+        if let Some(scale) = scale
+            && !base_env.contains_key("LARP_UPSCALER_SCALE")
+            && !explicit_set.contains_key("LARP_UPSCALER_SCALE")
+        {
+            translated.insert("LARP_UPSCALER_SCALE".to_owned(), scale.to_owned());
+        }
+    }
+
+    if let Some(fg) = args.framegen.as_deref() {
+        let mapped = map_framegen_multiplier(fg)?;
+        if !base_env.contains_key("LARP_FRAME_GENERATION")
+            && !explicit_set.contains_key("LARP_FRAME_GENERATION")
+        {
+            translated.insert("LARP_FRAME_GENERATION".to_owned(), mapped.to_owned());
+        }
+    } else if args.framegen_ready
+        && !base_env.contains_key("LARP_FRAME_GENERATION")
+        && !explicit_set.contains_key("LARP_FRAME_GENERATION")
+    {
+        // Keep hooks prepared; if upscaler wasn't forced off, leave generation ready at off unless set.
+        translated
+            .entry("LARP_FRAME_GENERATION".to_owned())
+            .or_insert_with(|| "off".to_owned());
+    }
+
+    if let Some(fg_type) = args.fg_type.as_deref()
+        && let Some(mapped) = map_fg_backend(fg_type)?
+        && !base_env.contains_key("LARP_FRAME_GENERATOR")
+        && !explicit_set.contains_key("LARP_FRAME_GENERATOR")
+    {
+        translated.insert("LARP_FRAME_GENERATOR".to_owned(), mapped.to_owned());
+    }
+
+    if let Some(fps) = args.fps {
+        if !(1..=1000).contains(&fps) {
+            bail!("invalid --fps '{fps}': expected 1..=1000");
+        }
+        if !base_env.contains_key("LARP_FRAME_RATE") && !explicit_set.contains_key("LARP_FRAME_RATE")
+        {
+            translated.insert("LARP_FRAME_RATE".to_owned(), fps.to_string());
+        }
+    }
+
+    if args.preload
+        && !base_env.contains_key("LARP_PRELOAD")
+        && !explicit_set.contains_key("LARP_PRELOAD")
+    {
+        translated.insert("LARP_PRELOAD".to_owned(), "1".to_owned());
+    }
+
+    // Include explicit `--set` entries so caller applies them uniformly alongside translated vars.
+    let mut updates = translated;
+    for (k, v) in explicit_set {
+        updates.insert(k, v);
+    }
+
+    let keys_file = updates
+        .get("LARP_KEYS_FILE")
+        .or_else(|| base_env.get("LARP_KEYS_FILE"))
+        .or_else(|| updates.get("VICTORY_KEYS_FILE"))
+        .or_else(|| base_env.get("VICTORY_KEYS_FILE"))
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let live_file = updates
+        .get("LARP_LIVE_FILE")
+        .or_else(|| base_env.get("LARP_LIVE_FILE"))
+        .or_else(|| updates.get("VICTORY_LIVE_FILE"))
+        .or_else(|| base_env.get("VICTORY_LIVE_FILE"))
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+
+    let console = if args.series_s {
+        Some(Console::SeriesS)
+    } else if args
+        .res
+        .as_deref()
+        .is_some_and(|r| matches!(r.trim().to_ascii_lowercase().as_str(), "4k" | "2160p" | "3840x2160"))
+    {
+        Some(Console::SeriesX)
+    } else {
+        None
+    };
+
+    Ok(PlayPlan {
+        console,
+        stream_budget: args.stream_budget,
+        card_budget: args.card_budget,
+        updates,
+        keys_file,
+        live_file,
+    })
+}
+
+/// Translates `VICTORY_*` variables in `env` into `LARP_*` equivalents whenever
+/// the corresponding explicit `LARP_*` variable is not already present (non-empty).
+pub fn translate_victory_vars(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let has_larp = |k: &str| env.get(k).is_some_and(|v| !v.trim().is_empty());
+    let get_vic = |k: &str| env.get(k).map(|s| s.trim()).filter(|s| !s.is_empty());
+
+    // Direct 1:1 non-empty string mappings.
+    for (vic, larp) in [
+        ("VICTORY_LOG", "LARP_LOG"),
+        ("VICTORY_CACHE_DIR", "LARP_CACHE_DIR"),
+        ("VICTORY_DATA_DIR", "LARP_DATA_DIR"),
+        ("VICTORY_ADAPTER", "LARP_ADAPTER"),
+        ("VICTORY_RESTART_EXIT_CODE", "LARP_RESTART_EXIT_CODE"),
+        ("VICTORY_KEYS_FILE", "LARP_KEYS_FILE"),
+        ("VICTORY_LIVE_FILE", "LARP_LIVE_FILE"),
+    ] {
+        if !has_larp(larp)
+            && let Some(val) = get_vic(vic)
+        {
+            out.insert(larp.to_owned(), val.to_owned());
+        }
+    }
+
+    if !has_larp("LARP_OVERLAY_SETTINGS_HINT")
+        && let Some(menu_file) = get_vic("VICTORY_MENU_FILE")
+    {
+        // Retain explicit marker reference for diagnostic inspection & bench detection.
+        out.insert("LARP_OVERLAY_SETTINGS_HINT".to_owned(), menu_file.to_owned());
+    }
+
+    // Boolean flag mappings (`1`/`0`).
+    for (vic, larp) in [
+        ("VICTORY_OVERLAY", "LARP_PERF_OVERLAY"),
+        ("VICTORY_SKIP_BINK", "LARP_SKIP_BINK"),
+        ("VICTORY_NO_CONSOLE", "LARP_NO_CONSOLE"),
+    ] {
+        if !has_larp(larp)
+            && let Some(val) = get_vic(vic).and_then(parse_bool_flag)
+        {
+            out.insert(larp.to_owned(), if val { "1" } else { "0" }.to_owned());
+        }
+    }
+
+    if !has_larp("LARP_D3D12_DRED")
+        && get_vic("VICTORY_D3D12_DRED").and_then(parse_bool_flag) == Some(true)
+    {
+        out.insert("LARP_D3D12_DRED".to_owned(), "1".to_owned());
+    }
+
+    if !has_larp("LARP_DISPLAY_MODE")
+        && let Some(mode) = get_vic("VICTORY_FULLSCREEN")
+    {
+        let normalized = match mode.to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" | "borderless" | "borderless-fullscreen"
+            | "borderless_fullscreen" => Some("borderless"),
+            "fullscreen" | "exclusive" => Some("fullscreen"),
+            "0" | "false" | "no" | "off" | "windowed" => Some("windowed"),
+            _ => None,
+        };
+        if let Some(mode_val) = normalized {
+            out.insert("LARP_DISPLAY_MODE".to_owned(), mode_val.to_owned());
+        }
+    }
+
+    if !has_larp("LARP_HW_RT") {
+        let hw_rt = get_vic("VICTORY_HW_RT").and_then(parse_bool_flag);
+        let rays = get_vic("VICTORY_RAYS").map(|raw| {
+            parse_bool_flag(raw).unwrap_or_else(|| {
+                matches!(
+                    raw.to_ascii_lowercase().as_str(),
+                    "full" | "min" | "hw" | "sw"
+                )
+            })
+        });
+        if hw_rt == Some(false) || (hw_rt.is_none() && rays == Some(false)) {
+            out.insert("LARP_HW_RT".to_owned(), "0".to_owned());
+        } else if hw_rt == Some(true) || rays == Some(true) {
+            out.insert("LARP_HW_RT".to_owned(), "1".to_owned());
+        }
+    }
+
+    out
+}
+
+fn parse_bool_flag(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn map_resolution_preset(preset: &str) -> Result<Option<(&'static str, Option<&'static str>)>> {
+    let lower = preset.trim().to_ascii_lowercase();
+    let mapped = match lower.as_str() {
+        "4k" | "2160p" | "3840x2160" => ("3840x2160", None),
+        "3440x1440" | "ultrawide" => ("3440x1440", None),
+        "1440p" | "1440" | "2560x1440" => ("2560x1440", None),
+        "1080to1440" => ("2560x1440", Some("0.75")),
+        "1080p" | "1080" | "1920x1080" => ("1920x1080", None),
+        "936p" | "936" | "900p" | "900" | "1664x936" => ("1664x936", None),
+        "720p" | "720" | "1280x720" => ("1280x720", None),
+        _ => bail!(
+            "unsupported --res '{preset}': expected 4k, 1440p, 1080to1440, 1080p, 900p, 720p, or supported WxH"
+        ),
+    };
+    Ok(Some(mapped))
+}
+
+fn map_dlss_mode(mode: &str) -> Result<(&'static str, Option<&'static str>)> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "off" => Ok(("off", None)),
+        "dlaa" | "native" => Ok(("dlss", Some("1.0"))),
+        "ultra-quality" | "ultra_quality" | "ultraquality" => Ok(("dlss", Some("0.77"))),
+        "quality" => Ok(("dlss", Some("0.6667"))),
+        "balanced" => Ok(("dlss", Some("0.58"))),
+        "performance" | "perf" => Ok(("dlss", Some("0.5"))),
+        "ultra-performance" | "ultra_performance" | "ultraperformance" => {
+            Ok(("dlss", Some("0.3333")))
+        }
+        _ => bail!(
+            "unsupported --dlss '{mode}': expected dlaa, ultra-quality, quality, balanced, performance, ultra-performance, or off"
+        ),
+    }
+}
+
+fn map_framegen_multiplier(raw: &str) -> Result<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" => Ok("off"),
+        "2" | "2x" => Ok("2x"),
+        "3" | "3x" => Ok("3x"),
+        "4" | "4x" | "5" | "5x" | "6" | "6x" => Ok("4x"),
+        _ => bail!("unsupported --framegen '{raw}': expected off, 2, 3, or 4 (up to 6)"),
+    }
+}
+
+fn map_fg_backend(raw: &str) -> Result<Option<&'static str>> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(None),
+        "dlss" => Ok(Some("dlss")),
+        "fsr" => Ok(Some("fsr")),
+        "mvfg" => Ok(Some("mvfg")),
+        "ditto" | "dittosr" => Ok(Some("ditto")),
+        _ => bail!("unsupported --fg-type '{raw}': expected auto, dlss, fsr, mvfg, or ditto"),
+    }
+}
+
+fn victory_home_dir(env: &BTreeMap<String, String>) -> Option<PathBuf> {
+    if let Some(home) = env.get("VICTORY_HOME").filter(|s| !s.trim().is_empty()) {
+        return Some(PathBuf::from(home.trim()));
+    }
+    env.get("LOCALAPPDATA")
+        .filter(|s| !s.trim().is_empty())
+        .map(|local| PathBuf::from(local.trim()).join("victory"))
+}
+
+fn resolve_log_dir(updates: &BTreeMap<String, String>, base: &BTreeMap<String, String>) -> PathBuf {
+    let mut merged = base.clone();
+    for (k, v) in updates {
+        merged.insert(k.clone(), v.clone());
+    }
+    if let Some(home) = victory_home_dir(&merged) {
+        return home.join("logs");
+    }
+    if let Some(data_dir) = merged.get("LARP_DATA_DIR").filter(|s| !s.trim().is_empty()) {
+        return PathBuf::from(data_dir.trim()).join("logs");
+    }
+    PathBuf::from("logs")
+}
+
+/// Formats `minivi-play-YYYYMMDD-HHMMSS.log`.
+pub fn format_play_log_filename(ts: LocalTimestamp) -> String {
+    format!(
+        "minivi-play-{:04}{:02}{:02}-{:02}{:02}{:02}.log",
+        ts.year, ts.month, ts.day, ts.hour, ts.minute, ts.second
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalTimestamp {
+    pub year: u16,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+}
+
+#[cfg(windows)]
+fn local_timestamp() -> LocalTimestamp {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+    let mut st = SYSTEMTIME {
+        wYear: 0,
+        wMonth: 0,
+        wDayOfWeek: 0,
+        wDay: 0,
+        wHour: 0,
+        wMinute: 0,
+        wSecond: 0,
+        wMilliseconds: 0,
+    };
+    // SAFETY: valid mutable pointer to stack SYSTEMTIME struct.
+    unsafe { GetLocalTime(&mut st) };
+    LocalTimestamp {
+        year: st.wYear,
+        month: st.wMonth as u8,
+        day: st.wDay as u8,
+        hour: st.wHour as u8,
+        minute: st.wMinute as u8,
+        second: st.wSecond as u8,
+    }
+}
+
+#[cfg(not(windows))]
+fn local_timestamp() -> LocalTimestamp {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let days = secs.div_euclid(86_400) + 719_468;
+    let rem = secs.rem_euclid(86_400);
+    let era = if days >= 0 { days } else { days - 146_096 } / 146_097;
+    let doe = (days - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y + i64::from(m <= 2);
+    LocalTimestamp {
+        year: y as u16,
+        month: m as u8,
+        day: d as u8,
+        hour: (rem / 3600) as u8,
+        minute: ((rem % 3600) / 60) as u8,
+        second: (rem % 60) as u8,
+    }
+}
+
+fn summarize_switches(args: &PlayArgs, updates: &BTreeMap<String, String>) -> String {
+    let mut parts = Vec::new();
+    if args.series_s {
+        parts.push("series-s".to_owned());
+    }
+    if let Some(r) = &args.res {
+        parts.push(format!("res={r}"));
+    }
+    if let Some(d) = &args.dlss {
+        parts.push(format!("dlss={d}"));
+    }
+    if let Some(fg) = &args.framegen {
+        parts.push(format!("framegen={fg}"));
+    } else if args.framegen_ready {
+        parts.push("framegen-ready".to_owned());
+    }
+    if let Some(ft) = &args.fg_type {
+        parts.push(format!("fg-type={ft}"));
+    }
+    if let Some(fps) = args.fps {
+        parts.push(format!("fps={fps}"));
+    }
+    if args.preload {
+        parts.push("preload".to_owned());
+    }
+    if let Some(sb) = args.stream_budget {
+        parts.push(format!("stream-budget={sb}"));
+    }
+    for (k, v) in updates {
+        if k.starts_with("LARP_") && k != "LARP_OVERLAY_SETTINGS_HINT" {
+            parts.push(format!("{k}={v}"));
+        }
+    }
+    parts.push("victory-settings.txt".to_owned());
+    parts.join(" ")
+}
+
+fn maybe_convert_keys_file(path: &Path) -> Result<Option<PathBuf>> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Ok(None);
+    };
+    let converted = convert_keys_file_to_input_script(&text);
+    if converted.trim().is_empty() {
+        return Ok(None);
+    }
+    let script_path =
+        std::env::temp_dir().join(format!("minivi-keys-{}.script", std::process::id()));
+    std::fs::write(&script_path, converted)
+        .with_context(|| format!("writing converted input script {}", script_path.display()))?;
+    Ok(Some(script_path))
+}
+
+/// Converts a MiniVI `VICTORY_KEYS_FILE` into `larp`'s `LARP_INPUT_SCRIPT` format.
+/// Lines already using `larp` (`<t>s ...` / `f<frame> ...`) pass through unchanged.
+pub fn convert_keys_file_to_input_script(text: &str) -> String {
+    let mut out = String::from("# Generated from VICTORY_KEYS_FILE\n");
+    let mut cursor_s = 0.0_f64;
+
+    for raw in text.lines() {
+        let line = raw.split(['#', ';']).next().unwrap_or_default().trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(first) = parts.next() else {
+            continue;
+        };
+        let lower_first = first.to_ascii_lowercase();
+        let is_larp_when = (lower_first.ends_with('s')
+            && lower_first[..lower_first.len() - 1].parse::<f64>().is_ok())
+            || (lower_first.starts_with('f') && lower_first[1..].parse::<u64>().is_ok());
+        if is_larp_when {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        if lower_first == "wait" || lower_first == "sleep" {
+            if let Some(secs) = parts.next().and_then(|s| s.parse::<f64>().ok())
+                && secs >= 0.0
+            {
+                cursor_s += secs;
+            }
+            continue;
+        }
+        if let Some(btn) = map_key_token(first) {
+            let hold_s = parts
+                .next()
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| *v > 0.0)
+                .unwrap_or(0.15);
+            let after_s = parts
+                .next()
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| *v >= 0.0)
+                .unwrap_or(hold_s + 0.25);
+            let hold_ms = (hold_s * 1000.0).round() as u64;
+            out.push_str(&format!("{cursor_s:.3}s press {btn} {hold_ms}\n"));
+            cursor_s += after_s;
+        }
+    }
+
+    out
+}
+
+fn map_key_token(tok: &str) -> Option<&'static str> {
+    match tok.trim().to_ascii_uppercase().as_str() {
+        "A" | "ENTER" | "RETURN" | "SPACE" => Some("A"),
+        "B" | "ESC" | "ESCAPE" | "BACK" => Some("B"),
+        "X" => Some("X"),
+        "Y" => Some("Y"),
+        "MENU" | "START" => Some("MENU"),
+        "VIEW" | "SELECT" | "TAB" => Some("VIEW"),
+        "UP" | "DPAD_UP" => Some("UP"),
+        "DOWN" | "DPAD_DOWN" => Some("DOWN"),
+        "LEFT" | "DPAD_LEFT" => Some("LEFT"),
+        "RIGHT" | "DPAD_RIGHT" => Some("RIGHT"),
+        "LB" | "L1" | "LEFT_SHOULDER" => Some("LEFT_SHOULDER"),
+        "RB" | "R1" | "RIGHT_SHOULDER" => Some("RIGHT_SHOULDER"),
+        "LS" | "L3" | "LEFT_STICK" => Some("LEFT_STICK"),
+        "RS" | "R3" | "RIGHT_STICK" => Some("RIGHT_STICK"),
+        _ => None,
+    }
+}
+
+fn on_live_report() {
+    write_live_snapshot("running");
+}
+
+fn write_live_snapshot(status: &str) {
+    let Some(path) = LIVE_FILE_PATH.get() else {
+        return;
+    };
+    let header = LIVE_HEADER.get().map(String::as_str).unwrap_or("");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let payload = format!("{header}\nstatus={status}\nupdated_unix={now}\n");
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, payload);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(subcommand)]
+        cmd: TestCmd,
+    }
+
+    #[derive(clap::Subcommand)]
+    enum TestCmd {
+        Play(PlayArgs),
+    }
+
+    fn base_args() -> PlayArgs {
+        let TestCmd::Play(args) = TestCli::parse_from(["MiniVI", "play", "C:\\title\\app.exe"]).cmd;
+        args
+    }
+
+    #[test]
+    fn parses_all_minivi_launcher_and_bench_flags() {
+        let parsed = TestCli::try_parse_from([
+            "MiniVI",
+            "play",
+            "C:\\game\\title.exe",
+            "--series-s",
+            "--res",
+            "1440p",
+            "--dlss",
+            "quality",
+            "--framegen",
+            "2",
+            "--fg-type",
+            "dlss",
+            "--fps",
+            "60",
+            "--preload",
+            "--stream-budget",
+            "2500",
+            "--set",
+            "VICTORY_HW_RT=1",
+            "--set",
+            "VICTORY_OVERLAY=1",
+            "--",
+            "-arg1",
+        ])
+        .expect("parse MiniVI play");
+        let TestCmd::Play(a) = parsed.cmd;
+        assert_eq!(a.exe.as_deref(), Some(Path::new("C:\\game\\title.exe")));
+        assert!(a.series_s);
+        assert_eq!(a.res.as_deref(), Some("1440p"));
+        assert_eq!(a.dlss.as_deref(), Some("quality"));
+        assert_eq!(a.framegen.as_deref(), Some("2"));
+        assert_eq!(a.fg_type.as_deref(), Some("dlss"));
+        assert_eq!(a.fps, Some(60));
+        assert!(a.preload);
+        assert_eq!(a.stream_budget, Some(2500));
+        assert_eq!(
+            a.sets,
+            vec!["VICTORY_HW_RT=1".to_owned(), "VICTORY_OVERLAY=1".to_owned()]
+        );
+        assert_eq!(a.title_args, vec!["-arg1".to_owned()]);
+    }
+
+    #[test]
+    fn translates_all_victory_env_vars_without_overriding_explicit_larp() {
+        let mut env = BTreeMap::new();
+        env.insert("VICTORY_HW_RT".into(), "0".into());
+        env.insert("VICTORY_RAYS".into(), "0".into());
+        env.insert("VICTORY_FULLSCREEN".into(), "1".into());
+        env.insert("VICTORY_OVERLAY".into(), "1".into());
+        env.insert("VICTORY_CACHE_DIR".into(), "C:\\vcache".into());
+        env.insert("VICTORY_DATA_DIR".into(), "C:\\vdata".into());
+        env.insert("VICTORY_ADAPTER".into(), "RTX 4060".into());
+        env.insert("VICTORY_SKIP_BINK".into(), "1".into());
+        env.insert("VICTORY_D3D12_DRED".into(), "1".into());
+        env.insert("VICTORY_LOG".into(), "info,larp=debug".into());
+        env.insert("VICTORY_NO_CONSOLE".into(), "1".into());
+        env.insert("VICTORY_RESTART_EXIT_CODE".into(), "42".into());
+        env.insert("VICTORY_KEYS_FILE".into(), "keys.txt".into());
+        env.insert("VICTORY_LIVE_FILE".into(), "live.txt".into());
+
+        // Explicit LARP_* wins over VICTORY_*
+        env.insert("LARP_ADAPTER".into(), "explicit-adapter".into());
+
+        let out = translate_victory_vars(&env);
+        assert_eq!(out.get("LARP_HW_RT").map(String::as_str), Some("0"));
+        assert_eq!(out.get("LARP_DISPLAY_MODE").map(String::as_str), Some("borderless"));
+        assert_eq!(out.get("LARP_PERF_OVERLAY").map(String::as_str), Some("1"));
+        assert_eq!(out.get("LARP_CACHE_DIR").map(String::as_str), Some("C:\\vcache"));
+        assert_eq!(out.get("LARP_DATA_DIR").map(String::as_str), Some("C:\\vdata"));
+        assert!(!out.contains_key("LARP_ADAPTER"), "explicit LARP_ADAPTER must win");
+        assert_eq!(out.get("LARP_SKIP_BINK").map(String::as_str), Some("1"));
+        assert_eq!(out.get("LARP_D3D12_DRED").map(String::as_str), Some("1"));
+        assert_eq!(out.get("LARP_LOG").map(String::as_str), Some("info,larp=debug"));
+        assert_eq!(out.get("LARP_NO_CONSOLE").map(String::as_str), Some("1"));
+        assert_eq!(out.get("LARP_RESTART_EXIT_CODE").map(String::as_str), Some("42"));
+        assert_eq!(out.get("LARP_KEYS_FILE").map(String::as_str), Some("keys.txt"));
+        assert_eq!(out.get("LARP_LIVE_FILE").map(String::as_str), Some("live.txt"));
+    }
+
+    #[test]
+    fn set_victory_vars_and_cli_flags_build_expected_plan() {
+        let TestCmd::Play(args) = TestCli::parse_from([
+            "MiniVI",
+            "play",
+            "title.exe",
+            "--series-s",
+            "--res",
+            "1080to1440",
+            "--dlss",
+            "balanced",
+            "--framegen",
+            "4",
+            "--fg-type",
+            "fsr",
+            "--fps",
+            "40",
+            "--preload",
+            "--set",
+            "VICTORY_HW_RT=1",
+            "--set",
+            "VICTORY_CACHE_DIR=C:\\custom_cache",
+        ])
+        .cmd;
+        let base = BTreeMap::new();
+        let plan = build_play_plan(&args, &base).expect("plan");
+        assert_eq!(plan.console, Some(Console::SeriesS));
+        assert_eq!(plan.updates.get("LARP_RESOLUTION").map(String::as_str), Some("2560x1440"));
+        assert_eq!(plan.updates.get("LARP_UPSCALER").map(String::as_str), Some("dlss"));
+        assert_eq!(plan.updates.get("LARP_UPSCALER_SCALE").map(String::as_str), Some("0.58"));
+        assert_eq!(plan.updates.get("LARP_FRAME_GENERATION").map(String::as_str), Some("4x"));
+        assert_eq!(plan.updates.get("LARP_FRAME_GENERATOR").map(String::as_str), Some("fsr"));
+        assert_eq!(plan.updates.get("LARP_FRAME_RATE").map(String::as_str), Some("40"));
+        assert_eq!(plan.updates.get("LARP_PRELOAD").map(String::as_str), Some("1"));
+        assert_eq!(plan.updates.get("LARP_HW_RT").map(String::as_str), Some("1"));
+        assert_eq!(
+            plan.updates.get("LARP_CACHE_DIR").map(String::as_str),
+            Some("C:\\custom_cache")
+        );
+    }
+
+    #[test]
+    fn explicit_larp_in_set_prevents_dlss_upscaler_overwrite() {
+        let mut args = base_args();
+        args.dlss = Some("quality".to_owned());
+        args.sets = vec!["LARP_UPSCALER=fsr".to_owned()];
+        let plan = build_play_plan(&args, &BTreeMap::new()).expect("plan");
+        assert_eq!(plan.updates.get("LARP_UPSCALER").map(String::as_str), Some("fsr"));
+        assert_eq!(plan.updates.get("LARP_UPSCALER_SCALE").map(String::as_str), Some("0.6667"));
+    }
+
+    #[test]
+    fn converts_victory_keys_file_and_formats_log_name() {
+        let script = convert_keys_file_to_input_script("# intro skip\nwait 2.0\nA 0.2 1.0\nSTART 0.1 0.5\n5.0s press X 100\n");
+        assert!(script.contains("2.000s press A 200"));
+        assert!(script.contains("3.000s press MENU 100"));
+        assert!(script.contains("5.0s press X 100"));
+
+        let name = format_play_log_filename(LocalTimestamp {
+            year: 2026,
+            month: 12,
+            day: 5,
+            hour: 23,
+            minute: 45,
+            second: 7,
+        });
+        assert_eq!(name, "minivi-play-20261205-234507.log");
+    }
+}

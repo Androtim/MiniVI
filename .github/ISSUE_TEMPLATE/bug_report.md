@@ -21,8 +21,8 @@ assignees: ''
 - **Ray Tracing:** `off` / `on` (`-RayTracing`)
 - **Upscaling:** `off` / `DLSS <mode>` / `title upscaler`
 - **Frame Generation:** `off` / `DLSS 2x..6x` / `FSR 3 2x`
-- **Launcher Command / Preset & Custom `VICTORY_*` Env Vars:** 
-- **Shader Cache State:** warmed (`victory shaders`) / first-run
+- **Launcher Command / Preset & Custom `VICTORY_*` / `LARP_*` Env Vars:** 
+- **Shader Cache State:** warmed (`MiniVI.exe shaders`) / first-run
 
 ## Observed Telemetry & Logs
 - **Base FPS (without Frame Gen):** 

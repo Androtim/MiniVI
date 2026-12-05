@@ -1,4 +1,4 @@
-# Asset policy (rule #1)
+﻿# Asset policy (rule #1)
 
 **Zero executables, asset archives, keys, or binary artifacts are included in this repository.**
 Derived runtime artifacts are generated locally on the host machine outside the repository.

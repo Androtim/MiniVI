@@ -10,28 +10,33 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-// (The translator's one file is 570 KiB of source.)
-const MAX_FILE_SIZE: usize = 640 * 1024;
+// Non-shader source files stay capped at 768 KiB (`larp-gpu/src/host.rs` is ~656 KiB);
+// hand-written HLSL replacement shaders in `shaders/replace/` may reach 4 MiB.
+const MAX_FILE_SIZE: usize = 768 * 1024;
+const MAX_SHADER_REPLACE_SIZE: usize = 4 * 1024 * 1024;
 const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
-    "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh", "py",
+    "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh",
+    "py", "cpp", "h", "def", "views", "interface", "ini", "ftl",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
     ".gitattributes",
     ".editorconfig",
+    ".larp-root",
     ".victory-root",
     "pre-commit",
     "LICENSE",
     "LICENSE-MIT",
     "LICENSE-APACHE",
+    "NOTICE",
     "bindings.ini",
 ];
 
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.
 const EXCEPTIONS: &[(&str, &str)] = &[(
-    "crates/victory-formats/src/bcpack-tables.bin",
+    "crates/larp-formats/src/bcpack-tables.bin",
     "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
 )];
 
@@ -156,9 +161,14 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     if !allowed {
         problems.push("file type not on the allowlist".to_owned());
     }
-    if content.len() > MAX_FILE_SIZE {
+    let max_size = if path.starts_with("shaders/replace/") && ext.as_deref() == Some("hlsl") {
+        MAX_SHADER_REPLACE_SIZE
+    } else {
+        MAX_FILE_SIZE
+    };
+    if content.len() > max_size {
         problems.push(format!(
-            "{} bytes exceeds the {MAX_FILE_SIZE}-byte limit",
+            "{} bytes exceeds the {max_size}-byte limit",
             content.len()
         ));
     }
@@ -234,6 +244,20 @@ fn clean_room_text_problems(text: &str) -> Vec<String> {
         (&["gta", " 6"], Boundary::AsciiAlnum, "retail title identifier"),
         (&["gta", " vi"], Boundary::AsciiAlnum, "retail title identifier"),
         (&["1.0.2.", "1"], Boundary::AsciiDigit, "hardcoded retail build version"),
+        (&["leon", "ida"], Boundary::AsciiAlnum, "retail location name"),
+        (&["vice ", "city"], Boundary::AsciiAlnum, "retail location name"),
+        (&["supply your ", "own"], Boundary::Any, "non-clean-room wording"),
+        (&["your own ", "copy"], Boundary::Any, "non-clean-room wording"),
+        (&["user's ", "dump"], Boundary::Any, "non-clean-room dump wording"),
+        (&["your ", "dump"], Boundary::Any, "non-clean-room dump wording"),
+        (&["game ", "dump"], Boundary::Any, "non-clean-room dump wording"),
+        (&["title ", "dump"], Boundary::Any, "non-clean-room dump wording"),
+        (&["appdata", "0.rpf"], Boundary::Any, "retail archive filename"),
+        (&["ttdb_", "graphics"], Boundary::Any, "retail asset filename"),
+        (&["story000", "_restofworld"], Boundary::Any, "retail archive filename"),
+        (&["c:\\users\\", "androtim"], Boundary::Any, "local Windows user path"),
+        (&["c:/users/", "androtim"], Boundary::Any, "local Windows user path"),
+        (&["c:\\path\\", "to\\"], Boundary::Any, "placeholder Windows path"),
     ];
     let lower = text.to_ascii_lowercase();
     let mut problems = Vec::new();
@@ -313,9 +337,19 @@ mod tests {
             "extension not allowed"
         );
         assert!(
-            !check("a.rs", &vec![b'a'; 600 * 1024]).is_empty(),
+            !check("a.rs", &vec![b'x'; 800 * 1024]).is_empty(),
             "too big"
         );
+        assert!(
+            !check(
+                "a.rs",
+                &(0..800 * 1024).map(|i| b'a' + (i % 13) as u8).collect::<Vec<u8>>()
+            )
+            .is_empty(),
+            "exceeds 768 KiB"
+        );
+        assert!(check(".larp-root", b"").is_empty());
+        assert!(check("apps/larp/agility-gnu.def", b"EXPORTS\n").is_empty());
     }
 
     #[test]
@@ -380,6 +414,9 @@ mod tests {
             ["See ", "gta", " 6", "!"].concat(),
             ["See ", "GTA", " VI", "."].concat(),
             ["build ", "1.0.2.", "1", " only"].concat(),
+            ["supply your ", "own files"].concat(),
+            ["user's ", "dump"].concat(),
+            ["In ", "Leon", "ida"].concat(),
         ] {
             assert!(!check("docs/note.md", bad.as_bytes()).is_empty(), "expected reject: {bad}");
         }

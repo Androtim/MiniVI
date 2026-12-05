@@ -1,0 +1,36 @@
+MiniVI — Third-Party & Upstream Notices
+======================================
+
+MiniVI is distributed under the GNU General Public License, version 3 or later
+(GPL-3.0-or-later). See LICENSE for the full license text.
+
+Upstream Foundations & Attributions
+-----------------------------------
+
+1. gamingwithhomie/larp (commit f782a04)
+   - License: GPL-3.0-or-later
+   - Repository: https://github.com/gamingwithhomie/larp
+   - Contribution: Core v2 runtime workspace (`apps/larp`, `crates/larp-*`,
+     `shaders/`, `locales/`), UMA heap-feed / tiled-resource / pooled-texture /
+     disk-backed PSO release architecture, DXR hardware ray tracing translation,
+     DLSS / FSR / DittoSR / Streamline backends, F9/F10 overlay UI, HID input,
+     and HLSL replacement shaders.
+
+2. CNF / initial `larp` (`1c2a608`) and Darner contributors
+   - License: GPL-3.0-or-later
+   - Contribution: Base Xbox Series compatibility layer design, DualSense HID
+     and trigger integration, button-prompt replacement, NVIDIA profile helper
+     (`nv-profile`), HDR10, and GPU driver crash workarounds.
+
+3. VIctory & MiniVI Contributors (v1 & v2 Compatibility)
+   - License: GPL-3.0-or-later
+   - Contribution: Clean-room asset policy tooling (`xtask`, `docs/asset-policy.md`),
+     MiniVI CLI (`play`) & `VICTORY_*` environment translation layer, single-file
+     embedded `shader-replace` packaging, PE32+ release verification, and
+     MiniVI-Launcher / GTAVI-Bench integration.
+
+Third-Party Code Included in Source Tree
+----------------------------------------
+
+- Direct3D 12 Memory Allocator (D3D12MA) by AMD (`crates/larp-gpu/d3d12ma/`):
+  MIT License (see header in `crates/larp-gpu/d3d12ma/D3D12MemAlloc.h`).
