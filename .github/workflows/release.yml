@@ -158,12 +158,13 @@ jobs:
         run: |
           $tag = $env:GITHUB_REF_NAME
           $isPrerelease = $tag.Contains('-')
-          $warningBanner = @"
+          $warningBanner = @'
           > [!WARNING]
           > **Experimental Pre-Release / Test Build — NOT for general use.** Normal users should stay on the latest stable release.
 
-          "@
-          $releases = gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=30" | ConvertFrom-Json
+          '@
+          $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          $releases = gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $draft = $releases | Where-Object { $_.tag_name -eq $tag -and $_.draft -eq $true } | Select-Object -First 1
           if ($draft) {
@@ -176,34 +177,36 @@ jobs:
               $existingBody = [string]$draft.body
               if ($existingBody -notmatch 'Experimental Pre-Release / Test Build') {
                 $updatedBody = $warningBanner + $existingBody
-                $editArgs += @('--notes', $updatedBody)
+                Set-Content -Path $notesFile -Value $updatedBody -Encoding utf8 -NoNewline
+                $editArgs += @('--notes-file', $notesFile)
               }
             }
             & gh @editArgs
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             exit 0
           }
-          $notes = @"
-          ### MiniVI $tag
+          $notes = @'
+          ### MiniVI __TAG__
 
           Recommended GUI launcher: **[MiniVI-Launcher](https://github.com/Androtim/MiniVI-Launcher/releases/latest)** (one-click updates, GPU/VRAM-aware defaults, guided dependency setup, and telemetry logs).
 
           #### CLI Usage (`MiniVI.exe`)
-          ``````powershell
+          ```powershell
           # Single-file binary with embedded replacement shaders (place Agility SDK D3D12\D3D12Core.dll beside MiniVI.exe)
           .\MiniVI.exe play "<title_dir>\<title_exe>" --series-s --dlss quality --fps 60
-          ``````
+          ```
 
           Licensed under **GPL-3.0-or-later**. Contains no game executables or assets. See `MiniVI.exe.sha256` for checksum verification.
-          "@
+          '@.Replace('__TAG__', $tag)
           if ($isPrerelease) {
             $notes = $warningBanner + $notes
           }
+          Set-Content -Path $notesFile -Value $notes -Encoding utf8 -NoNewline
           $createArgs = @(
             'release', 'create', $tag,
             'target/release/MiniVI.exe', 'MiniVI.exe.sha256',
             '--title', "MiniVI $tag",
-            '--notes', $notes,
+            '--notes-file', $notesFile,
             '--generate-notes'
           )
           if ($isPrerelease) {

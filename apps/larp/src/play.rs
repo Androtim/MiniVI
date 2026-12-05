@@ -163,17 +163,7 @@ pub fn prepare_before_logging(args: &PlayArgs) -> Result<PlayPlan> {
     let base: BTreeMap<String, String> = std::env::vars().collect();
     let mut plan = build_play_plan(args, &base)?;
 
-    // Convert VICTORY_KEYS_FILE into LARP_INPUT_SCRIPT when explicit LARP_INPUT_SCRIPT is unset.
-    if !base.contains_key("LARP_INPUT_SCRIPT")
-        && !plan.updates.contains_key("LARP_INPUT_SCRIPT")
-        && let Some(keys_path) = &plan.keys_file
-        && let Some(script_path) = maybe_convert_keys_file(keys_path)?
-    {
-        plan.updates.insert(
-            "LARP_INPUT_SCRIPT".to_owned(),
-            script_path.to_string_lossy().into_owned(),
-        );
-    }
+    maybe_apply_keys_script(&base, &mut plan)?;
 
     for (k, v) in &plan.updates {
         // SAFETY: invoked synchronously before tracing/runtime threads start.
@@ -255,6 +245,25 @@ fn first_manifest_executable(dir: &Path) -> Option<PathBuf> {
     (!exe_name.is_empty()).then(|| dir.join(exe_name))
 }
 
+fn has_non_empty(map: &BTreeMap<String, String>, key: &str) -> bool {
+    map.get(key).is_some_and(|v| !v.trim().is_empty())
+}
+
+fn maybe_apply_keys_script(base: &BTreeMap<String, String>, plan: &mut PlayPlan) -> Result<()> {
+    // Convert VICTORY_KEYS_FILE into LARP_INPUT_SCRIPT when explicit LARP_INPUT_SCRIPT is unset.
+    if !has_non_empty(base, "LARP_INPUT_SCRIPT")
+        && !has_non_empty(&plan.updates, "LARP_INPUT_SCRIPT")
+        && let Some(keys_path) = &plan.keys_file
+        && let Some(script_path) = maybe_convert_keys_file(keys_path)?
+    {
+        plan.updates.insert(
+            "LARP_INPUT_SCRIPT".to_owned(),
+            script_path.to_string_lossy().into_owned(),
+        );
+    }
+    Ok(())
+}
+
 /// Pure planner translating `--set`, `VICTORY_*`, and `play` flags cleanly.
 pub fn build_play_plan(args: &PlayArgs, base_env: &BTreeMap<String, String>) -> Result<PlayPlan> {
     let mut working = base_env.clone();
@@ -282,14 +291,15 @@ pub fn build_play_plan(args: &PlayArgs, base_env: &BTreeMap<String, String>) -> 
     if let Some(res) = args.res.as_deref()
         && let Some((larp_res, implied_scale)) = map_resolution_preset(res)?
     {
-        if !base_env.contains_key("LARP_RESOLUTION") && !explicit_set.contains_key("LARP_RESOLUTION")
+        if !has_non_empty(base_env, "LARP_RESOLUTION")
+            && !has_non_empty(&explicit_set, "LARP_RESOLUTION")
         {
             translated.insert("LARP_RESOLUTION".to_owned(), larp_res.to_owned());
         }
         if let Some(scale) = implied_scale
             && args.dlss.is_none()
-            && !base_env.contains_key("LARP_UPSCALER_SCALE")
-            && !explicit_set.contains_key("LARP_UPSCALER_SCALE")
+            && !has_non_empty(base_env, "LARP_UPSCALER_SCALE")
+            && !has_non_empty(&explicit_set, "LARP_UPSCALER_SCALE")
         {
             translated.insert("LARP_UPSCALER_SCALE".to_owned(), scale.to_owned());
         }
@@ -300,15 +310,15 @@ pub fn build_play_plan(args: &PlayArgs, base_env: &BTreeMap<String, String>) -> 
         let victory_upscaler_active = translated
             .get("LARP_UPSCALER")
             .is_some_and(|u| u != "off");
-        if !base_env.contains_key("LARP_UPSCALER")
-            && !explicit_set.contains_key("LARP_UPSCALER")
+        if !has_non_empty(base_env, "LARP_UPSCALER")
+            && !has_non_empty(&explicit_set, "LARP_UPSCALER")
             && !(upscaler == "off" && victory_upscaler_active)
         {
             translated.insert("LARP_UPSCALER".to_owned(), upscaler.to_owned());
         }
         if let Some(scale) = scale
-            && !base_env.contains_key("LARP_UPSCALER_SCALE")
-            && !explicit_set.contains_key("LARP_UPSCALER_SCALE")
+            && !has_non_empty(base_env, "LARP_UPSCALER_SCALE")
+            && !has_non_empty(&explicit_set, "LARP_UPSCALER_SCALE")
         {
             translated.insert("LARP_UPSCALER_SCALE".to_owned(), scale.to_owned());
         }
@@ -316,14 +326,14 @@ pub fn build_play_plan(args: &PlayArgs, base_env: &BTreeMap<String, String>) -> 
 
     if let Some(fg) = args.framegen.as_deref() {
         let mapped = map_framegen_multiplier(fg)?;
-        if !base_env.contains_key("LARP_FRAME_GENERATION")
-            && !explicit_set.contains_key("LARP_FRAME_GENERATION")
+        if !has_non_empty(base_env, "LARP_FRAME_GENERATION")
+            && !has_non_empty(&explicit_set, "LARP_FRAME_GENERATION")
         {
             translated.insert("LARP_FRAME_GENERATION".to_owned(), mapped.to_owned());
         }
     } else if args.framegen_ready
-        && !base_env.contains_key("LARP_FRAME_GENERATION")
-        && !explicit_set.contains_key("LARP_FRAME_GENERATION")
+        && !has_non_empty(base_env, "LARP_FRAME_GENERATION")
+        && !has_non_empty(&explicit_set, "LARP_FRAME_GENERATION")
     {
         // Keep hooks prepared; if upscaler wasn't forced off, leave generation ready at off unless set.
         translated
@@ -333,8 +343,8 @@ pub fn build_play_plan(args: &PlayArgs, base_env: &BTreeMap<String, String>) -> 
 
     if let Some(fg_type) = args.fg_type.as_deref()
         && let Some(mapped) = map_fg_backend(fg_type)?
-        && !base_env.contains_key("LARP_FRAME_GENERATOR")
-        && !explicit_set.contains_key("LARP_FRAME_GENERATOR")
+        && !has_non_empty(base_env, "LARP_FRAME_GENERATOR")
+        && !has_non_empty(&explicit_set, "LARP_FRAME_GENERATOR")
     {
         translated.insert("LARP_FRAME_GENERATOR".to_owned(), mapped.to_owned());
     }
@@ -343,15 +353,16 @@ pub fn build_play_plan(args: &PlayArgs, base_env: &BTreeMap<String, String>) -> 
         if !(1..=1000).contains(&fps) {
             bail!("invalid --fps '{fps}': expected 1..=1000");
         }
-        if !base_env.contains_key("LARP_FRAME_RATE") && !explicit_set.contains_key("LARP_FRAME_RATE")
+        if !has_non_empty(base_env, "LARP_FRAME_RATE")
+            && !has_non_empty(&explicit_set, "LARP_FRAME_RATE")
         {
             translated.insert("LARP_FRAME_RATE".to_owned(), fps.to_string());
         }
     }
 
     if args.preload
-        && !base_env.contains_key("LARP_PRELOAD")
-        && !explicit_set.contains_key("LARP_PRELOAD")
+        && !has_non_empty(base_env, "LARP_PRELOAD")
+        && !has_non_empty(&explicit_set, "LARP_PRELOAD")
     {
         translated.insert("LARP_PRELOAD".to_owned(), "1".to_owned());
     }
@@ -403,7 +414,7 @@ pub fn build_play_plan(args: &PlayArgs, base_env: &BTreeMap<String, String>) -> 
 /// the corresponding explicit `LARP_*` variable is not already present (non-empty).
 pub fn translate_victory_vars(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    let has_larp = |k: &str| env.get(k).is_some_and(|v| !v.trim().is_empty());
+    let has_larp = |k: &str| has_non_empty(env, k);
     let get_vic = |k: &str| env.get(k).map(|s| s.trim()).filter(|s| !s.is_empty());
 
     // Direct 1:1 non-empty string mappings.
@@ -439,7 +450,7 @@ pub fn translate_victory_vars(env: &BTreeMap<String, String>) -> BTreeMap<String
         let mapped = match raw.to_ascii_lowercase().as_str() {
             "6" | "7" | "fsr" => Some("fsr"),
             "dlss" => Some("dlss"),
-            "ditto" | "dittosr" => Some("ditto"),
+            "ditto" | "dittosr" => Some("dittosr"),
             "0" | "off" | "none" | "taa" | "taa2" => Some("off"),
             _ => None,
         };
@@ -1004,5 +1015,93 @@ mod tests {
             second: 7,
         });
         assert_eq!(name, "minivi-play-20261205-234507.log");
+    }
+
+    #[test]
+    fn dittosr_upscaler_maps_to_dittosr_while_fg_backend_stays_ditto() {
+        for raw in ["ditto", "dittosr", "DittoSR"] {
+            let mut env = BTreeMap::new();
+            env.insert("VICTORY_UPSCALER".into(), raw.into());
+            let translated = translate_victory_vars(&env);
+            assert_eq!(
+                translated.get("LARP_UPSCALER").map(String::as_str),
+                Some("dittosr"),
+                "VICTORY_UPSCALER={raw} must match Target::Upscaler choice 'dittosr'"
+            );
+        }
+
+        let mut args = base_args();
+        args.fg_type = Some("dittosr".to_owned());
+        let plan = build_play_plan(&args, &BTreeMap::new()).expect("plan");
+        assert_eq!(
+            plan.updates.get("LARP_FRAME_GENERATOR").map(String::as_str),
+            Some("ditto"),
+            "--fg-type dittosr must match Target::FrameGenerator choice 'ditto'"
+        );
+    }
+
+    #[test]
+    fn empty_larp_env_vars_do_not_suppress_cli_flags_or_keys_file() {
+        let TestCmd::Play(args) = TestCli::parse_from([
+            "MiniVI",
+            "play",
+            "title.exe",
+            "--res",
+            "1080to1440",
+            "--dlss",
+            "quality",
+            "--framegen",
+            "2",
+            "--fg-type",
+            "dlss",
+            "--fps",
+            "60",
+            "--preload",
+        ])
+        .cmd;
+
+        let mut base = BTreeMap::new();
+        base.insert("LARP_RESOLUTION".into(), String::new());
+        base.insert("LARP_UPSCALER".into(), "   ".into());
+        base.insert("LARP_UPSCALER_SCALE".into(), String::new());
+        base.insert("LARP_FRAME_GENERATION".into(), String::new());
+        base.insert("LARP_FRAME_GENERATOR".into(), String::new());
+        base.insert("LARP_FRAME_RATE".into(), String::new());
+        base.insert("LARP_PRELOAD".into(), String::new());
+
+        let plan = build_play_plan(&args, &base).expect("plan with empty base env");
+        assert_eq!(plan.updates.get("LARP_RESOLUTION").map(String::as_str), Some("2560x1440"));
+        assert_eq!(plan.updates.get("LARP_UPSCALER").map(String::as_str), Some("dlss"));
+        assert_eq!(plan.updates.get("LARP_UPSCALER_SCALE").map(String::as_str), Some("0.6667"));
+        assert_eq!(plan.updates.get("LARP_FRAME_GENERATION").map(String::as_str), Some("2x"));
+        assert_eq!(plan.updates.get("LARP_FRAME_GENERATOR").map(String::as_str), Some("dlss"));
+        assert_eq!(plan.updates.get("LARP_FRAME_RATE").map(String::as_str), Some("60"));
+        assert_eq!(plan.updates.get("LARP_PRELOAD").map(String::as_str), Some("1"));
+
+        // Non-empty explicit LARP_RESOLUTION in base_env must still take precedence over --res.
+        base.insert("LARP_RESOLUTION".into(), "1920x1080".into());
+        let plan_override = build_play_plan(&args, &base).expect("plan with non-empty override");
+        assert!(!plan_override.updates.contains_key("LARP_RESOLUTION"));
+
+        // Empty LARP_INPUT_SCRIPT="" in base_env must not suppress VICTORY_KEYS_FILE conversion.
+        let keys_path =
+            std::env::temp_dir().join(format!("minivi-empty-env-test-{}.txt", std::process::id()));
+        std::fs::write(&keys_path, "wait 0.5\nA 0.1 0.2\n").expect("write temp keys file");
+        let mut keys_base = BTreeMap::new();
+        keys_base.insert("LARP_INPUT_SCRIPT".into(), String::new());
+        keys_base.insert(
+            "VICTORY_KEYS_FILE".into(),
+            keys_path.to_string_lossy().into_owned(),
+        );
+        let mut keys_plan = build_play_plan(&base_args(), &keys_base).expect("keys plan");
+        maybe_apply_keys_script(&keys_base, &mut keys_plan).expect("apply keys script");
+        let generated = keys_plan
+            .updates
+            .get("LARP_INPUT_SCRIPT")
+            .map(PathBuf::from)
+            .expect("LARP_INPUT_SCRIPT generated despite empty base env var");
+        assert!(generated.is_file());
+        let _ = std::fs::remove_file(&generated);
+        let _ = std::fs::remove_file(&keys_path);
     }
 }

@@ -122,6 +122,30 @@ function Get-File([string]$SrcUrl, [string]$OutPath) {
     Move-Item $part $OutPath -Force
 }
 
+function Resolve-SafeDest([string]$RootDir, [string]$EntryName) {
+    $leaf = [IO.Path]::GetFileName(($EntryName -replace '\\', '/'))
+    if ([string]::IsNullOrEmpty($leaf) -or $leaf -eq '.' -or $leaf -eq '..') {
+        throw "Refusing archive entry without safe leaf filename: $EntryName"
+    }
+    $resolvedRoot = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RootDir))
+    New-Item -ItemType Directory -Force $resolvedRoot | Out-Null
+    $dest = [IO.Path]::GetFullPath((Join-Path $resolvedRoot $leaf))
+    $prefix = $resolvedRoot.TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
+    if (-not $dest.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing unsafe archive entry path: $EntryName"
+    }
+    $dest
+}
+
+function Test-NvidiaDllSignature([string]$Path, [string]$DisplayName) {
+    $sig = Get-AuthenticodeSignature -FilePath $Path
+    $subject = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.Subject } else { '' }
+    if ($sig.Status -ne 'Valid' -or $subject -notlike '*NVIDIA*') {
+        Remove-Item $Path -Force -ErrorAction SilentlyContinue
+        throw "$DisplayName Authenticode signature verification failed (Status=$($sig.Status), Subject='$subject')"
+    }
+}
+
 function Get-Range([string]$SrcUrl, [long]$First, [long]$Last) {
     $q = [Net.HttpWebRequest]::Create($SrcUrl)
     $q.UserAgent = 'MiniVI-get-dlss'
@@ -162,7 +186,9 @@ function Get-FromZip([string]$SrcUrl, [string]$WantRegex) {
         $headerAt = [BitConverter]::ToUInt32($dir, $at + 42)
         $name = [Text.Encoding]::UTF8.GetString($dir, $at + 46, $nameLen)
         $at += 46 + $nameLen + $extraLen + $noteLen
-        if ($name -notmatch $WantRegex) { continue }
+        $norm = $name -replace '\\', '/'
+        if ($norm -notmatch $WantRegex -or $norm -match '(^|/)development/') { continue }
+        if ($norm -match '(^|/)\.\.(/|$)') { throw "Refusing unsafe archive entry path: $name" }
         $piece = Get-Range $real $headerAt ($headerAt + 30 + $nameLen + 2048 + $packed - 1)
         if ([BitConverter]::ToUInt32($piece, 0) -ne 0x04034b50) { throw "Missing local file header for $name" }
         $dataAt = 30 + [BitConverter]::ToUInt16($piece, 26) + [BitConverter]::ToUInt16($piece, 28)
@@ -175,10 +201,20 @@ function Get-FromZip([string]$SrcUrl, [string]$WantRegex) {
             $z.CopyTo($out); $z.Close()
         } else { throw "Unsupported zip compression method ($method) for $name" }
         if ($out.Length -ne $size) { throw "Extracted size mismatch for $name" }
-        $leaf = [IO.Path]::GetFileName($name)
-        $dest = if ($name -match '(^|/)bin/x64/') { Join-Path $BinDir $leaf } else { Join-Path $LicenseDir $leaf }
-        New-Item -ItemType Directory -Force (Split-Path $dest) | Out-Null
-        [IO.File]::WriteAllBytes($dest, $out.ToArray())
+        $targetDir = if ($norm -match '(^|/)bin/x64/') { $BinDir } else { $LicenseDir }
+        $dest = Resolve-SafeDest $targetDir $norm
+        $leaf = [IO.Path]::GetFileName($dest)
+        $tmp = "$dest.part"
+        try {
+            [IO.File]::WriteAllBytes($tmp, $out.ToArray())
+            if ($leaf -like '*.dll') {
+                Test-NvidiaDllSignature $tmp $leaf
+            }
+            Move-Item $tmp $dest -Force
+        } catch {
+            Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+            throw
+        }
         Write-Host ("  {0}  {1:N1} MB" -f $leaf, ($size / 1MB))
     }
 }
@@ -204,20 +240,37 @@ if (@($dlls | Where-Object { -not (Test-Path (Join-Path $BinDir $_)) })) {
     New-Item -ItemType Directory -Force $tempRoot | Out-Null
     try {
         $zipPath = Join-Path $tempRoot "streamline-sdk-$tag.zip"
-        $unpacked = Join-Path $tempRoot 'unpacked'
         Get-File $url $zipPath
-        Expand-Archive -Path $zipPath -DestinationPath $unpacked -Force
-        $found = Get-ChildItem $unpacked -Recurse -Filter 'sl.interposer.dll' |
-            Where-Object { $_.FullName -match '\\bin\\x64\\sl\.interposer\.dll$' -and $_.FullName -notmatch '\\development\\' } |
-            Select-Object -First 1
-        if (-not $found) { throw 'Streamline archive does not contain bin\x64\sl.interposer.dll' }
-        $sdkRoot = Split-Path (Split-Path (Split-Path $found.FullName))
-        New-Item -ItemType Directory -Force $BinDir | Out-Null
-        New-Item -ItemType Directory -Force $LicenseDir | Out-Null
-        Get-ChildItem (Join-Path $sdkRoot 'bin\x64') -File |
-            Where-Object { $dlls -contains $_.Name -or $_.Name -match 'license.*\.txt$' } |
-            Copy-Item -Destination $BinDir -Force
-        Copy-Item (Join-Path $sdkRoot 'license.txt') $LicenseDir -Force -ErrorAction SilentlyContinue
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zip = [IO.Compression.ZipFile]::OpenRead($zipPath)
+        try {
+            $hasInterposer = $false
+            foreach ($entry in $zip.Entries) {
+                if ([string]::IsNullOrEmpty($entry.Name) -or $entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\')) { continue }
+                $norm = $entry.FullName -replace '\\', '/'
+                if ($norm -notmatch $want -or $norm -match '(^|/)development/') { continue }
+                if ($norm -match '(^|/)\.\.(/|$)') { throw "Refusing unsafe archive entry path: $($entry.FullName)" }
+                $targetDir = if ($norm -match '(^|/)bin/x64/') { $BinDir } else { $LicenseDir }
+                $dest = Resolve-SafeDest $targetDir $norm
+                $leaf = [IO.Path]::GetFileName($dest)
+                $tmp = "$dest.part"
+                try {
+                    [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $tmp, $true)
+                    if ($leaf -like '*.dll') {
+                        Test-NvidiaDllSignature $tmp $leaf
+                    }
+                    Move-Item $tmp $dest -Force
+                } catch {
+                    Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+                    throw
+                }
+                if ($leaf -eq 'sl.interposer.dll') { $hasInterposer = $true }
+                Write-Host ("  {0}  {1:N1} MB" -f $leaf, ($entry.Length / 1MB))
+            }
+            if (-not $hasInterposer) { throw 'Streamline archive does not contain bin\x64\sl.interposer.dll' }
+        } finally {
+            $zip.Dispose()
+        }
     } finally {
         Remove-Item $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -225,7 +278,10 @@ if (@($dlls | Where-Object { -not (Test-Path (Join-Path $BinDir $_)) })) {
 
 $still = @($dlls | Where-Object { -not (Test-Path (Join-Path $BinDir $_)) })
 if ($still) { throw "Missing expected NVIDIA DLLs after download: $($still -join ', ')" }
-Write-Host "Installed NVIDIA Streamline $tag into $BinDir"
+foreach ($name in $dlls) {
+    Test-NvidiaDllSignature (Join-Path $BinDir $name) $name
+}
+Write-Host "Installed NVIDIA Streamline $tag into $BinDir (Authenticode verified)"
 "#;
 
 /// PowerShell script for `get-fsr` (AMD FidelityFX SDK v2.4.0).
@@ -529,5 +585,14 @@ mod tests {
         assert_eq!(resolve_dlss_dirs(Some(custom)).unwrap(), (custom.to_path_buf(), custom.to_path_buf()));
         assert_eq!(resolve_fsr_dir(Some(custom)).unwrap(), custom);
         assert_eq!(resolve_mfg_dir(Some(custom)).unwrap(), custom);
+    }
+
+    #[test]
+    fn fetch_dlss_script_uses_safe_zip_reader_and_nvidia_authenticode() {
+        assert!(!FETCH_DLSS_PS1.contains("Expand-Archive"));
+        assert!(FETCH_DLSS_PS1.contains("[IO.Compression.ZipFile]::OpenRead"));
+        assert!(FETCH_DLSS_PS1.contains("[IO.Path]::GetFileName"));
+        assert!(FETCH_DLSS_PS1.contains("Get-AuthenticodeSignature"));
+        assert!(FETCH_DLSS_PS1.contains("*NVIDIA*"));
     }
 }
