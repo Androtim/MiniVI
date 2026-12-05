@@ -143,8 +143,8 @@ impl Tables {
         Tables::parse_with(bytes, old_bc7_reading())
     }
 
-    /// [`Tables::parse`], with the BC7 dictionary's indices read as before
-    /// the fix when `old_bc7` is set (see [`old_bc7_reading`]).
+    /// [`Tables::parse`], using the `old_bc7` reading mode (`true` for the
+    /// known-good `v1.1.2` reading, `false` for the post-`v1.1.2` reading).
     pub fn parse_with(bytes: &[u8], old_bc7: bool) -> Result<Tables, Error> {
         if bytes.len() != TABLES_SIZE {
             return Err(Error("table file has the wrong size"));
@@ -278,11 +278,23 @@ impl Tables {
     }
 }
 
-/// `LARP_BCPACK_OLD_BC7=1`: read the BC7 dictionary's indices as before the
-/// fix (skip the word after the widths, 31 indices), for an A/B. Off by
-/// default: that reading differs from the console's decoder.
+/// `LARP_BCPACK_OLD_BC7`: defaults to `1` (known-good `v1.1.2` BC7 dictionary
+/// index reading: skips the repeated widths word and reads 31 indices) to
+/// prevent upstream `larp` #285 / #252 all-black world textures regressions.
+/// Set `LARP_BCPACK_OLD_BC7=0` (or `off`/`false`/`no`) to explicitly opt in
+/// to the experimental post-`v1.1.2` 32-index dictionary reading for A/B testing.
 pub fn old_bc7_reading() -> bool {
-    std::env::var_os("LARP_BCPACK_OLD_BC7").is_some_and(|v| v == "1")
+    parse_old_bc7_flag(std::env::var_os("LARP_BCPACK_OLD_BC7").as_deref())
+}
+
+fn parse_old_bc7_flag(value: Option<&std::ffi::OsStr>) -> bool {
+    let Some(raw) = value.and_then(|v| v.to_str()) else {
+        return true;
+    };
+    !matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "0" | "off" | "false" | "no"
+    )
 }
 
 /// Unpacks `src` (BC number `bc`, 1 and 3-7) into `dst`, whose length gives
@@ -1198,10 +1210,9 @@ fn bc6<'a>(
 mod tests {
     use super::*;
 
-    /// The BC7 dictionary as the console's decoder reads it: the word after
-    /// the widths is pixel 0's index (the widths again in all entries but the
-    /// first), so set 1 holds only the spilled 32nd word. The old reading
-    /// (`LARP_BCPACK_OLD_BC7=1`) is the same words one pixel earlier.
+    /// Verifies alignment between the default known-good `v1.1.2` BC7 reading
+    /// (`LARP_BCPACK_OLD_BC7=1`, default) and the post-`v1.1.2` reading
+    /// (`LARP_BCPACK_OLD_BC7=0`).
     #[test]
     fn bc7_dictionary_indices_line_up() {
         let (new, old) = (
@@ -1216,5 +1227,18 @@ mod tests {
             }
             assert_eq!(ix.ix.as_flattened()[1..], was.ix.as_flattened()[..31], "entry {k}");
         }
+    }
+
+    #[test]
+    fn old_bc7_flag_defaults_safe_on_unless_opted_out() {
+        use std::ffi::OsStr;
+        assert!(parse_old_bc7_flag(None));
+        assert!(parse_old_bc7_flag(Some(OsStr::new(""))));
+        assert!(parse_old_bc7_flag(Some(OsStr::new("1"))));
+        assert!(parse_old_bc7_flag(Some(OsStr::new("on"))));
+        assert!(!parse_old_bc7_flag(Some(OsStr::new("0"))));
+        assert!(!parse_old_bc7_flag(Some(OsStr::new("off"))));
+        assert!(!parse_old_bc7_flag(Some(OsStr::new("FALSE"))));
+        assert!(!parse_old_bc7_flag(Some(OsStr::new(" no "))));
     }
 }

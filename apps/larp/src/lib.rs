@@ -7,6 +7,7 @@ mod advisor;
 mod agility;
 mod census;
 mod copyback;
+mod deps;
 mod heap_events;
 mod hooks;
 mod host_name;
@@ -27,6 +28,7 @@ mod embedded_shaders {
     include!(concat!(env!("OUT_DIR"), "/embedded_shader_replace.rs"));
 }
 
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -141,6 +143,51 @@ enum Command {
     },
     /// Launch a title with MiniVI-Launcher / GTAVI-Bench CLI flags and `VICTORY_*` compatibility.
     Play(play::PlayArgs),
+    /// Download and install Microsoft Direct3D 12 Agility SDK 1.620.2 (`D3D12Core.dll` and
+    /// `d3d12SDKLayers.dll`) into `D3D12\` beside `MiniVI.exe`.
+    GetD3d12 {
+        /// Optional destination folder override (defaults to `<exe_dir>\D3D12`).
+        #[arg(long, value_name = "PATH")]
+        dir: Option<PathBuf>,
+    },
+    /// Download NVIDIA Streamline + DLSS / DLSS-G DLLs for `MiniVI-Launcher` setup compatibility.
+    GetDlss {
+        /// Optional destination folder override.
+        #[arg(long, value_name = "PATH")]
+        dir: Option<PathBuf>,
+    },
+    /// Download AMD FidelityFX SDK DX12 DLLs for `MiniVI-Launcher` setup compatibility.
+    GetFsr {
+        /// Optional destination folder override.
+        #[arg(long, value_name = "PATH")]
+        dir: Option<PathBuf>,
+    },
+    /// Download MFG Unlocker v1.7.2 for `MiniVI-Launcher` setup compatibility.
+    GetMfg {
+        /// Optional destination folder override.
+        #[arg(long, value_name = "PATH")]
+        dir: Option<PathBuf>,
+    },
+    /// Translate shaders across title files (`MiniVI-Launcher` preload compatibility).
+    Preload {
+        paths: Vec<PathBuf>,
+        /// Worker threads (default: every logical core).
+        #[arg(long)]
+        jobs: Option<NonZeroUsize>,
+    },
+    /// Compatibility entry point for `MiniVI-Launcher` v1 pipeline warming (`warm --used`).
+    Warm {
+        #[arg(long)]
+        jobs: Option<NonZeroUsize>,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        again: bool,
+        #[arg(long)]
+        used: bool,
+        #[arg(long)]
+        these: Option<String>,
+    },
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
@@ -290,6 +337,12 @@ pub fn run_cli() -> Result<()> {
                 title_args: &args.title_args,
             })
         }
+        Command::GetD3d12 { dir } => deps::get_d3d12(dir),
+        Command::GetDlss { dir } => deps::get_dlss(dir),
+        Command::GetFsr { dir } => deps::get_fsr(dir),
+        Command::GetMfg { dir } => deps::get_mfg(dir),
+        Command::Preload { paths, jobs } => deps::preload(paths, jobs.map(NonZeroUsize::get)),
+        Command::Warm { used, .. } => deps::warm(used),
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
         #[cfg(windows)]
@@ -361,6 +414,34 @@ mod tests {
         assert!(matches!(
             Cli::try_parse_from(["MiniVI", "play", "title.exe", "--series-s"]).map(|c| c.command),
             Ok(Command::Play(_))
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["MiniVI", "get-d3d12"]).map(|c| c.command),
+            Ok(Command::GetD3d12 { dir: None })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["MiniVI", "get-d3d12", "--dir", "custom"]).map(|c| c.command),
+            Ok(Command::GetD3d12 { dir: Some(_) })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["MiniVI", "get-dlss"]).map(|c| c.command),
+            Ok(Command::GetDlss { dir: None })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["MiniVI", "get-fsr"]).map(|c| c.command),
+            Ok(Command::GetFsr { dir: None })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["MiniVI", "get-mfg"]).map(|c| c.command),
+            Ok(Command::GetMfg { dir: None })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["MiniVI", "preload", "game_dir"]).map(|c| c.command),
+            Ok(Command::Preload { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["MiniVI", "warm", "--used"]).map(|c| c.command),
+            Ok(Command::Warm { used: true, .. })
         ));
     }
 

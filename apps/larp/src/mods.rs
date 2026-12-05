@@ -63,9 +63,16 @@ fn find_mfg_dll() -> Option<PathBuf> {
             }
         }
     }
+    if let Some(home) = std::env::var_os("VICTORY_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
+        candidates.push(home.join("mfg-unlocker").join("MFGUnlocker.dll"));
+    }
     if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
         candidates.push(local.join("larp").join("mfg").join("winmm.dll"));
         candidates.push(local.join("darner").join("mfg").join("winmm.dll"));
+        candidates.push(local.join("victory").join("mfg-unlocker").join("MFGUnlocker.dll"));
     }
     candidates.into_iter().find(|p| p.is_file())
 }

@@ -11,6 +11,10 @@
 | `larp.exe nv-profile --mb 2048` *(or `1024`)* | Creates/updates the `"Larp (shader heap)"` NVIDIA driver profile (run from **Administrator** PowerShell/CMD). |
 | `larp.exe nv-profile --remove` | Removes the `"Larp (shader heap)"` NVIDIA profile (requires Administrator). |
 | `larp.exe zip-logs` | Bundles `logs/*.log`, `options.ini`, `controls.ini`, `crashes.log`, and `settings.ini` into `Larp\logs\larp-logs-<timestamp>.zip` with your Windows username stripped out. |
+| `MiniVI.exe get-d3d12 [--dir <PATH>]` | Downloads and installs Microsoft Direct3D 12 Agility SDK `1.620.2` (`D3D12Core.dll` + `d3d12SDKLayers.dll`) into `<exe_dir>\D3D12\`. |
+| `MiniVI.exe get-dlss [--dir <PATH>]` | Downloads NVIDIA Streamline `v2.14.16` + DLSS / DLSS-G DLLs into `%LOCALAPPDATA%\victory\nvidia-sdk\Streamline\bin\x64`. |
+| `MiniVI.exe get-fsr [--dir <PATH>]` | Downloads AMD FidelityFX SDK `v2.4.0` DX12 DLLs into `%LOCALAPPDATA%\victory\amd-fidelityfx`. |
+| `MiniVI.exe get-mfg [--dir <PATH>]` | Downloads MFG Unlocker `v1.7.2` into `%LOCALAPPDATA%\victory\mfg-unlocker`. |
 | `larp.exe config` | Displays active `LARP_GAME_DIR`, `LARP_CACHE_DIR`, and `LARP_DATA_DIR` paths. |
 
 ---
@@ -81,8 +85,9 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_D3D12_DRED` | set / unset | unset | Device-removed data: on a device removal the log names the command each list stopped at and the faulting GPU address. Small CPU cost. |
 | `LARP_BYTE_VIEWS` | `0` | unset (on where supported) | `0` makes every buffer view by element instead of `ID3D12Device15::TryCreateShaderResourceView` byte-offset views. For bisecting `0x887A0005`. |
 | `LARP_SHADER_REPLACE` | `<folder>`, `0` | `bin\shader-replace` | Folder of replacement shaders; `0` runs every shader as translated (no folder needed). For bisecting `0x887A0005`. |
-| `LARP_FAST_HEAP_TABLES` | `0`/`off` to disable (takes effect on restart) | on | Fast-path `(list.id(), heaps)` cache check in `draw::State::heap_buffers` and `view_shifts`. |
-| `LARP_OPT_COPY_BATCH` | `0`/`off` to disable (takes effect on restart) | on | Unifies disjoint `pieces_send` + `small_send` + `heapfeed` copies into one `copy_send`, sorts/coalesces contiguous copies, and orders overlapping runs on one `ID3D12GraphicsCommandList7` with a `COPY_DEST` global enhanced barrier. |
-| `LARP_OPT_VIEW_MIRROR` | `0`/`off` to disable (takes effect on restart) | on | Skips redundant `null_for` D3D12 calls via per-slot `null_kind`, shadows `strides` to avoid no-op WC GPU memory flushes, and uses a lock-free `is_buffer` bitset in `HostHeap::note_buffer` (on top of 64-stripe `HostHeap::made`). |
-| `LARP_OPT_LIST_REUSE` | `0`/`off` to disable (takes effect on restart) | on | Skips redundant `HostList::clear()` in `HostList::reset()` on already-released lists, guards empty `own_back()`, and batches `SPARE_STATES`/`IDLE` locks in `list::recycle()`. |
-| `LARP_OPT_RELEASE_HELD` | `0`/`off` to disable (takes effect on restart) | on | Skips contending on `RELEASING` during speculative `queue::release_held` calls (`try_lock` + `RECHECK` handoff), and drops completed release-only COM uploads/shadows on a bounded low-priority `larp-reaper` thread. |
+| `LARP_BCPACK_OLD_BC7` | `0`/`off` to opt in to post-`v1.1.2` 32-index BC7 reading | `1` (known-good `v1.1.2` reading) | Defaults to `1` to prevent upstream #285 / #252 all-black world textures regressions. |
+| `LARP_FAST_HEAP_TABLES` | `1`/`on` to enable (takes effect on restart) | off | Experimental fast-path `(list.id(), heaps)` cache check in `draw::State::heap_buffers` and `view_shifts`. |
+| `LARP_OPT_COPY_BATCH` | `1`/`on` to enable (takes effect on restart) | off | Experimental path unifying disjoint `pieces_send` + `small_send` + `heapfeed` copies into one `copy_send`, sorting/coalescing contiguous copies, and ordering overlapping runs on one `ID3D12GraphicsCommandList7` with a `COPY_DEST` global enhanced barrier. |
+| `LARP_OPT_VIEW_MIRROR` | `1`/`on` to enable (takes effect on restart) | off | Experimental path skipping redundant `null_for` D3D12 calls via per-slot `null_kind`, shadowing `strides` to avoid no-op WC GPU memory flushes, and using a lock-free `is_buffer` bitset in `HostHeap::note_buffer`. |
+| `LARP_OPT_LIST_REUSE` | `1`/`on` to enable (takes effect on restart) | off | Experimental path skipping redundant `HostList::clear()` in `HostList::reset()` on already-released lists, guarding empty `own_back()`, and batching `SPARE_STATES`/`IDLE` locks in `list::recycle()`. |
+| `LARP_OPT_RELEASE_HELD` | `1`/`on` to enable (takes effect on restart) | off | Experimental path skipping contention on `RELEASING` during speculative `queue::release_held` calls (`try_lock` + `RECHECK` handoff), and dropping completed release-only COM uploads/shadows on a bounded low-priority `larp-reaper` thread. |

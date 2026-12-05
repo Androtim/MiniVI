@@ -27,7 +27,7 @@ In any form (files, string literals, fixtures, snapshots, docs):
 
 ## The one exception
 
-`crates/victory-formats/src/bcpack-tables.bin` (about 78 KB): the constant
+`crates/larp-formats/src/bcpack-tables.bin` (about 78 KB): the constant
 tables of the BCPack format (entropy models, index rank tables, control
 codes, per-format dictionaries). A BCPack stream cannot be decoded without
 exactly these tables and they cannot be derived, so they ship with VIctory

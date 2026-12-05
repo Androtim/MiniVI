@@ -94,6 +94,67 @@ pub fn apply_victory_env_process() {
             unsafe { std::env::set_var(&k, &v) };
         }
     }
+    apply_runtime_sdk_discovery();
+}
+
+/// Populates `LARP_DLSS_PATH`, `LARP_STREAMLINE_DIR`, and `LARP_FSR_PATH` from
+/// launcher-managed `%LOCALAPPDATA%\victory` or adjacent `<exe_dir>` SDK folders
+/// when the explicit `LARP_*` variables are unset.
+fn apply_runtime_sdk_discovery() {
+    let env_map: BTreeMap<String, String> = std::env::vars().collect();
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let vhome = victory_home_dir(&env_map);
+    let is_unset = |k: &str| std::env::var_os(k).is_none_or(|v| v.is_empty());
+
+    if is_unset("LARP_DLSS_PATH") || is_unset("LARP_STREAMLINE_DIR") {
+        let mut dlss_candidates = Vec::new();
+        if let Some(sl) = std::env::var_os("LARP_STREAMLINE_DIR").filter(|v| !v.is_empty()) {
+            dlss_candidates.push(PathBuf::from(sl));
+        }
+        if let Some(ref dir) = exe_dir {
+            dlss_candidates.push(dir.join("dlss"));
+            dlss_candidates.push(dir.join("streamline"));
+            dlss_candidates.push(dir.join("nvidia-sdk").join("Streamline").join("bin").join("x64"));
+        }
+        if let Some(ref home) = vhome {
+            dlss_candidates.push(home.join("nvidia-sdk").join("Streamline").join("bin").join("x64"));
+        }
+        if let Some(found) = dlss_candidates.into_iter().find(|d| {
+            d.join("nvngx_dlss.dll").is_file()
+                || d.join("nvngx_dlssg.dll").is_file()
+                || d.join("sl.interposer.dll").is_file()
+        }) {
+            if is_unset("LARP_DLSS_PATH") {
+                // SAFETY: invoked synchronously before worker threads read the environment.
+                unsafe { std::env::set_var("LARP_DLSS_PATH", &found) };
+            }
+            if is_unset("LARP_STREAMLINE_DIR") && found.join("sl.interposer.dll").is_file() {
+                // SAFETY: invoked synchronously before worker threads read the environment.
+                unsafe { std::env::set_var("LARP_STREAMLINE_DIR", &found) };
+            }
+        }
+    }
+
+    if is_unset("LARP_FSR_PATH") {
+        let mut fsr_candidates = Vec::new();
+        if let Some(ref dir) = exe_dir {
+            fsr_candidates.push(dir.join("fsr"));
+            fsr_candidates.push(dir.join("fidelityfx"));
+            fsr_candidates.push(dir.join("amd-sdk").join("FidelityFX").join("bin"));
+        }
+        if let Some(ref home) = vhome {
+            fsr_candidates.push(home.join("amd-fidelityfx"));
+        }
+        if let Some(found) = fsr_candidates
+            .into_iter()
+            .find(|d| d.join("amd_fidelityfx_loader_dx12.dll").is_file())
+        {
+            // SAFETY: invoked synchronously before worker threads read the environment.
+            unsafe { std::env::set_var("LARP_FSR_PATH", &found) };
+        }
+    }
 }
 
 /// Resolves `--set` overrides, `VICTORY_*` translations, CLI flags, session log
@@ -118,6 +179,7 @@ pub fn prepare_before_logging(args: &PlayArgs) -> Result<PlayPlan> {
         // SAFETY: invoked synchronously before tracing/runtime threads start.
         unsafe { std::env::set_var(k, v) };
     }
+    apply_runtime_sdk_discovery();
 
     let log_dir = resolve_log_dir(&plan.updates, &base);
     let log_path = log_dir.join(format_play_log_filename(local_timestamp()));
@@ -235,7 +297,13 @@ pub fn build_play_plan(args: &PlayArgs, base_env: &BTreeMap<String, String>) -> 
 
     if let Some(dlss) = args.dlss.as_deref() {
         let (upscaler, scale) = map_dlss_mode(dlss)?;
-        if !base_env.contains_key("LARP_UPSCALER") && !explicit_set.contains_key("LARP_UPSCALER") {
+        let victory_upscaler_active = translated
+            .get("LARP_UPSCALER")
+            .is_some_and(|u| u != "off");
+        if !base_env.contains_key("LARP_UPSCALER")
+            && !explicit_set.contains_key("LARP_UPSCALER")
+            && !(upscaler == "off" && victory_upscaler_active)
+        {
             translated.insert("LARP_UPSCALER".to_owned(), upscaler.to_owned());
         }
         if let Some(scale) = scale
@@ -341,17 +409,42 @@ pub fn translate_victory_vars(env: &BTreeMap<String, String>) -> BTreeMap<String
     // Direct 1:1 non-empty string mappings.
     for (vic, larp) in [
         ("VICTORY_LOG", "LARP_LOG"),
+        ("VICTORY_GAME_DIR", "LARP_GAME_DIR"),
         ("VICTORY_CACHE_DIR", "LARP_CACHE_DIR"),
         ("VICTORY_DATA_DIR", "LARP_DATA_DIR"),
         ("VICTORY_ADAPTER", "LARP_ADAPTER"),
         ("VICTORY_RESTART_EXIT_CODE", "LARP_RESTART_EXIT_CODE"),
         ("VICTORY_KEYS_FILE", "LARP_KEYS_FILE"),
         ("VICTORY_LIVE_FILE", "LARP_LIVE_FILE"),
+        ("VICTORY_STREAMLINE_DIR", "LARP_STREAMLINE_DIR"),
+        ("VICTORY_FIDELITYFX_DIR", "LARP_FSR_PATH"),
+        ("VICTORY_MFG_UNLOCKER_DLL", "LARP_MFG_UNLOCKER_DLL"),
     ] {
         if !has_larp(larp)
             && let Some(val) = get_vic(vic)
         {
             out.insert(larp.to_owned(), val.to_owned());
+        }
+    }
+
+    if !has_larp("LARP_DLSS_PATH")
+        && let Some(sl_dir) = get_vic("VICTORY_STREAMLINE_DIR")
+    {
+        out.insert("LARP_DLSS_PATH".to_owned(), sl_dir.to_owned());
+    }
+
+    if !has_larp("LARP_UPSCALER")
+        && let Some(raw) = get_vic("VICTORY_UPSCALER")
+    {
+        let mapped = match raw.to_ascii_lowercase().as_str() {
+            "6" | "7" | "fsr" => Some("fsr"),
+            "dlss" => Some("dlss"),
+            "ditto" | "dittosr" => Some("ditto"),
+            "0" | "off" | "none" | "taa" | "taa2" => Some("off"),
+            _ => None,
+        };
+        if let Some(u) = mapped {
+            out.insert("LARP_UPSCALER".to_owned(), u.to_owned());
         }
     }
 
@@ -367,6 +460,7 @@ pub fn translate_victory_vars(env: &BTreeMap<String, String>) -> BTreeMap<String
         ("VICTORY_OVERLAY", "LARP_PERF_OVERLAY"),
         ("VICTORY_SKIP_BINK", "LARP_SKIP_BINK"),
         ("VICTORY_NO_CONSOLE", "LARP_NO_CONSOLE"),
+        ("VICTORY_MFG_UNLOCKER", "LARP_MFG_UNLOCKER"),
     ] {
         if !has_larp(larp)
             && let Some(val) = get_vic(vic).and_then(parse_bool_flag)
@@ -376,7 +470,9 @@ pub fn translate_victory_vars(env: &BTreeMap<String, String>) -> BTreeMap<String
     }
 
     if !has_larp("LARP_D3D12_DRED")
-        && get_vic("VICTORY_D3D12_DRED").and_then(parse_bool_flag) == Some(true)
+        && let Some(raw) = get_vic("VICTORY_D3D12_DRED")
+        && (parse_bool_flag(raw) == Some(true)
+            || matches!(raw.to_ascii_lowercase().as_str(), "light" | "full"))
     {
         out.insert("LARP_D3D12_DRED".to_owned(), "1".to_owned());
     }
@@ -861,6 +957,25 @@ mod tests {
             plan.updates.get("LARP_CACHE_DIR").map(String::as_str),
             Some("C:\\custom_cache")
         );
+    }
+
+    #[test]
+    fn launcher_fsr_upscaler_and_dred_modes_translate_cleanly() {
+        let TestCmd::Play(args) = TestCli::parse_from([
+            "MiniVI",
+            "play",
+            "title.exe",
+            "--dlss",
+            "off",
+            "--set",
+            "VICTORY_UPSCALER=6",
+            "--set",
+            "VICTORY_D3D12_DRED=light",
+        ])
+        .cmd;
+        let plan = build_play_plan(&args, &BTreeMap::new()).expect("plan");
+        assert_eq!(plan.updates.get("LARP_UPSCALER").map(String::as_str), Some("fsr"));
+        assert_eq!(plan.updates.get("LARP_D3D12_DRED").map(String::as_str), Some("1"));
     }
 
     #[test]

@@ -3340,8 +3340,8 @@ impl State {
         }
     }
 
-    /// `LARP_FAST_HEAP_TABLES=0` disables the early `(list.id(), heaps)` cache
-    /// check in `heap_buffers` and `view_shifts` (default: on).
+    /// `LARP_FAST_HEAP_TABLES=1` enables the experimental early `(list.id(), heaps)`
+    /// cache check in `heap_buffers` and `view_shifts` (default: off).
     #[inline]
     fn fast_heap_tables() -> bool {
         crate::perf_flags::fast_heap_tables()
