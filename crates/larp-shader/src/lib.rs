@@ -89,8 +89,18 @@ pub fn sources() -> &'static [&'static str] {
 /// The switches the translation of a shader reads (`LARP_...`): part of
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
+    "LARP_BVH_FENCES",
+    "LARP_EARLY_DEPTH",
+    "LARP_HEAP_FIRST_LANE",
+    "LARP_HEAP_NONUNIFORM",
+    "LARP_HOST_MAX_WAVE",
+    "LARP_JOIN_EDGES",
+    "LARP_LOOP_EXIT",
+    "LARP_LOOP_LIMIT_KEEP",
     "LARP_LOOP_REPORT",
     "LARP_MESH_EDGE_FLAGS",
+    "LARP_QUAD_LIVE",
+    "LARP_RDNA_FLOAT",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
 ];

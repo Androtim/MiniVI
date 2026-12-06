@@ -924,6 +924,35 @@ pub fn holding_input() -> bool {
 }
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
+/// Maximum remaining queue depth eligible for stuck-compile timeout release.
+const STUCK_LEFT: u64 = 16;
+/// Seconds without any pipeline finishing before releasing the wait bar when `waiting <= STUCK_LEFT`.
+const STUCK_AFTER: Duration = Duration::from_secs(90);
+
+/// Tracks whether the pipeline compile queue appears wedged on a small tail of pipelines.
+struct StuckTracker {
+    last_finished: u64,
+    stalled_since: Option<Instant>,
+}
+
+impl StuckTracker {
+    fn new(finished: u64, _now: Instant) -> Self {
+        Self {
+            last_finished: finished,
+            stalled_since: None,
+        }
+    }
+
+    fn observe(&mut self, finished: u64, waiting: u64, now: Instant) -> bool {
+        if waiting == 0 || waiting > STUCK_LEFT || finished != self.last_finished {
+            self.last_finished = finished;
+            self.stalled_since = (waiting > 0 && waiting <= STUCK_LEFT).then_some(now);
+            return false;
+        }
+        let since = *self.stalled_since.get_or_insert(now);
+        now.saturating_duration_since(since) >= STUCK_AFTER
+    }
+}
 
 /// Whether the title stands in [`wait_until_all_made`] (its watchdog is
 /// fed meanwhile, [`feeder`]).
@@ -946,7 +975,18 @@ pub fn wait_until_all_made() {
     let waiting = WAITING.load(Ordering::Relaxed);
     feeder();
     AT_PHASES.store(true, Ordering::Relaxed);
+    let mut stuck = StuckTracker::new(FINISHED.load(Ordering::Relaxed), Instant::now());
     while WAITING.load(Ordering::Relaxed) > 0 {
+        let waiting_now = WAITING.load(Ordering::Relaxed);
+        if stuck.observe(FINISHED.load(Ordering::Relaxed), waiting_now, Instant::now()) {
+            tracing::warn!(
+                waiting = waiting_now,
+                busy = BUSY.load(Ordering::Relaxed),
+                seconds = STUCK_AFTER.as_secs(),
+                "pipelines: render-phase compile queue stalled; releasing wait after timeout"
+            );
+            break;
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
     AT_PHASES.store(false, Ordering::Relaxed);
@@ -981,16 +1021,36 @@ fn progress() {
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64)> = None;
+        let mut stuck = StuckTracker::new(batch_from, Instant::now());
         loop {
             std::thread::sleep(Duration::from_millis(250));
+            let now = Instant::now();
             let waiting = WAITING.load(Ordering::Relaxed);
-            let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
+            let finished_total = FINISHED.load(Ordering::Relaxed);
+            let made = finished_total.saturating_sub(batch_from);
             let of = made + waiting;
             let hold = HOLD.load(Ordering::Relaxed);
+            if hold && LISTED_QUEUED.load(Ordering::Relaxed) && stuck.observe(finished_total, waiting, now) {
+                HOLD.store(false, Ordering::Relaxed);
+                AVAILABLE.notify_all();
+                tracing::warn!(
+                    made,
+                    waiting,
+                    busy = BUSY.load(Ordering::Relaxed),
+                    seconds = STUCK_AFTER.as_secs(),
+                    "pipelines: menu compile stalled; releasing title input after timeout"
+                );
+                if shown.take().is_some() {
+                    crate::overlay::hide_top();
+                }
+                batch_from = finished_total;
+                continue;
+            }
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
                     HOLD.store(false, Ordering::Relaxed);
+                    AVAILABLE.notify_all();
                     tracing::info!(
                         made,
                         loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
@@ -1196,43 +1256,50 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-fn next() -> Arc<Pending> {
+fn next_for(temporary: bool) -> Option<Arc<Pending>> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         if let Some(p) = queue.pop() {
-            return p;
+            return Some(p);
+        }
+        if temporary && !HOLD.load(Ordering::Relaxed) {
+            return None;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
 }
 
-/// How many workers make pipelines: three quarters of the logical
-/// processors, 2 to 24. A worker is busy for the whole of a compile (the
-/// driver's compiler runs on the calling thread), and the whole set is
-/// made while the title stands at its menu ([`holding_input`]), where it
-/// has little to do itself. On a 32-thread PC (16 cores) the
-/// driver's compiles run side by side, at a cost each: the 176 compute
-/// pipelines over 0.2 s that one run made one or two at a time took 344 s
-/// there, 427 s with eight in flight (1.24 times as long each)
-/// and 710 s with 24 (an offline warm of that time on an empty cache, our
-/// translation on the same threads, 2.06 times): 8 / 1.24 = 6.5 and
-/// 24 / 2.06 = 11.7 compiles' worth at once. Offline, 32 threads made the
-/// 83,579 listed pipelines anew in 253 s.
-fn worker_count() -> usize {
+/// Computes `(in_play_workers, extra_menu_workers)`: uses all logical CPUs (up to 32)
+/// while held at the menu when `explicit` is unset, then leaves the permanent baseline pool.
+fn worker_counts(logical: usize, explicit: Option<&str>) -> (usize, usize) {
+    if let Some(s) = explicit {
+        let count = match s.trim().to_ascii_lowercase().as_str() {
+            "low" => (logical / 4).max(1),
+            "medium" | "med" => (logical / 2).max(2),
+            "high" => (logical * 3 / 4).clamp(2, 24),
+            "max" | "full" => logical.clamp(2, 32),
+            n => n
+                .parse::<usize>()
+                .ok()
+                .map(|v| v.clamp(1, 32))
+                .unwrap_or_else(|| (logical * 3 / 4).clamp(2, 24)),
+        };
+        return (count, 0);
+    }
+    let in_play = (logical * 3 / 4).clamp(2, 24);
+    let menu_total = logical.clamp(in_play, 32);
+    (in_play, menu_total - in_play)
+}
+
+fn worker_count() -> (usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let env_val = std::env::var("LARP_PRELOAD_THREADS")
         .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
         .ok();
-    let workers = match env_val.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("low") => (logical / 4).max(1),
-        Some("medium" | "med") => (logical / 2).max(2),
-        Some("high") => (logical * 3 / 4).clamp(2, 24),
-        Some("max" | "full") => logical.clamp(2, 32),
-        Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)).unwrap_or((logical * 3 / 4).clamp(2, 24)),
-        None => (logical * 3 / 4).clamp(2, 24),
-    };
-    tracing::info!(workers, "host pipeline workers: started");
-    workers
+    let (in_play, extra) = worker_counts(logical, env_val.as_deref());
+    let menu_extra = if HOLD.load(Ordering::Relaxed) { extra } else { 0 };
+    tracing::info!(workers = in_play, menu_extra, "host pipeline workers: started");
+    (in_play, menu_extra)
 }
 
 /// The pipeline workers' stack size, if not the default (2 MiB).
@@ -1252,37 +1319,49 @@ fn worker_stack() -> Option<usize> {
     }
 }
 
+fn worker_loop(temporary: bool) {
+    if !temporary {
+        // Below the title's own threads during gameplay (loading, recording).
+        // SAFETY: a plain call on our own thread.
+        unsafe {
+            use windows::Win32::System::Threading::*;
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+    }
+    while let Some(p) = next_for(temporary) {
+        let asked = Instant::now();
+        let began = Instant::now();
+        BUSY.fetch_add(1, Ordering::Relaxed);
+        p.make();
+        BUSY.fetch_sub(1, Ordering::Relaxed);
+        let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+        WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
+        WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
+        finished();
+    }
+    if temporary {
+        WORKERS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
-        let workers = worker_count();
-        for i in 0..workers {
-            let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{i}"));
+        let (in_play, menu_extra) = worker_count();
+        for i in 0..(in_play + menu_extra) {
+            let temporary = i >= in_play;
+            let name = if temporary {
+                format!("larp-pipelines-menu-{}", i - in_play)
+            } else {
+                format!("larp-pipelines-{i}")
+            };
+            let mut builder = std::thread::Builder::new().name(name);
             if let Some(stack) = worker_stack() {
                 builder = builder.stack_size(stack);
             }
-            let spawned = builder.spawn(|| {
-                    // Below the title's own threads (loading, recording).
-                    // SAFETY: a plain call on our own thread.
-                    unsafe {
-                        use windows::Win32::System::Threading::*;
-                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                    }
-                    loop {
-                        let asked = Instant::now();
-                        let p = next();
-                        let began = Instant::now();
-                        BUSY.fetch_add(1, Ordering::Relaxed);
-                        p.make();
-                        BUSY.fetch_sub(1, Ordering::Relaxed);
-                        let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
-                        WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
-                        WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
-                        finished();
-                    }
-                });
+            let spawned = builder.spawn(move || worker_loop(temporary));
             if let Err(e) = spawned {
                 tracing::warn!(error = %e, "host pipeline workers: one not started");
             } else {
@@ -1401,5 +1480,41 @@ mod tests {
         assert_eq!(parse_wait_budget(Some("invalid")), None);
         assert_eq!(parse_wait_budget(Some("8")), Some(Duration::from_millis(8)));
         assert_eq!(parse_wait_budget(Some(" 12 ")), Some(Duration::from_millis(12)));
+    }
+
+    #[test]
+    fn worker_counts_use_all_cores_during_menu_when_unset() {
+        assert_eq!(worker_counts(16, None), (12, 4));
+        assert_eq!(worker_counts(32, None), (24, 8));
+        assert_eq!(worker_counts(64, None), (24, 8));
+        assert_eq!(worker_counts(4, None), (3, 1));
+        assert_eq!(worker_counts(2, None), (2, 0));
+
+        assert_eq!(worker_counts(16, Some("8")), (8, 0));
+        assert_eq!(worker_counts(16, Some("low")), (4, 0));
+        assert_eq!(worker_counts(16, Some("max")), (16, 0));
+    }
+
+    #[test]
+    fn stuck_tracker_releases_small_tail_after_90s_without_progress() {
+        let t0 = Instant::now();
+        let mut tracker = StuckTracker::new(100, t0);
+
+        // Above STUCK_LEFT never triggers timeout.
+        assert!(!tracker.observe(100, STUCK_LEFT + 1, t0 + Duration::from_secs(120)));
+        // Entering small tail resets timer to that instant.
+        let t1 = t0 + Duration::from_secs(125);
+        assert!(!tracker.observe(100, STUCK_LEFT, t1));
+        assert!(!tracker.observe(100, 4, t1 + Duration::from_secs(89)));
+        assert!(tracker.observe(100, 4, t1 + Duration::from_secs(90)));
+
+        // Any finished count change resets the 90s clock.
+        let t2 = t1 + Duration::from_secs(95);
+        assert!(!tracker.observe(101, 3, t2));
+        assert!(!tracker.observe(101, 3, t2 + Duration::from_secs(89)));
+        assert!(tracker.observe(101, 3, t2 + Duration::from_secs(90)));
+
+        // Drained queue resets cleanly.
+        assert!(!tracker.observe(104, 0, t2 + Duration::from_secs(120)));
     }
 }
