@@ -98,7 +98,7 @@ MiniVI minimizes VRAM, system RAM, and CPU overhead across all hardware tiers �
 
 ## Community & Support
 
-- **Official MiniVI Fluxer Server:** [fluxer.gg/o5Ugo5X2](https://fluxer.gg/o5Ugo5X2) — tester discussions, `v2.0` preview feedback, troubleshooting, and community support.
+- **Official MiniVI Fluxer Server:** [fluxer.gg/uEV5HznW](https://fluxer.gg/uEV5HznW) — tester discussions, `v2.0` preview feedback, troubleshooting, and community support.
 - **GUI Launcher (`MiniVI-Launcher`):** [github.com/Androtim/MiniVI-Launcher](https://github.com/Androtim/MiniVI-Launcher) — recommended companion for one-click updates (including `v2.0` tester preview builds), dependency setup, and sanitized log exports.
 
 ---
