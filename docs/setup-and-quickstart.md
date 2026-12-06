@@ -55,7 +55,7 @@ If your PC has both an integrated GPU and a dedicated RTX / Radeon GPU:
 .\MiniVI.exe play "<title_dir>\<title_exe>" --series-s --dlss quality --fps 60
 ```
 
-| GPU VRAM | Recommended Profile | Recommended Budget (`--stream-budget`) | Recommended `F10` Menu Settings |
+| GPU VRAM | Recommended Profile | Recommended Budget (`--stream-budget`) | Recommended `F1` / `F10` Menu Settings |
 |---|---|---|---|
 | **16–32 GB** | Series X (`4K` output) | default | DLSS/FSR Quality, Frame Gen 2x–4x, Reflex On |
 | **12 GB** | `--series-s` *(or Series X w/ budget)* | `3000` (if Series X) | DLSS/FSR Quality or Balanced, Frame Gen 2x |

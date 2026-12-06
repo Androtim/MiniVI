@@ -29,7 +29,7 @@ Console titles target a 16 GB **Unified Memory Architecture (UMA)** where CPU an
 ### 4. Why does a low-VRAM (8 GB) GPU crash after a few minutes or hitch while moving quickly?
 1. Verify `.\MiniVI.exe nv-profile --exe MiniVI.exe` reports `1024 MiB` or `2048 MiB` for `MiniVI.exe`.
 2. Launch with `--series-s` and pass `--stream-budget 2200` (or `2500`) so streamed mip/geometry residency fits inside 8 GB VRAM.
-3. Press **`F10`** in-game and set **Texture Detail** to `-1` (1 level down) if VRAM pressure stays near 100%.
+3. Press **`F1`** or **`F10`** in-game and set **Texture Detail** to `-1` (1 level down) if VRAM pressure stays near 100%.
 4. Ensure your system has an SSD-backed Windows pagefile (System Managed or 16–32 GB).
 
 ---

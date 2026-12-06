@@ -597,10 +597,23 @@ fn forget(name: &str) {
     COUNTS.queue.fetch_sub(1, Relaxed);
 }
 
+/// Background writer state: channel sender and thread join handle.
+struct Writer {
+    sender: Mutex<Option<Sender<Job>>>,
+    handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+static WRITER: OnceLock<Option<Writer>> = OnceLock::new();
+
 /// Sends `job` to the writer, started on first use; whether it went.
 fn send(job: Job) -> bool {
-    static WRITER: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
+    if super::make::shutting_down() {
+        return false;
+    }
     let writer = WRITER.get_or_init(|| {
+        if super::make::shutting_down() {
+            return None;
+        }
         let (sender, jobs) = channel::<Job>();
         let spawned = std::thread::Builder::new().name("larp-pipeline-blobs".into()).spawn(move || {
             // Below the title's threads and ours that it waits for.
@@ -623,7 +636,10 @@ fn send(job: Job) -> bool {
             }
         });
         match spawned {
-            Ok(_) => Some(Mutex::new(sender)),
+            Ok(handle) => Some(Writer {
+                sender: Mutex::new(Some(sender)),
+                handle: Mutex::new(Some(handle)),
+            }),
             Err(e) => {
                 tracing::warn!(error = %e, "pipeline blobs: no thread to write them, pipelines are not kept");
                 None
@@ -632,7 +648,8 @@ fn send(job: Job) -> bool {
     });
     writer
         .as_ref()
-        .is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
+        .and_then(|w| w.sender.lock().unwrap_or_else(|e| e.into_inner()).as_ref().cloned())
+        .is_some_and(|sender| sender.send(job).is_ok())
 }
 
 /// Writes the entry named `name` (the writer's thread): to a temporary
@@ -689,6 +706,23 @@ pub(crate) fn save_soon() {
     LAST.store(now, Relaxed);
     WRITTEN.store(written, Relaxed);
     send(Job::Created);
+}
+
+/// Drains queued blob writes up to `timeout` and cleanly closes/joins the
+/// writer thread before preload exit.
+pub(crate) fn flush_and_stop(timeout: Duration) {
+    let began = Instant::now();
+    while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < timeout {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if let Some(Some(w)) = WRITER.get() {
+        drop(w.sender.lock().unwrap_or_else(|e| e.into_inner()).take());
+        if COUNTS.queue.load(Relaxed) == 0
+            && let Some(handle) = w.handle.lock().unwrap_or_else(|e| e.into_inner()).take()
+        {
+            let _ = handle.join();
+        }
+    }
 }
 
 /// At the end (`end_title`): waits up to 2 s for the

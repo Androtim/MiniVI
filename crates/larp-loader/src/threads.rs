@@ -74,6 +74,11 @@ unsafe extern "C" {
 /// Set once the process is ending: no more thread notices.
 static EXITING: AtomicBool = AtomicBool::new(false);
 
+/// Whether process exit (`detach_all`) has begun.
+pub fn is_exiting() -> bool {
+    EXITING.load(Ordering::Acquire)
+}
+
 /// How long title images may take to detach before the process ends anyway
 /// (a thread ended while holding a lock their detach code wants).
 const DETACH_DEADLINE: Duration = Duration::from_secs(5);
@@ -107,13 +112,19 @@ extern "C" fn detach_all() {
     // needs the heap and the log writer's lock.
     // Its thread id, set when it runs its own code; 0 until then.
     static WATCHDOG: AtomicU32 = AtomicU32::new(0);
-    drop(std::thread::spawn(|| {
-        // SAFETY: a plain query of the calling thread.
-        let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
-        WATCHDOG.store(id, Ordering::SeqCst);
-        std::thread::sleep(DETACH_DEADLINE);
+    if std::thread::Builder::new()
+        .name("larp-detach-watchdog".into())
+        .spawn(|| {
+            // SAFETY: a plain query of the calling thread.
+            let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+            WATCHDOG.store(id, Ordering::SeqCst);
+            std::thread::sleep(DETACH_DEADLINE);
+            end_process();
+        })
+        .is_err()
+    {
         end_process();
-    }));
+    }
     // Its start (loader notices, Rust's thread set-up) is done only when
     // it runs its own code. The loader notices need the loader lock. This
     // thread can hold it, or a thread that waits for this thread can hold

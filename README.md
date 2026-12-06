@@ -25,7 +25,7 @@
 - **1st-class NVIDIA & AMD RDNA 2/3/4:** Hardware-gated AMD/RDNA translation and BVH/buffer fixes run alongside DLSS/FSR/DittoSR upscaling, frame generation, and DXR hardware ray tracing.
 - **Async audio offload & stable pipeline cache:** Background Opus/DSP threads prevent audio stalls and clipping, while stable cache keys carry compiled shaders cleanly across updates.
 - **Single-file `MiniVI.exe` & Agility SDK `1.620.2`:** Embeds 85 compiled replacement shaders at build time with dual MSVC/GNU `D3D12SDKVersion` (`620`) exports and optional `shader-replace\` override.
-- **Full `MiniVI-Launcher` & `VICTORY_*` compatibility:** Supports all `play` CLI flags, automatic `VICTORY_*` fallback, session logs, `F9`/`F10` overlays, and DualSense/DS4/Xbox + Mouse & Keyboard input.
+- **Full `MiniVI-Launcher` & `VICTORY_*` compatibility:** Supports all `play` CLI flags, automatic `VICTORY_*` fallback, session logs, `F3` perf & `F1`/`F10` settings overlays, and DualSense/DS4/Xbox + Mouse & Keyboard input.
 
 ## Community & Testing
 

@@ -141,7 +141,7 @@ pub(super) fn when(when: When) -> String {
     }
 }
 
-/// Localised version of [`when`] for the F10 overlay menu.
+/// Localised version of [`when`] for the F1 / F10 overlay menu.
 pub(super) fn when_localized(when: When) -> String {
     match when {
         When::Now => larp_core::i18n::text("menu.effect.now").to_owned(),
@@ -168,7 +168,7 @@ pub(super) fn default_text() -> String {
 ; console build has no menu for, and the layer's own options.
 ;
 ; `default` leaves the title's own value (the layer's, for one of the layer's options): with every key at
-; default this file changes nothing. The menu over the game (F10) shows the same options and writes
+; default this file changes nothing. The menu over the game (F1 / F10) shows the same options and writes
 ; each change here at once, keeping these comments. An environment variable that sets the same thing
 ; (each option's comment names it) wins over this file. Unknown keys and values not listed are
 ; reported in the log and ignored.

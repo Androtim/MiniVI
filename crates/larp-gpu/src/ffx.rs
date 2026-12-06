@@ -20,7 +20,7 @@
 //! alone, as [`crate::fsrfg`] drives it). Without AMD's DLL beside it (as
 //! `amd_fidelityfx_dx12.orig.dll`) it is DittoSR alone. Its menu and its
 //! keys are left off in that ini (`menu_key=0`: no hook of the swap chain or
-//! the queues; `reload_key=0`, `toggle_key=0`: F9 and F10 are the layer's).
+//! the queues; `reload_key=0`, `toggle_key=0`: F3 and F1/F10 are the layer's).
 
 use std::ffi::c_void;
 use std::sync::OnceLock;

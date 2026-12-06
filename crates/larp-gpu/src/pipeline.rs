@@ -949,6 +949,11 @@ pub fn holding_input() -> bool {
     make::holding_input()
 }
 
+/// Whether pipeline workers are shutting down (`--preload` teardown).
+pub fn exiting() -> bool {
+    make::shutting_down()
+}
+
 /// Holds the calling title thread until every queued pipeline is made
 /// (`make::wait_until_all_made`).
 pub fn wait_until_all_made() {
