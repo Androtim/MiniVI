@@ -237,13 +237,17 @@ fn heap_unmap(apu: u32) -> Option<*mut u8> {
         .then(|| (host + (apu - start) as usize) as *mut u8)
 }
 
+fn heap_range_fits(size: usize, offset: usize, len: usize) -> bool {
+    offset.checked_add(len).is_some_and(|end| end <= size)
+}
+
 /// `len` bytes of title memory at a device address, if one heap block holds
 /// them all.
 fn heap_bytes<'a>(apu: u32, len: usize) -> Option<&'a mut [u8]> {
     let heap = lock(&HEAP);
     let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
     let offset = (apu - start) as usize;
-    (offset + len <= heap.blocks[&host].size)
+    heap_range_fits(heap.blocks[&host].size, offset, len)
         // SAFETY: inside a live heap block, which the title and the audio
         // hardware share like on the console.
         .then(|| unsafe { std::slice::from_raw_parts_mut((host + offset) as *mut u8, len) })
@@ -1553,6 +1557,15 @@ mod tests {
                 crate::modules::xasync::E_NOTIMPL
             );
         }
+    }
+
+    #[test]
+    fn heap_range_check_rejects_overflow_and_out_of_bounds() {
+        assert!(heap_range_fits(64, 0, 64));
+        assert!(heap_range_fits(64, 16, 48));
+        assert!(!heap_range_fits(64, 16, 49));
+        assert!(!heap_range_fits(64, usize::MAX - 8, 16));
+        assert!(!heap_range_fits(usize::MAX, 1, usize::MAX));
     }
 
     #[test]

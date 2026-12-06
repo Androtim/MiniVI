@@ -2894,7 +2894,7 @@ void comp_main()
                         // translation clamps view slots) is not traced: the ray misses.
                         uint _rsH = asuint(asfloat(heap_srv_raw(_1907).Load<uint>(shifted(_1907, (min((_215 + 96u), 2147483584u) >> 2u) * 4 + 0)))) & 16777215u;
                         ShadowRaysHit _rhH = shadow_rays_miss(asfloat(_2899));
-                        if (_rsH < 606782u)
+                        if (shows_structure(_rsH))
                         {
                             RaytracingAccelerationStructure _rsS = ResourceDescriptorHeap[_rsH];
                             _rhH = shadow_rays_trace(_rsS, float3(asfloat(_2836), asfloat(_2837), asfloat(_2838)), _2878, float3(_2725, _2727, _2729), asfloat(_2899), _rpH, _74);

@@ -92,8 +92,104 @@ fn nearest(a: u32, d: u32) -> u32 {
     best
 }
 
+/// Exact single-rounded IEEE-754 binary32 fused multiply-add (`a * b + c`) for
+/// CPU unit tests without CRT software-`fmaf` double-rounding differences.
+fn ieee_fma_f32(a: f32, b: f32, c: f32) -> f32 {
+    let unpack = |x: f32| -> Option<(i32, i128)> {
+        let bits = x.to_bits();
+        let exp = ((bits >> 23) & 0xFF) as i32;
+        if exp == 0 {
+            return None; // tests never pass nonzero subnormals
+        }
+        let sig = ((bits & 0x7F_FFFF) | 0x80_0000) as i128;
+        let signed = if (bits >> 31) != 0 { -sig } else { sig };
+        Some((exp - 150, signed))
+    };
+    let (pa, pb) = match (unpack(a), unpack(b)) {
+        (Some(pa), Some(pb)) => (pa, pb),
+        _ => return c,
+    };
+    let (pe, psig) = (pa.0 + pb.0, pa.1 * pb.1);
+    let Some((ce, csig)) = unpack(c) else {
+        let m = psig.unsigned_abs();
+        let shift = 127 - m.leading_zeros() as i32;
+        let drop = shift - 23;
+        let mut mant = if drop > 0 { m >> drop } else { m << (-drop) };
+        let mut exp = pe + shift + 127;
+        if drop > 0 {
+            let half = (m >> (drop - 1)) & 1;
+            let rest = m & ((1u128 << (drop - 1)) - 1);
+            if half != 0 && (rest != 0 || (mant & 1) != 0) {
+                mant += 1;
+                if (mant >> 24) != 0 {
+                    mant >>= 1;
+                    exp += 1;
+                }
+            }
+        }
+        let sign = if psig < 0 { 1u32 << 31 } else { 0 };
+        return f32::from_bits(sign | ((exp as u32) << 23) | (mant as u32 & 0x7F_FFFF));
+    };
+    let mut base = pe.min(ce);
+    if pe - ce > 64 {
+        base = pe - 64;
+    } else if ce - pe > 64 {
+        base = ce - 64;
+    }
+    let align = |sig: i128, exp: i32| -> i128 {
+        let d = exp - base;
+        if d >= 0 {
+            sig << (d + 4)
+        } else {
+            // Preserve nonzero dropped bits into a sticky low bit at `base - 4`.
+            let mag = sig.unsigned_abs();
+            let lost = (-d) as u32;
+            let shifted = mag >> lost.min(126);
+            let rem = if lost >= 127 { mag != 0 } else { (mag & ((1u128 << lost) - 1)) != 0 };
+            let out = ((shifted << 4) | u128::from(rem)) as i128;
+            if sig < 0 { -out } else { out }
+        }
+    };
+    let a_val = align(psig, pe);
+    let c_val = align(csig, ce);
+    base -= 4;
+    let sum = a_val + c_val;
+    if sum == 0 {
+        return 0.0;
+    }
+    let m = sum.unsigned_abs();
+    let shift = 127 - m.leading_zeros() as i32;
+    let drop = shift - 23;
+    let mut mant = if drop > 0 { m >> drop } else { m << (-drop) };
+    let mut exp = base + shift + 127;
+    if drop > 0 {
+        let half = (m >> (drop - 1)) & 1;
+        let rest = m & ((1u128 << (drop - 1)) - 1);
+        if half != 0 && (rest != 0 || (mant & 1) != 0) {
+            mant += 1;
+            if (mant >> 24) != 0 {
+                mant >>= 1;
+                exp += 1;
+            }
+        }
+    }
+    let sign = if sum < 0 { 1u32 << 31 } else { 0 };
+    f32::from_bits(sign | ((exp as u32) << 23) | (mant as u32 & 0x7F_FFFF))
+}
+
+/// A model of `Lower::fast_norm_div` (2-FMA Newton-Raphson).
+fn model_fast_norm_div(a: u32, d: u32, negative: bool) -> u32 {
+    let f = if negative && a != 0 { -(a as f32) } else { a as f32 };
+    let top = d as f32;
+    let r = (1.0f64 / f64::from(d)) as f32;
+    let q0 = f * r;
+    let res = ieee_fma_f32(q0, -top, f);
+    ieee_fma_f32(res, r, q0).to_bits()
+}
+
 /// Every code of every width from 2 to 16 gives the nearest float by the
-/// method `norm_quotient` takes for its width, and by `exact_norm` for any.
+/// method `norm_quotient` takes for its width, by `exact_norm` for any, and
+/// by the 2-FMA Newton-Raphson fast path (`!host_amd()`, #240).
 #[test]
 fn normalized_quotients_are_nearest_for_every_code() {
     for w in 2..=16u32 {
@@ -106,6 +202,11 @@ fn normalized_quotients_are_nearest_for_every_code() {
                 let got = model_quotient(a, w);
                 assert_eq!(got, want, "norm_quotient: {w}-bit code {a}: {got:#010x}, want {want:#010x}");
             }
+            let fast_pos = model_fast_norm_div(a, d, false);
+            assert_eq!(fast_pos, want, "fast_norm_div(+): {w}-bit code {a}: {fast_pos:#010x}, want {want:#010x}");
+            let fast_neg = model_fast_norm_div(a, d, true);
+            let want_neg = if a == 0 { 0 } else { want | 0x8000_0000 };
+            assert_eq!(fast_neg, want_neg, "fast_norm_div(-): {w}-bit code {a}: {fast_neg:#010x}, want {want_neg:#010x}");
         }
     }
 }
@@ -346,13 +447,19 @@ mod gpu {
     /// `ResourceHeap` parameter; the body sets `s7`), for descriptors the
     /// body picks from it.
     fn build_cs(body: &[u32], heap: bool) -> HostShader {
+        build_cs_with(body, heap, 1, true)
+    }
+
+    fn build_cs_with(body: &[u32], heap: bool, threads_x: u32, tail_store: bool) -> HostShader {
         let mut words = vec![s_mov_b32(5, 0x80)];
         words.extend_from_slice(&s_load_dwordx4(8, 4));
         for i in 0..4u8 {
             words.push(vop1(0x001, i + 1, sgpr(i)));
         }
         words.extend_from_slice(body);
-        words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        if tail_store {
+            words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        }
         words.push(S_ENDPGM);
         let mut native = NativeProgram {
             stage: HwStage::Cs,
@@ -388,7 +495,7 @@ mod gpu {
             }],
             io: StageIo::Cs(ComputeIo {
                 rsrc2: 5 << 1, // 5 user SGPRs: s0..s4
-                threads: [1, 1, 1],
+                threads: [threads_x, 1, 1],
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
@@ -403,7 +510,7 @@ mod gpu {
             });
             native.io = StageIo::Cs(ComputeIo {
                 rsrc2: 8 << 1, // 8 user SGPRs: s0..s7
-                threads: [1, 1, 1],
+                threads: [threads_x, 1, 1],
             });
         }
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
@@ -452,10 +559,6 @@ mod gpu {
         body.extend(mtbuf(op, 0, 8, format));
         build_valu_cs(&body)
     }
-
-    /// One GPU test at a time (several at once on WARP have hung or
-    /// crashed the test process in cool_fox's runs).
-    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn device(warp: bool) -> Result<Host, String> {
         let err = |e: windows::core::Error| e.message().to_string();
@@ -549,9 +652,19 @@ mod gpu {
     /// read zeros (the table's descriptor is the raw view at heap slot 0),
     /// but the table of strides, which holds `typed`'s.
     fn run(host: &Host, shader: &HostShader, cases: &[[u32; 4]], typed: Option<Typed>) -> Result<Vec<u32>, String> {
+        run_dwords(host, shader, cases, typed, 1)
+    }
+
+    fn run_dwords(
+        host: &Host,
+        shader: &HostShader,
+        cases: &[[u32; 4]],
+        typed: Option<Typed>,
+        dwords_per_dispatch: u64,
+    ) -> Result<Vec<u32>, String> {
         let (root, pso) = host.compute_pipeline(shader)?;
         let device = &host.device;
-        let n = cases.len() as u64;
+        let n = cases.len() as u64 * dwords_per_dispatch;
         // SAFETY: D3D12 calls on live objects with valid descriptions; the
         // list's resources outlive its execution (waited for below).
         unsafe {
@@ -566,7 +679,12 @@ mod gpu {
             let list: ID3D12GraphicsCommandList = device
                 .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
                 .map_err(|e| e.to_string())?;
-            let target = buffer(device, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let target = buffer(
+                device,
+                (4 * dwords_per_dispatch).max(256),
+                D3D12_HEAP_TYPE_DEFAULT,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
             let zeros = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
             let back = buffer(device, 4 * n.max(1), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
             let heap: ID3D12DescriptorHeap = device
@@ -684,7 +802,8 @@ mod gpu {
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                 )]);
-                list.CopyBufferRegion(&back, 4 * i as u64, &target, 0, 4);
+                let copy_bytes = 4 * dwords_per_dispatch;
+                list.CopyBufferRegion(&back, copy_bytes * i as u64, &target, 0, copy_bytes);
                 list.ResourceBarrier(&[transition(
                     &target,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -707,7 +826,7 @@ mod gpu {
             }
             let mut p = std::ptr::null_mut();
             back.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
-            let out = std::slice::from_raw_parts(p.cast::<u32>(), cases.len()).to_vec();
+            let out = std::slice::from_raw_parts(p.cast::<u32>(), n as usize).to_vec();
             back.Unmap(0, None);
             Ok(out)
         }
@@ -726,7 +845,9 @@ mod gpu {
         typed: Option<Typed>,
         mut check: impl FnMut(&str, [u32; 4], u32),
     ) {
-        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = super::super::host::GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut ran = 0;
         for (label, warp) in [("hardware", false), ("warp", true)] {
             let host = match device(warp) {
@@ -827,6 +948,86 @@ mod gpu {
                 assert_eq!(got, a, "{backend}: {bits}-bit code {a} comes back as {got}");
             });
         }
+    }
+
+    /// Exhaustive GPU+WARP verification of all 65,536 R16_UNORM and R16_SNORM
+    /// codes in 64-lane batches (#240).
+    #[test]
+    fn normalized_r16_all_codes_match_nearest_on_gpu() {
+        let body_for = |format: u8| {
+            let v_lshlrev_b32 = |vdst: u8, sh: u8, vsrc1: u8| {
+                0x1A << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (128 + sh as u32)
+            };
+            let v_add_nc_u32_s = |vdst: u8, s: u8, vsrc1: u8| {
+                0x25 << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | s as u32
+            };
+            let store_offen = |vdata: u8, vaddr: u8| {
+                [
+                    0x38 << 26 | 0x1C << 18 | 1 << 12,
+                    0x80 << 24 | ((8u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | vaddr as u32,
+                ]
+            };
+            let load_fmt_offen = |vdata: u8, vaddr: u8| {
+                [
+                    0x3A << 26 | (format as u32 & 0x7F) << 19 | 1 << 12,
+                    0x80 << 24 | ((8u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | vaddr as u32,
+                ]
+            };
+            let mut body = vec![v_lshlrev_b32(2, 2, 0), v_add_nc_u32_s(1, 0, 0)];
+            body.extend(store_offen(1, 2));
+            body.extend(load_fmt_offen(0, 2));
+            body.extend(store_offen(0, 2));
+            build_cs_with(&body, false, 64, false)
+        };
+        let cases: Vec<[u32; 4]> = (0..1024u32).map(|b| [b * 64, 0, 0, 0]).collect();
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (format, signed) in [(7u8, false), (8, true)] {
+            let shader = body_for(format);
+            let mut ran = 0;
+            for (label, warp) in [("hardware", false), ("warp", true)] {
+                let Ok(host) = device(warp) else { continue };
+                let out = run_dwords(&host, &shader, &cases, None, 64)
+                    .unwrap_or_else(|e| panic!("{label}: {e}"));
+                for (a, &got) in out.iter().enumerate() {
+                    let a = a as u32;
+                    let (m, d, negative) = if signed {
+                        let s = ((a as i16) as i32).max(-0x7FFF);
+                        (s.unsigned_abs(), 0x7FFFu32, s < 0)
+                    } else {
+                        (a, 0xFFFFu32, false)
+                    };
+                    let q = if m == d { 1.0f32.to_bits() } else { super::nearest(m, d) };
+                    let want = if negative { q | 0x8000_0000 } else { q };
+                    assert_eq!(got, want, "{label}: R16 signed={signed} code {a:#x}: {got:#010x}, want {want:#010x}");
+                }
+                ran += 1;
+            }
+            assert!(ran > 0, "no SM 6.6 device");
+        }
+    }
+
+    /// `host_amd()` keeps `norm_quotient` while `!host_amd()` switches to the
+    /// smaller 2-FMA Newton-Raphson sequence (#240).
+    #[test]
+    fn host_amd_switch_uses_fast_norm_when_non_amd() {
+        let mut body = buffer_store_dword(1, 8, 0).to_vec();
+        body.extend(mtbuf(0, 0, 8, 50)); // 10-bit UNORM #1 -> v0
+        body.extend(buffer_store_dword(0, 8, 4));
+        body.extend(mtbuf(0, 2, 8, 50)); // 10-bit UNORM #2 -> v2
+        body.extend(buffer_store_dword(2, 8, 8));
+        super::super::lower::TEST_AMD.with(|t| {
+            let prev = t.replace(Some(true));
+            let amd_shader = build_valu_cs(&body);
+            t.set(Some(false));
+            let nv_shader = build_valu_cs(&body);
+            t.set(prev);
+            assert!(
+                nv_shader.dxil.len() < amd_shader.dxil.len(),
+                "expected !host_amd() fast norm ({} B) smaller than host_amd() norm_quotient ({} B)",
+                nv_shader.dxil.len(),
+                amd_shader.dxil.len()
+            );
+        });
     }
 
     /// d16 data through a typed view the program picks from the view heap,
