@@ -505,7 +505,7 @@ fn normalize_rebind_vk(vk: u8) -> u8 {
     }
 }
 
-fn parse_ini_text(text: &str) -> HashMap<String, String> {
+pub(crate) fn parse_ini_text(text: &str) -> HashMap<String, String> {
     let mut custom = HashMap::new();
     for line in text.trim_start_matches('\u{FEFF}').lines() {
         let t = line.split([';', '#']).next().unwrap_or("").trim();

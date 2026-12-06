@@ -6,9 +6,13 @@
 //! in the timing run every submission is waited for, so CPU and GPU never
 //! overlap there.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use windows::Win32::Devices::Display::{
+    DISPLAYCONFIG_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    DisplayConfigGetDeviceInfo,
+};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -21,6 +25,7 @@ use windows::core::{Interface, PCWSTR, w};
 
 use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
+use crate::pipeline::{WindowsIdentity, set_windows_identity};
 
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
@@ -1963,6 +1968,73 @@ fn vkd3d_reports_faults() -> Option<String> {
         .then_some(config)
 }
 
+/// Native driver blob compatibility for the adapter selected by D3D12.
+pub(crate) fn windows_pipeline_identity(adapter: &IDXGIAdapter3, pix: bool) -> Option<WindowsIdentity> {
+    // SAFETY: the live adapter fills a descriptor with value fields.
+    let desc = unsafe { adapter.GetDesc1() }.ok()?;
+    // The LUID addresses this adapter in the current boot. Windows returns a
+    // device interface path, which identifies the instance across boots.
+    let mut name = DISPLAYCONFIG_ADAPTER_NAME {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
+            size: size_of::<DISPLAYCONFIG_ADAPTER_NAME>() as u32,
+            adapterId: desc.AdapterLuid,
+            id: 0,
+        },
+        ..Default::default()
+    };
+    // SAFETY: the header starts a writable packet of its declared size.
+    let status = unsafe { DisplayConfigGetDeviceInfo((&raw mut name).cast()) };
+    if status != 0 {
+        tracing::debug!(status, "host adapter: no display device interface path");
+        return None;
+    }
+    // SAFETY: DXGI accepts this IID to report the selected adapter's driver
+    // package version, shared by its D3D9, D3D11 and D3D12 UMDs since WDDM 2.3.
+    let driver = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }
+        .inspect_err(|error| tracing::debug!(%error, "host adapter: no driver package version"))
+        .ok()? as u64;
+    adapter_identity(&desc, &name.adapterDevicePath, driver, pix)
+}
+
+fn adapter_identity(desc: &DXGI_ADAPTER_DESC1, name: &[u16], driver: u64, pix: bool) -> Option<WindowsIdentity> {
+    if desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 | DXGI_ADAPTER_FLAG_REMOTE.0) as u32 != 0
+        || desc.VendorId == 0
+        || desc.DeviceId == 0
+        || driver == 0
+    {
+        return None;
+    }
+    let end = name.iter().position(|&unit| unit == 0).filter(|&end| end != 0)?;
+    let mut hash = blake3::Hasher::new();
+    for id in [desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision] {
+        hash.update(&id.to_le_bytes());
+    }
+    for &unit in &name[..end] {
+        let unit = u8::try_from(unit).map_or(unit, |ascii| u16::from(ascii.to_ascii_lowercase()));
+        hash.update(&unit.to_le_bytes());
+    }
+    Some(WindowsIdentity { adapter: *hash.finalize().as_bytes(), driver, pix })
+}
+
+#[cfg(test)]
+#[test]
+fn windows_pipeline_identity_uses_device_instance_across_luid_changes() {
+    let mut desc = DXGI_ADAPTER_DESC1 { VendorId: 1, DeviceId: 2, ..Default::default() };
+    let a = adapter_identity(&desc, &[65, 0], 1, false).unwrap();
+    desc.AdapterLuid.LowPart = 3;
+    desc.AdapterLuid.HighPart = 4;
+    let restarted = adapter_identity(&desc, &[65, 0], 1, false).unwrap();
+    let recased = adapter_identity(&desc, &[97, 0], 1, false).unwrap();
+    let other_adapter = adapter_identity(&desc, &[66, 0], 1, false).unwrap();
+    assert_eq!(a.adapter, restarted.adapter);
+    assert_eq!(a.adapter, recased.adapter);
+    assert_ne!(a.adapter, other_adapter.adapter);
+    assert!(adapter_identity(&desc, &[0], 1, false).is_none());
+    assert!(adapter_identity(&desc, &[65], 1, false).is_none());
+    assert!(adapter_identity(&desc, &[65, 0], 0, false).is_none());
+}
+
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
@@ -2045,6 +2117,10 @@ fn create() -> windows::core::Result<Host> {
         if crate::slfg::backend_streamline() {
             crate::slfg::init();
         }
+        let native = !on_wine();
+        // PIX can also launch this process with the GPU capturer already loaded.
+        let pix = native
+            && (crate::pix::capturing() || GetModuleHandleW(w!("WinPixGpuCapturer.dll")).is_ok());
         // On the card `adapter` picks (#617), with what the layer requires;
         // else on DXGI's first card, as before the pick.
         let (device, fell_back) =
@@ -2075,6 +2151,9 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        if native {
+            set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
+        }
         let card = adapter
             .as_ref()
             .and_then(|a| a.GetDesc1().ok())
@@ -10286,10 +10365,15 @@ impl Host {
             // lists (the driver itself, e.g. NVIDIA's shader heap filled, or
             // a reset), which a switch on what the lists do will not change.
             if progress.is_empty() && fault_va.is_none() {
-                text.push_str(
+                let exe = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| "MiniVI.exe".to_owned());
+                text.push_str(&format!(
                     "; no list was in flight and no page fault: the device was removed outside our command \
-                     lists (on NVIDIA check the shader heap: larp.exe nv-profile)",
-                );
+                     lists (on NVIDIA check the shader heap: {exe} nv-profile)",
+                ));
             }
             let mut plain = crumbs.pHeadAutoBreadcrumbNode;
             while let Some(p) = plain.as_ref() {
@@ -12961,17 +13045,43 @@ fn buffers() -> u32 {
 /// screen when it is made, which a screen of variable refresh follows
 /// (G-SYNC, FreeSync); one that does not is held to the fixed refresh, in a
 /// window as on the whole screen. Set where the swap chain is made.
-static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TEARING: AtomicBool = AtomicBool::new(false);
+static SWAP_OVERSIZED: AtomicBool = AtomicBool::new(false);
 
-/// The swap chain's flags, at its making and at every resize (which must
-/// name them again).
+fn swap_chain_exceeds_monitor(hwnd: HWND, width: u32, height: u32) -> bool {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    // SAFETY: `hwnd` is our window handle and `mi.cbSize` is initialized.
+    if unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi) }.as_bool() {
+        let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(0) as u32;
+        let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as u32;
+        width > mw || height > mh
+    } else {
+        false
+    }
+}
+
+fn borderless_height(monitor_height: i32, oversized: bool, exact: bool, composed_opt_in: bool) -> i32 {
+    if (oversized && !exact) || composed_opt_in {
+        monitor_height.saturating_sub(1)
+    } else {
+        monitor_height
+    }
+}
+
+fn present_flags_for(tearing: bool, oversized: bool) -> DXGI_PRESENT {
+    if tearing && !oversized { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
+}
+
+/// The swap chain's flags, at its making and at every resize (DXGI forbids
+/// adding or removing `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` on `ResizeBuffers`).
 fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
     if TEARING.load(Ordering::Relaxed) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
 }
 
-/// The flags of a present at interval 0 ([`TEARING`]).
+/// The flags of a present at interval 0 ([`TEARING`] and [`SWAP_OVERSIZED`]).
 pub(crate) fn present_flags() -> DXGI_PRESENT {
-    if TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
+    present_flags_for(TEARING.load(Ordering::Relaxed), SWAP_OVERSIZED.load(Ordering::Relaxed))
 }
 
 struct Presenter {
@@ -13593,6 +13703,7 @@ impl Host {
             match resized {
                 Ok(()) => {
                     (p.width, p.height, p.format) = (width, height, format);
+                    SWAP_OVERSIZED.store(swap_chain_exceeds_monitor(p.hwnd, width, height), Ordering::Relaxed);
                     crate::hdr::apply_swap_chain(&p.swap_chain, format);
                     tracing::info!(
                         width,
@@ -13773,7 +13884,12 @@ impl Host {
                     std::mem::size_of::<windows::core::BOOL>() as u32,
                 )
             });
-            TEARING.store(asked.is_ok() && tearing.as_bool(), Ordering::Relaxed);
+            let no_tearing = larp_core::switch::on("LARP_NO_TEARING");
+            let oversized = swap_chain_exceeds_monitor(hwnd, width, height);
+            SWAP_OVERSIZED.store(oversized, Ordering::Relaxed);
+            // Disable ALLOW_TEARING when LARP_NO_TEARING is set or the swap chain
+            // exceeds the monitor's native dimensions (prevents No Signal on DSC displays).
+            TEARING.store(!no_tearing && !oversized && asked.is_ok() && tearing.as_bool(), Ordering::Relaxed);
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -14786,13 +14902,25 @@ fn switch_borderless(hwnd: HWND) {
         SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
         let m = monitor.rcMonitor;
+        // Native-res borderless stays full monitor height so Independent Flip / VRR works.
+        // When the swap chain is oversized (unless LARP_BORDERLESS_EXACT=1) or when
+        // LARP_BORDERLESS_COMPOSED=1 is set, subtract 1px so DWM stays in Composed Flip
+        // to avoid DSC monitor No Signal blanking.
+        let exact = larp_core::switch::on("LARP_BORDERLESS_EXACT");
+        let composed_opt_in = larp_core::switch::on("LARP_BORDERLESS_COMPOSED");
+        let borderless_h = borderless_height(
+            m.bottom - m.top,
+            SWAP_OVERSIZED.load(Ordering::Relaxed),
+            exact,
+            composed_opt_in,
+        );
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOP),
             m.left,
             m.top,
             m.right - m.left,
-            m.bottom - m.top,
+            borderless_h,
             SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
         );
         *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -14801,7 +14929,7 @@ fn switch_borderless(hwnd: HWND) {
             left = m.left,
             top = m.top,
             width = m.right - m.left,
-            height = m.bottom - m.top,
+            height = borderless_h,
             "Alt+Enter: the window covers its monitor, without a frame"
         );
     }
@@ -14950,5 +15078,24 @@ mod ram_leak_and_telemetry_tests {
     fn format_ram_commit_includes_mb_and_gib() {
         let line = format_ram_commit(4096u64 << 20, 5120u64 << 20);
         assert_eq!(line, "RAM 4096 MB (4.00 GiB), commit 5120 MB (5.00 GiB)");
+    }
+
+    #[test]
+    fn borderless_height_preserves_native_and_handles_oversized_or_opt_in() {
+        assert_eq!(super::borderless_height(1440, false, false, false), 1440);
+        assert_eq!(super::borderless_height(1440, false, true, false), 1440);
+        assert_eq!(super::borderless_height(1440, true, false, false), 1439);
+        assert_eq!(super::borderless_height(1440, true, true, false), 1440);
+        assert_eq!(super::borderless_height(1440, false, false, true), 1439);
+        assert_eq!(super::borderless_height(1440, true, true, true), 1439);
+    }
+
+    #[test]
+    fn present_flags_respect_tearing_and_oversized() {
+        use windows::Win32::Graphics::Dxgi::{DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING};
+        assert_eq!(super::present_flags_for(true, false), DXGI_PRESENT_ALLOW_TEARING);
+        assert_eq!(super::present_flags_for(true, true), DXGI_PRESENT(0));
+        assert_eq!(super::present_flags_for(false, false), DXGI_PRESENT(0));
+        assert_eq!(super::present_flags_for(false, true), DXGI_PRESENT(0));
     }
 }

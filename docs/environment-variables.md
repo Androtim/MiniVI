@@ -33,8 +33,9 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_VEHICLE_AUTO_CENTER` | `auto`, `0`, `1` | `auto` | Vehicle camera auto-center mode (`auto` re-centers after 1.5 s of idle mouse/stick, `0` keeps the camera where you left it, `1` always centers; cycles live with `F8` and in `F10 -> Controls`, `controls.ini`). |
 | `LARP_KEYBOARD_DRIVING` | `0`, `1` | `0` | Set `1` for keyboard driving: at the wheel W / S are gas / brake, Shift / Ctrl lean, Space is handbrake, right / left mouse buttons are LB / RB (toggle live with `F5`, or remap `Mouse1`/`Mouse2` in `controls.ini`). |
 | `LARP_PROMPTS` | `auto`, `playstation`, `keys`, `xbox` | `auto` | In-game button icon style, chosen once at start. `auto` = key caps with `LARP_CONTROLS=mnk` or when no controller is connected, PlayStation symbols if a DualSense/DS4 is connected, otherwise Xbox; `keys` = PC keyboard key caps. |
-| `LARP_DS_TRIGGERS` | `0`, `1` | `0` (`1` in `launch.ps1`) | Enables DualSense adaptive triggers over USB & Bluetooth. |
-| `LARP_DS_TRIGGER_RUMBLE` | `0`, `1` | `0` | Mirrors controller rumble onto DualSense triggers. |
+| `LARP_DUALSENSE` | `0`, `1` | `1` | Enables the native PlayStation HID reader (DualSense / DualSense Edge / DualShock 4) over SDL when a Sony pad is connected (`0` falls back to SDL). |
+| `LARP_DS_TRIGGERS` | `0`, `1`, `2`, `3` | `1` when Sony pad present, `0` otherwise | Forwards DualSense adaptive-trigger effects and title light bar colours over USB & Bluetooth (`0` disables). |
+| `LARP_DS_TRIGGER_RUMBLE` | `0`, `1`, `wall` | `0` | Mirrors controller rumble onto DualSense triggers (`wall` selects rigid wall mode instead of vibration). |
 | `LARP_DS_LIGHTBAR` | `RRGGBB` hex or `off` | blue | Custom DualSense LED lightbar color (e.g. `FF0080`) or `off`. |
 
 ### Display, HDR, Upscaling & Frame Generation
@@ -44,6 +45,9 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_ADAPTER` | unset (`auto`), `<index>`, `<substring>` | `auto` | Chooses the host DXGI adapter at startup (index in the logged `host adapters:` list or case-insensitive name substring). By default on multi-GPU systems, prefers the high-performance discrete GPU via DXGI / DXCore and falls back automatically if enhanced barriers are unsupported. |
 | `LARP_DISPLAY_MODE` | `windowed`, `borderless`, `fullscreen` | `windowed` | Automatically enters Borderless or Exclusive Fullscreen at startup. |
 | `LARP_DISPLAY_REFRESH` | `<Hz>` (`24..500`) | desktop | Target refresh rate when `LARP_DISPLAY_MODE=fullscreen`. |
+| `LARP_NO_TEARING` | `0`, `1` | `0` | Disables `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` at swap-chain creation (also disabled automatically when swap-chain dimensions exceed the monitor's native size). |
+| `LARP_BORDERLESS_EXACT` | `0`, `1` | `0` | Keeps full monitor height in borderless mode even when the swap chain exceeds the monitor's native size (`1` overrides the automatic 1 px Composed Flip safety trim). |
+| `LARP_BORDERLESS_COMPOSED` | `0`, `1` | `0` | Forces borderless window height 1 px shorter than the monitor even at native resolution so Windows DWM stays in Composed Flip instead of Independent Flip (work around for high-refresh DSC "No Signal" blanking). |
 | `LARP_DARK_TITLE` | `auto`, `1`, `0` | `auto` | Applies Windows 10/11 dark title bar (`auto` follows system theme). |
 | `LARP_EXPOSURE` | `-2.0` .. `+2.0` | `0.0` | Live brightness offset in EV (also adjustable live in the `F1` / `F10` menu). |
 | `LARP_HDR` | `0`, `1` | `0` | Enables native HDR10 (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`) when Windows HDR is on. |

@@ -78,9 +78,14 @@ pub(crate) struct Final {
 
 /// Final ranges by start; they never overlap.
 static FINALS: RwLock<BTreeMap<usize, Arc<Final>>> = RwLock::new(BTreeMap::new());
-/// The lowest start and highest end any final range had (never narrowed):
-/// most ranges asked about lie outside, and are answered without a lock.
-static SPAN: [AtomicUsize; 2] = [AtomicUsize::new(usize::MAX), AtomicUsize::new(0)];
+/// The lowest start and highest end any final range of each class had (never
+/// narrowed): most ranges asked about lie outside, and are answered without a
+/// lock. Splitting by class prevents unrelated heaps between `Streamed` and
+/// `WcHeap` virtual-address ranges from spuriously passing [`touches`].
+static SPAN: [[AtomicUsize; 2]; 2] = [
+    [AtomicUsize::new(usize::MAX), AtomicUsize::new(0)],
+    [AtomicUsize::new(usize::MAX), AtomicUsize::new(0)],
+];
 static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn finals() -> std::sync::RwLockReadGuard<'static, BTreeMap<usize, Arc<Final>>> {
@@ -91,24 +96,53 @@ fn finals_mut() -> std::sync::RwLockWriteGuard<'static, BTreeMap<usize, Arc<Fina
     FINALS.write().unwrap_or_else(|e| e.into_inner())
 }
 
+#[inline]
+fn touches_class(class: Class, from: usize, to: usize) -> bool {
+    let s = &SPAN[class as usize];
+    from < to && from < s[1].load(Relaxed) && to > s[0].load(Relaxed)
+}
+
 /// Whether `[from, to)` may share a byte with a final range. No lock.
 #[inline]
 pub(crate) fn touches(from: usize, to: usize) -> bool {
-    from < to && from < SPAN[1].load(Relaxed) && to > SPAN[0].load(Relaxed)
+    touches_class(Class::Streamed, from, to) || touches_class(Class::WcHeap, from, to)
+}
+
+/// Start address of the first final range in `map` sharing a byte with
+/// `[from, to)`, if any. Because final ranges never overlap, iterating
+/// `map.range(first..to)` yields every overlapping range in ascending order
+/// without allocating.
+#[inline]
+fn first_overlap(map: &BTreeMap<usize, Arc<Final>>, from: usize, to: usize) -> Option<usize> {
+    map.range(..from)
+        .next_back()
+        .filter(|(_, f)| f.end > from)
+        .map(|(&s, _)| s)
+        .or_else(|| map.range(from..to).next().map(|(&s, _)| s))
+}
+
+/// Whether any final range in `map` shares a byte with `[from, to)`.
+#[inline]
+fn has_overlap(map: &BTreeMap<usize, Arc<Final>>, from: usize, to: usize) -> bool {
+    map.range(..to).next_back().is_some_and(|(_, f)| f.end > from)
 }
 
 /// The final ranges sharing a byte with `[from, to)`, in address order.
+#[cfg(feature = "diagnostics")]
 fn overlapping(map: &BTreeMap<usize, Arc<Final>>, from: usize, to: usize) -> Vec<Arc<Final>> {
-    // Ranges do not overlap, so their ends rise with their starts.
-    let mut v: Vec<Arc<Final>> =
-        map.range(..to).rev().take_while(|(_, f)| f.end > from).map(|(_, f)| f.clone()).collect();
-    v.reverse();
-    v
+    let Some(first) = first_overlap(map, from, to) else {
+        return Vec::new();
+    };
+    map.range(first..to).map(|(_, f)| f.clone()).collect()
 }
 
 /// Whether the byte at `at` lies in a final range of `class`.
 pub(crate) fn in_class(class: Class, at: usize) -> bool {
-    touches(at, at + 1) && overlapping(&finals(), at, at + 1).iter().any(|f| f.class == class)
+    touches_class(class, at, at.saturating_add(1))
+        && finals()
+            .range(..=at)
+            .next_back()
+            .is_some_and(|(_, f)| f.end > at && f.class == class)
 }
 
 /// The final ranges sharing a byte with `[from, to)`, in address order
@@ -154,16 +188,26 @@ pub(crate) const ENDS: usize = 8;
 /// Takes the final ranges sharing a byte with `[from, to)` out of the
 /// registry and counts them under `why`.
 fn end_in(map: &mut BTreeMap<usize, Arc<Final>>, from: usize, to: usize, why: Ended) {
-    let gone = overlapping(map, from, to);
-    for f in &gone {
-        map.remove(&f.start);
+    let Some(first) = first_overlap(map, from, to) else {
+        return;
+    };
+    let starts: Vec<usize> = map.range(first..to).map(|(&s, _)| s).collect();
+    #[cfg(feature = "diagnostics")]
+    let gone: Vec<Arc<Final>> = starts.into_iter().filter_map(|s| map.remove(&s)).collect();
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        for s in starts {
+            map.remove(&s);
+        }
+        let _ = why;
     }
+    #[cfg(feature = "diagnostics")]
     gone_for(&gone, why);
 }
 
 /// Diagnostics: `gone` stopped being final for `why`.
+#[cfg(feature = "diagnostics")]
 fn gone_for(gone: &[Arc<Final>], why: Ended) {
-    #[cfg(feature = "diagnostics")]
     for f in gone {
         counts::gone(f.class, f.end - f.start);
         counts::ended(f.class, why);
@@ -171,8 +215,6 @@ fn gone_for(gone: &[Arc<Final>], why: Ended) {
             crate::wcheap::ended_by_us(f);
         }
     }
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = (gone, why);
 }
 
 /// Ends the final ranges sharing a byte with `[from, to)`, counted under
@@ -181,19 +223,26 @@ pub(crate) fn end(from: usize, to: usize, why: Ended) {
     if !touches(from, to) {
         return;
     }
-    let over = overlapping(&finals(), from, to);
-    if over.is_empty() {
-        return;
-    }
-    // A lock of the title's is open and its pointer not yet back with the
-    // title: the last moment the range's bytes are as its event left them.
     #[cfg(feature = "diagnostics")]
-    if matches!(why, Ended::LockOpened) {
-        for f in &over {
-            check::again(f, "the next lock");
+    {
+        if matches!(why, Ended::LockOpened) {
+            let over = overlapping(&finals(), from, to);
+            if over.is_empty() {
+                return;
+            }
+            // A lock of the title's is open and its pointer not yet back with the
+            // title: the last moment the range's bytes are as its event left them.
+            for f in &over {
+                check::again(f, "the next lock");
+            }
+        } else if !has_overlap(&finals(), from, to) {
+            return;
         }
     }
-    drop(over);
+    #[cfg(not(feature = "diagnostics"))]
+    if !has_overlap(&finals(), from, to) {
+        return;
+    }
     end_in(&mut finals_mut(), from, to, why);
 }
 
@@ -201,23 +250,33 @@ pub(crate) fn end(from: usize, to: usize, why: Ended) {
 /// on in address order (a buffer's: they lie in its allocation, which
 /// starts at its origin and holds no other buffer's).
 pub(crate) fn end_origin(class: Class, origin: usize, why: Ended) {
-    if !touches(origin, usize::MAX) {
+    if !touches_class(class, origin, usize::MAX) {
         return;
     }
-    let mine = |map: &BTreeMap<usize, Arc<Final>>| -> Vec<usize> {
-        map.range(origin..)
-            .take_while(|(_, f)| f.class == class && f.origin == origin)
-            .map(|(&start, _)| start)
-            .collect()
-    };
-    if mine(&*finals()).is_empty() {
+    if !finals()
+        .range(origin..)
+        .next()
+        .is_some_and(|(_, f)| f.class == class && f.origin == origin)
+    {
         return;
     }
     let mut map = finals_mut();
-    let starts = mine(&*map);
-    let gone: Vec<Arc<Final>> = starts.iter().filter_map(|s| map.remove(s)).collect();
+    let starts: Vec<usize> = map
+        .range(origin..)
+        .take_while(|(_, f)| f.class == class && f.origin == origin)
+        .map(|(&start, _)| start)
+        .collect();
+    #[cfg(feature = "diagnostics")]
+    let gone: Vec<Arc<Final>> = starts.into_iter().filter_map(|s| map.remove(&s)).collect();
+    #[cfg(not(feature = "diagnostics"))]
+    for s in starts {
+        map.remove(&s);
+    }
     drop(map);
+    #[cfg(feature = "diagnostics")]
     gone_for(&gone, why);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = why;
 }
 
 /// `[start, end)` is final from now on, of `class`, with a new generation,
@@ -249,8 +308,9 @@ pub(crate) fn make(class: Class, start: usize, end: usize, origin: usize, how: &
             check: Default::default(),
         }),
     );
-    SPAN[0].fetch_min(start, Relaxed);
-    SPAN[1].fetch_max(end, Relaxed);
+    let span = &SPAN[class as usize];
+    span[0].fetch_min(start, Relaxed);
+    span[1].fetch_max(end, Relaxed);
     generation
 }
 
@@ -299,26 +359,44 @@ impl Held {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// `[a, b)` of `f` is in the copy now, at `f`'s generation.
-    fn mark(&self, f: &Final, a: usize, b: usize) {
-        let mut held = self.lock();
-        let entry = held.entry(f.start).or_insert_with(|| (f.generation, Vec::new()));
-        if entry.0 != f.generation {
+    /// Inserts `[a, b)` into `held` for `(start, generation)`, coalescing
+    /// `parts` in place without allocating a temporary `Vec`.
+    fn mark_in(
+        held: &mut BTreeMap<usize, (u64, Vec<(usize, usize)>)>,
+        start: usize,
+        generation: u64,
+        a: usize,
+        b: usize,
+    ) {
+        let entry = held.entry(start).or_insert_with(|| (generation, Vec::new()));
+        if entry.0 != generation {
             // Another generation took the entry meanwhile: what was copied
             // here is not its bytes.
             return;
         }
         let parts = &mut entry.1;
+        if let Some(last) = parts.last_mut()
+            && a >= last.0
+        {
+            if a <= last.1 {
+                last.1 = last.1.max(b);
+            } else {
+                parts.push((a, b));
+            }
+            return;
+        }
         parts.push((a, b));
         parts.sort_unstable();
-        let mut joined: Vec<(usize, usize)> = Vec::with_capacity(parts.len());
-        for &(x, y) in parts.iter() {
-            match joined.last_mut() {
-                Some(last) if x <= last.1 => last.1 = last.1.max(y),
-                _ => joined.push((x, y)),
+        let mut w = 0usize;
+        for r in 1..parts.len() {
+            if parts[r].0 <= parts[w].1 {
+                parts[w].1 = parts[w].1.max(parts[r].1);
+            } else {
+                w += 1;
+                parts[w] = parts[r];
             }
         }
-        *parts = joined;
+        parts.truncate(w + 1);
     }
 
     /// Diagnostics: how many bytes of `[a, b)` of `f` the copy holds at
@@ -328,16 +406,19 @@ impl Held {
         let held = self.lock();
         match held.get(&f.start) {
             Some((generation, parts)) if *generation == f.generation => {
-                (b - a) - missing(parts, a, b).iter().map(|r| r.1 - r.0).sum::<usize>()
+                let mut miss = 0usize;
+                for_each_missing(parts, a, b, |x, y| miss += y - x);
+                (b - a) - miss
             }
             _ => 0,
         }
     }
 }
 
-/// `[a, b)` without `parts` (in order, apart).
-fn missing(parts: &[(usize, usize)], a: usize, b: usize) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
+/// Calls `emit(x, y)` for each subrange of `[a, b)` not covered by `parts`
+/// (which are sorted and disjoint). Zero allocations.
+#[inline]
+fn for_each_missing(parts: &[(usize, usize)], a: usize, b: usize, mut emit: impl FnMut(usize, usize)) {
     let mut at = a;
     for &(x, y) in parts {
         if y <= at {
@@ -347,7 +428,7 @@ fn missing(parts: &[(usize, usize)], a: usize, b: usize) -> Vec<(usize, usize)> 
             break;
         }
         if x > at {
-            out.push((at, x));
+            emit(at, x);
         }
         at = at.max(y);
         if at >= b {
@@ -355,9 +436,8 @@ fn missing(parts: &[(usize, usize)], a: usize, b: usize) -> Vec<(usize, usize)> 
         }
     }
     if at < b {
-        out.push((at, b));
+        emit(at, b);
     }
-    out
 }
 
 /// Which reader brings a host copy up to date ([`refresh`]).
@@ -389,25 +469,40 @@ pub(crate) fn refresh(
     if !touches(from, to) {
         return None;
     }
-    let finals = overlapping(&finals(), from, to);
-    if finals.is_empty() {
-        return None;
-    }
     let mut plain = Vec::new();
-    let mut upload: Vec<(usize, usize, &Arc<Final>)> = Vec::new();
     #[cfg(feature = "diagnostics")]
-    let mut passed: Vec<&Arc<Final>> = Vec::new();
+    let mut upload: Vec<(usize, usize, Arc<Final>)> = Vec::new();
+    #[cfg(not(feature = "diagnostics"))]
+    let mut upload: Vec<(usize, usize, usize, u64)> = Vec::new();
+    #[cfg(feature = "diagnostics")]
+    let mut passed: Vec<Arc<Final>> = Vec::new();
     #[cfg(feature = "diagnostics")]
     let mut skipped = [0usize; CLASSES];
+    #[cfg(feature = "diagnostics")]
+    let mut met = [false; CLASSES];
     {
+        let map = finals();
+        let Some(first) = first_overlap(&map, from, to) else {
+            return None;
+        };
         let mut h = held.lock();
         // Entries of ranges no longer final, inside what is asked: gone.
-        h.retain(|&start, (generation, _)| {
-            !(from <= start && start < to)
-                || finals.iter().any(|f| f.start == start && f.generation == *generation)
-        });
+        // Bounded to `from..to` in O(log |h| + k) instead of scanning all of `h`.
+        let mut stale: Vec<usize> = Vec::new();
+        for (&start, &(generation, _)) in h.range(from..to) {
+            if !map.get(&start).is_some_and(|f| f.generation == generation) {
+                stale.push(start);
+            }
+        }
+        for start in stale {
+            h.remove(&start);
+        }
         let mut at = from;
-        for f in &finals {
+        for (_, f) in map.range(first..to) {
+            #[cfg(feature = "diagnostics")]
+            {
+                met[f.class as usize] = true;
+            }
             let (a, b) = (f.start.max(from), f.end.min(to));
             if at < a {
                 plain.push((at, a));
@@ -416,16 +511,24 @@ pub(crate) fn refresh(
             if entry.0 != f.generation {
                 *entry = (f.generation, Vec::new());
             }
-            let wanted = missing(&entry.1, a, b);
             #[cfg(feature = "diagnostics")]
-            {
-                let taking: usize = wanted.iter().map(|r| r.1 - r.0).sum();
-                if taking < b - a {
-                    skipped[f.class as usize] += b - a - taking;
-                    passed.push(f);
+            let mut taking = 0usize;
+            for_each_missing(&entry.1, a, b, |x, y| {
+                #[cfg(feature = "diagnostics")]
+                {
+                    taking += y - x;
+                    upload.push((x, y, f.clone()));
+                }
+                #[cfg(not(feature = "diagnostics"))]
+                upload.push((x, y, f.start, f.generation));
+            });
+            #[cfg(feature = "diagnostics")]
+            if taking < b - a {
+                skipped[f.class as usize] += b - a - taking;
+                if check::on(f.class) {
+                    passed.push(f.clone());
                 }
             }
-            upload.extend(wanted.into_iter().map(|(x, y)| (x, y, f)));
             at = b;
         }
         if at < to {
@@ -433,29 +536,40 @@ pub(crate) fn refresh(
         }
     }
     let mut copied = 0;
-    for &(a, b, f) in &upload {
-        copied += copy(a, b);
-        held.mark(f, a, b);
+    if !upload.is_empty() {
         #[cfg(feature = "diagnostics")]
         {
-            counts::uploaded(f.class, path, b - a);
-            check::taken(f);
+            for (a, b, f) in &upload {
+                copied += copy(*a, *b);
+                counts::uploaded(f.class, path, *b - *a);
+                check::taken(f);
+            }
+            let mut h = held.lock();
+            for (a, b, f) in &upload {
+                Held::mark_in(&mut h, f.start, f.generation, *a, *b);
+            }
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            for &(a, b, _, _) in &upload {
+                copied += copy(a, b);
+            }
+            let mut h = held.lock();
+            for &(a, b, start, generation) in &upload {
+                Held::mark_in(&mut h, start, generation, a, b);
+            }
         }
     }
     #[cfg(feature = "diagnostics")]
     {
         let nothing_else = upload.is_empty() && plain.is_empty();
-        let mut met = [false; CLASSES];
-        for f in &finals {
-            met[f.class as usize] = true;
-        }
         for class in [Class::Streamed, Class::WcHeap] {
             if met[class as usize] {
                 counts::skipped(class, path, skipped[class as usize], nothing_else);
             }
         }
         for f in passed {
-            check::passed(f);
+            check::passed(&f);
         }
     }
     #[cfg(not(feature = "diagnostics"))]
@@ -793,4 +907,63 @@ pub(crate) mod check {
 pub(crate) fn report(frames: f64) {
     crate::streamed::report(frames);
     crate::wcheap::report(frames);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_prunes_stale_coalesces_and_hits_cache() {
+        // Use a disjoint high address range so parallel tests cannot collide.
+        let base = 0x5500_0000_0000usize;
+        let g1 = make(Class::Streamed, base + 0x1000, base + 0x3000, base, "test");
+        let _g2 = make(Class::Streamed, base + 0x4000, base + 0x6000, base, "test");
+        assert!(in_class(Class::Streamed, base + 0x1500));
+        assert!(!in_class(Class::WcHeap, base + 0x1500));
+
+        let held = Held::default();
+        // First refresh: copies overlapping final slices and returns plain gaps.
+        let mut copied_ranges = Vec::new();
+        let (plain, bytes) = refresh(&held, base, base + 0x7000, Path::Refresh, |a, b| {
+            copied_ranges.push((a, b));
+            b - a
+        })
+        .expect("should overlap");
+        assert_eq!(copied_ranges, vec![(base + 0x1000, base + 0x3000), (base + 0x4000, base + 0x6000)]);
+        assert_eq!(plain, vec![(base, base + 0x1000), (base + 0x3000, base + 0x4000), (base + 0x6000, base + 0x7000)]);
+        assert_eq!(bytes, 0x4000);
+
+        // Second refresh: steady-state cache hit copies nothing.
+        copied_ranges.clear();
+        let (plain2, bytes2) = refresh(&held, base + 0x1000, base + 0x3000, Path::BySize, |a, b| {
+            copied_ranges.push((a, b));
+            b - a
+        })
+        .expect("should hit");
+        assert!(copied_ranges.is_empty());
+        assert!(plain2.is_empty());
+        assert_eq!(bytes2, 0);
+
+        // Replace first range with new generation and end the second.
+        let g3 = make(Class::Streamed, base + 0x1000, base + 0x2000, base, "test");
+        assert_ne!(g1, g3);
+        end(base + 0x4000, base + 0x6000, Ended::Released);
+
+        // Refresh must re-upload only the replaced generation and prune the ended entry.
+        copied_ranges.clear();
+        let (plain3, bytes3) = refresh(&held, base + 0x1000, base + 0x6000, Path::Refresh, |a, b| {
+            copied_ranges.push((a, b));
+            b - a
+        })
+        .expect("should overlap replaced range");
+        assert_eq!(copied_ranges, vec![(base + 0x1000, base + 0x2000)]);
+        assert_eq!(plain3, vec![(base + 0x2000, base + 0x6000)]);
+        assert_eq!(bytes3, 0x1000);
+        assert!(!held.lock().contains_key(&(base + 0x4000)));
+
+        // Cleanup global state.
+        end_origin(Class::Streamed, base, Ended::Released);
+        assert!(!in_class(Class::Streamed, base + 0x1500));
+    }
 }
