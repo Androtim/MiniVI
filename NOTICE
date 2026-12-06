@@ -1,0 +1,273 @@
+MiniVI — Third-Party & Upstream Notices
+======================================
+
+MiniVI is distributed under the GNU General Public License, version 3 or later
+(GPL-3.0-or-later). See LICENSE for the full license text.
+
+Upstream Foundations & Attributions
+-----------------------------------
+
+1. gamingwithhomie/larp (commit f782a04; commits c048b3a, 7d96eac, eca5641,
+   4494143, d2a79dd, eb7ea1f, a3eef66, 7f6b7a3, 4fc21bd, d522834, 4a13f4b,
+   a4be7f8, 24699cf, 6d5fe54, c3f96fc, 95910ec, d46c566, 59bffbb, eaf0d1c;
+   PR #139, #140, #153, #240, #246, #247 / commit 12eddd4, #259, #263, #271, #274,
+   #275, #276, #277, #290, #301, #306, #309, #320, #335, #376, #432, #452, #515,
+   #518, #519, #525, #526, #531 [build.rs / subrender.rs], #590, #593, #594, #595,
+   #600, #608, #637, #638, #639, #641, #642, #654, #655, #708, #716, #719, #722,
+   #724, #727, #728, #741, #745, #746, #761, #774, #778, #795, #803, #804, #805,
+   #809, #811, #814, #820, #821)
+   - License: GPL-3.0-or-later
+   - Repository: https://github.com/gamingwithhomie/larp
+   - Contribution: Core v2 runtime workspace (`apps/larp`, `crates/larp-*`,
+     `shaders/`, `locales/`), UMA heap-feed / tiled-resource / pooled-texture /
+     disk-backed PSO release architecture, DXR hardware ray tracing translation,
+     DLSS / FSR / DittoSR / Streamline backends, F9/F10 overlay UI, HID input,
+     HLSL replacement shaders, PR #247 loop exit folding (`LARP_LOOP_EXIT`) and
+     empty edge elimination (`LARP_JOIN_EDGES`), PR #276 ("Account for
+     bounce and intermediate buffers in the storage staging gate"), PR #452
+     (ZerefDragnee1l: NVIDIA 616.x `191ecaed66eea3b1` OOM fallback,
+     `LARP_NVIDIA_SHADOW_REPLACE`), PR #518 (ZerefDragnee1l: guarded external
+     upscaler game-TAA auto-bypass, `LARP_KEEP_GAME_TAA`), PR #519
+     (ZerefDragnee1l: direct barrier layouts, copyback global sync, water/fog
+     shader guards, NIS luminance NaN clamp), PR #525 (surgical CPU preparing
+     and descriptor-slot optimizations: 64-bit dynamic descriptor slot bitset,
+     `KEPT_COUNT`, `slotfree` unstamped cursor, lazy `CardClock`,
+     high-performance DXGI adapter fallback, `draw.rs` scratch buffers /
+     `BYTES` flag / cached `Picks::spans`, `select_nth` overlay percentiles,
+     and `watch.rs` `trim_found`), PR #526 (ZerefDragnee1l: `xmem.rs`
+     `SEC_RESERVE` physical pages / slice recycling / non-blocking `PHYSICAL`
+     wait, `dstorage` HoL bypass and early staging release, shared `xasync`
+     timer, lock-free XMA state/IMDCT/overlap optimizations, `apu` converter
+     head cursor, and `dsp` split-ring convolution), PR #531 (ZerefDragnee1l:
+     bounded parallel DXC shader builds via `LARP_DXC_JOBS` and `subrender`
+     `dirty_words` bounds check), PR #590 (Streamline frame-generation
+     projection matrix and size-change history reset fix), PR #595 (Bruno
+     Magalhães / `brunofgmag`: D3D12MA empty texture heap retention preventing
+     late-read `0x887A0005` device removals, adapted with dynamic headroom
+     scaling, 256 MiB hysteresis, gradual eviction, and tight-budget spare
+     protection), and PR #600 (16-bit interpolation `omod`, `clamp`, and
+     `write_half` lowering fix), PR #139 (auto-matching `D3D12Core.dll` version,
+   `LARP_AGILITY=0`, `/DELAYLOAD:d3d12.dll`), PR #140 (`unwind_copy` crash-safe
+   thread stack copying, `LARP_STACKS_AT_KILL`, `LARP_TITLE_WATCHDOG=0`), PR #153
+   (1.5 s smart vehicle camera auto-center, `F8` cycle, Alt+mouse 360-degree
+   right-stick mode, 50 ms cached map/wheel hints), PR #246 (`F6` mouse capture
+   toggle, `F5` on-foot/driving toggle, Space handbrake, RMB wheel strobe fix),
+   commit `d2a79dd6` (`Mouse1`/`Mouse2` remapping & melee alias), PR #259
+   (32-bit `Wait32BitValueX` guest mask), PR #263 (CJK IME window detach via
+   `LARP_IME_DETACH`), PR #271 (`e4a9f58e3acfcf7b.compute.hlsl` decal quad lane
+   fix), PR #274 (app constrained suspend notification), PR #275 (atomic
+   recoverable save-slot validation), PR #277 (keeping rebound stride buffers
+   alive until command list completion), PR #290 (shared `Arc<Shader>` and
+   streaming `shader_index`), PR #301 (disjoint GPU write ranges & readback
+   live guard), PR #306 (sort-and-cluster `copy_runs` fast path, lock-free
+   `pieces::take`, `RwLock` watch journal & 64 KiB page dedup), PR #309
+   (`LARP_SKIP_INTRO` / `LARP_SKIP_BINK` Bink no-op wrapper), PR #335
+   (`BAKE_PIXEL_SHADERS` expansion & `Pending::dropped_once` retry), PR #593
+   (Jean-François Morin / `jfmmm`: native ultrawide output for any > 16:9
+   aspect ratio and ultrawide presets), PR #594 (Mike / `dot-mike`:
+   `victory_on_title_mapped` C ABI extension callback & `LARP_LOAD_DLLS`),
+   PR #637 (`ZerefDragnee1l`: cluster-light bitmask overflow and `light_one` NaN
+   guards, direct barrier layout helpers, write tracking, and copyback sync),
+   PR #638 (`ZerefDragnee1l`: tonemapper 3D LUT negative/NaN clamp, NIS HDR
+   `corr` clamp, HDR10 PQ adjustments, `ClearUAV` command-list slots, 3D
+   mip-tail layout, `TextureCubeArray` promotion for `dim = 3` images,
+   `tbuffer_load_format_d16_*` packing, and `v_cvt_{u16,i16}_f16` NaN
+   handling), PR #240 (`ambrosia-works`: `VIEW_INTEGER`/`VIEW_SIGNED` `d16`
+   bit preservation and nearest-float normalized buffer format lowering), PR
+   #320 (`erdtreefaithful`: cross-page global/scalar guest memory access
+   splitting, hardened with dword-aligned `within` masking), PR #432
+   (`brunofgmag`: exact 32-lane IR lowering and tiled shadow shader loop
+   unblocking), PR #761 (`Kal0s-design`: raw null unordered buffer views
+   matching raw/structured handles), PR #774 (`larp_core::switch` boolean
+   switch parsing for `LARP_D3D12_DEBUG`/`LARP_D3D12_GBV`), PR #778 (`Cow`
+   range borrowing in `host::release`), PR #795 (`normalize_placed_desc` with
+   `Texture1DArray` `ResourceMinLODClamp` preservation, `draw::State::persistent`
+   `FastMap` and `Built` recycling), PR #805 (`Memory::copy_numbers` `u16`
+   compaction), PR #809 (`draw::TableSlot` `u16` compaction), PR #811
+   (non-submit `fail()` DRED capture), PR #814 (`FlushInstructionCache` for
+   dynamically generated thunks in `larp-loader`), PR #820 (`shadow::window_reach`
+   error gating), PR #821 (checked pipeline stream subobject bounds), PR #639
+   (`ZerefDragnee1l`: HW RT scratch UAV barriers,
+   immutable BLAS sharing, piece upload tracking, and indirect validation),
+   PR #641 (`ZerefDragnee1l`: RT, poolheap, empty-piece, and staged-view leak
+   fixes with idle sweeps), PR #642 (`ZerefDragnee1l`: 64-stripe host descriptor
+   cache, weak stage references, 64 MiB PSO writer queue budget, video-set
+   pruning, DirectStorage scratch reuse, `U64Hasher` index map, and worker
+   thread limits), PR #654 (`beamdotdev`: Windows MMCSS `"Pro Audio"` audio threads via
+   `LARP_SOUND_THREADS`, adapted with dynamic `avrt.dll` loading, 1–2 ms wait
+   pacing, and above-normal fallback), PR #655 (DanteP / `RussianSanta12`:
+   high-performance multi-GPU adapter selection with dynamic `dxcore.dll`,
+   Streamline adapter movement detection, and enhanced barriers fallback), PR #716
+   (`java1202`: indirect compute `SPLIT = 4` above 1440p render sizes), PR #719
+   (`SophieTheDoe`: MVFG hudless frame-generation UI exclusion), PR #722
+   (`smacket-dev`: host-side XMA overlap carry state), PR #376 (`erdtreefaithful`:
+   adapter/driver/PIX-scoped native Windows PSO blobs with strict no-identity skip
+   and writer-budget bounds), PR #515 (`HolyRoses`: decoupled XMA ring/decoder
+   locking and 1-block round-robin scheduling), PR #608 (surgical GPU recording
+   and submission-prep CPU optimizations in `resource`, `finals`, `barriers`,
+   `fillclose`, and `list`), PR #708 (`Tuxeeee`: DualSense PS5 adaptive trigger
+   decoding fixes, light bar, and HID-over-SDL selection via `LARP_DUALSENSE`),
+   PR #724 (`smacket-dev`: `dstorage` spare queue vtable slots and opt-in
+   `LARP_TITLE_MEMORY=title` telemetry), PR #727 (`owsware`: preserved clustered
+   physical page mappings and slice protection tracking in `xmem`), PR #728
+   (`smacket-dev`: stopping native PlayStation controller rumble on exit and
+   restart), PR #741 (`Kal0s-design`: stripping UTF-8 BOM in `settings.ini`),
+   PR #745 & PR #803 (coordinated DLSS FG 2x/3x/4x GPU-bound pacer fence-wait
+   cap, step clamp, and 4x deadline anchoring), PR #746 (`controls.ini` F10
+   UI parser parity), and PR #804 (borderless fullscreen DSC display dropout
+   protections via `LARP_NO_TEARING`, `LARP_BORDERLESS_EXACT`, and
+   `LARP_BORDERLESS_COMPOSED`).
+
+2. CNF / initial `larp` (`1c2a608`) and Darner contributors
+   - License: GPL-3.0-or-later
+   - Contribution: Base Xbox Series compatibility layer design, DualSense HID
+     and trigger integration, button-prompt replacement, NVIDIA profile helper
+     (`nv-profile`), HDR10, and GPU driver crash workarounds.
+
+3. VIctory & MiniVI Contributors (v1 & v2 Compatibility)
+   - License: GPL-3.0-or-later
+   - Contribution: Clean-room asset policy tooling (`xtask`, `docs/asset-policy.md`),
+     MiniVI CLI (`play`) & `VICTORY_*` environment translation layer, single-file
+     embedded `shader-replace` packaging, PE32+ release verification, Wave 8B
+     (`1193611`) bounded APU/DSP audio offload workers, and MiniVI-Launcher /
+     GTAVI-Bench integration.
+
+4. iceboerg00/larp-amd (`19bb0d2`, `05e4140`, `f6954fc`, `96aa344`, `0f0ccbb`, `3655982`)
+   - License: GPL-3.0-or-later
+   - Repository: https://github.com/iceboerg00/larp-amd
+   - Contribution: AMD Radeon GPU workarounds — BVH structure builder atomic
+     UAV memory fences (`LARP_BVH_FENCES`), 4 GiB element SRV null-view guard on
+     devices lacking byte-offset views, uniform heap-index `WaveReadLaneFirst`
+     reads across AMD GPUs (`LARP_HEAP_FIRST_LANE`), default `PORTABLE_VIEWS`
+     heap cap (`0f0ccbb` / `LARP_VIEW_HEAP`) preventing AMD RDNA 3/4 black
+     opaque geometry with embedded replacement shaders, RDNA 2 `LARP_QUAD_LIVE`
+     restoration, FidelityFX provider override (`LARP_FSR_VERSION`), and 5 s log
+     flush delay before abort in `mips::unreached`.
+
+5. wizard369op/wizardslop (`6401c09`, `6218545`, `038d9de`, `182ee94`, `e32cea6`, `8a3eed0`)
+   - License: GPL-3.0-or-later
+   - Repository: https://github.com/wizard369op/wizardslop
+   - Contribution: AMD RDNA float fast paths (`LARP_RDNA_FLOAT`), partial
+     64-lane `half_sum` wave reductions, `MASK_ELSEWHERE` numeric retry,
+     32-lane fallback (`LARP_HOST_MAX_WAVE`, `LARP_HOST_RDNA`), RDNA 2 / RDNA 4
+     detection, pixel-only `HeapFirstLane` (`0`/`pixel`/`all`) and
+     `3e7c51f5a390d0f0` non-uniform hash addition (`LARP_HEAP_NONUNIFORM`),
+     RX 9000 `06a8af4c912176a2` default pipeline skip (`LARP_SKIP_PIPELINES`),
+     `LARP_EARLY_DEPTH`, `LARP_LOOP_LIMIT_KEEP`, and low-4 GiB placeholder
+     reservation for 32-bit title allocations (`LARP_LOW_MEMORY`).
+
+6. Tim-van-Oudheusden/VIctory-xmem-RDNA3 (`05604e2`, `f55a0e2`) & ReTerryDavis/ReVIctory (PR #37 / `073fc17`)
+   - License: GPL-3.0-or-later
+   - Repositories: https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3,
+     https://github.com/ReTerryDavis/ReVIctory
+   - Contribution: Offloading APU Opus decoding and DSP block convolutions
+     off the title's mixing thread (`LARP_AUDIO_OFFLOAD`, `LARP_APU_ASYNC`,
+     `LARP_DSP_ASYNC`).
+
+7. Gimzzy Contributors
+   - License: GPL-3.0-or-later
+   - Contribution: Design inspiration (reimplemented clean-room in MiniVI) for
+     unity (`audio_gain = 1`) DSP IFFT normalization (`1.0 / FFT_SIZE`,
+     `LARP_DSP_GAIN`, `LARP_DSP_CONVOLVE`) eliminating convolution overdrive
+     clipping, all-core menu pipeline pre-compilation, and 90-second stuck
+     pipeline timeout safeguards.
+
+8. Zelbrad/VIda-LARP (`6426a77`)
+   - License: GPL-3.0-or-later
+   - Repository: https://github.com/Zelbrad/VIda-LARP
+   - Contribution: Per-run `LARP_SET_<KEY>` environment overrides for title
+     field settings (`crates/larp-hle/src/settings.rs`).
+
+9. VIctory Community RT-Off Ambient Fallback Authors
+   - License: GPL-3.0-or-later
+   - Repositories / References: `beloooo` (`VIctory-Belobug-AMD`),
+     `lobomfz/VIctory-xmem` (PR #186), `ReTerryDavis/ReVIctory` (commit
+     `40b5f9c`), `HUAXIANs/VIctory-RTX`, `VIctory-7900XTX`
+   - Contribution: Clean-room compute indirect lighting, specular ray-miss,
+     stencil-aware resolve, volumetric air, and translucent volume (`alpha`)
+     fallback (`crates/larp-gpu/src/ambient.rs`) for `LARP_HW_RT=0` and
+     non-DXR GPUs, adapted to v2.0 enhanced barriers and descriptor tables.
+
+10. gamingwithhomie/larp (PR #755, #779, #1036, #1040, #1041, #1055, #1056, #1057; commits `5b29228`, `0a931de`, `9d68c33`)
+    - License: GPL-3.0-or-later
+    - Repository: https://github.com/gamingwithhomie/larp
+    - Contribution: Surgical runtime and startup optimizations re-applied
+      for v2.0 — scoped HW RT UAV barriers, adaptive Wine `LARP_GUARD_HOT`,
+      Wine/AMD prepass & sparse defaults (#755); `record_plane_pass` state
+      hoisting (#1041); truthy `LARP_PRELOAD` and trimmed `LARP_PRELOAD_FLUSH_S`
+      (#1036); `nv-profile` `-137` elevation hint (#1055); native `16:10`
+      modes and 16:9 HUD viewport letterboxing (#1057); `F1` / `F10` HDR
+      toggle (#1040); zero-shader-cache startup fast paths (`Host::root_signatures`,
+      `Translated::plan`, `program_store_flags`, `GraphicsState::hash_description`,
+      `rect_gs_cache`, `ListedShaders` parallel hashing & `seed_disk`,
+      compute-first `flush_listed_batch`, `known_on_disk` O(1) PSO index,
+      and 4-shard lazy-dir PSO writer in `blobs.rs`) (#779, #1056); and
+      runtime CPU/memory wins — stack `[Option<ID3D12DescriptorHeap>; 2]` in
+      `sync_heaps`, targeted RT copy scratch UAV barriers, `retire_release` in
+      shadow & staged descriptor drops (with >= 32 view threshold reap), and
+      lock-free `RangeSet` + `ANY_TAKEN` release clearing in `regions.rs`
+      (`5b29228`, `0a931de`, `9d68c33`, fitted without bypassing MiniVI's
+      11-reclaimer GPU-idle `sweep_settle` invariant).
+
+11. RicerBoy/DropItLikeItsHot (commits `fbd2a3a4`, `84779706`, `f0be0ee2`, `a3a70673`, `3438e265`, `dae497b1`, `96212805`, `e3889c0c`, `0ccc025c`)
+    - License: GPL-3.0-or-later
+    - Repository: https://github.com/RicerBoy/DropItLikeItsHot
+    - Contribution: NVIDIA DXCache background `VirtualUnlock` working-set
+      trimmer with pressure re-trim (`drivercache.rs`), 64 KiB host list reuse
+      cap (`LARP_LIST_KEEP_KB`) and per-frame `WHOLE` clear, non-blocking
+      in-world graphics & quad PSO compilation (`make::try_ready`,
+      `GraphicsState::screen_pass`, `LARP_COMPILE_ASYNC`, `LARP_CULL_FIRST`,
+      `used-pipelines.txt` persistence), DirectStorage ring-buffer unpacked
+      disk cache (`LARP_DSTORAGE_CACHE_GB`, `LARP_DSTORAGE_HIT_DIRECT` on
+      transient `Destination::Buffer` only), mapped texture mip-level clamps
+      (`LARP_FILLED_LEVELS`, release-enabled `mapped_bytes`), `ExecuteIndirect`
+      compute-refusal argument guarding + DRED-next-start safety & adapter
+      capabilities reporting (`indirect.rs`, `hostcaps.rs`, `LARP_REFUSE_PIPELINES`),
+      and XMA lead buffering + dry-hold + cross-buffer frame stitching
+      (`LARP_AUDIO_PRIORITY`, `LARP_AUDIO_BUFFER_MS`, `LARP_XMA_HOLD_MS`,
+      `LARP_XMA_REFILL`, `LARP_XMA_CARRY`, `LARP_XMA_KEEP_DRY`, fitted to
+      MiniVI's decoupled `voice`/`ring` locking and dynamic `avrt.dll` loading).
+
+12. JustNowaa/JustCity (title thread-priority clamp & lock-free region tracking design)
+    - License: GPL-3.0-or-later
+    - Contribution: `SetThreadPriority` HLE non-`TIME_CRITICAL` title thread
+      clamp (`LARP_TITLE_PRIORITY_MAX`, preserving `THREAD_PRIORITY_TIME_CRITICAL`
+      for audio/timing threads) and runtime contention reductions integrated
+      in Wave 2.0-G3.
+
+13. gamingwithhomie/larp (PR #1070, #1084, #1122, #1146, #1162, #1200, #1202, #1207, #1218, #1256, #1278, #1434, #1458; commits `b76c36ce`, `1cb294f7`, `6d3ec940`)
+    - License: GPL-3.0-or-later
+    - Repository: https://github.com/gamingwithhomie/larp
+    - Contribution: Wave 2.0-G4 runtime, VRAM, input, and HDR improvements —
+      guarded game TAA bypass with external upscalers (`b76c36ce`); `RwLock`
+      RT structure reads and cached `empty_gpu`/`counts_gpu` addresses
+      (#1202); hoisted `TRIANGLES` 3x4 transform loads (#1278); idle `query::drawn`
+      skip & `#[cfg(feature = "diagnostics")]` gating in `halves.rs` (#1200);
+      last-writer fast path for repeated identical copy spans (#1070); earlier
+      mip ceiling enforcement (`LARP_KEPT_MIPS_MB`) & 5 s idle upload arena
+      trim (#1256); `LARP_HOST_RAM_FLOOR_MB` card-copy RAM floor (#1162);
+      auto stream-budget lowering under 10 GiB when unset (#1122); 64 MiB
+      snapshot pool cap & outside-lock eviction drops (#1434); direct 1:1
+      mouse camera default (`1cb294f7`); 1x1 centre-locked mouse capture
+      (#1084); Modern/Classic/Custom control profiles, vehicle controls,
+      walk key, LMB melee, ADS sensitivity, puzzle stick-drag keys, and
+      pilot-seat flight keys (#1207, #1458); `controls` input-mode menu row &
+      locale strings (`6d3ec940`); HDR10 base-plane selection for custom
+      resolutions (#1146); and physical-pixel swap-chain vs monitor comparison
+      (#1218).
+
+14. gamingwithhomie/larp (PR #1090; commit `cedb20e1`, `brunofgmag`)
+    - License: GPL-3.0-or-later
+    - Repository: https://github.com/gamingwithhomie/larp
+    - Contribution: Replacement compute shader `1aa247ed3653b616.compute.hlsl`
+      (`water_shading:CS_TransmissionVolumetrics_GenerateTiles`), eliminating
+      32-lane wave mosaic dark water tiles around local lights.
+
+Third-Party Code Included in Source Tree
+----------------------------------------
+
+- Direct3D 12 Memory Allocator (D3D12MA) by AMD (`crates/larp-gpu/d3d12ma/`):
+  MIT License (see header in `crates/larp-gpu/d3d12ma/D3D12MemAlloc.h`).
+
+- mimalloc (`mimalloc` crate / Microsoft mimalloc allocator):
+  MIT License.
