@@ -115,6 +115,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, Ordering::
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::core::Interface;
 
 use crate::shadow::Shadow;
 
@@ -142,6 +143,9 @@ const OWN_UPLOAD: u64 = 8 << 20;
 const MOST: u64 = 256 << 20;
 /// The arena's bytes one entry of the index by system copy stands for.
 const REACH: usize = 1 << 16;
+/// How long an empty non-sparse [`Large`] fallback buffer waits idle before being
+/// dropped.
+const LARGE_IDLE_MS: u64 = 2_000;
 
 /// The reserved range: start and length (0 before [`open`]).
 static RANGE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -229,6 +233,8 @@ struct Piece {
     kind: Kind,
     /// A program was declared to write it.
     written: bool,
+    /// Submission number that took an upload copy for this piece (0 if none).
+    copy_sub: u64,
     /// The chunks of its buffer it lies on, where the buffer is a reserved
     /// one: they keep their memory while this is held.
     span: Option<crate::sparse::Span>,
@@ -253,6 +259,9 @@ struct Buffer {
     /// A large buffer that is a reserved one: its memory follows its
     /// pieces' spans.
     sparse: Option<Arc<crate::sparse::Sparse>>,
+    /// Timestamp (ms) and last settled submission when a non-sparse `Large`
+    /// buffer became completely empty.
+    empty_at: Option<(u64, u64)>,
 }
 
 /// What waits for the submissions started at a release to finish.
@@ -288,6 +297,8 @@ struct State {
     taken: Vec<bool>,
     /// By address.
     pieces: BTreeMap<u64, Piece>,
+    /// Piece `id` -> address for stamping upload copies on `take`.
+    by_id: crate::host::FastMap<u64, u64>,
     /// By each [`REACH`] bytes of the arena its system copy meets (pieces'
     /// system ranges may meet each other's).
     by_system: crate::host::FastMap<usize, Vec<u64>>,
@@ -311,6 +322,7 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// `State::resting` submission number so [`take`] skips `STATE` when idle.
 static HAS_COPIES: AtomicBool = AtomicBool::new(false);
 static NEXT_REST: AtomicU64 = AtomicU64::new(u64::MAX);
+static NEXT_IDLE_DROP: AtomicU64 = AtomicU64::new(u64::MAX);
 /// Signalled when a submission took what waited.
 static DRAINED: Condvar = Condvar::new();
 
@@ -354,37 +366,89 @@ impl State {
         let finished = crate::host::submissions().1;
         let mut dropped = Vec::new();
         while self.resting.front().is_some_and(|r| r.0 <= finished) {
-            let Some((_, rest)) = self.resting.pop_front() else { break };
+            let Some((sub, rest)) = self.resting.pop_front() else { break };
             add(SETTLED, 1);
             match rest {
                 Rest::Units(slot, first, n, span) => {
-                    if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
+                    if let Some(b) = self.buffers.get_mut(&slot)
+                        && let Some(free) = b.free.as_mut()
+                    {
                         give(free, first, n);
+                        if b.sparse.is_none() && free.len() == 1 && free.get(&0) == Some(&UNITS) {
+                            b.empty_at = Some((crate::host::now_ms(), sub));
+                        }
                     }
                     if let Some(span) = span {
                         dropped.push(SettledDrop::Span(span));
                     }
                 }
                 Rest::Own(slot) => {
-                    if let Some(b) = self.buffers.remove(&slot) {
-                        let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
-                        for s in slot..slot + b.slots {
-                            self.taken[s as usize] = false;
-                            if let Some(e) = shadows.get_mut(s as usize) {
-                                *e = None;
-                            }
-                        }
-                        // Views staged there answer no more.
-                        let start = slot_address(slot);
-                        crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
-                        // Lists not yet run that still hold the host copy
-                        // keep the buffer; drop outside `STATE`.
-                        dropped.push(SettledDrop::Buffer(b));
+                    if let Some(drop_buf) = self.detach_buffer(slot) {
+                        dropped.push(drop_buf);
                     }
                 }
             }
         }
         NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
+        dropped.extend(self.reap_empty_large());
+        dropped
+    }
+
+    /// Removes `slot`'s buffer from the table, clears its slots and shadow
+    /// entries, invalidates staged views, and returns it to drop outside [`STATE`].
+    fn detach_buffer(&mut self, slot: u32) -> Option<SettledDrop> {
+        let b = self.buffers.remove(&slot)?;
+        let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
+        for s in slot..slot + b.slots {
+            self.taken[s as usize] = false;
+            if let Some(e) = shadows.get_mut(s as usize) {
+                *e = None;
+            }
+        }
+        // Views staged there answer no more.
+        let start = slot_address(slot);
+        crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
+        Some(SettledDrop::Buffer(b))
+    }
+
+    fn refresh_next_idle(&self) {
+        let next_idle = self
+            .buffers
+            .values()
+            .filter_map(|b| b.empty_at.map(|(at, _)| at + LARGE_IDLE_MS))
+            .min()
+            .unwrap_or(u64::MAX);
+        NEXT_IDLE_DROP.store(next_idle, Ordering::Release);
+    }
+
+    /// Drops completely empty non-sparse `Large` fallback buffers once idle for
+    /// [`LARGE_IDLE_MS`] and finished on the GPU, returning them to be dropped outside [`STATE`].
+    fn reap_empty_large(&mut self) -> Vec<SettledDrop> {
+        let (now, finished) = (crate::host::now_ms(), crate::host::submissions().1);
+        let empty_slots: Vec<u32> = self
+            .buffers
+            .iter()
+            .filter_map(|(&slot, b)| {
+                let (at, sub) = b.empty_at?;
+                if b.sparse.is_none()
+                    && b.free.as_ref().is_some_and(|f| f.len() == 1 && f.get(&0) == Some(&UNITS))
+                    && now >= at + LARGE_IDLE_MS
+                    && finished >= sub
+                    && !self.copies.iter().any(|c| c.to.as_raw() == b.resource.as_raw())
+                {
+                    Some(slot)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut dropped = Vec::with_capacity(empty_slots.len());
+        for slot in empty_slots {
+            if let Some(drop_buf) = self.detach_buffer(slot) {
+                dropped.push(drop_buf);
+            }
+        }
+        self.refresh_next_idle();
         dropped
     }
 
@@ -456,7 +520,7 @@ impl State {
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
         let free = large.then(|| BTreeMap::from([(0, UNITS)]));
-        self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
+        self.buffers.insert(slot, Buffer { resource, slots, free, sparse, empty_at: None });
         if large {
             self.large_made += 1;
             add(LARGE_MADE, 1);
@@ -494,6 +558,8 @@ impl State {
             }
         };
         let offset = u64::from(first) * UNIT;
+        self.buffers.get_mut(&slot)?.empty_at = None;
+        self.refresh_next_idle();
         let b = self.buffers.get_mut(&slot)?;
         let span = match &b.sparse {
             Some(sparse) => match sparse.span(offset, len) {
@@ -517,6 +583,14 @@ impl State {
     /// (`crate::descriptor::stage::left`).
     fn release(&mut self, address: u64) {
         let Some(p) = self.pieces.remove(&address) else { return };
+        self.by_id.remove(&p.id);
+        // Drop any pending unsubmitted uploads for this piece before resting/unmapping.
+        let before = self.copies.len();
+        self.copies.retain(|c| c.piece_id != p.id);
+        if self.copies.len() != before {
+            self.bytes = self.copies.iter().map(|c| c.len).sum();
+            HAS_COPIES.store(!self.copies.is_empty(), Ordering::Release);
+        }
         crate::descriptor::stage::left(address, address + p.len.max(1));
         for part in p.system / REACH..=(p.system + p.used.max(1) - 1) / REACH {
             if let Some(there) = self.by_system.get_mut(&part) {
@@ -529,10 +603,13 @@ impl State {
         if self.by_object.get(&p.object) == Some(&address) {
             self.by_object.remove(&p.object);
         }
-        let started = crate::host::submissions().0;
+        let mut stamp = crate::host::submissions().0.max(p.copy_sub);
+        if let Some(back) = self.resting.back() {
+            stamp = stamp.max(back.0);
+        }
         let own = self.buffers.get(&p.slot).is_some_and(|b| b.free.is_none());
         let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
-        self.resting.push_back((started, rest));
+        self.resting.push_back((stamp, rest));
         NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
     }
 
@@ -734,6 +811,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 bind,
                 kind,
                 written: false,
+                copy_sub: 0,
                 span,
                 #[cfg(feature = "diagnostics")]
                 bound: false,
@@ -742,6 +820,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         for part in system / REACH..=(system + len.max(1) - 1) / REACH {
             s.by_system.entry(part).or_default().push(address);
         }
+        s.by_id.insert(id, address);
         s.by_object.insert(object, address);
         (address, id)
     };
@@ -822,6 +901,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         offset,
         at: offset_in + at,
         len: len as u64,
+        piece_id: id,
     });
     HAS_COPIES.store(true, Ordering::Release);
 }
@@ -854,9 +934,10 @@ fn release_room(len: u64) {
 
 /// The copies waiting for the submission about to start (`Host::pieces_send`,
 /// ahead of its lists).
-pub(crate) fn take() -> Vec<crate::host::CopyUp> {
+pub(crate) fn take(number: u64) -> Vec<crate::host::CopyUp> {
     if !HAS_COPIES.load(Ordering::Acquire)
         && NEXT_REST.load(Ordering::Acquire) > crate::host::submissions().1
+        && NEXT_IDLE_DROP.load(Ordering::Acquire) > crate::host::now_ms()
     {
         return Vec::new();
     }
@@ -867,6 +948,13 @@ pub(crate) fn take() -> Vec<crate::host::CopyUp> {
     HAS_COPIES.store(false, Ordering::Release);
     let had = s.bytes;
     s.bytes = 0;
+    for c in &copies {
+        if let Some(&addr) = (c.piece_id != 0).then(|| s.by_id.get(&c.piece_id)).flatten()
+            && let Some(p) = s.pieces.get_mut(&addr)
+        {
+            p.copy_sub = p.copy_sub.max(number);
+        }
+    }
     drop(g);
     if !settled_drop.is_empty() {
         crate::host::reap_now(0, settled_drop);
@@ -875,6 +963,24 @@ pub(crate) fn take() -> Vec<crate::host::CopyUp> {
         DRAINED.notify_all();
     }
     copies
+}
+
+/// Settles finished piece releases and drops completely empty non-sparse `Large`
+/// fallback buffers once idle for [`LARGE_IDLE_MS`] and GPU-finished.
+pub(crate) fn sweep_idle() {
+    if NEXT_REST.load(Ordering::Acquire) > crate::host::submissions().1
+        && NEXT_IDLE_DROP.load(Ordering::Acquire) > crate::host::now_ms()
+    {
+        return;
+    }
+    let dropped = {
+        let mut g = state();
+        let Some(s) = g.as_mut() else { return };
+        s.settle()
+    };
+    if !dropped.is_empty() {
+        crate::host::reap_now(0, dropped);
+    }
 }
 
 /// The title finished writing a vertex copy whose vertex buffer uses `len`

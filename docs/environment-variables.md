@@ -41,7 +41,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | Variable | Values | Default | Description |
 |---|---|---|---|
 | `LARP_RESOLUTION` | `<WxH>` | title default | Selects the output at startup. On the supported console build, any size wider than 16:9 (`2560x1080`, `3440x1440`, `3840x1600`, `5120x1440`, `5120x2160`, `7680x2160`) enables native ultrawide output. `LARP_NATIVE_OUTPUT` and `LARP_NATIVE_SIZE` take precedence, in that order. |
-| `LARP_ADAPTER` | unset (`auto`), `discrete` (`dedicated`), `<index>`, `<vendor>`, `<substring>` | `auto` | Chooses the host DXGI adapter at startup. By default on multi-GPU systems, prefers the high-performance discrete GPU via DXGI / DXCore and falls back automatically if enhanced barriers are unsupported. |
+| `LARP_ADAPTER` | unset (`auto`), `<index>`, `<substring>` | `auto` | Chooses the host DXGI adapter at startup (index in the logged `host adapters:` list or case-insensitive name substring). By default on multi-GPU systems, prefers the high-performance discrete GPU via DXGI / DXCore and falls back automatically if enhanced barriers are unsupported. |
 | `LARP_DISPLAY_MODE` | `windowed`, `borderless`, `fullscreen` | `windowed` | Automatically enters Borderless or Exclusive Fullscreen at startup. |
 | `LARP_DISPLAY_REFRESH` | `<Hz>` (`24..500`) | desktop | Target refresh rate when `LARP_DISPLAY_MODE=fullscreen`. |
 | `LARP_DARK_TITLE` | `auto`, `1`, `0` | `auto` | Applies Windows 10/11 dark title bar (`auto` follows system theme). |
@@ -74,7 +74,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_SKIP_INTRO` | `0`, `1` | `0` | Skips startup Bink movies until the title presents its first frame (no-ops Bink calls during intro without altering disk files). |
 | `LARP_SKIP_BINK` | `0`, `1` | `0` | Turns Bink movie playback calls into immediate no-ops for the entire run. |
 | `LARP_TITLE_WATCHDOG` | `0` | unset (active) | Set `0` to tell the title's 30-second frame-loop watchdog thread on the known build to exit so long stalls do not abort at `+0x23cf683`. |
-| `LARP_STACKS_AT_KILL` | `0`, `1` | `0` | Dumps every thread's unwound stack to stderr on the first intentional zero-address write crash to help diagnose stalled threads. |
+| `LARP_STACKS_AT_KILL` | `0`, `1` | `0` | Prints every thread's unwound stack to stderr on the first intentional zero-address write crash to help diagnose stalled threads. |
 | `LARP_IME_DETACH` | `0`, `1` | `1` | Detaches Windows IME context association on the title window so CJK/IME key presses do not stall input (`0` disables). |
 | `LARP_SOUND_THREADS` | `0`, `1` | `1` | Registers audio playback/decoder threads in Windows MMCSS `"Pro Audio"` via dynamically loaded `avrt.dll` (with `THREAD_PRIORITY_ABOVE_NORMAL` fallback) and paces 1–2 ms waits (`0` disables). |
 | `LARP_HOST_NAME` | `<file name>` (e.g. `host.exe`) | unset | From the start of `run --execute` until the mods are loaded (a `winmm.dll` proxy beside `larp.exe`, MFG Unlocker, `mods\`; a library loaded early, such as NVIDIA's, can pull the proxy in on its own), the process' main module goes by this file name, in the same folder, for mods that only start in a host program they know (`GetModuleFileNameW(NULL)` in their `DllMain`). Put back right after, so larp's own path is unchanged. `winmm.dll` is delay-loaded, so a proxy beside `larp.exe` is loaded by full path at that point instead of at process start; the log and the run summary name the `winmm.dll` in use. |

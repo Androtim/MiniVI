@@ -1512,7 +1512,18 @@ fn let_go_idle_with(now_ms: u64, avail: Option<u64>) {
         if map.is_empty() {
             Vec::new()
         } else {
-            let idle_ms = crate::host::ram_idle_ms(avail);
+            let mut idle_ms = crate::host::ram_idle_ms(avail);
+            if let Some(f) = crate::cardmem::figures()
+                && f.budget > 0
+            {
+                let threshold_80 = f.budget / 10 * 8;
+                let threshold_90 = f.budget / 10 * 9;
+                if f.used >= threshold_90 || f.used > f.target() {
+                    idle_ms = idle_ms.min(250);
+                } else if f.used >= threshold_80 {
+                    idle_ms = idle_ms.min(500);
+                }
+            }
             let idle: Vec<(u64, u64)> = map
                 .iter()
                 .filter(|(_, s)| {
@@ -1981,7 +1992,7 @@ impl Shadow {
     /// lie 8 past an element) has no line below it to start from, and is
     /// left null. Every other copy is a buffer of its own with no heap to
     /// place in: its views off its elements are left null. Unordered views
-    /// off an element are not made here at all (`crate::descriptor::host`
+    /// off an element use this same placed buffer (`crate::descriptor::host`
     /// `buffer_uav`).
     pub(crate) fn on_element(&self, address: u64, element: u64) -> Option<(ID3D12Resource, u64, u64)> {
         let lines = self.lines.as_ref()?;

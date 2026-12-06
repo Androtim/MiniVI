@@ -384,9 +384,18 @@ fn make_shape(key: &[u32; 14], first: u32, handle: bool) -> Option<Shape> {
     let shown = first > 0 && first < mips;
     let held = if shown && (layout.bytes_from(first) < layout.size || handle) { first } else { 0 };
     let block = layout.desc.block.max(1);
-    let top = |n: u32| (n >> held).max(1);
-    let unaligned = block > 1 && (top(layout.desc.width) % block != 0 || top(layout.desc.height) % block != 0);
-    let base = if held > 0 && unaligned && !unaligned_blocks() { 0 } else { held };
+    let base = if held > 0 && block > 1 && !unaligned_blocks() {
+        (0..=held)
+            .rev()
+            .find(|&m| {
+                let w = (layout.desc.width >> m).max(1);
+                let h = (layout.desc.height >> m).max(1);
+                w % block == 0 && h % block == 0
+            })
+            .unwrap_or(0)
+    } else {
+        held
+    };
     let size = layout.bytes_from(held);
     let (size, runs) = (size as usize, vec![(0, size)]);
     let len = crate::resource::placed_bytes_from(key, first).unwrap_or(size as u64);
@@ -2660,12 +2669,13 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
             q.bytes = q.bytes.saturating_sub(freed);
             q.unbind.extend(unbind);
         });
-        with_objects(|o| {
+        if let Some(o) = OBJECTS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             let stale: Vec<u64> = o.filled.range(start..end).map(|(&a, _)| a).collect();
             for a in stale {
                 o.filled.remove(&a);
             }
-        });
+            o.last_set.retain(|_, v| !v.addresses.iter().any(|a| (start..end).contains(a)));
+        }
         gone.len() as u64
     })
 }
@@ -2820,6 +2830,12 @@ impl Open {
 /// although they stay open (counted).
 const KEPT_OPEN: u64 = 2;
 
+struct VideoSet {
+    set: Option<u32>,
+    frame: u64,
+    addresses: Vec<u64>,
+}
+
 #[derive(Default)]
 struct Objects {
     filled: BTreeMap<u64, Filled>,
@@ -2827,8 +2843,8 @@ struct Objects {
     fed: crate::host::FastMap<usize, Fed>,
     /// By resource: Maps not yet closed by an Unmap.
     open: crate::host::FastMap<usize, Open>,
-    /// Each video player's set at its last write-back.
-    last_set: crate::host::FastMap<usize, u32>,
+    /// Each video player's set and plane addresses at its last write-back.
+    last_set: crate::host::FastMap<usize, VideoSet>,
     /// With diagnostics: what is known of each title texture, by resource.
     #[cfg(feature = "diagnostics")]
     seen: crate::host::FastMap<usize, Seen>,
@@ -2932,13 +2948,19 @@ pub(crate) fn object_created(resource: crate::object::This, kind: crate::resourc
 
 /// The title released texture `resource`: what was kept for it goes.
 pub(crate) fn object_released(resource: crate::object::This) {
-    with_objects(|o| {
-        let key = resource as usize;
-        o.fed.remove(&key);
-        o.open.remove(&key);
-        #[cfg(feature = "diagnostics")]
-        o.seen.remove(&key);
-    });
+    let addr = crate::resource::texture_memory(resource).map(|(m, _)| m as u64);
+    let clear_addr = addr.filter(|&a| !crate::resource::textures_at(a).into_iter().any(|t| t.resource != resource));
+    let mut g = OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(o) = g.as_mut() else { return };
+    let key = resource as usize;
+    o.fed.remove(&key);
+    o.open.remove(&key);
+    if let Some(a) = clear_addr {
+        o.filled.remove(&a);
+        o.last_set.retain(|_, v| !v.addresses.contains(&a));
+    }
+    #[cfg(feature = "diagnostics")]
+    o.seen.remove(&key);
 }
 
 /// A Map of texture `resource` gave the title its memory.
@@ -3432,7 +3454,26 @@ pub fn video_written(windows: crate::streamed::Windows, player: usize, set: u32,
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
     add(VIDEO_WRITEBACKS, 1);
-    if with_objects(|o| o.last_set.insert(player, set)) == Some(set) {
+    let frame = crate::frame::current();
+    let same = with_objects(|o| {
+        let entry = o.last_set.entry(player).or_insert_with(|| VideoSet {
+            set: None,
+            frame,
+            addresses: Vec::with_capacity(planes.len()),
+        });
+        let same = entry.set == Some(set);
+        entry.set = Some(set);
+        entry.frame = frame;
+        entry.addresses.clear();
+        entry.addresses.extend(planes.iter().map(|&(_, at)| windows.bound(at) as u64));
+        if o.last_set.len() > 64
+            && let Some(oldest) = o.last_set.iter().min_by_key(|(_, v)| v.frame).map(|(&k, _)| k)
+        {
+            o.last_set.remove(&oldest);
+        }
+        same
+    });
+    if same {
         add(VIDEO_SAME_SET, 1);
     }
     for &(plane, at) in planes {

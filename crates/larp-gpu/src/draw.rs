@@ -1940,16 +1940,17 @@ fn refresh_root_srv(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shad
     shadow.refresh(list, address, len, Ask::sizeless(Who::RootSrv));
 }
 
-/// Binds host address `gpu` as the root SRV at `param`, or with none the
-/// buffer of zeros (`crate::shadow::zeros`): what a null view reads. False
-/// if there is nothing to bind.
-fn root_srv_at(sent: &mut Sent, list: &HostList, gpu: Option<u64>, param: u32, compute: bool) -> bool {
+/// Binds host address `gpu` as a root CBV or SRV at `param`, or with none
+/// the 64 KiB buffer of zeros (`crate::shadow::zeros`): what a null view reads
+/// instead of leaving a root descriptor uninitialized. False if nothing can
+/// be bound.
+fn root_desc_at(sent: &mut Sent, list: &HostList, gpu: Option<u64>, param: u32, compute: bool, arg: Arg) -> bool {
     let Some(gpu) = gpu.or_else(crate::shadow::zeros) else {
         return false;
     };
     // SAFETY: an open list; the address is in a buffer the list holds, or
     // in the buffer of zeros, which lives as long as the process.
-    unsafe { sent.set(list, compute, param, Arg::Srv, gpu) };
+    unsafe { sent.set(list, compute, param, arg, gpu) };
     true
 }
 
@@ -2401,6 +2402,71 @@ impl State {
         if std::mem::take(&mut self.quad_unused) {
             quad_count(QuadN::UsedSets, 1);
         }
+    }
+
+    fn sync_heaps(&mut self, list: &HostList) {
+        if self.host_heaps != self.heaps {
+            let heaps: Vec<Option<ID3D12DescriptorHeap>> = self
+                .heaps
+                .iter()
+                .filter(|&&h| h != 0)
+                .filter_map(|&h| crate::descriptor::heap(h as This).host())
+                .map(|h| Some(h.heap.clone()))
+                .collect();
+            heaps.iter().flatten().for_each(|h| list.keep(h));
+            // SAFETY: an open list and shader-visible heaps.
+            unsafe { list.list.SetDescriptorHeaps(&heaps) };
+            self.host_heaps = self.heaps;
+            self.host_roots = [0; 2];
+        }
+    }
+
+    /// Stages a matching shader-visible UAV descriptor for `ClearUnorderedAccessView*`
+    /// in the bound view heap (or the heap owning `hint_gpu` when none is bound yet)
+    /// and ensures its heap is bound on `list`.
+    pub(crate) fn stage_clear_uav(
+        &mut self,
+        list: &HostList,
+        hint_gpu: u64,
+        host_cpu: D3D12_CPU_DESCRIPTOR_HANDLE,
+        resource: &ID3D12Resource,
+    ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+        let device = &crate::host::host()?.device;
+        let (heap_key, host_heap) = if self.heaps[0] != 0 {
+            let h = self.heaps[0];
+            self.sync_heaps(list);
+            (h, crate::descriptor::heap(h as This).host()?)
+        } else {
+            let (heap, _) = crate::descriptor::shader_slot(hint_gpu)?;
+            if heap.samplers() {
+                return None;
+            }
+            let h = std::ptr::from_ref(heap) as usize;
+            let host_heap = heap.host()?;
+            list.keep(&host_heap.heap);
+            // SAFETY: an open list and a live shader-visible view heap.
+            unsafe { list.list.SetDescriptorHeaps(&[Some(host_heap.heap.clone())]) };
+            // Mark bound heaps dirty so the next draw/dispatch restores `self.heaps`.
+            self.host_heaps = [usize::MAX; 2];
+            self.host_roots = [0; 2];
+            (h, host_heap)
+        };
+        let index = self.single(heap_key, host_heap)?;
+        let gpu_cpu = host_heap.cpu(index);
+        // SAFETY: `host_cpu` holds a freshly created non-shader-visible UAV and `gpu_cpu`
+        // is a dynamic slot of `host_heap`.
+        unsafe {
+            device.CopyDescriptorsSimple(
+                1,
+                gpu_cpu,
+                host_cpu,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            );
+        }
+        host_heap.set_shift(index, 0);
+        crate::shows::wrote(gpu_cpu, Some(resource), "as a clear UAV");
+        self.held.push(HeldResource(resource.clone()));
+        Some(host_heap.gpu_handle(index))
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
@@ -3038,20 +3104,7 @@ impl State {
         self.watch_picks(p, compute);
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
-        if self.host_heaps != self.heaps {
-            let heaps: Vec<Option<ID3D12DescriptorHeap>> = self
-                .heaps
-                .iter()
-                .filter(|&&h| h != 0)
-                .filter_map(|&h| crate::descriptor::heap(h as This).host())
-                .map(|h| Some(h.heap.clone()))
-                .collect();
-            heaps.iter().flatten().for_each(|h| list.keep(h));
-            // SAFETY: an open list and shader-visible heaps.
-            unsafe { l.SetDescriptorHeaps(&heaps) };
-            self.host_heaps = self.heaps;
-            self.host_roots = [0; 2];
-        }
+        self.sync_heaps(list);
         let root = p.root.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
             // SAFETY: an open list and a live root signature.
@@ -3222,11 +3275,12 @@ impl State {
                     if srv && slot == larp_shader::emit::SLOT_STRIDES {
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.
-                        match self.heap_buffers(list) {
-                            // SAFETY: an open list; the table lives as long
-                            // as the heap the list holds.
-                            Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
-                            None => once!("view heap: a shader picks buffers from one that is not set"),
+                        let gpu = self.heap_buffers(list);
+                        if gpu.is_none() {
+                            once!("view heap: a shader picks buffers from one that is not set");
+                        }
+                        if !root_desc_at(&mut self.sent, list, gpu, param, compute, Arg::Srv) {
+                            return false;
                         }
                         continue;
                     }
@@ -3234,18 +3288,27 @@ impl State {
                         // Ours, not the title's: the bytes each raw buffer
                         // view of the bound view heap begins before the
                         // title's view, which the shader adds to its offsets.
-                        match self.view_shifts(list) {
-                            // SAFETY: an open list; the list holds the table.
-                            Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
-                            None => once!("view heap: a shader reads buffers through one that is not set"),
+                        let gpu = self.view_shifts(list);
+                        if gpu.is_none() {
+                            once!("view heap: a shader reads buffers through one that is not set");
+                        }
+                        if !root_desc_at(&mut self.sent, list, gpu, param, compute, Arg::Srv) {
+                            return false;
                         }
                         continue;
                     }
                     let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
                         once!(slot, "root view: a shader reads one the title did not set");
-                        // A root view left unset is undefined: zeros.
-                        if srv && !root_srv_at(&mut self.sent, list, None, param, compute) {
+                        // A root view left unset is undefined: bind zeroed buffer VA.
+                        if !root_desc_at(
+                            &mut self.sent,
+                            list,
+                            None,
+                            param,
+                            compute,
+                            if srv { Arg::Srv } else { Arg::Cbv },
+                        ) {
                             return false;
                         }
                         continue;
@@ -3255,7 +3318,7 @@ impl State {
                         crate::nullviews::clear();
                         // The shader adds the bytes a raw view begins early by.
                         let gpu = self.root_srv(list, address, size, plan.biased(slot));
-                        if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
+                        if !root_desc_at(&mut self.sent, list, gpu, param, compute, Arg::Srv) {
                             return false;
                         }
                         #[cfg(feature = "diagnostics")]
@@ -3268,11 +3331,10 @@ impl State {
                         .upload_view(list, address)
                         .map(|(_, _, gpu, _)| gpu)
                         .filter(|gpu| gpu % 256 == 0);
-                    let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, address, size)) else {
-                        continue;
-                    };
-                    // SAFETY: an open list; the address is in live memory.
-                    unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
+                    let gpu = block.or_else(|| root_view(list, &mut self.memo, address, size));
+                    if !root_desc_at(&mut self.sent, list, gpu, param, compute, Arg::Cbv) {
+                        return false;
+                    }
                 }
             }
             for &(slot, param) in &stage.root_uavs {
@@ -6570,14 +6632,40 @@ impl State {
             ));
             return false;
         }
-        let len = u64::from(stride) * u64::from(max.max(1));
-        let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
+        if stride == 0 {
+            why("zero command stride");
+            return false;
+        }
+        if !arguments.is_multiple_of(4) {
+            why("unaligned arguments address");
+            return false;
+        }
+        if let Some(at) = count && !at.is_multiple_of(4) {
+            why("unaligned count address");
+            return false;
+        }
+        let Some(args) = self.memo.find(arguments, u64::from(stride), Asker::Indirect) else {
             why("arguments outside title buffers");
             return false;
         };
+        let args_left = args.left(arguments);
+        if args_left < u64::from(stride) {
+            why("arguments shorter than one command");
+            return false;
+        }
+        let max_fit = u32::try_from(args_left / u64::from(stride)).unwrap_or(u32::MAX);
+        let max = max.min(max_fit);
+        if max == 0 {
+            return true;
+        }
+        let len = u64::from(stride) * u64::from(max);
         let counter = match count {
             Some(at) => match self.memo.find(at, 4, Asker::Indirect) {
-                Some(s) => Some((s, at)),
+                Some(s) if s.left(at) >= 4 && s.offset(at).is_multiple_of(4) => Some((s, at)),
+                Some(_) => {
+                    why("count shorter than 4 bytes or unaligned");
+                    return false;
+                }
                 None => {
                     why("count outside title buffers");
                     return false;
@@ -6585,6 +6673,11 @@ impl State {
             },
             None => None,
         };
+        let Some(offset) = Some(args.offset(arguments)) else { unreachable!() };
+        if !offset.is_multiple_of(4) {
+            why("unaligned arguments offset");
+            return false;
+        }
         let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
             .then(|| host_signature(kind, stride))
             .flatten()

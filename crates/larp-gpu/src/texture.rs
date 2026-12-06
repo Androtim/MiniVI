@@ -235,10 +235,12 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         }
         list.list
             .ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
+        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
         for (index, (_, of_read)) in through.parts.iter().enumerate() {
             list.list
                 .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
         }
+        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
         list.list
             .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
     }

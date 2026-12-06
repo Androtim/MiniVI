@@ -118,7 +118,7 @@ impl Readback {
     /// A read-back buffer of its size that no submission in the air uses,
     /// noted as used by `number`.
     fn buffer(&self, host: &Host, number: u64) -> Option<ID3D12Resource> {
-        const MOST: usize = 4;
+        const MOST: usize = 2;
         let finished = crate::host::finished();
         let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(b) = buffers.iter_mut().find(|(_, used)| *used <= finished) {
@@ -480,7 +480,13 @@ fn title_hash(rb: &Readback) -> Option<[u8; 32]> {
     SCRATCH.with(|s| {
         let mut s = s.borrow_mut();
         s.resize(rb.len, 0);
-        crate::host::read_title(rb.start as *const u8, &mut s).then(|| *blake3::hash(&s).as_bytes())
+        let hash = crate::host::read_title(rb.start as *const u8, &mut s).then(|| *blake3::hash(&s).as_bytes());
+        const MAX_RETAINED_SCRATCH: usize = 1 << 20;
+        if s.capacity() > MAX_RETAINED_SCRATCH {
+            s.clear();
+            s.shrink_to(MAX_RETAINED_SCRATCH);
+        }
+        hash
     })
 }
 

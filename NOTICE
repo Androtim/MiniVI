@@ -12,8 +12,8 @@ Upstream Foundations & Attributions
    a4be7f8, 24699cf, 6d5fe54, c3f96fc, 95910ec, d46c566, 59bffbb, eaf0d1c;
    PR #139, #140, #153, #246, #247 / commit 12eddd4, #259, #263, #271, #274,
    #275, #276, #277, #290, #301, #306, #309, #335, #452, #518, #519, #525,
-   #526, #531 [build.rs / subrender.rs], #590, #593, #594, #595, #600, #654,
-   #655)
+   #526, #531 [build.rs / subrender.rs], #590, #593, #594, #595, #600, #637,
+   #638, #639, #641, #642, #654, #655, #716, #719, #722)
    - License: GPL-3.0-or-later
    - Repository: https://github.com/gamingwithhomie/larp
    - Contribution: Core v2 runtime workspace (`apps/larp`, `crates/larp-*`,
@@ -64,11 +64,24 @@ Upstream Foundations & Attributions
    (Jean-François Morin / `jfmmm`: native ultrawide output for any > 16:9
    aspect ratio and ultrawide presets), PR #594 (Mike / `dot-mike`:
    `victory_on_title_mapped` C ABI extension callback & `LARP_LOAD_DLLS`),
-   PR #654 (`beamdotdev`: Windows MMCSS `"Pro Audio"` audio threads via
+   PR #637 (`ZerefDragnee1l`: cluster-light bitmask overflow and `light_one` NaN
+   guards, direct barrier layout helpers, write tracking, and copyback sync),
+   PR #638 (`ZerefDragnee1l`: tonemapper 3D LUT negative/NaN clamp, NIS HDR
+   `corr` clamp, HDR10 PQ adjustments, `ClearUAV` command-list slots, and 3D
+   mip-tail layout), PR #639 (`ZerefDragnee1l`: HW RT scratch UAV barriers,
+   immutable BLAS sharing, piece upload tracking, and indirect validation),
+   PR #641 (`ZerefDragnee1l`: RT, poolheap, empty-piece, and staged-view leak
+   fixes with idle sweeps), PR #642 (`ZerefDragnee1l`: 64-stripe host descriptor
+   cache, weak stage references, 64 MiB PSO writer queue budget, video-set
+   pruning, DirectStorage scratch reuse, `U64Hasher` index map, and worker
+   thread limits), PR #654 (`beamdotdev`: Windows MMCSS `"Pro Audio"` audio threads via
    `LARP_SOUND_THREADS`, adapted with dynamic `avrt.dll` loading, 1–2 ms wait
-   pacing, and above-normal fallback), and PR #655 (DanteP / `RussianSanta12`:
+   pacing, and above-normal fallback), PR #655 (DanteP / `RussianSanta12`:
    high-performance multi-GPU adapter selection with dynamic `dxcore.dll`,
-   Streamline adapter movement detection, and enhanced barriers fallback).
+   Streamline adapter movement detection, and enhanced barriers fallback), PR #716
+   (`java1202`: indirect compute `SPLIT = 4` above 1440p render sizes), PR #719
+   (`SophieTheDoe`: MVFG hudless frame-generation UI exclusion), and PR #722
+   (`smacket-dev`: host-side XMA overlap carry state).
 
 2. CNF / initial `larp` (`1c2a608`) and Darner contributors
    - License: GPL-3.0-or-later

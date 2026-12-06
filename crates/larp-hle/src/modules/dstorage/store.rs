@@ -22,13 +22,14 @@
 //! record and checks its magic, key, path and CRC before it is served; one
 //! that fails is dropped from the index and decoded again.
 //!
-//! Entries are written by one thread from a queue of at most 256 MiB of
+//! Entries are written by one thread from a queue of at most 64 MiB of
 //! decoded bytes; a result that does not fit is not stored (counted). The
 //! store stops taking entries at `LARP_DSTORAGE_CACHE_GB` of data
 //! (256 by default).
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::OpenOptions;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
@@ -56,8 +57,33 @@ const RECORD_MAGIC: u32 = u32::from_le_bytes(*b"LDSR");
 /// Magic, path length, key.
 const RECORD_HEAD: usize = 4 + 4 + KEY;
 /// Decoded bytes waiting for the writer.
-const QUEUE_BYTES: u64 = 256 << 20;
+const QUEUE_BYTES: u64 = 64 << 20;
 const DEFAULT_CAP_GB: u64 = 256;
+/// Maximum retained thread-local record buffer size in [`Wanted::read`].
+const MAX_RETAINED_RECORD: usize = 4 << 20;
+
+/// Non-cryptographic hasher for `u64` FNV keys in [`Store::index`].
+#[derive(Default)]
+struct U64Hasher(u64);
+
+impl Hasher for U64Hasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+
+    fn write_u64(&mut self, x: u64) {
+        let h = (self.0 ^ x ^ (x >> 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = h ^ (h >> 29);
+    }
+}
+
+type IndexMap = HashMap<u64, Loc, BuildHasherDefault<U64Hasher>>;
 
 const FILE_SHARE_READ: u32 = 1;
 const FILE_SHARE_WRITE: u32 = 2;
@@ -96,7 +122,7 @@ struct Store {
     data: PathBuf,
     cap: u64,
     /// By the hash of the key: where the entry's data record is.
-    index: RwLock<HashMap<u64, Loc>>,
+    index: RwLock<IndexMap>,
     queue: Mutex<VecDeque<Entry>>,
     wake: Condvar,
 }
@@ -134,7 +160,7 @@ pub(crate) fn open(dir: PathBuf) {
     let store = Store {
         data: dir.join("data.bin"),
         cap,
-        index: RwLock::new(HashMap::new()),
+        index: RwLock::new(IndexMap::default()),
         queue: Mutex::new(VecDeque::new()),
         wake: Condvar::new(),
     };
@@ -256,7 +282,7 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
     let whole = (index_len - HEADER) as usize / INDEX_RECORD;
     let mut records = vec![0u8; whole * INDEX_RECORD];
     read_all_at(&index, &mut records, HEADER)?;
-    let mut map = HashMap::with_capacity(whole);
+    let mut map = IndexMap::with_capacity_and_hasher(whole, Default::default());
     let (mut data_end, mut bad) = (HEADER, 0u64);
     for record in records.chunks_exact(INDEX_RECORD) {
         let word = |at: usize| u32::from_le_bytes(record[at..at + 4].try_into().unwrap_or_default());
@@ -460,15 +486,52 @@ pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<
     })
 }
 
+thread_local! {
+    static RECORD_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn take_record_scratch(len: usize) -> Vec<u8> {
+    let mut record = RECORD_SCRATCH
+        .try_with(|cell| cell.try_borrow_mut().map(|mut b| std::mem::take(&mut *b)).unwrap_or_default())
+        .unwrap_or_default();
+    if record.len() < len {
+        if len <= MAX_RETAINED_RECORD && record.capacity() < len {
+            let target = len.next_power_of_two().min(MAX_RETAINED_RECORD);
+            let extra = target - record.len();
+            record.reserve_exact(extra);
+        }
+        record.resize(len, 0);
+    }
+    record
+}
+
 /// A stored result read back: the data record, the decoded bytes at its end.
 pub(crate) struct Stored {
     record: Vec<u8>,
     start: usize,
+    end: usize,
 }
 
 impl Stored {
     pub(crate) fn bytes(&self) -> &[u8] {
-        &self.record[self.start..]
+        &self.record[self.start..self.end]
+    }
+}
+
+impl Drop for Stored {
+    fn drop(&mut self) {
+        let mut buf = std::mem::take(&mut self.record);
+        if buf.capacity() > MAX_RETAINED_RECORD {
+            buf.clear();
+            buf.shrink_to(MAX_RETAINED_RECORD);
+        }
+        let _ = RECORD_SCRATCH.try_with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut()
+                && (slot.is_empty() || slot.capacity() < buf.capacity())
+            {
+                *slot = buf;
+            }
+        });
     }
 }
 
@@ -529,7 +592,14 @@ impl Wanted<'_> {
         thread_local! {
             static READER: std::cell::OnceCell<Option<std::fs::File>> = const { std::cell::OnceCell::new() };
         }
-        let mut record = vec![0u8; loc.record_len() as usize];
+        let len = loc.record_len() as usize;
+        let start = RECORD_HEAD + loc.path_len as usize;
+        let mut stored = Stored {
+            record: take_record_scratch(len),
+            start,
+            end: len,
+        };
+        let record = &mut stored.record[..len];
         let read = READER.with(|reader| {
             let file = reader.get_or_init(|| {
                 OpenOptions::new()
@@ -538,19 +608,18 @@ impl Wanted<'_> {
                     .open(&store.data)
                     .ok()
             });
-            file.as_ref().map(|f| read_all_at(f, &mut record, loc.offset).is_ok())
+            file.as_ref().map(|f| read_all_at(f, record, loc.offset).is_ok())
         });
         let Some(read) = read else {
             return Err(Unread::NoReader);
         };
-        let start = RECORD_HEAD + loc.path_len as usize;
         let ok = read
             && record[..4] == RECORD_MAGIC.to_le_bytes()
             && record[4..8] == loc.path_len.to_le_bytes()
             && record[8..RECORD_HEAD] == self.key.0
             && record[RECORD_HEAD..start] == *self.file.path.as_bytes()
             && zlib_rs::crc32::crc32(0, &record[start..]) == loc.crc;
-        if ok { Ok(Stored { record, start }) } else { Err(Unread::Bad) }
+        if ok { Ok(stored) } else { Err(Unread::Bad) }
     }
 
     /// A copy of `bytes` for the writer, if its queue has room for them.
@@ -645,4 +714,48 @@ pub(crate) fn report() {
         take(&CHECKED),
         take(&DIFFERENT),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn u64_hasher_index_map_roundtrip() {
+        let mut map = IndexMap::default();
+        let loc = Loc { offset: 48, path_len: 10, len: 64, crc: 0x1234_5678 };
+        let k1 = fnv(b"alpha");
+        let k2 = fnv(b"beta");
+        map.insert(k1, loc);
+        assert_eq!(map.get(&k1).copied().map(|l| l.offset), Some(48));
+        assert!(!map.contains_key(&k2));
+    }
+
+    #[test]
+    fn record_scratch_reuses_buffer_and_caps_at_four_mib() {
+        RECORD_SCRATCH.with(|c| c.borrow_mut().clear());
+        {
+            let s = Stored {
+                record: take_record_scratch(1024),
+                start: 16,
+                end: 1024,
+            };
+            assert_eq!(s.bytes().len(), 1008);
+        }
+        let retained_cap = RECORD_SCRATCH.with(|c| c.borrow().capacity());
+        assert!((1024..=MAX_RETAINED_RECORD).contains(&retained_cap));
+
+        // Oversized read (> 4 MiB) is shrunk back down to MAX_RETAINED_RECORD on drop.
+        {
+            let big = MAX_RETAINED_RECORD + (2 << 20);
+            let s = Stored {
+                record: take_record_scratch(big),
+                start: 16,
+                end: big,
+            };
+            assert!(s.record.capacity() >= big);
+        }
+        let after_spike_cap = RECORD_SCRATCH.with(|c| c.borrow().capacity());
+        assert!(after_spike_cap <= MAX_RETAINED_RECORD);
+    }
 }

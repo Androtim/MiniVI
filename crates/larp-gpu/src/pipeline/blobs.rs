@@ -42,7 +42,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -576,25 +576,69 @@ enum Job {
     Created,
 }
 
+/// Maximum queued pipeline blob bytes awaiting background disk write.
+const MAX_QUEUE_BYTES: usize = 64 << 20;
+
+/// Byte-bounded backpressure gate for the background blob writer queue.
+struct QueueBudget {
+    limit: usize,
+    used: Mutex<usize>,
+    wake: Condvar,
+}
+
+impl QueueBudget {
+    const fn new(limit: usize) -> Self {
+        Self { limit, used: Mutex::new(0), wake: Condvar::new() }
+    }
+
+    fn acquire(&self, bytes: usize) {
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        while *used > 0 && used.saturating_add(bytes) > self.limit {
+            used = self.wake.wait(used).unwrap_or_else(|e| e.into_inner());
+        }
+        *used = used.saturating_add(bytes);
+    }
+
+    fn release(&self, bytes: usize) {
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        *used = used.saturating_sub(bytes);
+        self.wake.notify_all();
+    }
+}
+
+static WRITER_BUDGET: QueueBudget = QueueBudget::new(MAX_QUEUE_BYTES);
+
 /// Hands `blob` to the writer.
 fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
+    if writer().is_none() {
+        return;
+    }
+    let bytes = blob.len();
+    WRITER_BUDGET.acquire(bytes);
     QUEUED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get_or_insert_with(HashMap::new)
         .insert(name.to_owned(), blob.clone());
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
-    if !send(Job::Entry { name: name.to_owned(), blob, replace }) {
-        forget(name);
+    if !send(Job::Entry { name: name.to_owned(), blob: blob.clone(), replace }) {
+        forget(name, &blob);
     }
 }
 
 /// The entry named `name` is no longer in the queue.
-fn forget(name: &str) {
+fn forget(name: &str, blob: &Arc<[u8]>) {
+    let bytes = blob.len();
     if let Some(queued) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        queued.remove(name);
+        if queued.get(name).is_some_and(|entry| Arc::ptr_eq(entry, blob)) {
+            queued.remove(name);
+        }
+        if queued.is_empty() && queued.capacity() > 1024 {
+            queued.shrink_to(256);
+        }
     }
     COUNTS.queue.fetch_sub(1, Relaxed);
+    WRITER_BUDGET.release(bytes);
 }
 
 /// Background writer state: channel sender and thread join handle.
@@ -605,49 +649,53 @@ struct Writer {
 
 static WRITER: OnceLock<Option<Writer>> = OnceLock::new();
 
-/// Sends `job` to the writer, started on first use; whether it went.
-fn send(job: Job) -> bool {
+fn writer() -> Option<&'static Writer> {
     if super::make::shutting_down() {
-        return false;
+        return None;
     }
-    let writer = WRITER.get_or_init(|| {
-        if super::make::shutting_down() {
-            return None;
-        }
-        let (sender, jobs) = channel::<Job>();
-        let spawned = std::thread::Builder::new().name("larp-pipeline-blobs".into()).spawn(move || {
-            // Below the title's threads and ours that it waits for.
-            // SAFETY: a plain call on our own thread.
-            unsafe {
-                use windows::Win32::System::Threading::*;
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    WRITER
+        .get_or_init(|| {
+            if super::make::shutting_down() {
+                return None;
             }
-            for job in jobs {
-                match job {
-                    Job::Entry { name, blob, replace } => {
-                        write(&name, &blob, replace);
-                        forget(&name);
-                    }
-                    Job::Created => {
-                        save_created();
-                        say("a save of the list");
+            let (sender, jobs) = channel::<Job>();
+            let spawned = std::thread::Builder::new().name("larp-pipeline-blobs".into()).spawn(move || {
+                // Below the title's threads and ours that it waits for.
+                // SAFETY: a plain call on our own thread.
+                unsafe {
+                    use windows::Win32::System::Threading::*;
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                for job in jobs {
+                    match job {
+                        Job::Entry { name, blob, replace } => {
+                            write(&name, &blob, replace);
+                            forget(&name, &blob);
+                        }
+                        Job::Created => {
+                            save_created();
+                            say("a save of the list");
+                        }
                     }
                 }
+            });
+            match spawned {
+                Ok(handle) => Some(Writer {
+                    sender: Mutex::new(Some(sender)),
+                    handle: Mutex::new(Some(handle)),
+                }),
+                Err(e) => {
+                    tracing::warn!(error = %e, "pipeline blobs: no thread to write them, pipelines are not kept");
+                    None
+                }
             }
-        });
-        match spawned {
-            Ok(handle) => Some(Writer {
-                sender: Mutex::new(Some(sender)),
-                handle: Mutex::new(Some(handle)),
-            }),
-            Err(e) => {
-                tracing::warn!(error = %e, "pipeline blobs: no thread to write them, pipelines are not kept");
-                None
-            }
-        }
-    });
-    writer
+        })
         .as_ref()
+}
+
+/// Sends `job` to the writer, started on first use; whether it went.
+fn send(job: Job) -> bool {
+    writer()
         .and_then(|w| w.sender.lock().unwrap_or_else(|e| e.into_inner()).as_ref().cloned())
         .is_some_and(|sender| sender.send(job).is_ok())
 }
@@ -817,5 +865,32 @@ mod tests {
         assert_eq!(&hdr[..8], TAG);
         assert_eq!(u64::from_le_bytes(hdr[8..16].try_into().unwrap()), blob.len() as u64);
         assert_eq!(&hdr[16..], &blake3::hash(blob).as_bytes()[..16]);
+    }
+
+    #[test]
+    fn queue_budget_applies_backpressure_and_allows_single_oversized_entry() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let budget = Arc::new(QueueBudget::new(1024));
+        // Single entry larger than budget succeeds when queue is empty.
+        budget.acquire(2048);
+        budget.release(2048);
+
+        // Fill 700 bytes; acquiring another 600 must block until 700 is released.
+        budget.acquire(700);
+        let acquired = Arc::new(AtomicBool::new(false));
+        let b2 = budget.clone();
+        let a2 = acquired.clone();
+        let handle = std::thread::spawn(move || {
+            b2.acquire(600);
+            a2.store(true, Ordering::Release);
+            b2.release(600);
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(!acquired.load(Ordering::Acquire));
+        budget.release(700);
+        handle.join().unwrap();
+        assert!(acquired.load(Ordering::Acquire));
+        assert_eq!(*budget.used.lock().unwrap(), 0);
     }
 }

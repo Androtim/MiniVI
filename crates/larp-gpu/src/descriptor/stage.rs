@@ -1905,10 +1905,30 @@ struct Mine {
     heap_told: u64,
 }
 
-static MINES: Mutex<Vec<Arc<Mutex<Mine>>>> = Mutex::new(Vec::new());
+static MINES: Mutex<Vec<Weak<Mutex<Mine>>>> = Mutex::new(Vec::new());
+
+struct ThreadMine(Arc<Mutex<Mine>>);
+
+impl Drop for Mine {
+    fn drop(&mut self) {
+        if !self.slots.is_empty()
+            && let Some(heap) = heap()
+        {
+            heap.free.lock().unwrap_or_else(|e| e.into_inner()).extend(self.slots.drain(..));
+        }
+    }
+}
+
+impl Drop for ThreadMine {
+    fn drop(&mut self) {
+        let ptr = Arc::as_ptr(&self.0);
+        let mut mines = MINES.lock().unwrap_or_else(|e| e.into_inner());
+        mines.retain(|w| !std::ptr::eq(w.as_ptr(), ptr) && w.strong_count() > 0);
+    }
+}
 
 thread_local! {
-    static MINE: Arc<Mutex<Mine>> = {
+    static MINE: ThreadMine = {
         let mine = Arc::new(Mutex::new(Mine {
             slots: Vec::new(),
             set: FrameSet::new(),
@@ -1918,15 +1938,17 @@ thread_local! {
             heap: Vec::new(),
             heap_told: u64::MAX,
         }));
-        MINES.lock().unwrap_or_else(|e| e.into_inner()).push(mine.clone());
-        mine
+        let mut mines = MINES.lock().unwrap_or_else(|e| e.into_inner());
+        mines.retain(|w| w.strong_count() > 0);
+        mines.push(Arc::downgrade(&mine));
+        ThreadMine(mine)
     };
 }
 
 /// `f` with the calling thread's own locked (by that thread, and by the
 /// submitting thread's sweep, which only tries).
 fn with_mine<R>(f: impl FnOnce(&mut Mine) -> R) -> R {
-    MINE.with(|m| f(&mut m.lock().unwrap_or_else(|e| e.into_inner())))
+    MINE.with(|m| f(&mut m.0.lock().unwrap_or_else(|e| e.into_inner())))
 }
 
 impl Mine {
@@ -2177,7 +2199,11 @@ pub(crate) fn sweep() {
         drop(unindexed);
     }
     // Threads that make views of per-frame memory no more: their sets end.
-    let mines: Vec<Arc<Mutex<Mine>>> = MINES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mines: Vec<Arc<Mutex<Mine>>> = {
+        let mut mines = MINES.lock().unwrap_or_else(|e| e.into_inner());
+        mines.retain(|w| w.strong_count() > 0);
+        mines.iter().filter_map(Weak::upgrade).collect()
+    };
     for mine in mines {
         let Ok(mut mine) = mine.try_lock() else { continue };
         if frame >= mine.framed_in + 4 * SWEEP_FRAMES {
@@ -2538,4 +2564,25 @@ pub(crate) fn line(frames: f64) {
         per(N::EndedSets.into()),
     );
     ways::line(frames);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mines_weak_entry_is_removed_when_thread_exits() {
+        let before = MINES.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let weak = std::thread::spawn(|| {
+            with_mine(|m| {
+                m.framed_in = 1;
+            });
+            MINE.with(|m| Arc::downgrade(&m.0))
+        })
+        .join()
+        .unwrap();
+        assert_eq!(weak.strong_count(), 0, "exited thread's Mine must not remain pinned in MINES");
+        let after = MINES.lock().unwrap_or_else(|e| e.into_inner()).len();
+        assert!(after <= before, "MINES length {after} exceeded pre-thread baseline {before}");
+    }
 }
