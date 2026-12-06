@@ -27,21 +27,32 @@ struct KeptStripe(Mutex<crate::host::FastMap<u32, ID3D12Resource>>);
 
 /// Compact tag for the null descriptor kind currently resident in a title slot
 /// (`0` = non-null or texture-specific null, `1` = null CBV, `2` = null buffer
-/// SRV, `3` = null buffer UAV, `4` = default null 2D SRV).
+/// SRV, `3` = null typed buffer UAV, `4` = default null 2D SRV, `5` = null
+/// raw buffer UAV).
 const NULL_KIND_OTHER: u8 = 0;
 const NULL_KIND_CBV: u8 = 1;
 const NULL_KIND_BUF_SRV: u8 = 2;
 const NULL_KIND_BUF_UAV: u8 = 3;
 const NULL_KIND_DEFAULT_SRV: u8 = 4;
+const NULL_KIND_BUF_UAV_RAW: u8 = 5;
 
 fn null_kind_for(view: &View) -> u8 {
     let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
+    // A raw null unordered buffer view and a typed one are different nulls
+    // (`null_uav_buffer_desc`).
+    let buf_uav = |view: &View| {
+        if null_uav_buffer_raw(view) {
+            NULL_KIND_BUF_UAV_RAW
+        } else {
+            NULL_KIND_BUF_UAV
+        }
+    };
     match view {
         View::Constant(..) => NULL_KIND_CBV,
         View::Placed(false, resource, _) if resource[0] == 1 => NULL_KIND_BUF_SRV,
         View::Shader(r, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => NULL_KIND_BUF_SRV,
-        View::Placed(true, resource, _) if resource[0] == 1 => NULL_KIND_BUF_UAV,
-        View::Unordered(r, _, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => NULL_KIND_BUF_UAV,
+        View::Placed(true, resource, _) if resource[0] == 1 => buf_uav(view),
+        View::Unordered(r, _, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => buf_uav(view),
         _ => NULL_KIND_OTHER,
     }
 }
@@ -170,6 +181,34 @@ pub(crate) static FREED_SLOTS: [std::sync::atomic::AtomicU64; 2] = [const { std:
 /// them for indexed reads (structured: the stride; raw: 1, the index is the
 /// byte; typed: the format's); `None` if `view` is not a buffer view.
 fn view_stride(view: &View) -> Option<u32> {
+    let (stride, raw, format) = view_elements(view)?;
+    Some(if stride > 0 {
+        stride
+    } else if raw {
+        1
+    } else {
+        crate::resource::element(format).map_or(0, |(bytes, _)| bytes as u32)
+    })
+}
+
+/// What else the table of strides says of a typed buffer view of an integer
+/// format (`larp_shader::emit::VIEW_INTEGER`, `VIEW_SIGNED`), OR'ed into
+/// the stride; 0 for any other view. (VIctory 4243a96a, by cool_fox
+/// 9a6c829d6.)
+fn view_kind(view: &View) -> u32 {
+    use larp_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+    match view_elements(view) {
+        // R32G32B32A32, R32G32B32, R16G16B16A16, R32G32, R10G10B10A2,
+        // R8G8B8A8, R16G16, R32, R8G8, R16, R8: UINT, then SINT.
+        Some((0, false, 3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62)) => VIEW_INTEGER,
+        Some((0, false, 4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64)) => VIEW_INTEGER | VIEW_SIGNED,
+        _ => 0,
+    }
+}
+
+/// A buffer view's structure stride, whether it is raw, and its format;
+/// `None` if `view` is not a buffer view.
+fn view_elements(view: &View) -> Option<(u32, bool, u32)> {
     const BUFFER: u32 = 1;
     let (words, unordered): (&[u32; 10], bool) = match view {
         View::Shader(_, Some(d)) if d[1] == BUFFER => (d, false),
@@ -180,23 +219,16 @@ fn view_stride(view: &View) -> Option<u32> {
         _ => return None,
     };
     // SAFETY: buffer views' union members.
-    let (stride, raw, format) = unsafe {
+    Some(unsafe {
         if unordered {
             let d = uav_desc(words);
             let b = d.Anonymous.Buffer;
-            (b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, d.Format)
+            (b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, d.Format.0 as u32)
         } else {
             let d = srv_desc(words);
             let b = d.Anonymous.Buffer;
-            (b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, d.Format)
+            (b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, d.Format.0 as u32)
         }
-    };
-    Some(if stride > 0 {
-        stride
-    } else if raw {
-        1
-    } else {
-        crate::resource::element(format.0 as u32).map_or(0, |(bytes, _)| bytes as u32)
     })
 }
 
@@ -264,7 +296,14 @@ pub(crate) fn probe_view_limit() {
             };
             made.is_ok()
         };
-        let views = if fits(UNCAPPED_VIEWS) {
+        // Every host gets [`PORTABLE_VIEWS`]: the replacement shaders (`shaders/replace`) have this
+        // heap's slots built in (the null slot 999,999 that ends the heap, the null slot 606,782
+        // that ends the title's slots and the heap view at 606,783 after it, `title_end`). With
+        // [`UNCAPPED_VIEWS`] on AMD those slots held other views: the lighting and the ray-traced
+        // shadows read garbage and the picture came out black (AMD RDNA3). `LARP_VIEW_HEAP=uncapped`
+        // keeps the larger heap where the card takes it.
+        let uncapped = std::env::var("LARP_VIEW_HEAP").is_ok_and(|v| v.trim().eq_ignore_ascii_case("uncapped"));
+        let views = if uncapped && fits(UNCAPPED_VIEWS) {
             UNCAPPED_VIEWS
         } else {
             PORTABLE_VIEWS
@@ -1512,7 +1551,11 @@ impl HostHeap {
         }
         let opt = crate::perf_flags::opt_view_mirror();
         let stride = view.and_then(view_stride);
-        let stride_val = stride.unwrap_or(0);
+        // The stride, and in the bits above `VIEW_STRIDE_BITS` whether the
+        // view is a typed one of an integer format (its d16 accesses move
+        // bits); readers of the stride mask them off.
+        let kind = view.map_or(0, view_kind);
+        let stride_val = stride.unwrap_or(0) | kind;
         if let Some((_, _, data)) = &self.strides
             && index < larp_shader::emit::SLOT_STRIDES_COUNT
         {
@@ -1566,16 +1609,17 @@ impl HostHeap {
     ///
     /// [`dynamic`]: HostHeap::dynamic
     pub(crate) fn release(&self, first: u32, n: u32) {
-        let Some((from, to)) = self.dynamic_pool.release(first, n) else {
+        let Some(at) = first.checked_sub(self.dynamic_pool.dynamic_base) else {
             return;
         };
+        let rel_from = at as usize;
+        let rel_to = at.saturating_add(n).min(self.dynamic_pool.dynamic) as usize;
+        let mut to_retire = Vec::new();
         // A list's slots keep nothing (the list holds what they show): what
-        // another user of the slots kept goes here, not when the slot is
-        // next written.
-        let rel_from = from.saturating_sub(self.dynamic_pool.dynamic_base as usize);
-        let rel_to = to.saturating_sub(self.dynamic_pool.dynamic_base as usize);
+        // another user of the slots kept goes here before returning the slots
+        // to the pool, so a concurrent `dynamic()` cannot reuse them and have
+        // its new kept entries cleared.
         if rel_from < rel_to && !self.kept.is_empty() && !self.dynamic_kept.is_empty() {
-            let mut to_retire = Vec::new();
             let first_word = rel_from >> 6;
             let last_word = (rel_to - 1) >> 6;
             for w in first_word..=last_word {
@@ -1594,9 +1638,10 @@ impl HostHeap {
                     }
                 }
             }
-            for old in to_retire {
-                crate::host::retire(old);
-            }
+        }
+        let _ = self.dynamic_pool.release(first, n);
+        for old in to_retire {
+            crate::host::retire(old);
         }
     }
 
@@ -2381,6 +2426,14 @@ macro_rules! once {
 fn srv_desc(words: &[u32; 10]) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     let mut words = *words;
     words[0] = crate::resource::pc_format(words[0]);
+    // Promote single cubes to 1-cube arrays so all RDNA2 `dim = 3` image ops
+    // lower uniformly as DXIL `TextureCubeArray`.
+    if words[1] == D3D12_SRV_DIMENSION_TEXTURECUBE.0 as u32 {
+        words[1] = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY.0 as u32;
+        words[8] = words[6];
+        words[6] = 0;
+        words[7] = 1;
+    }
     // SAFETY: 40 bytes in the host's layout.
     unsafe {
         std::ptr::from_ref(&words)
@@ -3203,6 +3256,13 @@ pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize,
             2 | 4 | 8 | 9 => within(words[at], words[at + 1], mips),
             // Texture1D and Texture2D arrays.
             3 | 5 => within(words[at], words[at + 1], mips) && within(words[at + 2], words[at + 3], depth),
+            // TextureCubeArray: First2DArrayFace + 6 * NumCubes within depth.
+            10 => {
+                within(words[at], words[at + 1], mips)
+                    && words[at + 2] < depth
+                    && words[at + 3] > 0
+                    && u64::from(words[at + 3]) * 6 <= u64::from(depth - words[at + 2])
+            }
             _ => true,
         }
     };
@@ -3924,11 +3984,7 @@ pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         _ => return null_view(at),
     };
     let desc = if buffer {
-        D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_UINT,
-            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            ..Default::default()
-        }
+        null_uav_buffer_desc(view)
     } else {
         null_uav_desc(dimension)
     };
@@ -3942,6 +3998,41 @@ pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         )
     };
     crate::shows::wrote(at, None, "null");
+}
+
+/// Whether the null unordered buffer view standing for `view` is raw: it is
+/// unless `view` is typed (a format, no stride, not raw). Raw and
+/// structured views are made raw on the host (`buffer_uav`) and translated
+/// shaders read untyped buffers through raw handles. A view with no
+/// description is taken as raw, as most buffer reads are.
+fn null_uav_buffer_raw(view: &View) -> bool {
+    !matches!(view_elements(view), Some((0, false, format)) if format != 0)
+}
+
+/// The null unordered buffer view standing for `view`, of the kind its own
+/// view would be ([`null_uav_buffer_raw`]): GPU-based validation reports a
+/// typed null under a raw handle ("UAV Dimension Expected: RawBuffer,
+/// UAV Dimension In Descriptor: TypedBuffer").
+fn null_uav_buffer_desc(view: &View) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    if null_uav_buffer_raw(view) {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    NumElements: 1,
+                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                    ..Default::default()
+                },
+            },
+        }
+    } else {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_UINT,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            ..Default::default()
+        }
+    }
 }
 
 /// A null texture UAV of the title's view dimension (1D, 1D or 2D arrays,
@@ -4075,7 +4166,7 @@ impl Drop for HostHeap {
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{DynamicPool, DynamicSlots};
+    use super::*;
 
     #[test]
     fn dynamic_bitset_alloc_and_release() {
@@ -4202,5 +4293,73 @@ mod tests {
         // Release remaining slots using an overflowing `n` from non-zero `at`.
         pool.release(103, u32::MAX);
         assert_eq!(pool.free.load(Ordering::Relaxed), 16);
+    }
+
+    /// Typed buffer views of integer formats are marked in the table of
+    /// strides; float, normalized, raw and structured ones are not, and the
+    /// mark leaves the stride as it was. (After cool_fox 9a6c829d6.)
+    #[test]
+    fn integer_typed_buffer_views_are_marked_in_the_table_of_strides() {
+        use larp_shader::emit::{VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS};
+        // Format, dimension (buffer), first element, count, stride, counter, flags.
+        let uav = |format, stride, flags| View::Unordered(0, 0, Some([format, 1, 0, 0, 64, stride, 0, 0, flags, 0]));
+        let srv = |format| View::Shader(0, Some([format, 1, 0x1688, 0, 0, 0, 64, 0, 0, 0]));
+        assert_eq!(view_kind(&uav(12, 0, 0)), VIEW_INTEGER, "R16G16B16A16_UINT");
+        assert_eq!(view_kind(&uav(57, 0, 0)), VIEW_INTEGER, "R16_UINT");
+        assert_eq!(view_kind(&uav(59, 0, 0)), VIEW_INTEGER | VIEW_SIGNED, "R16_SINT");
+        assert_eq!(view_kind(&uav(10, 0, 0)), 0, "R16G16B16A16_FLOAT");
+        assert_eq!(view_kind(&uav(58, 0, 0)), 0, "R16_SNORM");
+        assert_eq!(view_kind(&uav(39, 0, 1)), 0, "raw");
+        assert_eq!(view_kind(&uav(0, 16, 0)), 0, "structured");
+        assert_eq!(view_kind(&View::Constant(0, 256)), 0, "constant");
+        assert_eq!(view_stride(&uav(12, 0, 0)), Some(8));
+        assert_eq!(view_kind(&srv(12)), VIEW_INTEGER, "an SRV of R16G16B16A16_UINT");
+        assert_eq!(view_stride(&srv(12)), Some(8));
+        // What a shader reads of the stride.
+        let word = view_stride(&uav(59, 0, 0)).unwrap_or(0) | view_kind(&uav(59, 0, 0));
+        assert_eq!(word & VIEW_STRIDE_BITS, 2, "R16_SINT's stride under the marks");
+        assert_eq!(VIEW_STRIDE_BITS & (VIEW_INTEGER | VIEW_SIGNED), 0);
+    }
+
+    /// A null unordered buffer view is of the kind the view it stands for
+    /// would have been made: raw for a raw or structured view (made raw on
+    /// the host, and read through raw handles), typed for a typed one. A
+    /// typed null under a raw handle is what GPU-based validation reports
+    /// as "UAV Dimension Expected: RawBuffer, In Descriptor: TypedBuffer".
+    #[test]
+    fn a_null_unordered_buffer_view_is_raw_where_its_view_is() {
+        // Format, dimension (buffer), first element, count, stride, counter, flags.
+        let uav = |format, stride, flags| View::Unordered(0, 0, Some([format, 1, 0, 0, 64, stride, 0, 0, flags, 0]));
+        let placed = |format, stride, flags| {
+            let mut d = [0u32; 16];
+            d[..10].copy_from_slice(&[format, 1, 0, 0, 64, stride, 0, 0, flags, 0]);
+            let mut resource = [0u32; 14];
+            resource[0] = 1;
+            View::Placed(true, resource, d)
+        };
+        let is_raw = |d: D3D12_UNORDERED_ACCESS_VIEW_DESC| {
+            assert_eq!(d.ViewDimension, D3D12_UAV_DIMENSION_BUFFER);
+            // SAFETY: a buffer view's union member.
+            let b = unsafe { d.Anonymous.Buffer };
+            let raw = b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
+            if raw {
+                assert_eq!(d.Format, DXGI_FORMAT_R32_TYPELESS, "a raw view is R32_TYPELESS");
+                assert!(b.NumElements > 0);
+            } else {
+                assert_ne!(d.Format, DXGI_FORMAT_UNKNOWN, "a typed view has a format");
+            }
+            raw
+        };
+        assert!(is_raw(null_uav_buffer_desc(&uav(39, 0, 1))), "raw (R32_TYPELESS, RAW)");
+        assert!(is_raw(null_uav_buffer_desc(&uav(0, 16, 0))), "structured");
+        assert!(is_raw(null_uav_buffer_desc(&placed(39, 0, 1))), "placed raw");
+        assert!(is_raw(null_uav_buffer_desc(&placed(0, 8, 0))), "placed structured");
+        assert!(!is_raw(null_uav_buffer_desc(&uav(42, 0, 0))), "typed R32_UINT");
+        assert!(!is_raw(null_uav_buffer_desc(&uav(2, 0, 0))), "typed R32G32B32A32_FLOAT");
+        // The slot's null kind tells raw and typed apart, so a slot holding
+        // one is made again when the title writes the other there.
+        assert_ne!(null_kind_for(&uav(39, 0, 1)), null_kind_for(&uav(42, 0, 0)));
+        assert_eq!(null_kind_for(&uav(0, 16, 0)), null_kind_for(&uav(39, 0, 1)));
+        assert_eq!(null_kind_for(&uav(2, 0, 0)), null_kind_for(&uav(42, 0, 0)));
     }
 }

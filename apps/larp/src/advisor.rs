@@ -21,7 +21,7 @@ pub fn check() {
     if let Some(heap_mb) = crate::nvprofile::query_heap_mb(&own) {
         if heap_mb.is_none_or(|mb| mb < 1024) {
             eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_warn"));
-            eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_fix"));
+            eprintln!("{}", larp_core::i18n::format("advisor.nv_heap_fix", &[&own]));
         }
     }
 

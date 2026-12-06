@@ -2415,7 +2415,10 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             from_range.clone()
         } else {
             from_range.as_ref().and_then(|f| {
-                let own = m.get(&dest).filter(|s| s.top == top && fits(s)).and_then(|s| s.range.clone());
+                let own = m
+                    .get(&dest)
+                    .filter(|s| s.top == top && fits(s))
+                    .and_then(|s| s.range.as_ref().filter(|r| Arc::strong_count(r) == 1).cloned());
                 own.or_else(|| allocate(f.len, f.triangles, f.array))
             })
         };

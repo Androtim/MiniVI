@@ -730,3 +730,49 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 3);
     }
 }
+
+#[cfg(test)]
+#[path = "../../larp-shader/tests/page_boundaries/dispatch.rs"]
+mod page_boundary;
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires D3D12 with shader model 6.6"]
+fn page_boundary_shader_cache_replays_dispatch() {
+    use larp_shader::emit::{self, host::Host};
+
+    let host = Host::new().expect("D3D12 host");
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("larp-shader-boundary-{}-{unique}", std::process::id()));
+    let cache = Cache::open(&dir).expect("create empty shader cache");
+    let lookup = |cache: &Cache, container: &[u8], translate: fn(&[u8]) -> Result<HostShader, String>| {
+        let build = build();
+        cached(
+            cache,
+            "shader.dxil",
+            build,
+            emit::host_uses_wave32(),
+            emit::differs_by_diagnostics(container),
+            &emit::rules_for(container),
+            container,
+            translate,
+        )
+        .expect("load shader translation")
+    };
+
+    let before = counts();
+    page_boundary::resident_boundary_load(&host, |container| {
+        lookup(&cache, container, |bytes| emit::translate(bytes).map_err(|e| e.to_string()))
+    });
+    assert_eq!(counts(), (before.0, before.1 + 1), "cold dispatch must translate");
+
+    let cache = Cache::open(&dir).expect("reopen populated shader cache");
+    page_boundary::resident_boundary_load(&host, |container| {
+        lookup(&cache, container, |_| panic!("disk cache did not serve the translation"))
+    });
+    assert_eq!(counts(), (before.0 + 1, before.1 + 1), "warm dispatch must load from disk");
+    std::fs::remove_dir_all(dir).expect("remove test shader cache");
+}

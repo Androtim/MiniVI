@@ -36,6 +36,9 @@ windows = { workspace = true, features = [
 [build-dependencies]
 cc = "1"
 
+[dev-dependencies]
+larp-shader = { workspace = true, features = ["host"] }
+
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).
 diagnostics = []

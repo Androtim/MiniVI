@@ -855,6 +855,13 @@ fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
     }
 }
 
+/// The exclusive end of a subobject inside the stream, or no end if the
+/// size overflows or extends beyond the description.
+fn subobject_end(at: usize, size: usize, total: usize) -> Option<usize> {
+    let end = at.checked_add(size)?;
+    (end <= total).then_some(end)
+}
+
 /// Device method: a pipeline from a stream; the shaders are kept, and the
 /// graphics state for the host pipeline.
 pub(crate) extern "system" fn create_stream(
@@ -874,7 +881,11 @@ pub(crate) extern "system" fn create_stream(
     let mut graphics = host::GraphicsState::default();
     let mut record = created::Record::new(true);
     let mut at = 0;
-    while at + 8 <= desc.size {
+    while desc
+        .size
+        .checked_sub(at)
+        .is_some_and(|remaining| remaining >= 8)
+    {
         // SAFETY: inside the stream the title passes.
         let kind = unsafe { desc.stream.add(at).cast::<u32>().read_unaligned() };
         let Some((size, stage)) = subobject(kind) else {
@@ -884,6 +895,16 @@ pub(crate) extern "system" fn create_stream(
                 "pipeline subobject: of unknown size, the rest of the description is ignored"
             );
             break;
+        };
+        let Some(end) = subobject_end(at, size, desc.size) else {
+            tracing::warn!(
+                kind,
+                at,
+                size,
+                total = desc.size,
+                "pipeline subobject: truncated, the description is rejected"
+            );
+            return E_INVALIDARG;
         };
         if let Some(stage) = stage {
             // SAFETY: a shader subobject has its bytecode at +8.
@@ -896,7 +917,7 @@ pub(crate) extern "system" fn create_stream(
                 record.subobject(kind, desc.stream.add(at), size);
             }
         }
-        at += size;
+        at = end;
     }
     hand_out(shaders, Some(Box::new(graphics)), record, iid, out)
 }
@@ -1051,4 +1072,18 @@ pub(crate) fn live_quads_report() {
         LIVE_QUADS[0].load(Relaxed),
         LIVE_QUADS[1].load(Relaxed)
     );
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::subobject_end;
+
+    #[test]
+    fn stream_subobject_bounds_are_checked_without_overflow() {
+        assert_eq!(subobject_end(0, 8, 8), Some(8));
+        assert_eq!(subobject_end(8, 8, 16), Some(16));
+        assert_eq!(subobject_end(8, 9, 16), None);
+        assert_eq!(subobject_end(usize::MAX, 1, usize::MAX), None);
+        assert_eq!(subobject_end(usize::MAX - 3, 8, usize::MAX), None);
+    }
 }

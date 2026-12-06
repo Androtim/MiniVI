@@ -3,7 +3,7 @@
   "name": "Deutsch",
   "aliases": ["de-DE", "de-AT", "de-CH", "de-LI", "de-LU"],
   "messages": {
-    "advisor.nv_heap_fix": "[advisor] Einmalig in einer Administrator-PowerShell beheben: larp.exe nv-profile --mb 2048",
+    "advisor.nv_heap_fix": "[advisor] Einmalig in einer Administrator-PowerShell beheben: {0} nv-profile --mb 2048",
     "advisor.nv_heap_warn": "[advisor] Der NVIDIA-Shader-Heap steht auf Standard 512 MiB (kann 0x887A0005 Device-Lost-Abstürze auslösen).",
     "advisor.ram_below_rated": "[advisor] Desktop-RAM läuft mit {0} MT/s (Nennwert {1} MT/s — XMP/EXPO ist im BIOS offenbar aus).",
     "look.console.about": "Die Konsole, die der Titel sieht (Gerätetyp und Speicher): er wählt danach seine Einstellungen. Gilt ab dem nächsten Start; --console in der Befehlszeile hat Vorrang.",
