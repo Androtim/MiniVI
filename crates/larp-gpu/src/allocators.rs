@@ -104,7 +104,26 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 /// Allocators reset, with no list recorded from them, by kind.
 static FREE: Mutex<[Vec<Arc<Pooled>>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
 
-/// Resets an allocator no lease and no thread holds and keeps it for reuse.
+/// Maximum reset command allocators kept warm per kind (DIRECT / COPY) so bursts
+/// do not retain hundreds of heavyweight native command heaps in RAM forever.
+const MAX_FREE_ALLOCATORS: usize = 32;
+
+/// Keeps `pool` bounded to `max` entries, draining older excess entries into
+/// the returned vector for lock-free dropping outside the mutex.
+fn trim_pool_to<T>(pool: &mut Vec<T>, max: usize) -> Vec<T> {
+    if pool.len() <= max {
+        return Vec::new();
+    }
+    let excess = pool.len() - max;
+    let drained: Vec<T> = pool.drain(..excess).collect();
+    if pool.capacity() > max.saturating_mul(4).max(32) {
+        pool.shrink_to(max);
+    }
+    drained
+}
+
+/// Resets an allocator no lease and no thread holds and keeps it for reuse up
+/// to [`MAX_FREE_ALLOCATORS`] per kind, releasing excess allocators back to D3D12.
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
 fn free(pooled: Arc<Pooled>) {
     // SAFETY: every list recorded from it since its reset gave its lease
@@ -114,7 +133,24 @@ fn free(pooled: Arc<Pooled>) {
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
     let kind = pooled.kind;
-    FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
+    let excess = {
+        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        free[kind].push(pooled);
+        trim_pool_to(&mut free[kind], MAX_FREE_ALLOCATORS)
+    };
+    drop(excess);
+}
+
+/// Trims pooled reset command allocators down to `keep` per kind under RAM pressure.
+pub(crate) fn trim_free(keep: usize) {
+    let keep = keep.min(MAX_FREE_ALLOCATORS);
+    let excess: Vec<Arc<Pooled>> = {
+        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = trim_pool_to(&mut free[DIRECT], keep);
+        out.extend(trim_pool_to(&mut free[COPY], keep));
+        out
+    };
+    drop(excess);
 }
 
 /// A thread's allocators for the frame, by kind.
@@ -298,4 +334,21 @@ pub(crate) fn log(frames: f64) {
         COUNTS[ALIVE].load(Relaxed),
         skipped as f64 / frames,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_FREE_ALLOCATORS, trim_pool_to};
+
+    #[test]
+    fn allocator_pool_trim_caps_free_entries_and_shrinks_capacity() {
+        let mut pool: Vec<u32> = Vec::with_capacity(256);
+        for i in 0..80 {
+            pool.push(i);
+        }
+        let excess = trim_pool_to(&mut pool, MAX_FREE_ALLOCATORS);
+        assert_eq!(pool.len(), MAX_FREE_ALLOCATORS);
+        assert_eq!(excess.len(), 80 - MAX_FREE_ALLOCATORS);
+        assert!(pool.capacity() <= MAX_FREE_ALLOCATORS * 4);
+    }
 }

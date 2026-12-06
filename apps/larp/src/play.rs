@@ -62,12 +62,117 @@ pub struct PlayArgs {
     pub title_args: Vec<String>,
 }
 
+/// 6.5 GiB threshold covering 6 GB VRAM GPUs.
+pub const VRAM_TIER_6GB_MAX_BYTES: u64 = (6 * 1024 + 512) << 20;
+/// 8.5 GiB threshold covering 8 GB VRAM GPUs.
+pub const VRAM_TIER_8GB_MAX_BYTES: u64 = (8 * 1024 + 512) << 20;
+const STREAM_BUDGET_6GB_MB: u64 = 1500;
+const STREAM_BUDGET_8GB_MB: u64 = 2500;
+
+/// Selects the automatic stream-budget cap (in MiB) from dedicated adapter VRAM:
+/// - `<= 6.5 GiB`: `Some(1500)`
+/// - `<= 8.5 GiB`: `Some(2500)`
+/// - `> 8.5 GiB`: `None` (uncapped)
+pub fn auto_stream_budget_for_vram(dedicated_vram_bytes: u64) -> Option<u64> {
+    if dedicated_vram_bytes <= VRAM_TIER_6GB_MAX_BYTES {
+        Some(STREAM_BUDGET_6GB_MB)
+    } else if dedicated_vram_bytes <= VRAM_TIER_8GB_MAX_BYTES {
+        Some(STREAM_BUDGET_8GB_MB)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExplicitStreamBudget {
+    Mb(u64),
+    Uncapped,
+}
+
+fn parse_explicit_stream_budget(raw: &str, source_name: &str) -> Result<ExplicitStreamBudget> {
+    let trimmed = raw.trim();
+    if matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "0" | "off" | "none" | "unlimited" | "uncapped"
+    ) {
+        return Ok(ExplicitStreamBudget::Uncapped);
+    }
+    let mb = trimmed
+        .parse::<u64>()
+        .with_context(|| format!("invalid {source_name} '{raw}': expected integer MiB or 'off'"))?;
+    Ok(ExplicitStreamBudget::Mb(mb))
+}
+
+#[cfg(windows)]
+fn query_adapter_dedicated_vram(adapter_spec: Option<&str>) -> Option<(String, u64)> {
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
+    };
+
+    // SAFETY: standard DXGI factory/adapter enumeration with valid COM smart pointers.
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let desc_name = |d: &windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1| {
+            let end = d
+                .Description
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(d.Description.len());
+            String::from_utf16_lossy(&d.Description[..end])
+        };
+
+        if let Some(spec) = adapter_spec.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(index) = spec.parse::<u32>()
+                && let Ok(adapter) = factory.EnumAdapters1(index)
+                && let Ok(desc) = adapter.GetDesc1()
+            {
+                return Some((desc_name(&desc), desc.DedicatedVideoMemory as u64));
+            }
+            let needle = spec.to_ascii_lowercase();
+            let mut idx = 0u32;
+            while let Ok(adapter) = factory.EnumAdapters1(idx) {
+                if let Ok(desc) = adapter.GetDesc1() {
+                    let name = desc_name(&desc);
+                    if name.to_ascii_lowercase().contains(&needle) {
+                        return Some((name, desc.DedicatedVideoMemory as u64));
+                    }
+                }
+                idx += 1;
+            }
+        }
+
+        let mut fallback: Option<(String, u64)> = None;
+        let mut idx = 0u32;
+        while let Ok(adapter) = factory.EnumAdapters1(idx) {
+            if let Ok(desc) = adapter.GetDesc1() {
+                let name = desc_name(&desc);
+                let vram = desc.DedicatedVideoMemory as u64;
+                let is_sw = (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0;
+                if fallback.is_none() {
+                    fallback = Some((name.clone(), vram));
+                }
+                if !is_sw && vram > 0 {
+                    return Some((name, vram));
+                }
+            }
+            idx += 1;
+        }
+        fallback
+    }
+}
+
+#[cfg(not(windows))]
+fn query_adapter_dedicated_vram(_adapter_spec: Option<&str>) -> Option<(String, u64)> {
+    None
+}
+
 /// Resolved startup plan computed before initializing logging and launching.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlayPlan {
     pub console: Option<Console>,
     pub stream_budget: Option<u64>,
     pub card_budget: Option<u64>,
+    pub vram_preset_note: Option<String>,
     pub updates: BTreeMap<String, String>,
     pub keys_file: Option<PathBuf>,
     pub live_file: Option<PathBuf>,
@@ -182,12 +287,17 @@ pub fn prepare_before_logging(args: &PlayArgs) -> Result<PlayPlan> {
     } else {
         "series-x"
     };
-    let switches = summarize_switches(args, &plan.updates);
+    let switches = summarize_switches(args, &plan.updates, plan.stream_budget);
     let header = format!("# version={stamp} console={console_label} build=release switches: {switches}");
     larp_core::logging::write_log_line(&header);
 
     // Keep explicit `Log: <path>` line on stdout for MiniVI-Launcher & GTAVI-Bench.
     println!("{stamp} | Log: {}", log_path.display());
+
+    if let Some(note) = &plan.vram_preset_note {
+        larp_core::logging::write_log_line(&format!("# {note}"));
+        println!("{note}");
+    }
 
     if let Some(live) = &plan.live_file {
         let _ = LIVE_FILE_PATH.set(live.clone());
@@ -266,6 +376,17 @@ fn maybe_apply_keys_script(base: &BTreeMap<String, String>, plan: &mut PlayPlan)
 
 /// Pure planner translating `--set`, `VICTORY_*`, and `play` flags cleanly.
 pub fn build_play_plan(args: &PlayArgs, base_env: &BTreeMap<String, String>) -> Result<PlayPlan> {
+    build_play_plan_with_vram(args, base_env, query_adapter_dedicated_vram)
+}
+
+fn build_play_plan_with_vram<F>(
+    args: &PlayArgs,
+    base_env: &BTreeMap<String, String>,
+    query_vram: F,
+) -> Result<PlayPlan>
+where
+    F: FnOnce(Option<&str>) -> Option<(String, u64)>,
+{
     let mut working = base_env.clone();
     let mut explicit_set = BTreeMap::new();
 
@@ -373,6 +494,56 @@ pub fn build_play_plan(args: &PlayArgs, base_env: &BTreeMap<String, String>) -> 
         updates.insert(k, v);
     }
 
+    // Resolve stream-budget: explicit `--stream-budget` or `LARP_STREAM_BUDGET`
+    // (`VICTORY_STREAM_BUDGET` normalized above) ALWAYS wins over VRAM auto-presets.
+    let explicit_env_budget = updates
+        .get("LARP_STREAM_BUDGET")
+        .or_else(|| base_env.get("LARP_STREAM_BUDGET"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+
+    let (stream_budget, vram_preset_note) = if let Some(mb) = args.stream_budget {
+        let resolved = (mb > 0).then_some(mb);
+        if resolved.is_none() {
+            updates.insert("LARP_STREAM_BUDGET".to_owned(), "0".to_owned());
+        } else {
+            updates.insert("LARP_STREAM_BUDGET".to_owned(), mb.to_string());
+        }
+        (resolved, None)
+    } else if let Some(raw) = explicit_env_budget {
+        match parse_explicit_stream_budget(raw, "LARP_STREAM_BUDGET")? {
+            ExplicitStreamBudget::Mb(mb) => {
+                updates.insert("LARP_STREAM_BUDGET".to_owned(), mb.to_string());
+                (Some(mb), None)
+            }
+            ExplicitStreamBudget::Uncapped => {
+                updates.insert("LARP_STREAM_BUDGET".to_owned(), "0".to_owned());
+                (None, None)
+            }
+        }
+    } else {
+        let adapter_spec = updates
+            .get("LARP_ADAPTER")
+            .or_else(|| base_env.get("LARP_ADAPTER"))
+            .map(String::as_str);
+        match query_vram(adapter_spec) {
+            Some((adapter_name, vram_bytes)) => {
+                let tier = auto_stream_budget_for_vram(vram_bytes);
+                let vram_gib = vram_bytes as f64 / ((1u64 << 30) as f64);
+                let note = match tier {
+                    Some(mb) => Some(format!(
+                        "play: auto-selected --stream-budget {mb} for '{adapter_name}' ({vram_gib:.2} GiB VRAM)"
+                    )),
+                    None => Some(format!(
+                        "play: leaving stream budget uncapped for '{adapter_name}' ({vram_gib:.2} GiB VRAM)"
+                    )),
+                };
+                (tier, note)
+            }
+            None => (None, None),
+        }
+    };
+
     let keys_file = updates
         .get("LARP_KEYS_FILE")
         .or_else(|| base_env.get("LARP_KEYS_FILE"))
@@ -402,8 +573,9 @@ pub fn build_play_plan(args: &PlayArgs, base_env: &BTreeMap<String, String>) -> 
 
     Ok(PlayPlan {
         console,
-        stream_budget: args.stream_budget,
+        stream_budget,
         card_budget: args.card_budget,
+        vram_preset_note,
         updates,
         keys_file,
         live_file,
@@ -430,6 +602,7 @@ pub fn translate_victory_vars(env: &BTreeMap<String, String>) -> BTreeMap<String
         ("VICTORY_STREAMLINE_DIR", "LARP_STREAMLINE_DIR"),
         ("VICTORY_FIDELITYFX_DIR", "LARP_FSR_PATH"),
         ("VICTORY_MFG_UNLOCKER_DLL", "LARP_MFG_UNLOCKER_DLL"),
+        ("VICTORY_STREAM_BUDGET", "LARP_STREAM_BUDGET"),
     ] {
         if !has_larp(larp)
             && let Some(val) = get_vic(vic)
@@ -680,7 +853,11 @@ fn local_timestamp() -> LocalTimestamp {
     }
 }
 
-fn summarize_switches(args: &PlayArgs, updates: &BTreeMap<String, String>) -> String {
+fn summarize_switches(
+    args: &PlayArgs,
+    updates: &BTreeMap<String, String>,
+    resolved_stream_budget: Option<u64>,
+) -> String {
     let mut parts = Vec::new();
     if args.series_s {
         parts.push("series-s".to_owned());
@@ -705,7 +882,7 @@ fn summarize_switches(args: &PlayArgs, updates: &BTreeMap<String, String>) -> St
     if args.preload {
         parts.push("preload".to_owned());
     }
-    if let Some(sb) = args.stream_budget {
+    if let Some(sb) = resolved_stream_budget {
         parts.push(format!("stream-budget={sb}"));
     }
     for (k, v) in updates {
@@ -1103,5 +1280,100 @@ mod tests {
         assert!(generated.is_file());
         let _ = std::fs::remove_file(&generated);
         let _ = std::fs::remove_file(&keys_path);
+    }
+
+    #[test]
+    fn vram_tier_auto_presets_cover_6gb_8gb_and_uncapped_above_8_5_gib() {
+        let base = BTreeMap::new();
+        let args = base_args();
+
+        // 6 GB card (<= 6.5 GiB): default 1500 MiB
+        let plan_6gb = build_play_plan_with_vram(&args, &base, |_| {
+            Some(("RTX 4050 6GB".to_owned(), 6u64 << 30))
+        })
+        .expect("6GB plan");
+        assert_eq!(plan_6gb.stream_budget, Some(1500));
+        assert!(
+            plan_6gb
+                .vram_preset_note
+                .as_deref()
+                .is_some_and(|n| n.contains("--stream-budget 1500"))
+        );
+
+        // Exactly 6.5 GiB boundary: still 1500 MiB
+        let plan_6_5 = build_play_plan_with_vram(&args, &base, |_| {
+            Some(("Boundary 6.5 GiB".to_owned(), VRAM_TIER_6GB_MAX_BYTES))
+        })
+        .expect("6.5GiB plan");
+        assert_eq!(plan_6_5.stream_budget, Some(1500));
+
+        // 8 GB card (<= 8.5 GiB): default 2500 MiB
+        let plan_8gb = build_play_plan_with_vram(&args, &base, |_| {
+            Some(("RTX 4060 Ti 8GB".to_owned(), 8u64 << 30))
+        })
+        .expect("8GB plan");
+        assert_eq!(plan_8gb.stream_budget, Some(2500));
+        assert!(
+            plan_8gb
+                .vram_preset_note
+                .as_deref()
+                .is_some_and(|n| n.contains("--stream-budget 2500"))
+        );
+
+        // > 8.5 GiB card (e.g. 16 GB): uncapped (None)
+        let plan_16gb = build_play_plan_with_vram(&args, &base, |_| {
+            Some(("RTX 5080 16GB".to_owned(), 16u64 << 30))
+        })
+        .expect("16GB plan");
+        assert_eq!(plan_16gb.stream_budget, None);
+    }
+
+    #[test]
+    fn explicit_stream_budget_cli_and_env_override_vram_auto_preset() {
+        // Explicit `--stream-budget` wins over a 6 GB GPU and skips VRAM probing.
+        let mut cli_args = base_args();
+        cli_args.stream_budget = Some(3200);
+        let plan_cli = build_play_plan_with_vram(&cli_args, &BTreeMap::new(), |_| {
+            panic!("query_vram must not suppress explicit --stream-budget");
+        })
+        .expect("cli override plan");
+        assert_eq!(plan_cli.stream_budget, Some(3200));
+        assert!(plan_cli.vram_preset_note.is_none());
+
+        // Explicit `LARP_STREAM_BUDGET` wins over auto-preset.
+        let mut env = BTreeMap::new();
+        env.insert("LARP_STREAM_BUDGET".to_owned(), "2200".to_owned());
+        let plan_env = build_play_plan_with_vram(&base_args(), &env, |_| {
+            panic!("query_vram must not override LARP_STREAM_BUDGET");
+        })
+        .expect("env override plan");
+        assert_eq!(plan_env.stream_budget, Some(2200));
+
+        // Explicit `LARP_STREAM_BUDGET=0` / `off` uncamps even on a 6 GB GPU.
+        env.insert("LARP_STREAM_BUDGET".to_owned(), "off".to_owned());
+        let plan_uncap = build_play_plan_with_vram(&base_args(), &env, |_| {
+            Some(("RTX 2060 6GB".to_owned(), 6u64 << 30))
+        })
+        .expect("uncapped override plan");
+        assert_eq!(plan_uncap.stream_budget, None);
+
+        // VICTORY_STREAM_BUDGET also translates and overrides auto-preset.
+        let mut vic_env = BTreeMap::new();
+        vic_env.insert("VICTORY_STREAM_BUDGET".to_owned(), "1800".to_owned());
+        let plan_vic = build_play_plan_with_vram(&base_args(), &vic_env, |_| {
+            Some(("RTX 4060 8GB".to_owned(), 8u64 << 30))
+        })
+        .expect("victory env override plan");
+        assert_eq!(plan_vic.stream_budget, Some(1800));
+
+        // LARP_ADAPTER is forwarded to the DXGI query closure when auto-selecting.
+        let mut adapter_env = BTreeMap::new();
+        adapter_env.insert("VICTORY_ADAPTER".to_owned(), "RTX 4060".to_owned());
+        let plan_adapter = build_play_plan_with_vram(&base_args(), &adapter_env, |spec| {
+            assert_eq!(spec, Some("RTX 4060"));
+            Some(("NVIDIA GeForce RTX 4060".to_owned(), 8u64 << 30))
+        })
+        .expect("adapter forwarded plan");
+        assert_eq!(plan_adapter.stream_budget, Some(2500));
     }
 }

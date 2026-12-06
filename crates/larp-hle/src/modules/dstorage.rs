@@ -651,15 +651,13 @@ impl Lane {
 }
 
 /// Staging bytes a request holds while it runs: what it buffers between
-/// the file and the destination. Raw reads go straight to their
-/// destination, memory sources need none (as on the console).
+/// the file and the destination. Plain file reads have a bounce buffer too;
+/// zlib before BCPack also holds the inflated source alongside the input.
 fn staging_bytes(request: &Request) -> u64 {
-    let buffered = request.options & (ZLIB | BCPACK) != 0;
-    if buffered && request.options & MEMORY_SOURCE == 0 {
-        u64::from(request.source_size)
-    } else {
-        0
-    }
+    let file = request.options & MEMORY_SOURCE == 0;
+    let two_stages = request.options & ZLIB != 0 && request.options & BCPACK != 0;
+    u64::from(file) * u64::from(request.source_size)
+        + u64::from(two_stages) * u64::from(request.intermediate_size)
 }
 
 /// Ends a queue: what was not started is dropped, and this waits for the
@@ -939,6 +937,9 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
+        if !matches!(into, Some(Destination::Title | Destination::Buffer(_))) {
+            return Err(fail(E_INVALIDARG, "copying"));
+        }
         // A file read into a title address is the kernel's write, and the
         // kernel does not fault into the GPU side's guard: a block guarded
         // again between `kernel_write_begins` and the read (the guard over all
@@ -947,15 +948,22 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // at the failed request (runs amd-C and amd-C2, seconds after the
         // world's first frame). It is read beside and copied in: our copy
         // faults into the guard like the title's own writes.
-        let bounce = options & MEMORY_SOURCE == 0;
+        // Opening title pages before file I/O leaves them exposed throughout
+        // the disk wait, and reports a write even if no bytes could be read.
+        let bytes = if options & MEMORY_SOURCE == 0 {
+            let mut data = vec![0; size];
+            read_into(request, &mut data).map_err(|hr| fail(hr, "reading the plain source"))?;
+            Some(data)
+        } else {
+            None
+        };
         return stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
-                if !bounce {
-                    return read_into(request, out).map(|()| size);
+                if let Some(data) = &bytes {
+                    out.copy_from_slice(data);
+                } else {
+                    read_into(request, out)?;
                 }
-                let mut data = vec![0; size];
-                read_into(request, &mut data)?;
-                out.copy_from_slice(&data);
                 Ok(size)
             })
         })
@@ -1235,6 +1243,28 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+
+    #[test]
+    fn the_staging_gate_charges_plain_files_and_the_overlapping_decode_buffers() {
+        let base = Request {
+            options: 0,
+            destination: std::ptr::null_mut(),
+            _page_offset: 0,
+            destination_size: 64 << 20,
+            source: std::ptr::null(),
+            offset: 0,
+            source_size: 8 << 20,
+            intermediate_size: 24 << 20,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        let size = |options| staging_bytes(&Request { options, ..base });
+        assert_eq!(size(0) * 4, STAGING);
+        assert_eq!(size(MEMORY_SOURCE), 0);
+        assert_eq!(size(ZLIB), 8 << 20);
+        assert_eq!(size(ZLIB | 2), STAGING);
+        assert_eq!(size(MEMORY_SOURCE | ZLIB | 2), 24 << 20);
+    }
 
     fn queue_for_test() -> *mut Instance<Queue> {
         let desc = QueueDesc { source_type: 0, capacity: 8, priority: 0, name: std::ptr::null(), unknown: 1 };

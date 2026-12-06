@@ -166,6 +166,8 @@ static SMALL_LISTS: Mutex<Vec<SmallList>> = Mutex::new(Vec::new());
 type CopyList = (u64, Option<crate::allocators::Lease>, ID3D12GraphicsCommandList);
 static COPY_LISTS: Mutex<Vec<CopyList>> = Mutex::new(Vec::new());
 
+const MAX_IDLE_AUX_LISTS: usize = 32;
+
 /// Keeps `small`, closed and sent ahead of submission `number`, with the
 /// copies it names ([`SMALL_LISTS`]).
 fn keep_small(number: u64, (lease, list): Small, held: Vec<std::sync::Arc<crate::shadow::Shadow>>) {
@@ -178,6 +180,100 @@ fn keep_small(number: u64, (lease, list): Small, held: Vec<std::sync::Arc<crate:
 fn keep_copy(number: u64, (lease, list): Small) {
     lease.closed();
     COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((number, Some(lease), list));
+}
+
+/// Scans a finished auxiliary command-list pool under lock: releases finished
+/// allocator leases/held objects via `clear_finished`, optionally pops one ready
+/// list (`take_one`), and trims any excess finished lists past `keep_idle`
+/// without holding locks while dropping COM objects or leases.
+fn sweep_aux_pool<T, L>(
+    pool: &mut Vec<T>,
+    finished: u64,
+    keep_idle: usize,
+    take_one: bool,
+    number_of: impl Fn(&T) -> u64,
+    mut clear_finished: impl FnMut(&mut T),
+    into_list: impl Fn(T) -> L,
+    dropped_lists: &mut Vec<L>,
+) -> Option<L> {
+    let mut found = None;
+    let mut kept_finished = 0usize;
+    let mut i = 0;
+    while i < pool.len() {
+        if number_of(&pool[i]) <= finished {
+            clear_finished(&mut pool[i]);
+            if take_one && found.is_none() {
+                found = Some(into_list(pool.swap_remove(i)));
+            } else if kept_finished < keep_idle {
+                kept_finished += 1;
+                i += 1;
+            } else {
+                dropped_lists.push(into_list(pool.swap_remove(i)));
+            }
+        } else {
+            i += 1;
+        }
+    }
+    found
+}
+
+/// Releases `held` shadows and allocator leases from finished `SMALL_LISTS` /
+/// `COPY_LISTS` entries immediately and trims excess finished lists past
+/// `keep_idle` so streaming bursts do not pin closed lists and 4 MiB loose
+/// windows indefinitely. Dropped outside pool locks so COM releases / resets
+/// do not contend under them.
+fn drain_finished_aux_lists(keep_idle: usize) {
+    let finished = FINISHED.load(Ordering::Acquire);
+    let mut dropped_leases = Vec::new();
+    let mut dropped_held = Vec::new();
+    let mut dropped_lists = Vec::new();
+
+    {
+        let mut pool = SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+        sweep_aux_pool(
+            &mut pool,
+            finished,
+            keep_idle,
+            false,
+            |e| e.0,
+            |e| {
+                if let Some(lease) = e.1.take() {
+                    dropped_leases.push(lease);
+                }
+                if !e.3.is_empty() {
+                    dropped_held.push(std::mem::take(&mut e.3));
+                }
+            },
+            |e| e.2,
+            &mut dropped_lists,
+        );
+    }
+
+    {
+        let mut pool = COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+        sweep_aux_pool(
+            &mut pool,
+            finished,
+            keep_idle,
+            false,
+            |e| e.0,
+            |e| {
+                if let Some(lease) = e.1.take() {
+                    dropped_leases.push(lease);
+                }
+            },
+            |e| e.2,
+            &mut dropped_lists,
+        );
+    }
+
+    drop(dropped_leases);
+    drop(dropped_held);
+    drop(dropped_lists);
+}
+
+pub(crate) fn reclaim_idle_aux_lists() {
+    drain_finished_aux_lists(MAX_IDLE_AUX_LISTS);
 }
 
 /// Copies were sent to the copy queue ([`Host::copy_send`]) that its fence
@@ -475,6 +571,17 @@ fn sweep() {
         return;
     }
     crate::pipeline::save_lists_soon();
+    reclaim_idle_aux_lists();
+    trim_spare();
+    let avail = available_physical_ram();
+    crate::allocators::trim_free(if avail.is_some_and(|a| a < (2 << 30)) {
+        8
+    } else if avail.is_some_and(|a| a < (4 << 30)) {
+        16
+    } else {
+        32
+    });
+    crate::heapfeed::reclaim_idle(if avail.is_some_and(|a| a < (2 << 30)) { 0 } else { 2 });
     crate::shadow::let_go_idle();
 }
 
@@ -1334,8 +1441,7 @@ pub(crate) static ALIVE: [std::sync::atomic::AtomicU64; 8] = [const { std::sync:
 /// makes at its start).
 pub(crate) static LISTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
-/// The process's private bytes (around the making of lists).
-#[cfg(feature = "diagnostics")]
+/// The process's private committed bytes (`PagefileUsage`).
 pub(crate) fn private_bytes() -> u64 {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -1346,6 +1452,14 @@ pub(crate) fn private_bytes() -> u64 {
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
     c.PagefileUsage as u64
+}
+
+fn format_ram_commit(resident_bytes: u64, commit_bytes: u64) -> String {
+    let ram_mb = resident_bytes >> 20;
+    let commit_mb = commit_bytes >> 20;
+    let ram_gib = resident_bytes as f64 / ((1u64 << 30) as f64);
+    let commit_gib = commit_bytes as f64 / ((1u64 << 30) as f64);
+    format!("RAM {ram_mb} MB ({ram_gib:.2} GiB), commit {commit_mb} MB ({commit_gib:.2} GiB)")
 }
 
 /// The process's private memory that is in the PC's physical memory (the
@@ -2622,6 +2736,28 @@ impl<T> Spare<T> {
         self.kept.push((thing, size));
         None
     }
+
+    /// Evicts oldest kept chunks until total retained bytes fits within `max_bytes`.
+    fn trim_to(&mut self, max_bytes: u64) -> Vec<T> {
+        let mut evicted = Vec::new();
+        while self.bytes > max_bytes && !self.kept.is_empty() {
+            let (thing, size) = self.kept.remove(0);
+            self.bytes = self.bytes.saturating_sub(size);
+            evicted.push(thing);
+        }
+        evicted
+    }
+}
+
+/// Trims pooled scratch buffers in [`SPARE`] when physical RAM gets tight.
+fn trim_spare() {
+    let max_bytes = match available_physical_ram() {
+        Some(avail) if avail < (2 << 30) => 0,
+        Some(avail) if avail < (4 << 30) => 32 << 20,
+        _ => SPARE_MOST,
+    };
+    let evicted = SPARE.lock().unwrap_or_else(|e| e.into_inner()).trim_to(max_bytes);
+    drop(evicted);
 }
 
 /// Scratch chunks no list holds.
@@ -6133,14 +6269,32 @@ impl Host {
     /// it is closed and sent.
     fn small_list(&self) -> Option<Small> {
         let finished = FINISHED.load(Ordering::Acquire);
+        let mut dropped_leases = Vec::new();
+        let mut dropped_held = Vec::new();
+        let mut dropped_lists = Vec::new();
         let kept = {
             let mut pool = SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner());
-            // Those whose submission has finished give their allocators back.
-            for (_, lease, ..) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
-                *lease = None;
-            }
-            pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
+            sweep_aux_pool(
+                &mut pool,
+                finished,
+                MAX_IDLE_AUX_LISTS,
+                true,
+                |e| e.0,
+                |e| {
+                    if let Some(l) = e.1.take() {
+                        dropped_leases.push(l);
+                    }
+                    if !e.3.is_empty() {
+                        dropped_held.push(std::mem::take(&mut e.3));
+                    }
+                },
+                |e| e.2,
+                &mut dropped_lists,
+            )
         };
+        drop(dropped_leases);
+        drop(dropped_held);
+        drop(dropped_lists);
         let list = match kept {
             Some(list) => list,
             None => self.closed_list(crate::allocators::DIRECT)?,
@@ -6423,18 +6577,29 @@ impl Host {
     fn copy_list(&self) -> Option<Small> {
         let finished = FINISHED.load(Ordering::Acquire);
         let mut dropped_leases = Vec::new();
+        let mut dropped_lists = Vec::new();
         let kept = {
             let mut pool = COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner());
             // Those whose submission has finished give their allocators back
+            // and excess finished lists beyond MAX_IDLE_AUX_LISTS are released
             // (dropped outside COPY_LISTS so allocator.Reset() does not hold the lock).
-            for (_, lease, _) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
-                if let Some(l) = lease.take() {
-                    dropped_leases.push(l);
-                }
-            }
-            pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
+            sweep_aux_pool(
+                &mut pool,
+                finished,
+                MAX_IDLE_AUX_LISTS,
+                true,
+                |e| e.0,
+                |e| {
+                    if let Some(l) = e.1.take() {
+                        dropped_leases.push(l);
+                    }
+                },
+                |e| e.2,
+                &mut dropped_lists,
+            )
         };
         drop(dropped_leases);
+        drop(dropped_lists);
         let list = match kept {
             Some(list) => list,
             None => self.closed_list(crate::allocators::COPY)?,
@@ -9984,15 +10149,18 @@ impl HostList {
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
         crate::query::reset(self);
         self.zones.reset();
-        self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.named.lock().unwrap_or_else(|e| e.into_inner()).reuse();
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).reuse();
+        self.away.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.has_away.store(false, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
-        self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.twins.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.pass_state.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).reuse();
+        self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).reuse();
+        self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).reuse();
+        self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -10000,7 +10168,7 @@ impl HostList {
             // in the common state again.
             (c.1, c.2) = (0, false);
         }
-        self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.notes.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
             (scratch.current, scratch.used) = (0, 0);
@@ -12735,10 +12903,11 @@ impl Meter {
                 du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
                 du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
             );
+            let ram = format_ram_commit(private_resident(), private_bytes());
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
                  on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
-                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
+                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions; {ram}",
                 making = crate::pipeline::making(),
             );
             #[cfg(not(feature = "diagnostics"))]
@@ -14124,5 +14293,71 @@ fn pump() {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+    }
+}
+
+#[cfg(test)]
+mod ram_leak_and_telemetry_tests {
+    use super::{KEEP_BYTES, Reuse, Spare, format_ram_commit, sweep_aux_pool};
+
+    #[test]
+    fn spare_trim_to_evicts_oldest_until_budget() {
+        let mut spare = Spare::new();
+        assert!(spare.give(1u32, 4 << 20, 128 << 20).is_none());
+        assert!(spare.give(2u32, 4 << 20, 128 << 20).is_none());
+        assert!(spare.give(3u32, 4 << 20, 128 << 20).is_none());
+        let evicted = spare.trim_to(4 << 20);
+        assert_eq!(evicted, vec![1, 2]);
+        assert_eq!(spare.bytes, 4 << 20);
+        assert_eq!(spare.take(4 << 20), Some(3));
+        assert_eq!(spare.bytes, 0);
+    }
+
+    #[test]
+    fn sweep_aux_pool_releases_held_and_caps_finished_entries() {
+        let mut pool = vec![
+            (5u64, Some("lease-5"), "list-5", vec![1u32, 2]),
+            (8u64, Some("lease-8"), "list-8", vec![3u32]),
+            (12u64, Some("lease-12"), "list-12", vec![4u32]), // in-flight (12 > 10)
+            (9u64, Some("lease-9"), "list-9", vec![5u32]),
+        ];
+        let mut released_held = Vec::new();
+        let mut dropped_lists = Vec::new();
+        let taken = sweep_aux_pool(
+            &mut pool,
+            10,
+            1,
+            true,
+            |e| e.0,
+            |e| {
+                e.1 = None;
+                released_held.extend(std::mem::take(&mut e.3));
+            },
+            |e| e.2,
+            &mut dropped_lists,
+        );
+        assert_eq!(taken, Some("list-5"));
+        released_held.sort_unstable();
+        assert_eq!(released_held, vec![1, 2, 3, 5]);
+        assert_eq!(dropped_lists.len(), 1);
+        // Only 1 finished entry remains kept (with lease=None and held cleared) + 1 in-flight entry.
+        assert_eq!(pool.len(), 2);
+        assert!(pool.iter().any(|e| e.0 == 12 && !e.3.is_empty()));
+        assert!(pool.iter().any(|e| e.0 < 10 && e.1.is_none() && e.3.is_empty()));
+    }
+
+    #[test]
+    fn reuse_drops_oversized_spike_capacity() {
+        let mut spike: Vec<u64> = Vec::with_capacity((KEEP_BYTES / 8) + 1024);
+        spike.push(42);
+        spike.reuse();
+        assert!(spike.is_empty());
+        assert_eq!(spike.capacity(), 0);
+    }
+
+    #[test]
+    fn format_ram_commit_includes_mb_and_gib() {
+        let line = format_ram_commit(4096u64 << 20, 5120u64 << 20);
+        assert_eq!(line, "RAM 4096 MB (4.00 GiB), commit 5120 MB (5.00 GiB)");
     }
 }

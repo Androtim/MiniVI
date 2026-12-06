@@ -1168,7 +1168,15 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
                 crate::host::copy_mapped(piece.as_mut_ptr(), from as *const u8, len, false);
             }
         }
-        (f(bytes), missing)
+        let out = (f(bytes), missing);
+        // Release multi-megabyte spike allocations back to the heap allocator
+        // after large 4K/8K texture runs instead of pinning them on every worker thread.
+        const THREAD_READ_KEEP: usize = 4 << 20;
+        read.clear();
+        if read.capacity() > THREAD_READ_KEEP {
+            read.shrink_to(THREAD_READ_KEEP);
+        }
+        out
     })
 }
 
@@ -2652,6 +2660,12 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
             q.bytes = q.bytes.saturating_sub(freed);
             q.unbind.extend(unbind);
         });
+        with_objects(|o| {
+            let stale: Vec<u64> = o.filled.range(start..end).map(|(&a, _)| a).collect();
+            for a in stale {
+                o.filled.remove(&a);
+            }
+        });
         gone.len() as u64
     })
 }
@@ -2922,6 +2936,7 @@ pub(crate) fn object_released(resource: crate::object::This) {
         let key = resource as usize;
         o.fed.remove(&key);
         o.open.remove(&key);
+        o.last_set.remove(&key);
         #[cfg(feature = "diagnostics")]
         o.seen.remove(&key);
     });

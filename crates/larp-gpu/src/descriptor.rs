@@ -316,6 +316,9 @@ impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         shader_heaps_change(|heaps| heaps.retain(|&(_, _, h)| h != at));
+        if let Some(Some(host)) = self.host.get() {
+            crate::draw::forget_heap(std::ptr::from_ref(host) as usize);
+        }
     }
 }
 

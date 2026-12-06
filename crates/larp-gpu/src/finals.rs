@@ -690,14 +690,21 @@ pub(crate) mod check {
             s.clear();
             s.resize(end - start, 0);
             super::reading(Reader::Check);
-            if !crate::host::read_into(start as *const u8, &mut s) {
-                return None;
+            let out = if !crate::host::read_into(start as *const u8, &mut s) {
+                None
+            } else {
+                counts::add(class, counts::CHECK_BYTES, (end - start) as u64);
+                let hash = blake3::hash(&s);
+                let mut first = [0u8; 8];
+                first.copy_from_slice(&hash.as_bytes()[..8]);
+                Some(u64::from_le_bytes(first))
+            };
+            const THREAD_SCRATCH_KEEP: usize = 4 << 20;
+            s.clear();
+            if s.capacity() > THREAD_SCRATCH_KEEP {
+                s.shrink_to(THREAD_SCRATCH_KEEP);
             }
-            counts::add(class, counts::CHECK_BYTES, (end - start) as u64);
-            let hash = blake3::hash(&s);
-            let mut first = [0u8; 8];
-            first.copy_from_slice(&hash.as_bytes()[..8]);
-            Some(u64::from_le_bytes(first))
+            out
         })
     }
 

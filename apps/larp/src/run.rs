@@ -591,7 +591,24 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         }
     }
     let budget = |key: &str| value(key).and_then(|v| v.parse::<u64>().ok()).filter(|&mb| mb > 0);
-    (stream.or_else(|| budget("stream_budget")), card.or_else(|| budget("card_budget")))
+    let env_stream = std::env::var("LARP_STREAM_BUDGET").ok();
+    let stream = match stream {
+        Some(mb) => (mb > 0).then_some(mb),
+        None => match env_stream.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                if matches!(
+                    raw.to_ascii_lowercase().as_str(),
+                    "0" | "off" | "none" | "unlimited" | "uncapped"
+                ) {
+                    None
+                } else {
+                    raw.parse::<u64>().ok().filter(|&mb| mb > 0).or_else(|| budget("stream_budget"))
+                }
+            }
+            None => budget("stream_budget"),
+        },
+    };
+    (stream, card.or_else(|| budget("card_budget")))
 }
 
 #[cfg(test)]
