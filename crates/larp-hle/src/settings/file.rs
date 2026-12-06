@@ -37,8 +37,10 @@ pub(super) fn section(page: Page) -> &'static str {
 
 impl File {
     pub(super) fn parse(text: &str) -> File {
+        // A byte order mark (an editor's "UTF-8 with BOM") would otherwise
+        // stay on the first line and hide its key, as `controls.ini` skips it.
         File {
-            lines: text.lines().map(str::to_owned).collect(),
+            lines: text.trim_start_matches('\u{FEFF}').lines().map(str::to_owned).collect(),
         }
     }
 
@@ -196,4 +198,22 @@ pub(super) fn default_text() -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_byte_order_mark_does_not_hide_the_first_line() {
+        // Notepad's "UTF-8 with BOM" and PowerShell 5's `-Encoding UTF8`
+        // start the file with U+FEFF.
+        let file = File::parse("\u{FEFF}upscaler = fsr ; comment\n[picture]\nreflex = on\n");
+        let entries: Vec<(&str, &str)> = file.entries().map(|e| (e.key, e.value)).collect();
+        assert_eq!(entries, [("upscaler", "fsr"), ("reflex", "on")]);
+        assert_eq!(file.strays().count(), 0);
+
+        let commented = File::parse("\u{FEFF}; The settings\n[picture]\n");
+        assert_eq!(commented.strays().count(), 0);
+    }
 }

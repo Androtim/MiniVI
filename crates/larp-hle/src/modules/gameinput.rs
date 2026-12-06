@@ -27,6 +27,7 @@ use crate::{HleExport, HleModule};
 pub mod mouse;
 mod taps;
 mod playstation;
+mod ps5_trigger;
 mod script;
 mod sdl;
 mod stats;
@@ -34,6 +35,17 @@ mod stats;
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
 pub fn playstation_pad_present() -> bool {
     playstation::present()
+}
+
+/// Before the process ends: stops the motors of native PlayStation pads,
+/// which would otherwise run on until the pad is switched off (an XInput
+/// pad stops on its own when the process goes). Their readers send it with
+/// their next report, so this waits briefly when one was rumbling.
+pub fn stop_rumble_before_exit() {
+    #[cfg(windows)]
+    if playstation::stop_rumble() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// Whether an XInput pad (an Xbox pad, or one a remapper shows as one) is in
@@ -54,7 +66,8 @@ pub fn xinput_pad_present() -> bool {
     false
 }
 
-/// Installs the DualSense adaptive-trigger hook when `LARP_DS_TRIGGERS=1` is set.
+/// Installs the DualSense adaptive-trigger hook unless `LARP_DS_TRIGGERS=0`,
+/// enabled by default when a PlayStation controller is connected.
 pub fn install_dualsense_triggers() {
     playstation::install_hook();
 }
@@ -917,9 +930,19 @@ impl State {
     }
 }
 
-/// The host's input: pads from SDL when it starts, else from XInput; the
-/// keyboard either way.
+/// The host's input: pads from XInput and the native PlayStation HID reader
+/// when a DualSense / DualShock 4 is connected at start, else from SDL when
+/// it starts, else from XInput; the keyboard either way.
+///
+/// SDL's path sends a PlayStation pad plain rumble only: the title's trigger
+/// effects and light bar reach the pad only through the HID reader.
+/// `LARP_DUALSENSE=0` turns the HID reader off, and with it this choice, so
+/// SDL reads the pad as before.
 fn host() -> Box<dyn Source> {
+    if playstation::present() {
+        tracing::info!("host pads: a PlayStation pad is connected: from XInput and HID, not SDL");
+        return Box::new(host::Host::default());
+    }
     match sdl::start() {
         Ok(sdl) => sdl,
         Err(why) => {

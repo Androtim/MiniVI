@@ -794,11 +794,6 @@ void NVScaler(NVU2 blockIdx, NVU threadIdx)
             NVF4 op = NVF4(YUVtoRGB(NVF3(y, uv)), 1.0f);
 #else
             NVF4 op = NVTEX_SAMPLE(in_texture, samplerLinearClamp, coord);
-#if NIS_HDR_MODE == NIS_HDR_MODE_LINEAR
-            op.x = (!isnan(op.x) && !isinf(op.x)) ? max(op.x, NVF(0.0f)) : NVF(0.0f);
-            op.y = (!isnan(op.y) && !isinf(op.y)) ? max(op.y, NVF(0.0f)) : NVF(0.0f);
-            op.z = (!isnan(op.z) && !isinf(op.z)) ? max(op.z, NVF(0.0f)) : NVF(0.0f);
-#endif
             NVF y = getY(NVF3(op.x, op.y, op.z));
 #endif
 

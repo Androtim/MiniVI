@@ -11,10 +11,11 @@ Upstream Foundations & Attributions
    4494143, d2a79dd, eb7ea1f, a3eef66, 7f6b7a3, 4fc21bd, d522834, 4a13f4b,
    a4be7f8, 24699cf, 6d5fe54, c3f96fc, 95910ec, d46c566, 59bffbb, eaf0d1c;
    PR #139, #140, #153, #240, #246, #247 / commit 12eddd4, #259, #263, #271, #274,
-   #275, #276, #277, #290, #301, #306, #309, #320, #335, #432, #452, #518, #519,
-   #525, #526, #531 [build.rs / subrender.rs], #590, #593, #594, #595, #600, #637,
-   #638, #639, #641, #642, #654, #655, #716, #719, #722, #761, #774, #778, #795,
-   #805, #809, #811, #814, #820, #821)
+   #275, #276, #277, #290, #301, #306, #309, #320, #335, #376, #432, #452, #515,
+   #518, #519, #525, #526, #531 [build.rs / subrender.rs], #590, #593, #594, #595,
+   #600, #608, #637, #638, #639, #641, #642, #654, #655, #708, #716, #719, #722,
+   #724, #727, #728, #741, #745, #746, #761, #774, #778, #795, #803, #804, #805,
+   #809, #811, #814, #820, #821)
    - License: GPL-3.0-or-later
    - Repository: https://github.com/gamingwithhomie/larp
    - Contribution: Core v2 runtime workspace (`apps/larp`, `crates/larp-*`,
@@ -98,8 +99,24 @@ Upstream Foundations & Attributions
    high-performance multi-GPU adapter selection with dynamic `dxcore.dll`,
    Streamline adapter movement detection, and enhanced barriers fallback), PR #716
    (`java1202`: indirect compute `SPLIT = 4` above 1440p render sizes), PR #719
-   (`SophieTheDoe`: MVFG hudless frame-generation UI exclusion), and PR #722
-   (`smacket-dev`: host-side XMA overlap carry state).
+   (`SophieTheDoe`: MVFG hudless frame-generation UI exclusion), PR #722
+   (`smacket-dev`: host-side XMA overlap carry state), PR #376 (`erdtreefaithful`:
+   adapter/driver/PIX-scoped native Windows PSO blobs with strict no-identity skip
+   and writer-budget bounds), PR #515 (`HolyRoses`: decoupled XMA ring/decoder
+   locking and 1-block round-robin scheduling), PR #608 (surgical GPU recording
+   and submission-prep CPU optimizations in `resource`, `finals`, `barriers`,
+   `fillclose`, and `list`), PR #708 (`Tuxeeee`: DualSense PS5 adaptive trigger
+   decoding fixes, light bar, and HID-over-SDL selection via `LARP_DUALSENSE`),
+   PR #724 (`smacket-dev`: `dstorage` spare queue vtable slots and opt-in
+   `LARP_TITLE_MEMORY=title` telemetry), PR #727 (`owsware`: preserved clustered
+   physical page mappings and slice protection tracking in `xmem`), PR #728
+   (`smacket-dev`: stopping native PlayStation controller rumble on exit and
+   restart), PR #741 (`Kal0s-design`: stripping UTF-8 BOM in `settings.ini`),
+   PR #745 & PR #803 (coordinated DLSS FG 2x/3x/4x GPU-bound pacer fence-wait
+   cap, step clamp, and 4x deadline anchoring), PR #746 (`controls.ini` F10
+   UI parser parity), and PR #804 (borderless fullscreen DSC display dropout
+   protections via `LARP_NO_TEARING`, `LARP_BORDERLESS_EXACT`, and
+   `LARP_BORDERLESS_COMPOSED`).
 
 2. CNF / initial `larp` (`1c2a608`) and Darner contributors
    - License: GPL-3.0-or-later

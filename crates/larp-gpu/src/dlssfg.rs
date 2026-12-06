@@ -956,6 +956,94 @@ fn take_due(waiting: &mut VecDeque<(Instant, Shown)>, now: Instant) -> Option<(S
     None
 }
 
+/// Caps how long the pacer waits for the first generated picture to finish.
+fn pace_anchor_limit(interval: Duration, waiting_len: usize) -> Duration {
+    if waiting_len >= 3 {
+        // 4x: preserve >= 50% span for `anchor_deadlines`.
+        interval / 4
+    } else {
+        // 2x/3x: allow waiting up to 3/4 of the frame interval so GPU-bound
+        // 15-30 fps runs finish Generated(0) before pacing Shown::Kept,
+        // preventing frame-bunching judder.
+        (interval * 3) / 4
+    }
+}
+
+/// At 4x, shifting all three pending deadlines can consume the entire gap
+/// before the next render. Fit them between the first generated frame and the
+/// original title-frame deadline instead.
+fn anchor_deadlines(waiting: &mut VecDeque<(Instant, Shown)>, start: Instant, shift: Duration) {
+    if waiting.len() == 3 {
+        let first = start + shift;
+        let last = waiting.back().unwrap().0;
+        let span = last.saturating_duration_since(first);
+        for (i, (at, _)) in waiting.iter_mut().enumerate() {
+            *at = first + span * (i as u32 + 1) / 3;
+        }
+    } else {
+        for (at, _) in waiting {
+            *at += shift;
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn four_x_and_two_x_anchor_deadlines_and_limits() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+
+    // 4x preserves the original title deadline within `interval / 4`.
+    let interval_4x = Duration::from_millis(32);
+    let most_4x = pace_anchor_limit(interval_4x, 3);
+    assert_eq!(most_4x, Duration::from_millis(8));
+    let mut pending = VecDeque::from([
+        (at(8), Shown::Generated(1)),
+        (at(16), Shown::Generated(2)),
+        (at(24), Shown::Kept),
+    ]);
+    anchor_deadlines(&mut pending, start, Duration::from_millis(6).min(most_4x));
+    assert_eq!(pending.iter().map(|(t, _)| *t).collect::<Vec<_>>(), [at(12), at(18), at(24)]);
+
+    // 2x/3x allow waiting up to 3/4 of the title frame interval.
+    let interval_2x = Duration::from_millis(40);
+    let most_2x = pace_anchor_limit(interval_2x, 1);
+    assert_eq!(most_2x, Duration::from_millis(30));
+    assert_eq!(pace_anchor_limit(interval_2x, 2), Duration::from_millis(30));
+    let mut two_x = VecDeque::from([(at(20), Shown::Kept)]);
+    anchor_deadlines(&mut two_x, start, most_2x);
+    assert_eq!(two_x.front().unwrap().0, at(50));
+
+    // Rounding boundary at interval = 33_333_335 ns: integer `step = interval / 4`
+    // places `Kept` at 24_999_999 ns whereas `(interval * 3) / 4` would be
+    // 25_000_001 ns (2 ns past `last`). `pace_anchor_limit` caps 4x to `interval / 4`,
+    // and `saturating_duration_since` prevents Instant underflow even if a shift
+    // ever reaches or exceeds `last`.
+    let boundary = Duration::from_nanos(33_333_335);
+    let step = boundary / 4;
+    let mut boundary_4x = VecDeque::from([
+        (start + step, Shown::Generated(1)),
+        (start + step * 2, Shown::Generated(2)),
+        (start + step * 3, Shown::Kept),
+    ]);
+    let limit = pace_anchor_limit(boundary, boundary_4x.len());
+    assert_eq!(limit, Duration::from_nanos(8_333_333));
+    anchor_deadlines(&mut boundary_4x, start, limit);
+    assert_eq!(boundary_4x.back().unwrap().0, start + step * 3);
+    assert!(boundary_4x[0].0 < boundary_4x[1].0 && boundary_4x[1].0 < boundary_4x[2].0);
+
+    // Direct underflow guard check at the exact rounding boundary.
+    let oversized_shift = (boundary * 3) / 4;
+    let mut underflow_check = VecDeque::from([
+        (start + step, Shown::Generated(1)),
+        (start + step * 2, Shown::Generated(2)),
+        (start + step * 3, Shown::Kept),
+    ]);
+    assert!(start + oversized_shift > underflow_check.back().unwrap().0);
+    anchor_deadlines(&mut underflow_check, start, oversized_shift);
+    assert!(underflow_check.iter().all(|(t, _)| *t == start + oversized_shift));
+}
+
 #[cfg(test)]
 #[test]
 fn late_pacer_skips_only_superseded_generated_pictures() {
@@ -1603,7 +1691,7 @@ pub(crate) fn present(
         p.step = now.duration_since(last);
         // Half the last step and half the one before: one long frame does
         // not double the next frame's steps.
-        let step = p.step.clamp(Duration::from_millis(4), Duration::from_millis(100));
+        let step = p.step.clamp(Duration::from_millis(4), Duration::from_millis(160));
         p.interval = (p.interval + step) / 2;
     }
     let inputs = held(&SUBMITTED).take();
@@ -1930,25 +2018,18 @@ fn pacer() {
     let Some(host) = crate::host::host() else { return };
     let mut presenting = held(&PRESENTING);
     loop {
-        // The first generated picture not yet made: once the card has made
-        // it, the pictures that wait move by the time that took, so that
-        // each follows the one before by a whole step. Looked at every half
-        // millisecond; at most a quarter of the title's frame time is
-        // waited for or added, so the title's own picture stays ahead of
-        // its next present.
+        // Wait for the first generated picture before pacing waiting pictures,
+        // checking its fence every half millisecond.
         if let Some(p) = presenting.as_mut()
             && let Some((value, since)) = p.anchor
         {
             // SAFETY: our fence.
             let made = unsafe { p.fence.GetCompletedValue() } >= value;
             let took = since.elapsed();
-            let most = p.interval / 4;
+            let most = pace_anchor_limit(p.interval, p.waiting.len());
             if made || took >= most {
                 p.anchor = None;
-                let shift = took.min(most);
-                for (at, _) in p.waiting.iter_mut() {
-                    *at += shift;
-                }
+                anchor_deadlines(&mut p.waiting, since, took.min(most));
             } else {
                 presenting = WAITING
                     .wait_timeout(presenting, Duration::from_micros(500))
