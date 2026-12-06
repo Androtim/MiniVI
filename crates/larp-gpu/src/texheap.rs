@@ -47,8 +47,7 @@
 //! (`crate::texevents`).
 
 use std::ffi::c_void;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
@@ -86,13 +85,52 @@ unsafe impl Sync for Allocator {}
 
 static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
 
-/// How many empty heaps each pool keeps, as last said by [`keep_spares`];
-/// the allocator takes it at its making, which may come after the first
-/// word.
-static SPARES: AtomicU64 = AtomicU64::new(crate::cardmem::SPARES_TIGHT as u64);
-/// Whether any pool still held excess empty heaps after the last gradual
-/// trim tick (`MAX_SHED_PER_TICK`), so the next tick continues shedding.
-static HAS_EXCESS_SPARES: AtomicBool = AtomicBool::new(false);
+/// Synchronizes desired vs. applied empty-heap retention across allocator
+/// initialization and concurrent [`keep_spares`] calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SpareState {
+    desired: usize,
+    applied: Option<usize>,
+    has_excess: bool,
+}
+
+impl SpareState {
+    const fn new(initial: usize) -> Self {
+        Self {
+            desired: initial,
+            applied: None,
+            has_excess: false,
+        }
+    }
+
+    /// Applies the latest `desired` count once the allocator exists.
+    fn apply_initial<T>(&mut self, alloc: T, apply: impl FnOnce(T, usize) -> bool) {
+        let count = self.desired;
+        self.has_excess = apply(alloc, count);
+        self.applied = Some(count);
+    }
+
+    /// Updates `desired` and, when an allocator is available and either
+    /// `applied != Some(count)` or `has_excess` is set, invokes `apply`
+    /// and updates `applied` and `has_excess`.
+    fn update<T>(&mut self, count: usize, alloc: Option<T>, apply: impl FnOnce(T, usize) -> bool) -> bool {
+        self.desired = count;
+        let Some(alloc) = alloc else {
+            return false;
+        };
+        if self.applied == Some(count) && !self.has_excess {
+            return false;
+        }
+        self.has_excess = apply(alloc, count);
+        self.applied = Some(count);
+        true
+    }
+}
+
+/// How many empty heaps each pool keeps and whether excess empty heaps
+/// remain to shed; serialized so allocator creation and concurrent
+/// [`keep_spares`] calls cannot race or apply counts out of order.
+static SPARE_STATE: Mutex<SpareState> = Mutex::new(SpareState::new(crate::cardmem::SPARES_TIGHT));
 /// Maximum oldest empty heaps released across pools per tick.
 const MAX_SHED_PER_TICK: u64 = 2;
 
@@ -107,7 +145,10 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
                     larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
-                    let _ = larp_d3d12ma_spares(allocator, SPARES.load(Ordering::Relaxed), u64::MAX);
+                    let mut state = SPARE_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.apply_initial(allocator, |alloc, desired| {
+                        larp_d3d12ma_spares(alloc, desired as u64, MAX_SHED_PER_TICK) != 0
+                    });
                     Ok(Allocator(allocator))
                 })()
             };
@@ -219,12 +260,143 @@ pub(crate) fn blocks() -> Option<[u64; 4]> {
 /// frame, and passed to the pools only when `count` changes or excess empty
 /// heaps remain to shed.
 pub(crate) fn keep_spares(count: usize) {
-    let prev = SPARES.swap(count as u64, Ordering::Relaxed);
-    if prev == count as u64 && !HAS_EXCESS_SPARES.load(Ordering::Relaxed) {
-        return;
+    let mut state = SPARE_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    state.update(count, ALLOCATOR.get().and_then(Option::as_ref), |alloc, target| {
+        // SAFETY: the allocator is live for the run and `SPARE_STATE`
+        // serializes every `larp_d3d12ma_spares` call.
+        unsafe { larp_d3d12ma_spares(alloc.0, target as u64, MAX_SHED_PER_TICK) != 0 }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::{MAX_SHED_PER_TICK, SpareState};
+
+    struct MockPools {
+        spare_target: AtomicUsize,
+        empty_blocks: AtomicUsize,
+        calls: AtomicUsize,
     }
-    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else { return };
-    // SAFETY: the allocator is live for the run.
-    let has_more = unsafe { larp_d3d12ma_spares(allocator.0, count as u64, MAX_SHED_PER_TICK) } != 0;
-    HAS_EXCESS_SPARES.store(has_more, Ordering::Relaxed);
+
+    impl MockPools {
+        fn new(empty_blocks: usize) -> Self {
+            Self {
+                spare_target: AtomicUsize::new(1),
+                empty_blocks: AtomicUsize::new(empty_blocks),
+                calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn set_spares(&self, count: usize) -> bool {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.spare_target.store(count, Ordering::Relaxed);
+            let empty = self.empty_blocks.load(Ordering::Relaxed);
+            if empty > count {
+                let release = (empty - count).min(MAX_SHED_PER_TICK as usize);
+                self.empty_blocks.store(empty - release, Ordering::Relaxed);
+                empty - release > count
+            } else {
+                false
+            }
+        }
+    }
+
+    #[test]
+    fn desired_before_init_and_pre_publish_updates_are_not_lost() {
+        let mut state = SpareState::new(2);
+        let pools = MockPools::new(0);
+
+        // Updates before allocator creation only record `desired`.
+        assert!(!state.update(12, None::<&MockPools>, |p, c| p.set_spares(c)));
+        assert_eq!(state.desired, 12);
+        assert_eq!(state.applied, None);
+        assert_eq!(pools.calls.load(Ordering::Relaxed), 0);
+
+        // Allocator init reads `desired` (12) under the lock and records `applied`.
+        state.apply_initial(&pools, |p, c| p.set_spares(c));
+        assert_eq!(state.applied, Some(12));
+        assert_eq!(pools.spare_target.load(Ordering::Relaxed), 12);
+        assert!(!state.has_excess);
+
+        // Even if an update arrives while `ALLOCATOR.get()` still reports `None`
+        // (between unlocking `SPARE_STATE` in init and `OnceLock` publication),
+        // `applied` stays at the old count so the next call does not short-circuit.
+        let mut raced = SpareState {
+            desired: 2,
+            applied: Some(2),
+            has_excess: false,
+        };
+        let pools2 = MockPools::new(0);
+        assert!(!raced.update(12, None::<&MockPools>, |p, c| p.set_spares(c)));
+        assert_eq!(raced.desired, 12);
+        assert_eq!(raced.applied, Some(2));
+        assert!(raced.update(12, Some(&pools2), |p, c| p.set_spares(c)));
+        assert_eq!(raced.applied, Some(12));
+        assert_eq!(pools2.spare_target.load(Ordering::Relaxed), 12);
+    }
+
+    #[test]
+    fn sheds_gradually_until_has_excess_clears_then_short_circuits() {
+        let mut state = SpareState::new(12);
+        let pools = MockPools::new(6);
+        state.apply_initial(&pools, |p, c| p.set_spares(c));
+        assert_eq!(pools.calls.load(Ordering::Relaxed), 1);
+
+        // Drop target from 12 to 2 with 6 empty blocks: sheds 2 per tick (6->4->2).
+        assert!(state.update(2, Some(&pools), |p, c| p.set_spares(c)));
+        assert_eq!(pools.empty_blocks.load(Ordering::Relaxed), 4);
+        assert!(state.has_excess);
+
+        assert!(state.update(2, Some(&pools), |p, c| p.set_spares(c)));
+        assert_eq!(pools.empty_blocks.load(Ordering::Relaxed), 2);
+        assert!(!state.has_excess);
+
+        // Once `!has_excess` and `applied == Some(2)`, repeated ticks short-circuit.
+        let calls_before = pools.calls.load(Ordering::Relaxed);
+        assert!(!state.update(2, Some(&pools), |p, c| p.set_spares(c)));
+        assert_eq!(pools.calls.load(Ordering::Relaxed), calls_before);
+    }
+
+    #[test]
+    fn concurrent_updates_stay_serialized_with_backend_state() {
+        let state = Mutex::new(SpareState::new(2));
+        let pools = MockPools::new(10);
+        state
+            .lock()
+            .unwrap()
+            .apply_initial(&pools, |p, c| p.set_spares(c));
+
+        std::thread::scope(|scope| {
+            for count in [12usize, 2usize, 8usize, 2usize] {
+                let state = &state;
+                let pools = &pools;
+                scope.spawn(move || {
+                    for i in 0..40 {
+                        let target = if i % 2 == 0 { count } else { 2 };
+                        let mut guard = state.lock().unwrap();
+                        guard.update(target, Some(pools), |p, c| {
+                            std::thread::yield_now();
+                            p.set_spares(c)
+                        });
+                    }
+                });
+            }
+        });
+
+        let mut guard = state.lock().unwrap();
+        assert_eq!(guard.applied, Some(pools.spare_target.load(Ordering::Relaxed)));
+        assert_eq!(guard.applied, Some(guard.desired));
+
+        // Draining back to 2 always converges and clears `has_excess`.
+        for _ in 0..8 {
+            guard.update(2, Some(&pools), |p, c| p.set_spares(c));
+        }
+        assert_eq!(guard.applied, Some(2));
+        assert!(!guard.has_excess);
+        assert_eq!(pools.spare_target.load(Ordering::Relaxed), 2);
+        assert!(pools.empty_blocks.load(Ordering::Relaxed) <= 2);
+    }
 }
