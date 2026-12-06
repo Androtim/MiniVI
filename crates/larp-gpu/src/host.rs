@@ -109,7 +109,7 @@ pub(crate) struct Host {
     /// The size of a render target descriptor, for the slots of the
     /// threads' own view heaps ([`TargetViews`]; the depth heap has one).
     rtv_size: u32,
-    /// With `LARP_D3D12_DEBUG` set: the debug layer's messages.
+    /// With `LARP_D3D12_DEBUG` on: the debug layer's messages.
     messages: Option<ID3D12InfoQueue>,
     presenter: Mutex<Option<Presenter>>,
     /// The adapter the device is on, for its memory budget
@@ -854,6 +854,20 @@ pub(crate) fn finished() -> u64 {
 /// The number of the last submission started.
 pub(crate) fn started() -> u64 {
     STARTED.load(Ordering::Acquire)
+}
+
+/// `LARP_D3D12_DEBUG`: whether the D3D12 debug layer is asked for. Read once
+/// per run, so device creation and the pipeline watchdog see one answer.
+pub(crate) fn d3d12_debug_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_D3D12_DEBUG"))
+}
+
+/// `LARP_D3D12_GBV`: whether GPU-based validation is asked for, which acts
+/// only with the debug layer on ([`d3d12_debug_on`]). Read once per run.
+pub(crate) fn d3d12_gbv_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| d3d12_debug_on() && larp_core::switch::on("LARP_D3D12_GBV"))
 }
 
 /// `LARP_NOTE_BUFFERS=1`: whether host objects of 1 MiB or more are
@@ -1872,6 +1886,12 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
             removed = true;
             text.push_str(&format!("; device removed: {e}"));
+            // A copy/upload/view thread can discover the removal before a
+            // submitting thread does. Collect DRED here too, or that first
+            // failure loses the fault address and command-list breadcrumbs.
+            if dred_on() && !has_dred_report(&text) {
+                text.push_str(&host.removal_data(&[]));
+            }
             log_removal_context();
         }
         match host.log_messages() {
@@ -1903,6 +1923,32 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         Some(report) => report(&text),
         None => std::process::abort(),
     }
+}
+
+/// Whether the failure text already includes a DRED report from a submission path.
+fn has_dred_report(text: &str) -> bool {
+    [
+        "; page fault",
+        "; breadcrumbs",
+        "; no device-removed data",
+        "; no breadcrumbs",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
+}
+
+#[cfg(test)]
+#[test]
+fn failure_text_detects_existing_dred_report() {
+    for report in [
+        "; page fault at 0x1234",
+        "; breadcrumbs (done/count, list) []",
+        "; no device-removed data from this D3D12",
+        "; no breadcrumbs (0x887A0004)",
+    ] {
+        assert!(has_dred_report(report), "{report}");
+    }
+    assert!(!has_dred_report("host GPU device removed after a submission"));
 }
 
 /// `VKD3D_CONFIG`, if it asks vkd3d-proton for its fault report or its
@@ -1943,29 +1989,41 @@ fn create() -> windows::core::Result<Host> {
     unsafe {
         // The debug layer under its switch, in every build: a fault that
         // shows only at a release build's frame times is looked for there.
-        let debug = std::env::var_os("LARP_D3D12_DEBUG").is_some();
+        let debug = d3d12_debug_on();
         if debug {
             let mut layer: Option<ID3D12Debug> = None;
             match D3D12GetDebugInterface(&mut layer) {
-                Ok(()) => layer.iter().for_each(|l| l.EnableDebugLayer()),
+                Ok(()) => match &layer {
+                    Some(l) => {
+                        l.EnableDebugLayer();
+                        tracing::info!("D3D12 debug layer: on (LARP_D3D12_DEBUG)");
+                    }
+                    None => tracing::warn!(
+                        "D3D12 debug layer: not available, no interface (LARP_D3D12_DEBUG)"
+                    ),
+                },
                 Err(e) => tracing::warn!(error = %e, "D3D12 debug layer: not available (LARP_D3D12_DEBUG)"),
             }
             // GPU-based validation (`LARP_D3D12_GBV`): out-of-range
             // descriptor heap indices and the like become messages naming
             // the command instead of page faults. Without state tracking
             // (directly indexed textures are not transitioned).
-            if std::env::var_os("LARP_D3D12_GBV").is_some()
+            if d3d12_gbv_on()
                 && let Some(l) = &layer
             {
                 if let Ok(d1) = l.cast::<ID3D12Debug1>() {
                     d1.SetEnableGPUBasedValidation(true);
+                    tracing::info!("D3D12 debug layer: GPU-based validation on (LARP_D3D12_GBV)");
+                } else {
+                    tracing::warn!(
+                        "D3D12 debug layer: GPU-based validation not available (LARP_D3D12_GBV)"
+                    );
                 }
                 if let Ok(d2) = l.cast::<ID3D12Debug2>() {
                     d2.SetGPUBasedValidationFlags(
                         D3D12_GPU_BASED_VALIDATION_FLAGS_DISABLE_STATE_TRACKING,
                     );
                 }
-                tracing::debug!("D3D12 debug layer: GPU-based validation on (LARP_D3D12_GBV)");
             }
         }
         // Device-removed data (the command that faulted, the faulting
@@ -4221,7 +4279,18 @@ fn closed_in_line(closed: &[Closed]) -> impl Iterator<Item = (usize, usize, usiz
 /// still in the air declared it is said (`crate::shadow::RACE` 0), and
 /// ranges that were released twice are counted (1) either way.
 fn release(flight: &Flight) {
-    let mut all: Vec<Declared> = flight.back.clone();
+    // Borrow ranges in the common case; allocate only when ranges from
+    // back and closed need to be merged for the same shadow.
+    let mut all: Vec<(
+        &std::sync::Arc<crate::shadow::Shadow>,
+        std::borrow::Cow<'_, [(usize, usize)]>,
+    )> = flight
+        .back
+        .iter()
+        .map(|(shadow, ranges)| {
+            (shadow, std::borrow::Cow::Borrowed(ranges.as_slice()))
+        })
+        .collect();
     for (shadow, ranges, _) in &flight.closed {
         match all.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
             Some((_, list)) => {
@@ -4230,11 +4299,11 @@ fn release(flight: &Flight) {
                         let number = flight.number;
                         crate::shadow::race(1, || format!("flight {number}: {range:x?} both written and closed, or closed twice"));
                     } else {
-                        list.push(*range);
+                        list.to_mut().push(*range);
                     }
                 }
             }
-            None => all.push((shadow.clone(), ranges.clone())),
+            None => all.push((shadow, std::borrow::Cow::Borrowed(ranges.as_slice()))),
         }
     }
     for (shadow, ranges) in &all {
@@ -4244,7 +4313,7 @@ fn release(flight: &Flight) {
     {
         let open: Vec<(&std::sync::Arc<crate::shadow::Shadow>, (usize, usize))> = all
             .iter()
-            .flat_map(|(shadow, ranges)| ranges.iter().map(move |&range| (shadow, range)))
+            .flat_map(|(shadow, ranges)| ranges.iter().map(move |&range| (*shadow, range)))
             .filter(|(shadow, range)| !shadow.holds(*range))
             .collect();
         if open.is_empty() {

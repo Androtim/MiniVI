@@ -409,8 +409,8 @@ fn amd_defaults_match_rdna_generations() {
     assert!(lower::bvh_fences_enabled(), "AMD default enables BVH fences");
     assert_eq!(
         lower::heap_first_lane(),
-        lower::HeapFirstLane::Off,
-        "non-RDNA2 AMD must leave heap_first_lane Off"
+        lower::HeapFirstLane::Pixel,
+        "RDNA 3/4 AMD defaults to pixel-only heap_first_lane (larp-amd 96aa3444)"
     );
     assert_eq!(lower::heap_nonuniform(), lower::HeapNonuniform::None);
     assert!(lower::quad_live_on(), "quad_live stays enabled (larp-amd 0f0ccbb)");

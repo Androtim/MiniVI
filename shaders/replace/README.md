@@ -121,7 +121,7 @@ The layer's own registers in `space1`, bound only when the translation declares 
 
 | Register | What |
 |---|---|
-| `t255` | per view-heap slot, the bytes per element of the buffer view there (`SLOT_STRIDES`) |
+| `t255` | per view-heap slot, the bytes per element of the buffer view there (`SLOT_STRIDES`); bits 30 and 31 mark a typed view of an integer format (`VIEW_SIGNED`, `VIEW_INTEGER`), so a stride is the dword `& 1073741823u` (`VIEW_STRIDE_BITS`) |
 | `t253` | per view-heap slot, the bytes (0, 4, 8, 12) the raw buffer view there begins before the console's view (`SLOT_SHIFTS`) |
 | `t254`, `u253` | title memory by address: the directory of 64 KiB pages and the fault notes (`SLOT_MEMORY`, `SLOT_FAULTS`; `emit/shader.rs`) |
 | `t252` | the lists of host view slots view tables are read through (`SLOT_TABLES`; "Descriptors") |

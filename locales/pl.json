@@ -3,7 +3,7 @@
   "name": "Polski",
   "aliases": ["pl-PL"],
   "messages": {
-    "advisor.nv_heap_fix": "[advisor] Napraw raz w PowerShell administratora: larp.exe nv-profile --mb 2048",
+    "advisor.nv_heap_fix": "[advisor] Napraw raz w PowerShell administratora: {0} nv-profile --mb 2048",
     "advisor.nv_heap_warn": "[advisor] Sterta shaderów NVIDIA ma domyślne 512 MiB (może powodować błędy 0x887A0005 Device Lost).",
     "advisor.ram_below_rated": "[advisor] Pamięć RAM działa z prędkością {0} MT/s (znamionowa {1} MT/s — XMP/EXPO w BIOS jest wyłączone).",
     "look.console.about": "Konsola widziana przez tytuł (typ urządzenia i pamięć): według niej wybiera ustawienia. Działa od następnego uruchomienia; --console w wierszu poleceń ma pierwszeństwo.",

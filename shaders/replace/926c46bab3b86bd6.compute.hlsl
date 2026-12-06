@@ -1291,12 +1291,12 @@ void light_one(uint L)
         gx = mad(Cz, tz, gx);
         gy = mad(-Az, tz, -gy);                                   // 0x3098
         if (gobo != 0u) {
-            TextureCube<float4> gt = ResourceDescriptorHeap[NonUniformResourceIndex(heap_index(gobo))];
-            gc = gt.SampleLevel(samp_b, float3(gx, gy, gz), 0.0f).xyz;          // 0x310c
+            TextureCubeArray<float4> gt = ResourceDescriptorHeap[NonUniformResourceIndex(heap_index(gobo))];
+            gc = gt.SampleLevel(samp_b, float4(gx, gy, gz, 0.0f), 0.0f).xyz;          // 0x310c
         }
         if (proj != 0u) {
-            TextureCube<float4> pt = ResourceDescriptorHeap[NonUniformResourceIndex(heap_index(proj))];
-            pc = pt.SampleLevel(samp_e, float3(gx, gy, gz), mad(40.0f, h_lo(r2c), 0.0f)).xyz;   // 0x31bc
+            TextureCubeArray<float4> pt = ResourceDescriptorHeap[NonUniformResourceIndex(heap_index(proj))];
+            pc = pt.SampleLevel(samp_e, float4(gx, gy, gz, 0.0f), mad(40.0f, h_lo(r2c), 0.0f)).xyz;   // 0x31bc
         }
     } else if (type == 0u) {
         // 0x31d0-0x3360: a point.
@@ -1320,12 +1320,12 @@ void light_one(uint L)
         cl = mad(Cx, Lx, cl);
         cl = mad(Cz, Lz, cl);
         if (gobo != 0u) {
-            TextureCube<float4> gt = ResourceDescriptorHeap[NonUniformResourceIndex(heap_index(gobo))];
-            gc = gt.SampleLevel(samp_b, float3(cl, ay, bl), 0.0f).xyz;          // 0x32a4
+            TextureCubeArray<float4> gt = ResourceDescriptorHeap[NonUniformResourceIndex(heap_index(gobo))];
+            gc = gt.SampleLevel(samp_b, float4(cl, ay, bl, 0.0f), 0.0f).xyz;          // 0x32a4
         }
         if (proj != 0u) {
-            TextureCube<float4> pt = ResourceDescriptorHeap[NonUniformResourceIndex(heap_index(proj))];
-            pc = pt.SampleLevel(samp_e, float3(cl, ay, bl), mad(40.0f, h_lo(r2c), 0.0f)).xyz;   // 0x3354
+            TextureCubeArray<float4> pt = ResourceDescriptorHeap[NonUniformResourceIndex(heap_index(proj))];
+            pc = pt.SampleLevel(samp_e, float4(cl, ay, bl, 0.0f), mad(40.0f, h_lo(r2c), 0.0f)).xyz;   // 0x3354
         }
         Ln = float3(Lx, Ly, Lz);                                  // 0x3a20
     } else {

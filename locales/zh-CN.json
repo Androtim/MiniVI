@@ -3,7 +3,7 @@
   "name": "简体中文",
   "aliases": ["zh", "zh-Hans", "zh-Hans-CN", "zh-SG", "zh-Hans-SG"],
   "messages": {
-    "advisor.nv_heap_fix": "[advisor] 请在管理员 PowerShell 中执行一次修复：larp.exe nv-profile --mb 2048",
+    "advisor.nv_heap_fix": "[advisor] 请在管理员 PowerShell 中执行一次修复：{0} nv-profile --mb 2048",
     "advisor.nv_heap_warn": "[advisor] NVIDIA 着色器堆仍为默认 512 MiB（可能导致 0x887A0005 设备丢失崩溃）。",
     "advisor.ram_below_rated": "[advisor] 桌面内存当前运行在 {0} MT/s（额定 {1} MT/s，BIOS 中可能未开启 XMP/EXPO）。",
     "look.console.about": "游戏看到的主机（设备类型和内存）：游戏据此选择设置。下次启动时生效；命令行的 --console 优先。",

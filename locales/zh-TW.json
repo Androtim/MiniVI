@@ -3,7 +3,7 @@
   "name": "繁體中文",
   "aliases": ["zh-Hant", "zh-HK", "zh-MO", "zh-CHT"],
   "messages": {
-    "advisor.nv_heap_fix": "[advisor] 請在系統管理員 PowerShell 中執行一次修復：larp.exe nv-profile --mb 2048",
+    "advisor.nv_heap_fix": "[advisor] 請在系統管理員 PowerShell 中執行一次修復：{0} nv-profile --mb 2048",
     "advisor.nv_heap_warn": "[advisor] NVIDIA 著色器堆積仍為預設 512 MiB（可能導致 0x887A0005 裝置遺失當機）。",
     "advisor.ram_below_rated": "[advisor] 桌面記憶體目前運行於 {0} MT/s（額定 {1} MT/s，BIOS 中可能未開啟 XMP/EXPO）。",
     "look.console.about": "遊戲看到的主機（裝置類型與記憶體）：遊戲據此選擇設定。下次啟動時生效；命令列的 --console 優先。",

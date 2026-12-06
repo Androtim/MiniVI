@@ -4646,6 +4646,15 @@ fn cover(windows: impl Iterator<Item = (u64, u64)>) -> u64 {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::new());
 
+/// The title memory an ask through a window reads, as (address, bytes):
+/// its own range `[address, end)`, or, for an ask without a length (a root
+/// view, which reads on to its copy's end), from its address to the
+/// window's end.
+fn window_reach(address: u64, end: u64, window_end: u64, unsized_ask: bool) -> (u64, u64) {
+    let until = if unsized_ask { window_end } else { end };
+    (address, until.max(address.saturating_add(1)) - address)
+}
+
 #[track_caller]
 fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
@@ -4677,6 +4686,21 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         }
     };
     if let Some(shadow) = map.get(&(start, len)) {
+        // An ask without a length reads on to the window's end: it may
+        // reach a buffer taken since the window was made, or one a sized
+        // ask that made the window kept clear of.
+        if unsized_ask {
+            let (at, bytes) = window_reach(address, end, start + len, true);
+            if crate::regions::touches_taken(at as usize, bytes as usize) {
+                crate::regions::ask_reaches_taken(
+                    address as usize,
+                    bytes as usize,
+                    start as usize,
+                    len as usize,
+                    std::panic::Location::caller(),
+                );
+            }
+        }
         note(shadow);
         return Some(shadow.clone());
     }
@@ -4693,7 +4717,10 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         return Some(shadow);
     }
     // Partly over a taken buffer (`crate::wcheap`): mirrored as any window,
-    // its bytes there title memory's (counted, and said).
+    // its bytes there title memory's (counted). That is wrong only for an
+    // ask that reads them: an ask inside a buffer gets the buffer's copy
+    // (`lookup`), and a view through the window reads its own range alone,
+    // so only an ask whose reach meets the taken buffer is said as an error.
     if crate::regions::touches_taken(start as usize, len as usize) {
         crate::regions::window_over_taken(
             address as usize,
@@ -4702,6 +4729,16 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
             len as usize,
             std::panic::Location::caller(),
         );
+        let (at, bytes) = window_reach(address, end, start + len, unsized_ask);
+        if crate::regions::touches_taken(at as usize, bytes as usize) {
+            crate::regions::ask_reaches_taken(
+                address as usize,
+                bytes as usize,
+                start as usize,
+                len as usize,
+                std::panic::Location::caller(),
+            );
+        }
     }
     // Mapped in the card's memory, with room (`WINDOW_MAPPED_MOST`).
     let mapped = window_mapped_for(len);
@@ -4762,6 +4799,56 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+mod window_reach_tests {
+    use super::window_reach;
+    use crate::regions::{take, touches_taken, untake};
+
+    /// Whether an ask through a window would be said as reading a taken
+    /// buffer, as `loose` decides it.
+    fn reaches_taken(address: u64, end: u64, window_end: u64, unsized_ask: bool) -> bool {
+        let (at, bytes) = window_reach(address, end, window_end, unsized_ask);
+        touches_taken(at as usize, bytes as usize)
+    }
+
+    #[test]
+    fn a_sized_ask_reads_its_own_range() {
+        assert_eq!(window_reach(0x1000, 0x1800, 0x40_0000, false), (0x1000, 0x800));
+    }
+
+    #[test]
+    fn an_unsized_ask_reads_to_the_window_end() {
+        assert_eq!(window_reach(0x1000, 0x1001, 0x40_0000, true), (0x1000, 0x40_0000 - 0x1000));
+    }
+
+    #[test]
+    fn an_empty_ask_still_reads_a_byte() {
+        assert_eq!(window_reach(0x1000, 0x1000, 0x40_0000, false), (0x1000, 1));
+    }
+
+    /// The first case a play run said as an error: a 2 KiB view through a
+    /// 4 MiB window that holds a taken buffer 6.9 KB below it. Placed far
+    /// from other tests' addresses.
+    #[test]
+    fn a_view_beside_a_taken_buffer_does_not_reach_it() {
+        const BASE: u64 = 0x7e00_0000_0000;
+        let (window, window_end) = (BASE + 0x1_5cc0_0000, BASE + 0x1_5cc0_0000 + 0x40_0000);
+        let taken = BASE + 0x1_5cc2_b980;
+        assert!(take(taken as usize, 0x158));
+        // The window as a whole meets the taken buffer.
+        assert!(touches_taken(window as usize, (window_end - window) as usize));
+        // The view does not: it reads 0x15cc2d5d0+2048.
+        let view = BASE + 0x1_5cc2_d5d0;
+        assert!(!reaches_taken(view, view + 2048, window_end, false));
+        // A view over the taken buffer's end does.
+        assert!(reaches_taken(taken + 0x100, taken + 0x200, window_end, false));
+        // An unsized ask below the buffer reads on into it; one above does not.
+        assert!(reaches_taken(taken - 0x40, taken - 0x3f, window_end, true));
+        assert!(!reaches_taken(view, view + 1, window_end, true));
+        assert!(untake(taken as usize));
+    }
 }
 
 #[cfg(test)]

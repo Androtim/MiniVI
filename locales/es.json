@@ -3,7 +3,7 @@
   "name": "Español",
   "aliases": ["es-ES", "es-MX", "es-419"],
   "messages": {
-    "advisor.nv_heap_fix": "[asesor] Arréglalo una vez desde un PowerShell de administrador: larp.exe nv-profile --mb 2048",
+    "advisor.nv_heap_fix": "[asesor] Arréglalo una vez desde un PowerShell de administrador: {0} nv-profile --mb 2048",
     "advisor.nv_heap_warn": "[asesor] La memoria de shaders de NVIDIA está en 512 MiB por defecto (puede causar cierres 0x887A0005 Device Lost).",
     "advisor.ram_below_rated": "[asesor] La RAM funciona a {0} MT/s (su valor es {1} MT/s; XMP/EXPO parece desactivado en la BIOS).",
     "look.console.about": "La consola que ve el juego (tipo de dispositivo y memoria): elige sus ajustes según ella. Se aplica en el próximo inicio; --console en la línea de órdenes tiene prioridad.",

@@ -3,7 +3,7 @@
   "name": "English",
   "aliases": ["en-US", "en-GB"],
   "messages": {
-    "advisor.nv_heap_fix": "[advisor] Fix once from an Administrator PowerShell: larp.exe nv-profile --mb 2048",
+    "advisor.nv_heap_fix": "[advisor] Fix once from an Administrator PowerShell: {0} nv-profile --mb 2048",
     "advisor.nv_heap_warn": "[advisor] NVIDIA shader heap is at default 512 MiB (can cause 0x887A0005 Device Lost crashes).",
     "advisor.ram_below_rated": "[advisor] Desktop RAM is running at {0} MT/s (rated {1} MT/s — XMP/EXPO appears off in BIOS).",
     "look.console.about": "The console the title sees (its device type and memory): it picks its settings by it. Taken at the next start; --console on the command line goes first.",

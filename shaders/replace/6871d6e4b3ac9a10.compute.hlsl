@@ -1562,12 +1562,12 @@ void light_one(uint L)
         gx = mad(Cz, tz, gx);
         gy = mad(-Az, tz, -gy);
         if (gobo != 0u) {
-            TextureCube<float4> gt = ResourceDescriptorHeap[NonUniformResourceIndex(heap_index(gobo))];
-            gc = gt.SampleLevel(samp_b, float3(gx, gy, gz), 0.0f).xyz;
+            TextureCubeArray<float4> gt = ResourceDescriptorHeap[NonUniformResourceIndex(heap_index(gobo))];
+            gc = gt.SampleLevel(samp_b, float4(gx, gy, gz, 0.0f), 0.0f).xyz;
         }
         if (proj != 0u) {
-            TextureCube<float4> pt = ResourceDescriptorHeap[NonUniformResourceIndex(heap_index(proj))];
-            pc = pt.SampleLevel(samp_e, float3(gx, gy, gz), mad(40.0f, h_lo(r2c), 0.0f)).xyz;
+            TextureCubeArray<float4> pt = ResourceDescriptorHeap[NonUniformResourceIndex(heap_index(proj))];
+            pc = pt.SampleLevel(samp_e, float4(gx, gy, gz, 0.0f), mad(40.0f, h_lo(r2c), 0.0f)).xyz;
         }
     } else if (type == 0u) {
         // A point.
@@ -1591,12 +1591,12 @@ void light_one(uint L)
         cl = mad(Cx, Lx, cl);
         cl = mad(Cz, Lz, cl);
         if (gobo != 0u) {
-            TextureCube<float4> gt = ResourceDescriptorHeap[NonUniformResourceIndex(heap_index(gobo))];
-            gc = gt.SampleLevel(samp_b, float3(cl, ay, bl), 0.0f).xyz;
+            TextureCubeArray<float4> gt = ResourceDescriptorHeap[NonUniformResourceIndex(heap_index(gobo))];
+            gc = gt.SampleLevel(samp_b, float4(cl, ay, bl, 0.0f), 0.0f).xyz;
         }
         if (proj != 0u) {
-            TextureCube<float4> pt = ResourceDescriptorHeap[NonUniformResourceIndex(heap_index(proj))];
-            pc = pt.SampleLevel(samp_e, float3(cl, ay, bl), mad(40.0f, h_lo(r2c), 0.0f)).xyz;
+            TextureCubeArray<float4> pt = ResourceDescriptorHeap[NonUniformResourceIndex(heap_index(proj))];
+            pc = pt.SampleLevel(samp_e, float4(cl, ay, bl, 0.0f), mad(40.0f, h_lo(r2c), 0.0f)).xyz;
         }
         Ln = float3(Lx, Ly, Lz);
     } else {

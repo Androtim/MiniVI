@@ -1052,11 +1052,36 @@ pub(crate) fn refused(kind: Refused, at: usize, len: usize) {
 /// an ask of `[at, at + len)` made at `asker`, lies partly over a taken
 /// buffer: it is mirrored as any window, so on the card it shows title
 /// memory's bytes there and not what the GPU wrote into the buffer.
-/// Counted with [`REFUSED`] and said as an error, the first [`SAID_EACH`]
-/// one by one with the buffers met and the frame.
+/// Counted with [`REFUSED`]. Harmless while no ask reads those bytes (an
+/// ask inside the buffer gets the buffer's copy, and a view through the
+/// window reads only its own range), so said only at the debug level; an
+/// ask that reads them is [`ask_reaches_taken`].
 #[cold]
 pub(crate) fn window_over_taken(at: usize, len: usize, start: usize, bytes: usize, asker: &'static std::panic::Location<'static>) {
     let nth = REFUSED[Refused::WindowPart as usize].fetch_add(1, Relaxed) + 1;
+    tracing::debug!(
+        at = format_args!("{at:#x}"),
+        len,
+        window = format_args!("{start:#x}+{bytes:#x}"),
+        asker = %asker,
+        nth,
+        "memory the GPU owns: a window of title memory outside buffers is made partly over a buffer the GPU \
+         owns (harmless unless an ask through it reads there)"
+    );
+}
+
+/// Asks through windows of title memory that read part of a taken buffer,
+/// since the start.
+pub(crate) static WINDOW_READS_TAKEN: AtomicU64 = AtomicU64::new(0);
+
+/// An ask of `[at, at + len)` made at `asker`, through the window
+/// `[start, start + bytes)` of title memory outside buffers, reads part of
+/// a taken buffer: on the card it gets title memory's bytes there, not
+/// what the GPU wrote into the buffer. Counted, and said as an error, the
+/// first [`SAID_EACH`] one by one with the buffers met and the frame.
+#[cold]
+pub(crate) fn ask_reaches_taken(at: usize, len: usize, start: usize, bytes: usize, asker: &'static std::panic::Location<'static>) {
+    let nth = WINDOW_READS_TAKEN.fetch_add(1, Relaxed) + 1;
     if nth <= SAID_EACH || nth.is_power_of_two() {
         tracing::error!(
             at = format_args!("{at:#x}"),
@@ -1065,10 +1090,10 @@ pub(crate) fn window_over_taken(at: usize, len: usize, start: usize, bytes: usiz
             asker = %asker,
             nth,
             frame = crate::frame::current(),
-            buffers = %taken_met(start, bytes),
-            "memory the GPU owns: a window of title memory outside buffers is made partly over a buffer the \
-             GPU owns: it shows title memory's bytes there, not what the GPU holds (the first 16 said, then \
-             each that doubles the count)"
+            buffers = %taken_met(at, len),
+            "memory the GPU owns: an ask through a window of title memory outside buffers reads part of a \
+             buffer the GPU owns: it gets title memory's bytes there, not what the GPU holds (the first 16 \
+             said, then each that doubles the count)"
         );
     }
 }

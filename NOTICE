@@ -10,10 +10,11 @@ Upstream Foundations & Attributions
 1. gamingwithhomie/larp (commit f782a04; commits c048b3a, 7d96eac, eca5641,
    4494143, d2a79dd, eb7ea1f, a3eef66, 7f6b7a3, 4fc21bd, d522834, 4a13f4b,
    a4be7f8, 24699cf, 6d5fe54, c3f96fc, 95910ec, d46c566, 59bffbb, eaf0d1c;
-   PR #139, #140, #153, #246, #247 / commit 12eddd4, #259, #263, #271, #274,
-   #275, #276, #277, #290, #301, #306, #309, #335, #452, #518, #519, #525,
-   #526, #531 [build.rs / subrender.rs], #590, #593, #594, #595, #600, #637,
-   #638, #639, #641, #642, #654, #655, #716, #719, #722)
+   PR #139, #140, #153, #240, #246, #247 / commit 12eddd4, #259, #263, #271, #274,
+   #275, #276, #277, #290, #301, #306, #309, #320, #335, #432, #452, #518, #519,
+   #525, #526, #531 [build.rs / subrender.rs], #590, #593, #594, #595, #600, #637,
+   #638, #639, #641, #642, #654, #655, #716, #719, #722, #761, #774, #778, #795,
+   #805, #809, #811, #814, #820, #821)
    - License: GPL-3.0-or-later
    - Repository: https://github.com/gamingwithhomie/larp
    - Contribution: Core v2 runtime workspace (`apps/larp`, `crates/larp-*`,
@@ -67,8 +68,25 @@ Upstream Foundations & Attributions
    PR #637 (`ZerefDragnee1l`: cluster-light bitmask overflow and `light_one` NaN
    guards, direct barrier layout helpers, write tracking, and copyback sync),
    PR #638 (`ZerefDragnee1l`: tonemapper 3D LUT negative/NaN clamp, NIS HDR
-   `corr` clamp, HDR10 PQ adjustments, `ClearUAV` command-list slots, and 3D
-   mip-tail layout), PR #639 (`ZerefDragnee1l`: HW RT scratch UAV barriers,
+   `corr` clamp, HDR10 PQ adjustments, `ClearUAV` command-list slots, 3D
+   mip-tail layout, `TextureCubeArray` promotion for `dim = 3` images,
+   `tbuffer_load_format_d16_*` packing, and `v_cvt_{u16,i16}_f16` NaN
+   handling), PR #240 (`ambrosia-works`: `VIEW_INTEGER`/`VIEW_SIGNED` `d16`
+   bit preservation and nearest-float normalized buffer format lowering), PR
+   #320 (`erdtreefaithful`: cross-page global/scalar guest memory access
+   splitting, hardened with dword-aligned `within` masking), PR #432
+   (`brunofgmag`: exact 32-lane IR lowering and tiled shadow shader loop
+   unblocking), PR #761 (`Kal0s-design`: raw null unordered buffer views
+   matching raw/structured handles), PR #774 (`larp_core::switch` boolean
+   switch parsing for `LARP_D3D12_DEBUG`/`LARP_D3D12_GBV`), PR #778 (`Cow`
+   range borrowing in `host::release`), PR #795 (`normalize_placed_desc` with
+   `Texture1DArray` `ResourceMinLODClamp` preservation, `draw::State::persistent`
+   `FastMap` and `Built` recycling), PR #805 (`Memory::copy_numbers` `u16`
+   compaction), PR #809 (`draw::TableSlot` `u16` compaction), PR #811
+   (non-submit `fail()` DRED capture), PR #814 (`FlushInstructionCache` for
+   dynamically generated thunks in `larp-loader`), PR #820 (`shadow::window_reach`
+   error gating), PR #821 (checked pipeline stream subobject bounds), PR #639
+   (`ZerefDragnee1l`: HW RT scratch UAV barriers,
    immutable BLAS sharing, piece upload tracking, and indirect validation),
    PR #641 (`ZerefDragnee1l`: RT, poolheap, empty-piece, and staged-view leak
    fixes with idle sweeps), PR #642 (`ZerefDragnee1l`: 64-stripe host descriptor
@@ -103,7 +121,9 @@ Upstream Foundations & Attributions
    - Contribution: AMD Radeon GPU workarounds — BVH structure builder atomic
      UAV memory fences (`LARP_BVH_FENCES`), 4 GiB element SRV null-view guard on
      devices lacking byte-offset views, uniform heap-index `WaveReadLaneFirst`
-     reads across AMD GPUs (`LARP_HEAP_FIRST_LANE`), RDNA 2 `LARP_QUAD_LIVE`
+     reads across AMD GPUs (`LARP_HEAP_FIRST_LANE`), default `PORTABLE_VIEWS`
+     heap cap (`0f0ccbb` / `LARP_VIEW_HEAP`) preventing AMD RDNA 3/4 black
+     opaque geometry with embedded replacement shaders, RDNA 2 `LARP_QUAD_LIVE`
      restoration, FidelityFX provider override (`LARP_FSR_VERSION`), and 5 s log
      flush delay before abort in `mips::unreached`.
 
