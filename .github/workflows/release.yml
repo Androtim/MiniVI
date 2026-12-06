@@ -188,7 +188,7 @@ jobs:
           $notes = @'
           ### MiniXS __TAG__
 
-          Recommended GUI launcher: **[MiniVI-Launcher](https://github.com/Androtim/MiniVI-Launcher/releases/latest)** (one-click updates, GPU/VRAM-aware defaults, guided dependency setup, and telemetry logs).
+          Recommended GUI launcher: **[MiniXS-Launcher](https://github.com/Androtim/MiniXS-Launcher/releases/latest)** (one-click updates, GPU/VRAM-aware defaults, guided dependency setup, and telemetry logs).
 
           #### CLI Usage (`MiniXS.exe`)
           ```powershell

@@ -354,6 +354,26 @@ pub(crate) static DEVICE_WRITES: [std::sync::atomic::AtomicU64; 2] =
 /// computed sampler index to.
 const SAMPLERS: u32 = 2048;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotRemakeAction {
+    /// `prev_made == key` on a non-remake mirror: slot still matches its record.
+    KeepMade,
+    /// Either the key changed or an explicit remake (`again == true`) forces re-evaluation.
+    Make,
+}
+
+fn slot_remake_action(prev_made: u64, key: u64, again: bool) -> SlotRemakeAction {
+    if !again && prev_made == key {
+        SlotRemakeAction::KeepMade
+    } else {
+        SlotRemakeAction::Make
+    }
+}
+
+fn remade_kept_key(prev_made: u64, key: u64, again: bool) -> Option<u64> {
+    (again && prev_made == key).then_some(REMADE_AWAY)
+}
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
@@ -2075,7 +2095,7 @@ impl HostHeap {
             }
             return None;
         };
-        if !again && prev_made == key {
+        if slot_remake_action(prev_made, key, again) == SlotRemakeAction::KeepMade {
             // The title wrote back the view the slot shows: a hold of the
             // slot for another record is over.
             if !for_draw {
@@ -2098,8 +2118,8 @@ impl HostHeap {
                         // made of from this record, which names another
                         // texture now; the making that ends the hold makes
                         // it ([`REMADE_AWAY`]).
-                        if again && prev_made == key {
-                            self.made[index as usize].store(REMADE_AWAY, std::sync::atomic::Ordering::Relaxed);
+                        if let Some(away) = remade_kept_key(prev_made, key, again) {
+                            self.made[index as usize].store(away, std::sync::atomic::Ordering::Relaxed);
                             #[cfg(feature = "diagnostics")]
                             super::RECORDS[super::REMADE_KEPT].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
@@ -4362,5 +4382,20 @@ mod tests {
         assert_ne!(null_kind_for(&uav(39, 0, 1)), null_kind_for(&uav(42, 0, 0)));
         assert_eq!(null_kind_for(&uav(0, 16, 0)), null_kind_for(&uav(39, 0, 1)));
         assert_eq!(null_kind_for(&uav(2, 0, 0)), null_kind_for(&uav(42, 0, 0)));
+    }
+
+    #[test]
+    fn explicit_remake_updates_slot_even_when_prev_made_matches_key() {
+        let key = (3u64 << 32) | 42;
+        // `mirror_now` (`again = false`) skips when `prev_made == key`.
+        assert_eq!(slot_remake_action(key, key, false), SlotRemakeAction::KeepMade);
+        assert_eq!(remade_kept_key(key, key, false), None);
+
+        // `placed_record` (`By::Write`) and `drained.mirrors` (`By::Drain`) pass `again = true`,
+        // so matching keys are never skipped and a held slot advances to `REMADE_AWAY`.
+        assert_eq!(slot_remake_action(key, key, true), SlotRemakeAction::Make);
+        assert_eq!(remade_kept_key(key, key, true), Some(REMADE_AWAY));
+        assert_eq!(slot_remake_action(REMADE_AWAY, key, false), SlotRemakeAction::Make);
+        assert_eq!(remade_kept_key(REMADE_AWAY, key, true), None);
     }
 }

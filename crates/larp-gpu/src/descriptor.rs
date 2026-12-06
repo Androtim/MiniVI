@@ -152,6 +152,19 @@ pub(crate) fn test_view_heap() -> Box<Heap> {
     })
 }
 
+#[cfg(test)]
+pub(crate) fn test_mirrored_view_heap() -> Box<Heap> {
+    let mut heap = test_view_heap();
+    let size = u64::from(heap.desc.count) * u64::from(increment(VIEWS_KIND).unwrap());
+    let memory = Memory::zeroed(size, 64).expect("test guest descriptor memory");
+    heap.start = memory.address();
+    heap.memory = Some(memory);
+    let start = heap.start;
+    let at = std::ptr::from_ref(heap.as_ref()) as usize;
+    shader_heaps_change(|heaps| heaps.push((start, start + size, at)));
+    heap
+}
+
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
 /// start, end, heap. Changed when a heap is made or dropped, and held by
 /// [`release_dynamic`] over its use of one.
@@ -1591,6 +1604,19 @@ fn placed_record(handle: u64, view: View) {
     let [i, generation] = words_for(view);
     let carried = stage::carry(&host, i, generation);
     write_words(handle, i, generation, Some(carried));
+    // With the padding normalized ([`normalize_placed_desc`]) a view of a
+    // texture placed where one of the same shape was gets the record that
+    // view had, so the slot would be taken for unchanged and keep the old
+    // texture's copy, which the old texture's release then makes null (black
+    // squares until something makes the slot again, seen at load-in). The
+    // title's create always makes the slot, as every create did when the
+    // padding made each record new.
+    if let Some((heap, index)) = shader_slot(handle)
+        && let Some(Some(host)) = heap.host.get()
+    {
+        host.remake(index, handle, host::By::Write);
+        return;
+    }
     mirror(handle, host::By::Write);
 }
 
@@ -1811,5 +1837,51 @@ mod tests {
         assert_eq!(normalized[9], 0, "unused tail union word 9 must zero");
         assert_eq!(normalized[10..12], [0x1234_5678, 0x9ABC_DEF0]);
         assert_eq!(normalized[12..16], [0, 0, 0, 0], "console trailing words 12..16 must zero");
+    }
+
+    #[test]
+    fn placed_record_and_drained_remake_share_key_after_normalization() {
+        use super::{
+            VIEW_TAG, View, normalize_placed_desc, placed_record, read_record, remake, test_mirrored_view_heap,
+            words_for,
+        };
+        let heap = test_mirrored_view_heap();
+        let slot = heap.handle(0).expect("slot 0 handle");
+        let mut resource = [0u32; 14];
+        resource[0] = 3; // TEXTURE2D
+        resource[4] = 64;
+        resource[6] = 64;
+        resource[7] = (1 << 16) | 1;
+        resource[8] = 28; // R8G8B8A8_UNORM
+        let resource = crate::resource::placed_desc_key(&resource);
+
+        let mut desc_a = [0u32; 16];
+        desc_a[0] = 28;
+        desc_a[1] = 4; // D3D12_SRV_DIMENSION_TEXTURE2D
+        desc_a[2] = 0x1688;
+        desc_a[3] = 0x1111_2222;
+        desc_a[5] = 1;
+        desc_a[10] = 0x0040_0000;
+        desc_a[12] = 0xAAAA_BBBB;
+
+        let mut desc_b = desc_a;
+        desc_b[3] = 0x3333_4444;
+        desc_b[12] = 0xCCCC_DDDD;
+
+        let view_a = View::Placed(false, resource, normalize_placed_desc(false, &desc_a));
+        let view_b = View::Placed(false, resource, normalize_placed_desc(false, &desc_b));
+        assert_eq!(words_for(view_a.clone()), words_for(view_b.clone()));
+
+        placed_record(slot, view_a);
+        let first = read_record::<3>(slot);
+        assert_eq!(first[0], VIEW_TAG);
+
+        placed_record(slot, view_b);
+        let second = read_record::<3>(slot);
+        assert_eq!(second, first, "normalized placed view reuses exact same record key");
+
+        // Drain remake path runs cleanly with matching record key in slot.
+        remake(slot, super::host::By::Drain);
+        assert_eq!(read_record::<3>(slot), first);
     }
 }

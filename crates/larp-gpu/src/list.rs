@@ -249,6 +249,11 @@ impl Detached {
     pub(crate) fn host(&self) -> &crate::host::HostList {
         &self.host
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(host: crate::host::HostList) -> Self {
+        Self { host, _uploads: None, _state: None }
+    }
 }
 
 /// A host list that has run and waits to be used again, and the bytes of
