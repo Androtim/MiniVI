@@ -41,7 +41,7 @@
 
 ## Community & Testing
 
-- **Official MiniVI Fluxer Server:** [fluxer.gg/o5Ugo5X2](https://fluxer.gg/o5Ugo5X2) — tester preview feedback, hardware telemetry reports, troubleshooting, and community support.
+- **Official MiniVI Fluxer Server:** [fluxer.gg/uEV5HznW](https://fluxer.gg/uEV5HznW) — tester preview feedback, hardware telemetry reports, troubleshooting, and community support.
 - **GUI Launcher (`MiniVI-Launcher`):** [github.com/Androtim/MiniVI-Launcher](https://github.com/Androtim/MiniVI-Launcher) — recommended companion for installing `v2.0` preview builds, managing Agility SDK & upscaler DLLs, and exporting sanitized logs.
 
 ---
