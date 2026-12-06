@@ -267,6 +267,74 @@ impl GraphicsState {
         )
     }
 
+    /// Hashes the exact same bytes as [`Self::describe`] without allocating a `String`.
+    pub(crate) fn hash_description(&self, h: &mut blake3::Hasher) {
+        use std::fmt::Write as _;
+
+        struct HashWriter<'a>(&'a mut blake3::Hasher);
+        impl std::fmt::Write for HashWriter<'_> {
+            fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                self.0.update(s.as_bytes());
+                Ok(())
+            }
+        }
+
+        struct EscapedWriter<'a>(&'a mut blake3::Hasher);
+        impl std::fmt::Write for EscapedWriter<'_> {
+            fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                let bytes = s.as_bytes();
+                let mut start = 0;
+                for (idx, ch) in s.char_indices() {
+                    if matches!(ch, '"' | '\\') || !(' '..='~').contains(&ch) {
+                        if idx > start {
+                            self.0.update(&bytes[start..idx]);
+                        }
+                        let mut buf = [0u8; 4];
+                        for escaped in s[idx..idx + ch.len_utf8()].escape_debug() {
+                            self.0.update(escaped.encode_utf8(&mut buf).as_bytes());
+                        }
+                        start = idx + ch.len_utf8();
+                    }
+                }
+                if start < bytes.len() {
+                    self.0.update(&bytes[start..]);
+                }
+                Ok(())
+            }
+        }
+
+        let bounds = if self.depth_bounds { " depth-bounds" } else { "" };
+        let mut w = HashWriter(h);
+        let _ = write!(
+            w,
+            "{:?} {} {:?} {:?}{bounds} [",
+            self.blend, self.sample_mask, self.rasterizer, self.depth,
+        );
+        for (i, (e, name)) in self.inputs.iter().zip(&self.names).enumerate() {
+            if i > 0 {
+                w.0.update(b", ");
+            }
+            w.0.update(b"\"");
+            let mut ew = EscapedWriter(w.0);
+            let _ = write!(
+                ew,
+                "{name:?} {} {} {} {} {} {}",
+                e.SemanticIndex,
+                e.Format.0,
+                e.InputSlot,
+                e.AlignedByteOffset,
+                e.InputSlotClass.0,
+                e.InstanceDataStepRate
+            );
+            w.0.update(b"\"");
+        }
+        let _ = write!(
+            w,
+            "] {} {} {:?} {} {:?}",
+            self.strip_cut.0, self.topology.0, self.targets, self.depth_format.0, self.samples
+        );
+    }
+
     fn depth1(&self) -> D3D12_DEPTH_STENCIL_DESC1 {
         let d = &self.depth;
         D3D12_DEPTH_STENCIL_DESC1 {
@@ -349,7 +417,7 @@ pub(crate) struct Stage {
     /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
     pub(crate) quad: bool,
     /// What a bind reads of the stage's program ([`Plan`]).
-    pub(crate) plan: Plan,
+    pub(crate) plan: Arc<Plan>,
 }
 
 /// What a bind of a stage reads of its program alone, laid out once when
@@ -405,7 +473,7 @@ pub(crate) struct TablePlan {
 }
 
 impl Plan {
-    fn of(t: &Translated) -> Plan {
+    pub(super) fn of(t: &Translated) -> Plan {
         use larp_shader::RootType;
         use larp_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_VIEW_BIAS, sites};
         let host = &t.host;
@@ -629,7 +697,7 @@ impl HostPipeline {
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
                 heap_structures: crate::shader_replace::heap_structures(&shader.hash),
                 quad,
-                plan: Plan::of(translated),
+                plan: translated.plan(),
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {
@@ -742,7 +810,7 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
-        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
+        let (root, root_blob) = match root_signature(host, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
@@ -765,7 +833,7 @@ impl HostPipeline {
                 CS: code(0),
                 ..Default::default()
             };
-            let name = super::blobs::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
+            let name = super::blobs::name("compute", &root_blob, &[code_slice(&code(0))], "");
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -832,7 +900,7 @@ impl HostPipeline {
             let name = super::blobs::name(
                 "mesh triangles",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &[code_slice(&code(0)), code_slice(&code(1))],
                 &state,
             );
             // Before the host compiles it: a crash in the driver's compiler
@@ -872,13 +940,37 @@ impl HostPipeline {
         // that completes each one from the three vertices the vertex
         // shader made. Without it (refused here or by the host) the draws
         // fall back on what `draw` does for rectangles.
-        let mut rect_gs = None;
+        let mut rect_gs: Option<Arc<[u8]>> = None;
         if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad));
-            let vs = &stages[0].0.translated()?.host.dxil;
-            match larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
-                Ok(gs) => rect_gs = Some(gs),
-                Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
+            let vs_t = stages[0].0.translated()?;
+            let ps_stage = stages.get(1).and_then(|&(s, _, quad)| Some((s, translation(s, quad)?)));
+            let replaced = vs_t.replaced || ps_stage.as_ref().is_some_and(|(_, t)| t.replaced);
+            let cache_key = (stages[0].0.full_hash, ps_stage.as_ref().map(|(s, _)| s.full_hash), quad);
+            if !replaced
+                && let Some(cached) = rect_gs_cache()
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&cache_key)
+                    .cloned()
+            {
+                rect_gs = Some(cached);
+            } else {
+                match larp_shader::emit::rect_list_gs(
+                    &vs_t.host.dxil,
+                    ps_stage.as_ref().map(|(_, t)| &t.host.dxil[..]),
+                ) {
+                    Ok(gs) => {
+                        let gs: Arc<[u8]> = Arc::from(gs);
+                        if !replaced {
+                            rect_gs_cache()
+                                .write()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(cache_key, gs.clone());
+                        }
+                        rect_gs = Some(gs);
+                    }
+                    Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
+                }
             }
         }
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
@@ -915,17 +1007,17 @@ impl HostPipeline {
         };
         // A pipeline with the geometry stage has a name of its own on
         // disk; the others keep theirs.
-        let name = |gs: Option<&Vec<u8>>| match gs {
+        let name = |gs: Option<&Arc<[u8]>>| match gs {
             Some(gs) => super::blobs::name(
                 "graphics rectangles",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
+                &[code_slice(&code(0)), code_slice(&code(1)), &gs[..]],
                 &state,
             ),
             None => super::blobs::name(
                 "graphics",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &[code_slice(&code(0)), code_slice(&code(1))],
                 &state,
             ),
         };
@@ -1232,21 +1324,104 @@ fn mesh_pipeline(
     }
 }
 
-/// The bytes of shader code (none for an absent stage).
-fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
-    if code.pShaderBytecode.is_null() {
-        return Vec::new();
-    }
-    // SAFETY: a translation's own bytes, alive while its shader is.
-    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
+type RectGsCache = std::sync::RwLock<std::collections::HashMap<([u8; 32], Option<[u8; 32]>, bool), Arc<[u8]>>>;
+
+fn rect_gs_cache() -> &'static RectGsCache {
+    static CACHE: std::sync::OnceLock<RectGsCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
 }
 
-fn root_signature(
-    device: &ID3D12Device,
+/// The bytes of shader code (none for an absent stage).
+fn code_slice<'a>(code: &D3D12_SHADER_BYTECODE) -> &'a [u8] {
+    if code.pShaderBytecode.is_null() {
+        return &[];
+    }
+    // SAFETY: a translation's own bytes, alive while its shader is.
+    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }
+}
+
+fn encode_root_signature_key(
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
-) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
+) -> Vec<u8> {
+    let mut key = Vec::with_capacity(9 + params.len() * 20 + samplers.len() * 52);
+    key.push(u8::from(compute));
+    key.extend_from_slice(&(params.len() as u32).to_le_bytes());
+    key.extend_from_slice(&(samplers.len() as u32).to_le_bytes());
+    for p in params {
+        key.extend_from_slice(&p.ParameterType.0.to_le_bytes());
+        key.extend_from_slice(&p.ShaderVisibility.0.to_le_bytes());
+        // SAFETY: `p.ParameterType` identifies which union arm is active and
+        // `pDescriptorRanges` points at `NumDescriptorRanges` live entries.
+        unsafe {
+            match p.ParameterType {
+                D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => {
+                    let c = p.Anonymous.Constants;
+                    key.extend_from_slice(&c.ShaderRegister.to_le_bytes());
+                    key.extend_from_slice(&c.RegisterSpace.to_le_bytes());
+                    key.extend_from_slice(&c.Num32BitValues.to_le_bytes());
+                }
+                D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
+                    let t = p.Anonymous.DescriptorTable;
+                    key.extend_from_slice(&t.NumDescriptorRanges.to_le_bytes());
+                    let ranges = if t.NumDescriptorRanges == 0 || t.pDescriptorRanges.is_null() {
+                        &[]
+                    } else {
+                        std::slice::from_raw_parts(t.pDescriptorRanges, t.NumDescriptorRanges as usize)
+                    };
+                    for r in ranges {
+                        key.extend_from_slice(&r.RangeType.0.to_le_bytes());
+                        key.extend_from_slice(&r.NumDescriptors.to_le_bytes());
+                        key.extend_from_slice(&r.BaseShaderRegister.to_le_bytes());
+                        key.extend_from_slice(&r.RegisterSpace.to_le_bytes());
+                        key.extend_from_slice(&r.Flags.0.to_le_bytes());
+                        key.extend_from_slice(&r.OffsetInDescriptorsFromTableStart.to_le_bytes());
+                    }
+                }
+                _ => {
+                    let d = p.Anonymous.Descriptor;
+                    key.extend_from_slice(&d.ShaderRegister.to_le_bytes());
+                    key.extend_from_slice(&d.RegisterSpace.to_le_bytes());
+                    key.extend_from_slice(&d.Flags.0.to_le_bytes());
+                }
+            }
+        }
+    }
+    for s in samplers {
+        key.extend_from_slice(&s.Filter.0.to_le_bytes());
+        key.extend_from_slice(&s.AddressU.0.to_le_bytes());
+        key.extend_from_slice(&s.AddressV.0.to_le_bytes());
+        key.extend_from_slice(&s.AddressW.0.to_le_bytes());
+        key.extend_from_slice(&s.MipLODBias.to_bits().to_le_bytes());
+        key.extend_from_slice(&s.MaxAnisotropy.to_le_bytes());
+        key.extend_from_slice(&s.ComparisonFunc.0.to_le_bytes());
+        key.extend_from_slice(&s.BorderColor.0.to_le_bytes());
+        key.extend_from_slice(&s.MinLOD.to_bits().to_le_bytes());
+        key.extend_from_slice(&s.MaxLOD.to_bits().to_le_bytes());
+        key.extend_from_slice(&s.ShaderRegister.to_le_bytes());
+        key.extend_from_slice(&s.RegisterSpace.to_le_bytes());
+        key.extend_from_slice(&s.ShaderVisibility.0.to_le_bytes());
+    }
+    key
+}
+
+fn root_signature(
+    host: &crate::host::Host,
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    compute: bool,
+) -> windows::core::Result<(ID3D12RootSignature, Arc<[u8]>)> {
+    let key = encode_root_signature_key(params, samplers, compute);
+    if let Some(hit) = host
+        .root_signatures
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return Ok(hit);
+    }
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {
@@ -1268,7 +1443,7 @@ fn root_signature(
     };
     // SAFETY: the description points at live arrays; the blob is read in
     // full before it is released.
-    unsafe {
+    let (root, blob_bytes): (ID3D12RootSignature, Arc<[u8]>) = unsafe {
         let mut blob: Option<ID3DBlob> = None;
         let mut error: Option<ID3DBlob> = None;
         if let Err(e) = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) {
@@ -1284,6 +1459,99 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+        (host.device.CreateRootSignature(0, bytes)?, Arc::from(bytes))
+    };
+    let entry = host
+        .root_signatures
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(key)
+        .or_insert_with(|| (root, blob_bytes))
+        .clone();
+    Ok(entry)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_hash_matches_describe(g: &GraphicsState) {
+        let expected = blake3::hash(g.describe().as_bytes());
+        let mut h = blake3::Hasher::new();
+        g.hash_description(&mut h);
+        assert_eq!(h.finalize(), expected);
+    }
+
+    #[test]
+    fn hash_description_matches_describe_across_variants() {
+        assert_hash_matches_describe(&GraphicsState::default());
+
+        let mut blend_var = GraphicsState::default();
+        blend_var.blend.AlphaToCoverageEnable = true.into();
+        blend_var.blend.IndependentBlendEnable = true.into();
+        blend_var.blend.RenderTarget[0].BlendEnable = true.into();
+        blend_var.blend.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA;
+        blend_var.blend.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+        blend_var.blend.RenderTarget[2].RenderTargetWriteMask = 0x3;
+        blend_var.sample_mask = 0x0f0f_0f0f;
+        assert_hash_matches_describe(&blend_var);
+
+        let mut depth_bounds_var = GraphicsState {
+            depth_bounds: true,
+            ..GraphicsState::default()
+        };
+        depth_bounds_var.depth.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+        depth_bounds_var.depth.StencilEnable = true.into();
+        depth_bounds_var.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+        assert_hash_matches_describe(&depth_bounds_var);
+
+        let mut input_var = GraphicsState::default();
+        input_var.names = vec![
+            CString::new("POSITION").unwrap(),
+            CString::new("TEXCOORD\"'\\0").unwrap(),
+        ];
+        input_var.inputs = vec![
+            D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: PCSTR(input_var.names[0].as_ptr().cast()),
+                SemanticIndex: 0,
+                Format: DXGI_FORMAT_R32G32B32_FLOAT,
+                InputSlot: 0,
+                AlignedByteOffset: 0,
+                InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+                InstanceDataStepRate: 0,
+            },
+            D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: PCSTR(input_var.names[1].as_ptr().cast()),
+                SemanticIndex: 2,
+                Format: DXGI_FORMAT_R16G16_FLOAT,
+                InputSlot: 1,
+                AlignedByteOffset: D3D12_APPEND_ALIGNED_ELEMENT,
+                InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA,
+                InstanceDataStepRate: 1,
+            },
+        ];
+        assert_hash_matches_describe(&input_var);
+
+        let target_var = GraphicsState {
+            topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            strip_cut: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF,
+            targets: D3D12_RT_FORMAT_ARRAY {
+                RTFormats: [
+                    DXGI_FORMAT_R8G8B8A8_UNORM,
+                    DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    DXGI_FORMAT_R32_FLOAT,
+                    DXGI_FORMAT_UNKNOWN,
+                    DXGI_FORMAT_UNKNOWN,
+                    DXGI_FORMAT_UNKNOWN,
+                    DXGI_FORMAT_UNKNOWN,
+                    DXGI_FORMAT_UNKNOWN,
+                ],
+                NumRenderTargets: 3,
+            },
+            depth_format: DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+            samples: DXGI_SAMPLE_DESC { Count: 4, Quality: 1 },
+            ..GraphicsState::default()
+        };
+        assert_hash_matches_describe(&target_var);
     }
 }

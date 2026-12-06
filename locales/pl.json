@@ -79,6 +79,8 @@
     "look.start.ds_triggers.label": "Adaptacyjne spusty DualSense",
     "look.start.fixed": "Ustawione przez środowisko lub wiersz poleceń: nie zmienia się tutaj.",
     "look.start.fixed_by": "Ustawione przez {0}: wybór z menu nie jest używany.",
+    "look.start.hdr.about": "Włącza natywne wyjście HDR10. Wymaga ekranu HDR i włączonego HDR w Windows; zmiana zacznie działać po ponownym uruchomieniu gry.",
+    "look.start.hdr.label": "Wyjście HDR",
     "look.start.invert_y.about": "Ruch myszy do przodu patrzy w dół.",
     "look.start.invert_y.label": "Odwróć oś Y myszy",
     "look.start.mfg_unlocker.about": "Wczytuje odblokowanie generowania wielu klatek z folderu mods, dla kart bez DLSS MFG.",

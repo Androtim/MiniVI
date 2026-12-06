@@ -120,6 +120,9 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    /// Cached host root signatures by compact binary encoding of their layout.
+    pub(crate) root_signatures:
+        std::sync::RwLock<std::collections::HashMap<Vec<u8>, (ID3D12RootSignature, std::sync::Arc<[u8]>)>>,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -2275,6 +2278,7 @@ fn create() -> windows::core::Result<Host> {
             messages,
             presenter: Mutex::new(None),
             adapter,
+            root_signatures: std::sync::RwLock::new(std::collections::HashMap::new()),
         })
     }
 }
@@ -2772,8 +2776,25 @@ fn record_plane_pass(
     let Some((root, pipeline)) = pass.pipeline(steps, format) else {
         return;
     };
-    for slice in 0..u32::from(of.DepthOrArraySize) {
-        for mip in 0..u32::from(of.MipLevels) {
+    let slices = u32::from(of.DepthOrArraySize);
+    let mips = u32::from(of.MipLevels);
+    if slices == 0 || mips == 0 {
+        return;
+    }
+    // Bind invariant descriptor heap, root signature, PSO and topology once
+    // before the (slice, mip) loop instead of re-binding on every subresource.
+    // SAFETY: an open list; the pass's heap, root signature and pipeline live
+    // for the process.
+    unsafe {
+        list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        list.SetGraphicsRootSignature(&root);
+        list.SetPipelineState(&pipeline);
+        list.IASetPrimitiveTopology(
+            windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4),
+        );
+    }
+    for slice in 0..slices {
+        for mip in 0..mips {
             let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
             let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
@@ -2815,9 +2836,6 @@ fn record_plane_pass(
                 host.device
                     .CreateShaderResourceView(plane, Some(&view), cpu);
                 crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
-                list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
-                list.SetGraphicsRootSignature(&root);
-                list.SetPipelineState(&pipeline);
                 list.SetGraphicsRootDescriptorTable(0, gpu);
                 list.OMSetRenderTargets(0, None, false, Some(&target));
                 list.RSSetViewports(&[D3D12_VIEWPORT {
@@ -2834,9 +2852,6 @@ fn record_plane_pass(
                     right: width as i32,
                     bottom: height as i32,
                 }]);
-                list.IASetPrimitiveTopology(
-                    windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4),
-                );
                 list.DrawInstanced(3, 1, 0, 0);
             }
             crate::resource::PLANES[0].fetch_add(1, Ordering::Relaxed);
@@ -13048,22 +13063,64 @@ fn buffers() -> u32 {
 static TEARING: AtomicBool = AtomicBool::new(false);
 static SWAP_OVERSIZED: AtomicBool = AtomicBool::new(false);
 
-fn swap_chain_exceeds_monitor(hwnd: HWND, width: u32, height: u32) -> bool {
-    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
-    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-    // SAFETY: `hwnd` is our window handle and `mi.cbSize` is initialized.
-    if unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi) }.as_bool() {
-        let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(0) as u32;
-        let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as u32;
-        width > mw || height > mh
-    } else {
-        false
+fn physical_monitor_size(hwnd: HWND) -> Option<(u32, u32)> {
+    use windows::Win32::Graphics::Gdi::{
+        DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST,
+        MONITORINFOEXW, MonitorFromWindow,
+    };
+    use windows::core::PCWSTR;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetThreadDpiAwarenessContext(context: isize) -> isize;
     }
+    const PER_MONITOR: isize = -4;
+
+    // SAFETY: `hwnd` is our window handle.
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let mut mi = MONITORINFOEXW::default();
+    mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    // SAFETY: `mi.monitorInfo.cbSize` is initialized and `MONITORINFOEXW` begins with `MONITORINFO`.
+    if unsafe { GetMonitorInfoW(monitor, (&raw mut mi).cast()) }.as_bool() {
+        let mut dm = DEVMODEW {
+            dmSize: size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        // SAFETY: `mi.szDevice` is null-terminated by `GetMonitorInfoW` and `dm.dmSize` is initialized.
+        if unsafe { EnumDisplaySettingsW(PCWSTR(mi.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm) }.as_bool()
+            && dm.dmPelsWidth > 0
+            && dm.dmPelsHeight > 0
+        {
+            return Some((dm.dmPelsWidth, dm.dmPelsHeight));
+        }
+    }
+    // Fallback: query physical monitor bounds under Per-Monitor V2 DPI awareness so
+    // Windows display scaling (e.g. 125%/150%) does not shrink `rcMonitor`.
+    // SAFETY: valid Win32 thread DPI context query/restore.
+    unsafe {
+        let prev = SetThreadDpiAwarenessContext(PER_MONITOR);
+        let mut fallback = MONITORINFOEXW::default();
+        fallback.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        let ok = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), (&raw mut fallback).cast())
+            .as_bool();
+        if prev != 0 {
+            SetThreadDpiAwarenessContext(prev);
+        }
+        if ok {
+            let mw = (fallback.monitorInfo.rcMonitor.right - fallback.monitorInfo.rcMonitor.left).max(0) as u32;
+            let mh = (fallback.monitorInfo.rcMonitor.bottom - fallback.monitorInfo.rcMonitor.top).max(0) as u32;
+            return (mw > 0 && mh > 0).then_some((mw, mh));
+        }
+    }
+    None
 }
 
-fn borderless_height(monitor_height: i32, oversized: bool, exact: bool, composed_opt_in: bool) -> i32 {
-    if (oversized && !exact) || composed_opt_in {
-        monitor_height.saturating_sub(1)
+fn swap_chain_exceeds_monitor(hwnd: HWND, width: u32, height: u32) -> bool {
+    physical_monitor_size(hwnd).is_some_and(|(mw, mh)| width > mw || height > mh)
+}
+
+fn borderless_height(monitor_height: i32, composed_opt_in: bool) -> i32 {
+    if composed_opt_in && monitor_height > 1 {
+        monitor_height - 1
     } else {
         monitor_height
     }
@@ -13264,7 +13321,9 @@ impl Meter {
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
         if let Some(before) = self.presented.replace(now) {
-            self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+            let us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
+            self.intervals.push(us);
+            crate::watch::note_frame_us(u64::from(us));
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
@@ -14902,18 +14961,11 @@ fn switch_borderless(hwnd: HWND) {
         SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
         let m = monitor.rcMonitor;
-        // Native-res borderless stays full monitor height so Independent Flip / VRR works.
-        // When the swap chain is oversized (unless LARP_BORDERLESS_EXACT=1) or when
-        // LARP_BORDERLESS_COMPOSED=1 is set, subtract 1px so DWM stays in Composed Flip
-        // to avoid DSC monitor No Signal blanking.
-        let exact = larp_core::switch::on("LARP_BORDERLESS_EXACT");
+        // Borderless always spans full monitor height by default (including supersampled
+        // resolutions) so Windows hides the taskbar cleanly. Only subtract 1 px when
+        // `LARP_BORDERLESS_COMPOSED=1` explicitly requests Composed Flip.
         let composed_opt_in = larp_core::switch::on("LARP_BORDERLESS_COMPOSED");
-        let borderless_h = borderless_height(
-            m.bottom - m.top,
-            SWAP_OVERSIZED.load(Ordering::Relaxed),
-            exact,
-            composed_opt_in,
-        );
+        let borderless_h = borderless_height(m.bottom - m.top, composed_opt_in);
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOP),
@@ -15081,13 +15133,11 @@ mod ram_leak_and_telemetry_tests {
     }
 
     #[test]
-    fn borderless_height_preserves_native_and_handles_oversized_or_opt_in() {
-        assert_eq!(super::borderless_height(1440, false, false, false), 1440);
-        assert_eq!(super::borderless_height(1440, false, true, false), 1440);
-        assert_eq!(super::borderless_height(1440, true, false, false), 1439);
-        assert_eq!(super::borderless_height(1440, true, true, false), 1440);
-        assert_eq!(super::borderless_height(1440, false, false, true), 1439);
-        assert_eq!(super::borderless_height(1440, true, true, true), 1439);
+    fn borderless_height_keeps_full_height_unless_composed_opt_in() {
+        assert_eq!(super::borderless_height(1440, false), 1440);
+        assert_eq!(super::borderless_height(1080, false), 1080);
+        assert_eq!(super::borderless_height(1440, true), 1439);
+        assert_eq!(super::borderless_height(0, true), 0);
     }
 
     #[test]

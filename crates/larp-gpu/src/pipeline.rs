@@ -60,10 +60,13 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
+    pub(crate) full_hash: [u8; 32],
     container: Vec<u8>,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// The indirect-light role of a compute program ([`crate::ambient`]), never cached on disk.
+    pub(crate) ambient: Option<crate::ambient::Role>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -109,9 +112,11 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
+                full_hash: *full.as_bytes(),
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
             })
         })
         .clone()
@@ -135,6 +140,13 @@ pub(crate) struct Translated {
     pub(crate) threads: Option<[u32; 3]>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
+    plan: OnceLock<Arc<host::Plan>>,
+}
+
+impl Translated {
+    pub(crate) fn plan(&self) -> Arc<host::Plan> {
+        self.plan.get_or_init(|| Arc::new(host::Plan::of(self))).clone()
+    }
 }
 
 impl Shader {
@@ -372,14 +384,17 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stores_images: false,
         threads: None,
         replaced: false,
+        plan: OnceLock::new(),
     }));
     Some(Arc::new(Shader {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
+        full_hash: [0; 32],
         container: Vec::new(),
         translated,
         quad: OnceLock::new(),
+        ambient: None,
     }))
 }
 
@@ -418,9 +433,18 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
 /// [`Translated`] of `host` and the console programs of its container.
 fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::NativeProgram>) -> Translated {
     use larp_shader::HwStage;
-    let stores = programs.is_empty() || programs.iter().any(stores);
-    let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
-    let stores_images = programs.is_empty() || programs.iter().any(stores_images);
+    let (stores, stores_by_address, stores_images) = if programs.is_empty() {
+        (true, true, true)
+    } else {
+        programs.iter().fold((false, false, false), |(s, a, im), p| {
+            if s && a && im {
+                (true, true, true)
+            } else {
+                let (ps, pa, pim) = program_store_flags(p);
+                (s || ps, a || pa, im || pim)
+            }
+        })
+    };
     let threads = programs.iter().find_map(|p| match p.io {
         larp_shader::native::StageIo::Cs(cs) => Some(cs.threads),
         _ => None,
@@ -435,7 +459,16 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
+    Translated {
+        host,
+        used,
+        stores,
+        stores_by_address,
+        stores_images,
+        threads,
+        replaced: false,
+        plan: OnceLock::new(),
+    }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -463,67 +496,53 @@ pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
 
-/// Whether a console program can store to buffer memory: it has a buffer,
-/// typed-buffer, scalar-memory, flat or global store or atomic, or code
-/// that is not all known (an instruction of those kinds outside our table,
-/// an indirect jump, code that does not decode). Stores to textures
-/// (image instructions) and to the program's own scratch memory do not
-/// count: neither reaches a buffer's host copy. After upstream #413,
-/// which leaves scalar-memory stores out and counts image stores.
-fn stores(program: &larp_shader::NativeProgram) -> bool {
+/// Returns `(stores, stores_by_address, stores_images)` for `program` in one
+/// GFX10 decode pass:
+/// - `stores`: buffer, typed-buffer, scalar-memory, flat or global store or
+///   atomic (excluding scratch), an indirect jump, or undecodable code.
+/// - `stores_by_address`: scalar-memory, flat or global store or atomic
+///   (excluding scratch), an indirect jump, or undecodable code.
+/// - `stores_images`: image store or atomic, or undecodable code.
+fn program_store_flags(program: &larp_shader::NativeProgram) -> (bool, bool, bool) {
     use larp_shader::gfx10::{Encoding, decode};
     let Ok(code) = decode(&program.code) else {
-        return true;
+        return (true, true, true);
     };
-    code.iter().any(|i| {
-        let name = i.name();
-        match i.encoding {
-            Encoding::Mubuf
-            | Encoding::Mtbuf
-            | Encoding::Smem
-            | Encoding::Flat
-            | Encoding::Global => name.is_none_or(|n| {
-                (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
-            }),
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
-        }
-    })
-}
-
-/// Whether a console program can store to a texture through unordered
-/// access: an image store or atomic, or code that does not decode. With
-/// [`stores`] these are all of a program's unordered-access writes.
-fn stores_images(program: &larp_shader::NativeProgram) -> bool {
-    use larp_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        matches!(i.encoding, Encoding::Mimg) && i.name().is_none_or(|n| n.contains("store") || n.contains("atomic"))
-    })
-}
-
-/// Whether a console program can store through a raw address (title
-/// memory by address, `memory.rs`): a flat, global or scalar-memory store
-/// or atomic, or code that is not all known. A program that reads by
-/// address and stores only through its views writes no copy of title
-/// memory by address.
-fn stores_by_address(program: &larp_shader::NativeProgram) -> bool {
-    use larp_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
+    let mut stores = false;
+    let mut stores_by_address = false;
+    let mut stores_images = false;
+    for i in &code {
         let name = i.name();
         match i.encoding {
             Encoding::Smem | Encoding::Flat | Encoding::Global => {
-                name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
+                if name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")) {
+                    stores = true;
+                    stores_by_address = true;
+                }
             }
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
+            Encoding::Mubuf | Encoding::Mtbuf => {
+                if name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")) {
+                    stores = true;
+                }
+            }
+            Encoding::Sop1 => {
+                if name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")) {
+                    stores = true;
+                    stores_by_address = true;
+                }
+            }
+            Encoding::Mimg => {
+                if name.is_none_or(|n| n.contains("store") || n.contains("atomic")) {
+                    stores_images = true;
+                }
+            }
+            _ => {}
         }
-    })
+        if stores && stores_by_address && stores_images {
+            break;
+        }
+    }
+    (stores, stores_by_address, stores_images)
 }
 
 #[repr(C)]
@@ -1086,5 +1105,131 @@ mod stream_tests {
         assert_eq!(subobject_end(8, 9, 16), None);
         assert_eq!(subobject_end(usize::MAX, 1, usize::MAX), None);
         assert_eq!(subobject_end(usize::MAX - 3, 8, usize::MAX), None);
+    }
+}
+
+#[cfg(test)]
+mod store_flags_tests {
+    use larp_shader::gfx10::{Encoding, decode};
+    use larp_shader::{HwStage, NativeProgram, native::StageIo};
+
+    use super::program_store_flags;
+
+    fn ref_stores(program: &NativeProgram) -> bool {
+        let Ok(code) = decode(&program.code) else {
+            return true;
+        };
+        code.iter().any(|i| {
+            let name = i.name();
+            match i.encoding {
+                Encoding::Mubuf | Encoding::Mtbuf | Encoding::Smem | Encoding::Flat | Encoding::Global => {
+                    name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
+                }
+                Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
+                _ => false,
+            }
+        })
+    }
+
+    fn ref_stores_by_address(program: &NativeProgram) -> bool {
+        let Ok(code) = decode(&program.code) else {
+            return true;
+        };
+        code.iter().any(|i| {
+            let name = i.name();
+            match i.encoding {
+                Encoding::Smem | Encoding::Flat | Encoding::Global => {
+                    name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
+                }
+                Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
+                _ => false,
+            }
+        })
+    }
+
+    fn ref_stores_images(program: &NativeProgram) -> bool {
+        let Ok(code) = decode(&program.code) else {
+            return true;
+        };
+        code.iter().any(|i| {
+            matches!(i.encoding, Encoding::Mimg) && i.name().is_none_or(|n| n.contains("store") || n.contains("atomic"))
+        })
+    }
+
+    fn program_of(words: &[u32]) -> NativeProgram {
+        let mut code = Vec::with_capacity(words.len() * 4);
+        for w in words {
+            code.extend_from_slice(&w.to_le_bytes());
+        }
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::None,
+            code,
+        }
+    }
+
+    #[test]
+    fn unified_store_flags_match_three_separate_checks() {
+        const S_ENDPGM: u32 = (0x17F << 23) | (0x001 << 16);
+        const S_MOV_B32: u32 = (0x17D << 23) | (0x003 << 8) | 0x80;
+        const S_SETPC_B64: u32 = (0x17D << 23) | (0x020 << 8);
+        const S_SWAPPC_B64: u32 = (0x17D << 23) | (0x021 << 8);
+
+        let mubuf_load = [(0x38 << 26) | (0x00c << 18), 0];
+        let mubuf_store = [(0x38 << 26) | (0x01c << 18), 0];
+        let mtbuf_store = [(0x3A << 26) | (0x004 << 16), 0];
+        let smem_load = [0x3D << 26, 0];
+        let smem_store = [(0x3D << 26) | (0x010 << 18), 0];
+        let smem_scratch_store = [(0x3D << 26) | (0x015 << 18), 0];
+        let global_load = [(0x37 << 26) | (2 << 14) | (0x00c << 18), 0];
+        let global_store = [(0x37 << 26) | (2 << 14) | (0x01c << 18), 0];
+        let scratch_store = [(0x37 << 26) | (1 << 14) | (0x01c << 18), 0];
+        let mimg_load = [0x3C << 26, 0];
+        let mimg_store = [(0x3C << 26) | (0x008 << 18), 0];
+        let unknown_mubuf = [(0x38 << 26) | (0x07f << 18), 0];
+        let unknown_mimg = [(0x3C << 26) | (0x07f << 18), 0];
+
+        let samples: &[(&[u32], (bool, bool, bool))] = &[
+            (&[S_MOV_B32, S_ENDPGM], (false, false, false)),
+            (&[mubuf_load[0], mubuf_load[1], S_ENDPGM], (false, false, false)),
+            (&[mubuf_store[0], mubuf_store[1], S_ENDPGM], (true, false, false)),
+            (&[mtbuf_store[0], mtbuf_store[1], S_ENDPGM], (true, false, false)),
+            (&[smem_load[0], smem_load[1], S_ENDPGM], (false, false, false)),
+            (&[smem_store[0], smem_store[1], S_ENDPGM], (true, true, false)),
+            (&[smem_scratch_store[0], smem_scratch_store[1], S_ENDPGM], (false, false, false)),
+            (&[global_load[0], global_load[1], S_ENDPGM], (false, false, false)),
+            (&[global_store[0], global_store[1], S_ENDPGM], (true, true, false)),
+            (&[scratch_store[0], scratch_store[1], S_ENDPGM], (false, false, false)),
+            (&[mimg_load[0], mimg_load[1], S_ENDPGM], (false, false, false)),
+            (&[mimg_store[0], mimg_store[1], S_ENDPGM], (false, false, true)),
+            (&[mubuf_store[0], mubuf_store[1], mimg_store[0], mimg_store[1], S_ENDPGM], (true, false, true)),
+            (&[S_SETPC_B64], (true, true, false)),
+            (&[S_SWAPPC_B64, S_ENDPGM], (true, true, false)),
+            (&[unknown_mubuf[0], unknown_mubuf[1], S_ENDPGM], (true, false, false)),
+            (&[unknown_mimg[0], unknown_mimg[1], S_ENDPGM], (false, false, true)),
+            // Truncated / undecodable (runs past end without s_endpgm)
+            (&[S_MOV_B32], (true, true, true)),
+        ];
+
+        for &(words, expected) in samples {
+            let prog = program_of(words);
+            let actual = program_store_flags(&prog);
+            let reference = (ref_stores(&prog), ref_stores_by_address(&prog), ref_stores_images(&prog));
+            assert_eq!(actual, reference, "mismatch for {words:x?}");
+            assert_eq!(actual, expected, "unexpected flags for {words:x?}");
+        }
+
+        // Unaligned byte length -> decode error -> (true, true, true).
+        let mut unaligned = program_of(&[S_ENDPGM]);
+        unaligned.code.push(0);
+        assert_eq!(program_store_flags(&unaligned), (true, true, true));
+        assert_eq!(
+            program_store_flags(&unaligned),
+            (ref_stores(&unaligned), ref_stores_by_address(&unaligned), ref_stores_images(&unaligned))
+        );
     }
 }

@@ -79,6 +79,8 @@
     "look.start.ds_triggers.label": "Gatilhos adaptáveis do DualSense",
     "look.start.fixed": "Definido pelo ambiente ou pela linha de comando: não é alterado aqui.",
     "look.start.fixed_by": "Definido por {0}: a escolha do menu não é usada.",
+    "look.start.hdr.about": "Ativa a saída HDR10 nativa. Requer uma tela compatível com HDR e o HDR ativado no Windows; entra em vigor ao reiniciar o jogo.",
+    "look.start.hdr.label": "Saída HDR",
     "look.start.invert_y.about": "Mover o mouse para frente olha para baixo.",
     "look.start.invert_y.label": "Inverter eixo Y do mouse",
     "look.start.mfg_unlocker.about": "Carrega o desbloqueador de geração de múltiplos quadros da pasta de mods, para placas sem a geração de múltiplos quadros do DLSS.",

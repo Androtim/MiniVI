@@ -79,6 +79,8 @@
     "look.start.ds_triggers.label": "DualSense 自适应扳机",
     "look.start.fixed": "已由环境变量或命令行固定：此处不更改。",
     "look.start.fixed_by": "已由 {0} 固定：不使用菜单中的选择。",
+    "look.start.hdr.about": "启用原生 HDR10 输出。需要支持 HDR 的显示器，并在 Windows 中开启 HDR；重新启动游戏后生效。",
+    "look.start.hdr.label": "HDR 输出",
     "look.start.invert_y.about": "向前移动鼠标会向下看。",
     "look.start.invert_y.label": "反转鼠标 Y 轴",
     "look.start.mfg_unlocker.about": "从 mods 文件夹加载多帧生成解锁器，用于不支持 DLSS 多帧生成的显卡。",

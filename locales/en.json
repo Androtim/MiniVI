@@ -79,6 +79,8 @@
     "look.start.ds_triggers.label": "DualSense adaptive triggers",
     "look.start.fixed": "Fixed by the environment or the command line: not changed here.",
     "look.start.fixed_by": "Fixed by {0}: the menu’s choice is not used.",
+    "look.start.hdr.about": "Enables native HDR10 output. Requires an HDR-capable display and HDR enabled in Windows; takes effect after restarting the game.",
+    "look.start.hdr.label": "HDR output",
     "look.start.invert_y.about": "Moving the mouse forward looks down.",
     "look.start.invert_y.label": "Invert mouse Y axis",
     "look.start.mfg_unlocker.about": "Loads the multi-frame generation unlocker from the mods folder, for cards without DLSS multi-frame generation.",

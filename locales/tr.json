@@ -79,6 +79,8 @@
     "look.start.ds_triggers.label": "DualSense uyarlanabilir tetikleri",
     "look.start.fixed": "Ortam veya komut satırı tarafından sabitlendi: burada değiştirilmez.",
     "look.start.fixed_by": "{0} ile sabitlendi: menü seçimi kullanılmaz.",
+    "look.start.hdr.about": "Yerel HDR10 çıkışını etkinleştirir. HDR destekli ekran ve Windows'ta açık HDR gerekir; değişiklik oyun yeniden başlatıldığında geçerli olur.",
+    "look.start.hdr.label": "HDR çıkışı",
     "look.start.invert_y.about": "Fareyi ileri itmek aşağı bakar.",
     "look.start.invert_y.label": "Fare Y eksenini ters çevir",
     "look.start.mfg_unlocker.about": "Mods klasöründen çoklu kare üretimi kilit açıcıyı yükler; DLSS çoklu kare üretimi olmayan kartlar için.",

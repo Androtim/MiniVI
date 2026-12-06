@@ -399,6 +399,20 @@ pub(crate) fn record_copy_sync(list: &ID3D12GraphicsCommandList, after: bool) {
     record_on(list, &[Global { sync, access: [ACCESS_COMMON, ACCESS_COMMON] }], &[]);
 }
 
+/// One `Barrier` call of a global compute UAV sync (`SYNC_COMPUTE_SHADING`
+/// -> `SYNC_COMPUTE_SHADING`, `ACCESS_UNORDERED_ACCESS` ->
+/// `ACCESS_UNORDERED_ACCESS`) into `list`.
+pub(crate) fn compute_uav_sync(list: &HostList) {
+    record(
+        &list.list7,
+        &[Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+        }],
+        &[],
+    );
+}
+
 fn record_on(list: &ID3D12GraphicsCommandList, globals: &[Global], textures: &[Texture]) {
     match list.cast::<ID3D12GraphicsCommandList7>() {
         Ok(list7) => record(&list7, globals, textures),

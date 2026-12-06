@@ -79,6 +79,8 @@
     "look.start.ds_triggers.label": "Gatillos adaptativos del DualSense",
     "look.start.fixed": "Fijado por el entorno o la línea de órdenes: aquí no se cambia.",
     "look.start.fixed_by": "Fijado por {0}: no se usa la elección del menú.",
+    "look.start.hdr.about": "Activa la salida HDR10 nativa. Requiere una pantalla compatible con HDR y HDR activado en Windows; se aplica al reiniciar el juego.",
+    "look.start.hdr.label": "Salida HDR",
     "look.start.invert_y.about": "Mover el ratón hacia delante mira hacia abajo.",
     "look.start.invert_y.label": "Invertir el eje Y del ratón",
     "look.start.mfg_unlocker.about": "Carga el desbloqueador de generación multifotograma de la carpeta mods, para tarjetas sin generación multifotograma de DLSS.",

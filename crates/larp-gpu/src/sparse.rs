@@ -221,7 +221,7 @@ fn tier(device: &ID3D12Device) -> i32 {
     // drives at every chunk map/unmap. Whole buffers take no such path.
     let no_sparse = match std::env::var("LARP_WINE_NO_SPARSE") {
         Ok(v) => v != "0",
-        Err(_) => crate::host::on_wine(),
+        Err(_) => crate::host::on_wine() && !crate::host::host().is_some_and(|h| h.is_amd()),
     };
     if tier >= D3D12_TILED_RESOURCES_TIER_1.0 && no_sparse {
         tracing::warn!(

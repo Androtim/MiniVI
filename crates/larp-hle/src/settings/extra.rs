@@ -73,6 +73,7 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("windowed", "look.display.windowed"), ("borderless", "look.display.borderless")],
         first: Some("LARP_DISPLAY_MODE"),
     },
+    Start { key: "hdr", store: Store::Menu, values: OFF_ON, first: Some("LARP_HDR") },
     Start { key: "stretch", store: Store::Menu, values: OFF_ON, first: Some("LARP_STRETCH") },
     Start {
         key: "stream_budget",
@@ -328,6 +329,17 @@ mod tests {
         assert_eq!(controls_value_in(text, "invert_y").as_deref(), Some("0"));
         assert_eq!(controls_value_in(text, "wheel_invert").as_deref(), Some("1"));
         assert_eq!(controls_value_in(text, "vehicle_auto_center"), None);
+    }
+
+    #[test]
+    fn hdr_is_a_persistent_start_option() {
+        let hdr = STARTS
+            .iter()
+            .find(|o| o.key == "hdr")
+            .expect("HDR start option");
+        assert_eq!(hdr.store, Store::Menu);
+        assert_eq!(hdr.values, OFF_ON);
+        assert_eq!(hdr.first, Some("LARP_HDR"));
     }
 
     #[test]

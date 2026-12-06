@@ -79,6 +79,8 @@
     "look.start.ds_triggers.label": "DualSense 自適應扳機",
     "look.start.fixed": "已由環境變數或命令列固定：此處不變更。",
     "look.start.fixed_by": "已由 {0} 固定：不使用選單中的選擇。",
+    "look.start.hdr.about": "啟用原生 HDR10 輸出。需要支援 HDR 的顯示器，並在 Windows 中開啟 HDR；重新啟動遊戲後生效。",
+    "look.start.hdr.label": "HDR 輸出",
     "look.start.invert_y.about": "向前移動滑鼠會向下看。",
     "look.start.invert_y.label": "反轉滑鼠 Y 軸",
     "look.start.mfg_unlocker.about": "從 mods 資料夾載入多影格生成解鎖器，用於不支援 DLSS 多影格生成的顯示卡。",
