@@ -36,9 +36,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 #[derive(Parser)]
 #[command(
-    name = "MiniVI",
-    version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("MINIVI_GIT_SHA"), ")"),
-    about = "MiniVI v2.0 — Windows Direct3D 12 console compatibility runtime"
+    name = "MiniXS",
+    version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("MINIXS_GIT_SHA"), ")"),
+    about = "MiniXS v2.0.0 - Windows Direct3D 12 console compatibility runtime"
 )]
 struct Cli {
     /// Display language (e.g. en, de, fr, es, pl, pt-BR, tr, zh-CN, zh-TW, auto).
@@ -144,7 +144,7 @@ enum Command {
     /// Launch a title with MiniVI-Launcher / GTAVI-Bench CLI flags and `VICTORY_*` compatibility.
     Play(play::PlayArgs),
     /// Download and install Microsoft Direct3D 12 Agility SDK 1.620.2 (`D3D12Core.dll` and
-    /// `d3d12SDKLayers.dll`) into `D3D12\` beside `MiniVI.exe`.
+    /// `d3d12SDKLayers.dll`) into `D3D12\` beside `MiniXS.exe`.
     GetD3d12 {
         /// Optional destination folder override (defaults to `<exe_dir>\D3D12`).
         #[arg(long, value_name = "PATH")]
@@ -204,7 +204,7 @@ enum Command {
         /// Remove the "Larp (shader heap)" profile (requires Administrator).
         #[arg(long)]
         remove: bool,
-        /// Extra executable names to include alongside `larp.exe`.
+        /// Extra executable names to include alongside `MiniXS.exe`, `MiniVI.exe`, and `larp.exe`.
         #[arg(long = "exe", value_name = "EXE")]
         exes: Vec<String>,
     },
@@ -401,47 +401,47 @@ mod tests {
     #[test]
     fn native_and_compat_subcommands_parse() {
         assert!(matches!(
-            Cli::try_parse_from(["MiniVI", "run", "title.exe", "--execute"]).map(|c| c.command),
+            Cli::try_parse_from(["MiniXS", "run", "title.exe", "--execute"]).map(|c| c.command),
             Ok(Command::Run { .. })
         ));
         assert!(matches!(
-            Cli::try_parse_from(["MiniVI", "shaders", "shaders_dir"]).map(|c| c.command),
+            Cli::try_parse_from(["MiniXS", "shaders", "shaders_dir"]).map(|c| c.command),
             Ok(Command::Translate { .. })
         ));
         assert!(matches!(
-            Cli::try_parse_from(["MiniVI", "translate", "shaders_dir"]).map(|c| c.command),
+            Cli::try_parse_from(["MiniXS", "translate", "shaders_dir"]).map(|c| c.command),
             Ok(Command::Translate { .. })
         ));
         assert!(matches!(
-            Cli::try_parse_from(["MiniVI", "play", "title.exe", "--series-s"]).map(|c| c.command),
+            Cli::try_parse_from(["MiniXS", "play", "title.exe", "--series-s"]).map(|c| c.command),
             Ok(Command::Play(_))
         ));
         assert!(matches!(
-            Cli::try_parse_from(["MiniVI", "get-d3d12"]).map(|c| c.command),
+            Cli::try_parse_from(["MiniXS", "get-d3d12"]).map(|c| c.command),
             Ok(Command::GetD3d12 { dir: None })
         ));
         assert!(matches!(
-            Cli::try_parse_from(["MiniVI", "get-d3d12", "--dir", "custom"]).map(|c| c.command),
+            Cli::try_parse_from(["MiniXS", "get-d3d12", "--dir", "custom"]).map(|c| c.command),
             Ok(Command::GetD3d12 { dir: Some(_) })
         ));
         assert!(matches!(
-            Cli::try_parse_from(["MiniVI", "get-dlss"]).map(|c| c.command),
+            Cli::try_parse_from(["MiniXS", "get-dlss"]).map(|c| c.command),
             Ok(Command::GetDlss { dir: None })
         ));
         assert!(matches!(
-            Cli::try_parse_from(["MiniVI", "get-fsr"]).map(|c| c.command),
+            Cli::try_parse_from(["MiniXS", "get-fsr"]).map(|c| c.command),
             Ok(Command::GetFsr { dir: None })
         ));
         assert!(matches!(
-            Cli::try_parse_from(["MiniVI", "get-mfg"]).map(|c| c.command),
+            Cli::try_parse_from(["MiniXS", "get-mfg"]).map(|c| c.command),
             Ok(Command::GetMfg { dir: None })
         ));
         assert!(matches!(
-            Cli::try_parse_from(["MiniVI", "preload", "game_dir"]).map(|c| c.command),
+            Cli::try_parse_from(["MiniXS", "preload", "game_dir"]).map(|c| c.command),
             Ok(Command::Preload { .. })
         ));
         assert!(matches!(
-            Cli::try_parse_from(["MiniVI", "warm", "--used"]).map(|c| c.command),
+            Cli::try_parse_from(["MiniXS", "warm", "--used"]).map(|c| c.command),
             Ok(Command::Warm { used: true, .. })
         ));
     }

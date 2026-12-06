@@ -11,10 +11,10 @@
 | `larp.exe nv-profile --mb 2048` *(or `1024`)* | Creates/updates the `"Larp (shader heap)"` NVIDIA driver profile (run from **Administrator** PowerShell/CMD). |
 | `larp.exe nv-profile --remove` | Removes the `"Larp (shader heap)"` NVIDIA profile (requires Administrator). |
 | `larp.exe zip-logs` | Bundles `logs/*.log`, `options.ini`, `controls.ini`, `crashes.log`, and `settings.ini` into `Larp\logs\larp-logs-<timestamp>.zip` with your Windows username stripped out. |
-| `MiniVI.exe get-d3d12 [--dir <PATH>]` | Downloads and installs Microsoft Direct3D 12 Agility SDK `1.620.2` (`D3D12Core.dll` + `d3d12SDKLayers.dll`) into `<exe_dir>\D3D12\`. |
-| `MiniVI.exe get-dlss [--dir <PATH>]` | Downloads NVIDIA Streamline `v2.14.16` + DLSS / DLSS-G DLLs into `%LOCALAPPDATA%\victory\nvidia-sdk\Streamline\bin\x64`. |
-| `MiniVI.exe get-fsr [--dir <PATH>]` | Downloads AMD FidelityFX SDK `v2.4.0` DX12 DLLs into `%LOCALAPPDATA%\victory\amd-fidelityfx`. |
-| `MiniVI.exe get-mfg [--dir <PATH>]` | Downloads MFG Unlocker `v1.7.2` into `%LOCALAPPDATA%\victory\mfg-unlocker`. |
+| `MiniXS.exe get-d3d12 [--dir <PATH>]` | Downloads and installs Microsoft Direct3D 12 Agility SDK `1.620.2` (`D3D12Core.dll` + `d3d12SDKLayers.dll`) into `<exe_dir>\D3D12\`. |
+| `MiniXS.exe get-dlss [--dir <PATH>]` | Downloads NVIDIA Streamline `v2.14.16` + DLSS / DLSS-G DLLs into `%LOCALAPPDATA%\victory\nvidia-sdk\Streamline\bin\x64`. |
+| `MiniXS.exe get-fsr [--dir <PATH>]` | Downloads AMD FidelityFX SDK `v2.4.0` DX12 DLLs into `%LOCALAPPDATA%\victory\amd-fidelityfx`. |
+| `MiniXS.exe get-mfg [--dir <PATH>]` | Downloads MFG Unlocker `v1.7.2` into `%LOCALAPPDATA%\victory\mfg-unlocker`. |
 | `larp.exe config` | Displays active `LARP_GAME_DIR`, `LARP_CACHE_DIR`, and `LARP_DATA_DIR` paths. |
 
 ---

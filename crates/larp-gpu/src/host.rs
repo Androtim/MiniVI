@@ -10553,7 +10553,7 @@ impl Host {
                     .ok()
                     .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
                     .filter(|n| !n.is_empty())
-                    .unwrap_or_else(|| "MiniVI.exe".to_owned());
+                    .unwrap_or_else(|| "MiniXS.exe".to_owned());
                 text.push_str(&format!(
                     "; no list was in flight and no page fault: the device was removed outside our command \
                      lists (on NVIDIA check the shader heap: {exe} nv-profile)",
@@ -13817,7 +13817,7 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | MiniVI {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        let text = format!(" | MiniXS {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,

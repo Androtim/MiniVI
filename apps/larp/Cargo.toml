@@ -12,7 +12,7 @@ name = "larp"
 path = "src/lib.rs"
 
 [[bin]]
-name = "MiniVI"
+name = "MiniXS"
 path = "src/main.rs"
 
 [[bin]]

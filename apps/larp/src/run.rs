@@ -619,7 +619,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         let own = std::env::current_exe()
             .ok()
             .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-            .unwrap_or_else(|| "MiniVI.exe".to_owned());
+            .unwrap_or_else(|| "MiniXS.exe".to_owned());
         larp_hle::settings::shader_heap_is(crate::nvprofile::query_heap_mb(&own));
     }
     let Ok(cfg) = larp_core::Config::load() else { return (stream, card) };

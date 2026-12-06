@@ -946,6 +946,12 @@ pub(crate) fn list() -> Vec<Listed> {
 }
 
 #[cfg(test)]
+fn created_test_turn() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    TURN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
 #[path = "created/tests.rs"]
 mod registration_tests;
 
@@ -1032,6 +1038,7 @@ mod tests {
 
     #[test]
     fn selective_used_flush_persists_without_forcing_catalog_and_keeps_seeded_separate() {
+        let _turn = created_test_turn();
         let dir = registration_tests::TestDir::new();
         seed_used(["aaaa1111aaaa1111aaaa1111aaaa1111"]);
         assert!(is_seeded_used("aaaa1111aaaa1111aaaa1111aaaa1111"));

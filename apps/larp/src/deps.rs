@@ -1,4 +1,4 @@
-//! Dependency fetchers and launcher compatibility helpers for `MiniVI.exe`:
+//! Dependency fetchers and launcher compatibility helpers for `MiniXS.exe`:
 //! - `get-d3d12`: Microsoft Direct3D 12 Agility SDK `1.620.2` (`D3D12Core.dll` +
 //!   `d3d12SDKLayers.dll`) into `<exe_dir>\D3D12\` (or `--dir <path>`).
 //! - `get-dlss`: NVIDIA Streamline `v2.14.16` + DLSS/DLSS-G DLLs into
@@ -148,7 +148,7 @@ function Test-NvidiaDllSignature([string]$Path, [string]$DisplayName) {
 
 function Get-Range([string]$SrcUrl, [long]$First, [long]$Last) {
     $q = [Net.HttpWebRequest]::Create($SrcUrl)
-    $q.UserAgent = 'MiniVI-get-dlss'
+    $q.UserAgent = 'MiniXS-get-dlss'
     $q.AddRange($First, $Last)
     $r = $q.GetResponse()
     try {
@@ -160,7 +160,7 @@ function Get-Range([string]$SrcUrl, [long]$First, [long]$Last) {
 }
 
 function Get-FromZip([string]$SrcUrl, [string]$WantRegex) {
-    $h = [Net.HttpWebRequest]::Create($SrcUrl); $h.Method = 'HEAD'; $h.UserAgent = 'MiniVI-get-dlss'
+    $h = [Net.HttpWebRequest]::Create($SrcUrl); $h.Method = 'HEAD'; $h.UserAgent = 'MiniXS-get-dlss'
     $r = $h.GetResponse(); $real = $r.ResponseUri.AbsoluteUri; $length = $r.ContentLength; $r.Close()
     $tailLen = [Math]::Min($length, 2MB)
     $tail = Get-Range $real ($length - $tailLen) ($length - 1)
@@ -236,7 +236,7 @@ try {
 
 if (@($dlls | Where-Object { -not (Test-Path (Join-Path $BinDir $_)) })) {
     Write-Host "Downloading full Streamline SDK archive (~263 MB)..."
-    $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ("minivi-sl-" + [Guid]::NewGuid().ToString('N'))
+    $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ("minixs-sl-" + [Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Force $tempRoot | Out-Null
     try {
         $zipPath = Join-Path $tempRoot "streamline-sdk-$tag.zip"
@@ -416,7 +416,7 @@ pub fn resolve_d3d12_dir(override_dir: Option<&Path>) -> Result<PathBuf> {
     if let Some(dir) = override_dir {
         return Ok(dir.to_path_buf());
     }
-    let exe = std::env::current_exe().context("determining current MiniVI.exe path")?;
+    let exe = std::env::current_exe().context("determining current MiniXS.exe path")?;
     let exe_dir = exe.parent().context("current executable has no parent folder")?;
     Ok(exe_dir.join("D3D12"))
 }
@@ -463,7 +463,7 @@ fn run_powershell_script(tag: &str, script_body: &str, ps_args: &[(&str, &Path)]
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     let _ = std::io::stdout().flush();
-    let script_path = std::env::temp_dir().join(format!("minivi-{tag}-{}.ps1", std::process::id()));
+    let script_path = std::env::temp_dir().join(format!("minixs-{tag}-{}.ps1", std::process::id()));
     std::fs::write(&script_path, script_body)
         .with_context(|| format!("writing temporary script {}", script_path.display()))?;
 
@@ -489,10 +489,10 @@ fn run_powershell_script(tag: &str, script_body: &str, ps_args: &[(&str, &Path)]
 
 #[cfg(not(windows))]
 fn run_powershell_script(tag: &str, _script_body: &str, _ps_args: &[(&str, &Path)]) -> Result<()> {
-    anyhow::bail!("`MiniVI {tag}` downloads Windows runtime binaries and requires Windows")
+    anyhow::bail!("`MiniXS {tag}` downloads Windows runtime binaries and requires Windows")
 }
 
-/// `MiniVI.exe get-d3d12`: installs Agility SDK `1.620.2` (`D3D12Core.dll` and
+/// `MiniXS.exe get-d3d12`: installs Agility SDK `1.620.2` (`D3D12Core.dll` and
 /// `d3d12SDKLayers.dll`) into `<exe_dir>\D3D12\` (or `--dir <path>`).
 pub fn get_d3d12(dir: Option<PathBuf>) -> Result<()> {
     let target = resolve_d3d12_dir(dir.as_deref())?;
@@ -506,7 +506,7 @@ pub fn get_d3d12(dir: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-/// `MiniVI.exe get-dlss`: installs NVIDIA Streamline `v2.14.16` + DLSS/DLSS-G DLLs.
+/// `MiniXS.exe get-dlss`: installs NVIDIA Streamline `v2.14.16` + DLSS/DLSS-G DLLs.
 pub fn get_dlss(dir: Option<PathBuf>) -> Result<()> {
     let (bin_dir, lic_dir) = resolve_dlss_dirs(dir.as_deref())?;
     run_powershell_script(
@@ -522,7 +522,7 @@ pub fn get_dlss(dir: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-/// `MiniVI.exe get-fsr`: installs AMD FidelityFX SDK `v2.4.0` DX12 DLLs.
+/// `MiniXS.exe get-fsr`: installs AMD FidelityFX SDK `v2.4.0` DX12 DLLs.
 pub fn get_fsr(dir: Option<PathBuf>) -> Result<()> {
     let target = resolve_fsr_dir(dir.as_deref())?;
     run_powershell_script("get-fsr", FETCH_FSR_PS1, &[("-To", &target)])?;
@@ -535,7 +535,7 @@ pub fn get_fsr(dir: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-/// `MiniVI.exe get-mfg`: installs MFG Unlocker `v1.7.2`.
+/// `MiniXS.exe get-mfg`: installs MFG Unlocker `v1.7.2`.
 pub fn get_mfg(dir: Option<PathBuf>) -> Result<()> {
     let target = resolve_mfg_dir(dir.as_deref())?;
     run_powershell_script("get-mfg", FETCH_MFG_PS1, &[("-To", &target)])?;
@@ -547,22 +547,22 @@ pub fn get_mfg(dir: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-/// `MiniVI.exe preload`: compatibility entry point for launcher/CLI preload actions.
+/// `MiniXS.exe preload`: compatibility entry point for launcher/CLI preload actions.
 pub fn preload(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     crate::translate::run(paths, false, false, false, jobs)?;
     println!(
-        "Note: MiniVI v2.0 caches compiled GPU pipeline blobs automatically on demand \
-         (use `MiniVI.exe play --preload` to warm known pipelines and exit)."
+        "Note: MiniXS v2.0.0 caches compiled GPU pipeline blobs automatically on demand \
+         (use `MiniXS.exe play --preload` to warm known pipelines and exit)."
     );
     Ok(())
 }
 
-/// `MiniVI.exe warm`: compatibility no-op for `MiniVI-Launcher` v1 upgrade migrations.
+/// `MiniXS.exe warm`: compatibility no-op for `MiniVI-Launcher` v1 upgrade migrations.
 pub fn warm(used: bool) -> Result<()> {
     if used {
-        println!("MiniVI v2.0 caches individual GPU pipeline blobs automatically on demand; `warm --used` is not required.");
+        println!("MiniXS v2.0.0 caches individual GPU pipeline blobs automatically on demand; `warm --used` is not required.");
     } else {
-        println!("MiniVI v2.0 caches individual GPU pipeline blobs automatically on demand; `warm` is not required.");
+        println!("MiniXS v2.0.0 caches individual GPU pipeline blobs automatically on demand; `warm` is not required.");
     }
     Ok(())
 }

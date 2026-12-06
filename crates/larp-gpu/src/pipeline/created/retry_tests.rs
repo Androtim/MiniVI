@@ -58,6 +58,7 @@ fn check_containers(bytes: &[u8], expected: &[&Arc<Shader>]) -> u64 {
 
 #[test]
 fn retry_replaces_a_partial_shader_write_before_publishing_recipes() {
+    let _turn = created_test_turn();
     let scratch = TestDir::new();
     let dir = scratch.0.as_path();
     let existing = super::super::shader("compute", b"already committed shader");

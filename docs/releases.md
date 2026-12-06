@@ -11,9 +11,9 @@ Releases are published on [GitHub Releases](https://github.com/Androtim/MiniVI/r
 
 ## Single-File Binary & Optional Companions
 
-`MiniVI.exe` embeds compiled replacement shaders (`shader-replace`) directly inside the executable, so no separate `shader-replace\` folder is required at runtime.
+`MiniXS.exe` embeds compiled replacement shaders (`shader-replace`) directly inside the executable, so no separate `shader-replace\` folder is required at runtime.
 
-Runtime companion folders beside `MiniVI.exe` (typically managed by **[MiniVI-Launcher](https://github.com/Androtim/MiniVI-Launcher/releases/latest)**):
+Runtime companion folders beside `MiniXS.exe` (typically managed by **[MiniVI-Launcher](https://github.com/Androtim/MiniVI-Launcher/releases/latest)**):
 - `D3D12\D3D12Core.dll` (Direct3D 12 Agility SDK 1.620.2)
 - `dlss\` / `fsr\` (optional host upscaler / frame-generation DLLs)
 
@@ -23,7 +23,7 @@ Updating GPU drivers or changing crates that affect DXIL translation (`crates/la
 
 ## Verifying a Download
 
-Every release publishes `MiniVI.exe.sha256` alongside `MiniVI.exe`:
+Every release publishes `MiniXS.exe.sha256` alongside `MiniXS.exe`:
 ```powershell
-Get-FileHash .\MiniVI.exe -Algorithm SHA256
+Get-FileHash .\MiniXS.exe -Algorithm SHA256
 ```

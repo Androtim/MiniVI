@@ -4566,13 +4566,13 @@ impl State {
         };
         let image = image_cand.and_then(|(d, slot, offset, table, _, view)| {
             let h = self.ambient_table_handle(list, heap_key, host_heap, staged_here, slot, offset, table, &view)?;
-            Some((d, h))
+            Some((d, h, (slot, offset)))
         });
         let depth = match role {
             Role::Radiance | Role::Air | Role::Alpha => image,
             Role::Resolve | Role::Miss => depth_cand.and_then(|(d, slot, offset, table, _, view)| {
                 let h = self.ambient_table_handle(list, heap_key, host_heap, staged_here, slot, offset, table, &view)?;
-                Some((d, h))
+                Some((d, h, (slot, offset)))
             }),
         };
         let without_depth = |of: &D3D12_RESOURCE_DESC, image: D3D12_GPU_DESCRIPTOR_HANDLE| {
@@ -4581,9 +4581,9 @@ impl State {
                 && of.Format.0 == 26
                 && crate::ambient::without_depth(list, image, [of.Width as u32, of.Height])
         };
-        let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
+        let (Some((of, image, image_at)), Some((seen, depth, depth_at))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");
-            let bound = image.is_some_and(|(of, image)| without_depth(&of, image));
+            let bound = image.is_some_and(|(of, image, _)| without_depth(&of, image));
             if role == Role::Miss {
                 crate::ambient::note_miss(if bound { MissNote::Bound } else { MissNote::NotReady });
                 if let Some(tables) = miss_held {
@@ -4627,9 +4627,12 @@ impl State {
             }
             return false;
         }
-        let stencil = stencil_cand.and_then(|(_, slot, offset, table, _, view)| {
-            self.ambient_table_handle(list, heap_key, host_heap, staged_here, slot, offset, table, &view)
+        let stencil_resolved = stencil_cand.and_then(|(_, slot, offset, table, _, view)| {
+            let h = self.ambient_table_handle(list, heap_key, host_heap, staged_here, slot, offset, table, &view)?;
+            Some((h, (slot, offset)))
         });
+        let stencil = stencil_resolved.map(|(h, _)| h);
+        let stencil_at = stencil_resolved.map(|(_, at)| at);
         let ran = crate::ambient::after(list, role, &Views {
             image,
             depth,
@@ -4637,6 +4640,9 @@ impl State {
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
             depth_size: [seen.Width as u32, seen.Height],
+            image_at,
+            depth_at,
+            stencil_at,
         });
         if ran && role == Role::Miss {
             crate::ambient::note_miss(MissNote::Ran(layer));

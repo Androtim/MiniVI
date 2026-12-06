@@ -1,7 +1,7 @@
 //! Exports the two data symbols the D3D12 loader reads to pick the Agility
 //! SDK's runtime (`src/agility.rs`), embeds git metadata, compiles the
 //! replacement shaders into `target/shader-replace/`, and generates the embedded
-//! `shader-replace` table in `OUT_DIR` so `MiniVI.exe` runs single-file.
+//! `shader-replace` table in `OUT_DIR` so `MiniXS.exe` runs single-file.
 //!
 //! An adjacent `shader-replace\` folder on disk (or `LARP_SHADER_REPLACE`)
 //! still overrides the embedded table when present.
@@ -16,6 +16,7 @@ use std::time::SystemTime;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=agility-gnu.def");
+    println!("cargo:rerun-if-env-changed=MINIXS_GIT_SHA");
     println!("cargo:rerun-if-env-changed=MINIVI_GIT_SHA");
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV");
     if target_env.as_deref() == Ok("msvc") {
@@ -43,9 +44,14 @@ fn emit_git_sha() {
     if git_head.exists() {
         println!("cargo:rerun-if-changed={}", git_head.display());
     }
-    let sha = std::env::var("MINIVI_GIT_SHA")
+    let sha = std::env::var("MINIXS_GIT_SHA")
         .ok()
         .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("MINIVI_GIT_SHA")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
         .or_else(|| {
             Command::new("git")
                 .args(["rev-parse", "--short=7", "HEAD"])
@@ -57,6 +63,7 @@ fn emit_git_sha() {
                 .filter(|s| !s.is_empty())
         })
         .unwrap_or_else(|| "dev".to_owned());
+    println!("cargo:rustc-env=MINIXS_GIT_SHA={sha}");
     println!("cargo:rustc-env=MINIVI_GIT_SHA={sha}");
 }
 

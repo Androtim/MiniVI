@@ -62,8 +62,8 @@ jobs:
       - name: Policy check
         run: cargo xtask policy
 
-      - name: Build plain release MiniVI.exe
-        run: cargo build --release --locked --bin MiniVI
+      - name: Build plain release MiniXS.exe
+        run: cargo build --release --locked --bin MiniXS
 
       - name: Verify PE32+ exports, standard Windows imports, and SHA-256
         shell: pwsh
@@ -71,7 +71,7 @@ jobs:
           $script = @'
           import hashlib, pathlib, struct
 
-          path = pathlib.Path("target/release/MiniVI.exe")
+          path = pathlib.Path("target/release/MiniXS.exe")
           data = path.read_bytes()
           pe = struct.unpack_from("<I", data, 0x3C)[0]
           assert data[pe:pe + 4] == b"PE\0\0", "invalid PE signature"
@@ -140,8 +140,8 @@ jobs:
               cursor += 20
 
           digest = hashlib.sha256(data).hexdigest()
-          pathlib.Path("MiniVI.exe.sha256").write_text(f"{digest}  MiniVI.exe\n", encoding="utf-8")
-          print(f"Verified MiniVI.exe ({len(data)} bytes) D3D12SDKVersion={sdk_ver} SHA-256: {digest}")
+          pathlib.Path("MiniXS.exe.sha256").write_text(f"{digest}  MiniXS.exe\n", encoding="utf-8")
+          print(f"Verified MiniXS.exe ({len(data)} bytes) D3D12SDKVersion={sdk_ver} SHA-256: {digest}")
           print(f"Exports: {sorted(exports)}")
           print(f"Imports ({len(imports)}): {sorted(set(imports))}")
           '@
@@ -169,7 +169,7 @@ jobs:
           $draft = $releases | Where-Object { $_.tag_name -eq $tag -and $_.draft -eq $true } | Select-Object -First 1
           if ($draft) {
             Write-Host "Found draft release $($draft.id) for $tag (prerelease=$isPrerelease); uploading assets and publishing atomically."
-            gh release upload $tag target/release/MiniVI.exe MiniVI.exe.sha256 --clobber
+            gh release upload $tag target/release/MiniXS.exe MiniXS.exe.sha256 --clobber
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $editArgs = @('release', 'edit', $tag, '--draft=false')
             if ($isPrerelease) {
@@ -186,17 +186,17 @@ jobs:
             exit 0
           }
           $notes = @'
-          ### MiniVI __TAG__
+          ### MiniXS __TAG__
 
           Recommended GUI launcher: **[MiniVI-Launcher](https://github.com/Androtim/MiniVI-Launcher/releases/latest)** (one-click updates, GPU/VRAM-aware defaults, guided dependency setup, and telemetry logs).
 
-          #### CLI Usage (`MiniVI.exe`)
+          #### CLI Usage (`MiniXS.exe`)
           ```powershell
-          # Single-file binary with embedded replacement shaders (place Agility SDK D3D12\D3D12Core.dll beside MiniVI.exe)
-          .\MiniVI.exe play "<title_dir>\<title_exe>" --series-s --dlss quality --fps 60
+          # Single-file binary with embedded replacement shaders (place Agility SDK D3D12\D3D12Core.dll beside MiniXS.exe)
+          .\MiniXS.exe play "<title_dir>\<title_exe>" --series-s --dlss quality --fps 60
           ```
 
-          Licensed under **GPL-3.0-or-later**. Contains no game executables or assets. See `MiniVI.exe.sha256` for checksum verification.
+          Licensed under **GPL-3.0-or-later**. Contains no game executables or assets. See `MiniXS.exe.sha256` for checksum verification.
           '@.Replace('__TAG__', $tag)
           if ($isPrerelease) {
             $notes = $warningBanner + $notes
@@ -204,8 +204,8 @@ jobs:
           Set-Content -Path $notesFile -Value $notes -Encoding utf8 -NoNewline
           $createArgs = @(
             'release', 'create', $tag,
-            'target/release/MiniVI.exe', 'MiniVI.exe.sha256',
-            '--title', "MiniVI $tag",
+            'target/release/MiniXS.exe', 'MiniXS.exe.sha256',
+            '--title', "MiniXS $tag",
             '--notes-file', $notesFile,
             '--generate-notes'
           )
