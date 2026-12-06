@@ -69,7 +69,7 @@ static const uint BUDGET = 1u << 27;
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
-static const uint SPLIT = 2;
+static const uint SPLIT = 4;
 // Each group charges the budget once: the costs of its records go here,
 // one thread charges their sum, saturating as each record would in lane
 // order, and every thread then reads whether its own record fitted. A
@@ -401,8 +401,12 @@ fn validate_layout(
 }
 
 /// The parts [`bound_split`] makes of a dispatch, the most groups of each,
-/// and the bytes between them.
-pub(crate) const SPLIT: u32 = 2;
+/// and the bytes between them. Four parts hold the final gather at every
+/// render size the layer gives: 8 groups for each 16x16 tile are 153,920 at
+/// 2960x1664 and 259,200 at 3840x2160, and a record over what the parts
+/// hold runs its first 65,535 groups alone (the clamp), so the tiles after
+/// them keep what they showed before.
+pub(crate) const SPLIT: u32 = 4;
 pub(crate) const PART: u32 = 65_535;
 pub(crate) const PART_BYTES: u64 = 12;
 

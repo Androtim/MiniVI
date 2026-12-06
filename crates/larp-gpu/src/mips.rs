@@ -1583,6 +1583,8 @@ struct Stored {
 #[derive(Default)]
 struct Store {
     by_name: HashMap<Name, Stored>,
+    /// Existing `first` levels indexed by `(path, index)` for O(1) coarser-mip deduplication.
+    by_content: HashMap<(u32, u32), Vec<u32>>,
     /// The kept side, least recently kept first: by when, the name.
     kept: BTreeMap<u64, Name>,
     tick: u64,
@@ -1595,6 +1597,56 @@ struct Store {
 }
 
 impl Store {
+    fn insert_entry(&mut self, name: Name, stored: Stored) {
+        self.by_name.insert(name, stored);
+        let levels = self.by_content.entry((name.path, name.index)).or_default();
+        if !levels.contains(&name.first) {
+            levels.push(name.first);
+        }
+    }
+
+    fn remove_entry(&mut self, name: Name) -> Option<Stored> {
+        let removed = self.by_name.remove(&name)?;
+        if let Some(levels) = self.by_content.get_mut(&(name.path, name.index)) {
+            levels.retain(|&f| f != name.first);
+            if levels.is_empty() {
+                self.by_content.remove(&(name.path, name.index));
+            }
+        }
+        Some(removed)
+    }
+
+    fn has_finer(&self, name: Name) -> bool {
+        self.by_content
+            .get(&(name.path, name.index))
+            .is_some_and(|levels| levels.iter().any(|&f| f < name.first))
+    }
+
+    /// Drops older coarser kept entries (`entry.first > name.first`) for the same `(path, index)`
+    /// when a finer level set is inserted or kept.
+    fn drop_coarser_kept(&mut self, name: Name, frame: u64) {
+        let Some(levels) = self.by_content.get(&(name.path, name.index)) else {
+            return;
+        };
+        let coarser: Vec<Name> = levels
+            .iter()
+            .copied()
+            .filter(|&f| f > name.first)
+            .filter_map(|first| {
+                let candidate = Name { path: name.path, index: name.index, first };
+                self.by_name.get(&candidate).is_some_and(|s| s.users == 0).then_some(candidate)
+            })
+            .collect();
+        for c in coarser {
+            if let Some(s) = self.remove_entry(c) {
+                self.kept.remove(&s.since);
+                self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+                self.going.push_back((crate::host::started(), frame, s.bytes));
+                add(SUPERSEDED, 1);
+            }
+        }
+    }
+
     /// The texture of `name` for a change of a handle of description `key`
     /// (texinfo `texinfo`, for the premise), now one of its users, with its
     /// hashes; none: not on the card (counted).
@@ -1641,7 +1693,8 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        self.insert_entry(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        self.drop_coarser_kept(name, crate::frame::current());
         true
     }
 
@@ -1649,20 +1702,33 @@ impl Store {
     /// another texture shown in its place, a found change discarded). With
     /// none left it is kept, if the host made it; else it leaves the store.
     fn release(&mut self, name: Name, hosted: &Arc<Hosted>) {
-        let Some(s) = self.by_name.get_mut(&name).filter(|s| Arc::ptr_eq(&s.hosted, hosted)) else { return };
-        s.users = s.users.saturating_sub(1);
-        if s.users > 0 {
-            return;
-        }
-        let Some(bytes) = s.hosted.bytes() else {
-            self.by_name.remove(&name);
+        let bytes = {
+            let Some(s) = self.by_name.get_mut(&name).filter(|s| Arc::ptr_eq(&s.hosted, hosted)) else { return };
+            s.users = s.users.saturating_sub(1);
+            if s.users > 0 {
+                return;
+            }
+            s.hosted.bytes()
+        };
+        let Some(bytes) = bytes else {
+            self.remove_entry(name);
             return;
         };
+        let frame = crate::frame::current();
+        if self.has_finer(name) {
+            self.remove_entry(name);
+            self.going.push_back((crate::host::started(), frame, bytes));
+            add(SUPERSEDED, 1);
+            return;
+        }
         self.tick += 1;
-        (s.since, s.bytes) = (self.tick, bytes);
+        if let Some(s) = self.by_name.get_mut(&name) {
+            (s.since, s.bytes) = (self.tick, bytes);
+        }
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
+        self.drop_coarser_kept(name, frame);
         self.trim();
     }
 
@@ -1686,6 +1752,15 @@ impl Store {
             while self.drop_oldest(frame).is_some() {}
             return;
         };
+        let cap = (f.budget / 8).min(512 << 20);
+        while self.kept_bytes > cap {
+            if self.drop_oldest(frame).is_none() {
+                break;
+            }
+        }
+        if self.kept.is_empty() {
+            return;
+        }
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
@@ -1705,7 +1780,7 @@ impl Store {
     /// bytes, none with nothing kept.
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
-        let s = self.by_name.remove(&name)?;
+        let s = self.remove_entry(name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
         add(DROPPED, 1);

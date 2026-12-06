@@ -54,6 +54,7 @@ const TARGET_SLOTS: u32 = D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT;
 struct TargetViews {
     rtvs: ID3D12DescriptorHeap,
     dsvs: ID3D12DescriptorHeap,
+    uavs: ID3D12DescriptorHeap,
 }
 
 thread_local! {
@@ -322,6 +323,7 @@ pub(crate) struct CopyUp {
     pub(crate) offset: u64,
     pub(crate) at: u64,
     pub(crate) len: u64,
+    pub(crate) piece_id: u64,
 }
 
 /// Disjoint ranges `[from, to)` of one buffer by their start, those that
@@ -703,16 +705,22 @@ pub(crate) fn tick() {
     COARSE_MS.fetch_max(now_ms(), Ordering::Relaxed);
 }
 
+/// Coarse milliseconds since the first [`now_ms`] call (falls back to [`now_ms`]
+/// before [`tick`] first moves [`COARSE_MS`]).
+pub(crate) fn coarse_ms() -> u64 {
+    match COARSE_MS.load(Ordering::Relaxed) {
+        0 => now_ms(),
+        ms => ms,
+    }
+}
+
 /// This moment, for telling later how long ago it was ([`long_ago`]): the
 /// frames begun so far (high half, `crate::frame::current`) and tenths of a
 /// second since the start, by [`COARSE_MS`] (the clock itself until that is
 /// first moved). Host copies of title memory and host textures note when
 /// they were last used with it.
 pub(crate) fn moment() -> u64 {
-    let ms = match COARSE_MS.load(Ordering::Relaxed) {
-        0 => now_ms(),
-        ms => ms,
-    };
+    let ms = coarse_ms();
     (crate::frame::current() << 32) | ((ms / 100) & 0xffff_ffff)
 }
 
@@ -830,7 +838,12 @@ fn sweep() {
         32
     });
     crate::heapfeed::reclaim_idle(if avail.is_some_and(|a| a < (2 << 30)) { 0 } else { 2 });
+    crate::memory::sweep_idle();
+    crate::poolheap::reclaim_stale();
+    crate::rt::prune_live();
+    crate::pieces::sweep_idle();
     crate::shadow::let_go_idle();
+    trim_card_work(now);
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -1182,6 +1195,7 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
 /// uploads/shadows) is handed to the bounded `larp-reaper` worker when enabled
 /// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
 fn bury(finished: u64) {
+    crate::rt::prune_live();
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         if retired.is_empty() {
@@ -3180,6 +3194,8 @@ struct CardWork {
     differs: (ID3D12Resource, usize, u64),
     /// Where the pieces that differ are fetched to: PC memory, mapped.
     fetched: Option<(ID3D12Resource, usize, u64)>,
+    /// Last timestamp (ms) when `fetched` was allocated or used.
+    fetched_used_ms: u64,
     /// The dwords of `differs` taken by plans whose results were not read
     /// yet.
     taken: u32,
@@ -3220,6 +3236,25 @@ struct CardInflight {
 unsafe impl Send for CardWork {}
 
 static CARD_WORK: Mutex<Option<CardWork>> = Mutex::new(None);
+
+/// Drops `work.fetched` if it has been idle for several seconds, freeing the
+/// readback staging allocation between bursts.
+fn trim_card_work(now: u64) {
+    const FETCHED_IDLE_MS: u64 = 5_000;
+    let idle_ms = ram_idle_ms(available_physical_ram()).min(FETCHED_IDLE_MS);
+    let dropped = {
+        let mut guard = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(work) = guard.as_mut() else {
+            return;
+        };
+        if work.fetched.is_some() && now.saturating_sub(work.fetched_used_ms) >= idle_ms {
+            work.fetched.take()
+        } else {
+            None
+        }
+    };
+    drop(dropped);
+}
 
 pub(crate) fn root_param_constants(
     shader_register: u32,
@@ -6728,7 +6763,7 @@ impl Host {
     /// `copy_send_refs` submission with zero per-copy COM clones and batched retirement.
     fn small_and_heap_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("small_and_heap_send");
-        let pieces = crate::pieces::take();
+        let pieces = crate::pieces::take(number);
         let owned_all = if crate::shadow::owned_sends_waiting() {
             crate::shadow::owned_sends(number)
         } else {
@@ -6880,6 +6915,7 @@ impl Host {
                     offset: send.offset,
                     at: 0,
                     len: send.len,
+                    piece_id: 0,
                 })
                 .collect();
             self.copy_send(number, &copies);
@@ -7196,7 +7232,7 @@ impl Host {
     /// queue goes behind them ([`Host::copies_behind_tiles`]).
     fn pieces_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("pieces_send");
-        let copies = crate::pieces::take();
+        let copies = crate::pieces::take(number);
         if copies.is_empty() {
             return;
         }
@@ -7693,6 +7729,7 @@ impl Host {
                 pso,
                 differs: (differs, data as usize, RESULTS),
                 fetched: None,
+                fetched_used_ms: 0,
                 taken: 0,
                 out: 0,
                 inflight: if inflight_fetch() { self.make_card_inflight(RESULTS) } else { None },
@@ -8835,6 +8872,7 @@ impl Host {
                 work.fetched =
                     self.shared_buffer(Pool::ReadBack, size).map(|(buffer, data)| (buffer, data as usize, size));
             }
+            work.fetched_used_ms = coarse_ms();
             let Some((fetched, data, _)) = &work.fetched else {
                 fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
             };
@@ -9091,6 +9129,7 @@ impl Host {
     pub(crate) fn tiles_send(&self, unmaps: bool, send: impl FnOnce(&ID3D12CommandQueue)) {
         if unmaps {
             self.graphics_send(crate::queues::SEND_TILES, |_| false);
+            self.behind_copies(crate::queues::GRAPHICS);
         } else {
             self.sends_made.store(true, Ordering::Relaxed);
         }
@@ -10256,8 +10295,8 @@ impl Host {
     }
 
     /// This thread's own view heaps ([`TargetViews`]): the start of each,
-    /// render target and depth.
-    fn target_views(&self) -> (D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE) {
+    /// render target, depth, and unordered access.
+    fn target_views(&self) -> (D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE) {
         TARGET_VIEWS.with(|views| {
             let views = views.get_or_init(|| {
                 let heap = |kind, count| {
@@ -10274,10 +10313,17 @@ impl Host {
                 TargetViews {
                     rtvs: heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, TARGET_SLOTS),
                     dsvs: heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1),
+                    uavs: heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1),
                 }
             });
             // SAFETY: plain queries of live heaps.
-            unsafe { (views.rtvs.GetCPUDescriptorHandleForHeapStart(), views.dsvs.GetCPUDescriptorHandleForHeapStart()) }
+            unsafe {
+                (
+                    views.rtvs.GetCPUDescriptorHandleForHeapStart(),
+                    views.dsvs.GetCPUDescriptorHandleForHeapStart(),
+                    views.uavs.GetCPUDescriptorHandleForHeapStart(),
+                )
+            }
         })
     }
 
@@ -10338,6 +10384,12 @@ impl Host {
                 .CreateDepthStencilView(resource, desc.map(|d| d as *const _), handle);
             handle
         }
+    }
+
+    /// This thread's own non-shader-visible unordered access slot, valid until
+    /// another UAV clear on this thread overwrites it.
+    pub(crate) fn uav_slot(&self) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        self.target_views().2
     }
 }
 
@@ -10663,7 +10715,19 @@ impl HostList {
     /// submission ([`HostList::layouts_submitted`]); the list names the
     /// texture for the order between the host queues ([`Touch`]), as
     /// written where the entry says so.
-    pub(crate) fn stated(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, sub: [u32; 6], layout: u32, written: bool) {
+    pub(crate) fn stated(
+        &self,
+        resource: usize,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        sub: [u32; 6],
+        layout: u32,
+        written: bool,
+    ) {
+        if written && resource != 0 {
+            self.deferred().wrote.entry(resource).or_insert_with(|| copy.clone());
+            #[cfg(feature = "diagnostics")]
+            copy.note_list_write();
+        }
         {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
             named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;

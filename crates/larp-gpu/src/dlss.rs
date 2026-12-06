@@ -1422,17 +1422,23 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
-            map.set_f32(c"Jitter.Offset.X", jitter[0]);
-            map.set_f32(c"Jitter.Offset.Y", jitter[1]);
+            map.set_f32(c"Jitter.Offset.X", if jitter[0].is_finite() { jitter[0] } else { 0.0 });
+            map.set_f32(c"Jitter.Offset.Y", if jitter[1].is_finite() { jitter[1] } else { 0.0 });
             map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });
             map.set_f32(c"MV.Scale.Y", if scale[1] == 0.0 { 1.0 } else { scale[1] });
             map.set_i32(c"Reset", i32::from(reset));
             map.set_f32(c"Sharpness", 0.0);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
-            map.set_f32(c"DLSS.Pre.Exposure", if pre_exposure == 0.0 { 1.0 } else { pre_exposure });
+            map.set_f32(
+                c"DLSS.Pre.Exposure",
+                if pre_exposure.is_finite() && pre_exposure > 0.0 { pre_exposure } else { 1.0 },
+            );
             map.set_f32(c"DLSS.Exposure.Scale", 1.0);
-            map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
+            map.set_f32(
+                c"FrameTimeDeltaInMsec",
+                if frame_ms.is_finite() && frame_ms >= 0.0 { frame_ms } else { 16.667 },
+            );
             // SAFETY: an open host list, a live feature and its map.
             unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
         };

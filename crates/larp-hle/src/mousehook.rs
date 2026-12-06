@@ -45,8 +45,10 @@ const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
 
 /// Radians per mouse count at `sensitivity = 1.0` (Darner's default).
 const DEFAULT_CAMERA_SENS: f32 = 0.0015;
-/// The camera counts as live while the title asked for it this recently.
-const LIVE_US: u64 = 100_000;
+/// The camera counts as live while the title asked for it this recently
+/// (wide enough that slow 10–15 fps frames do not drop raw mouse deltas
+/// as if a menu opened).
+const LIVE_US: u64 = 500_000;
 /// A second look camera that asks within this time gets the same motion.
 const BLEND_US: u64 = 1_500;
 /// Maximum age of the cached radial-wheel hint before falling back to a live HUD check.

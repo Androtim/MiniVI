@@ -239,7 +239,7 @@ pub(crate) fn with_recording<R>(
 /// commands name, kept until it has run.
 pub(crate) struct Detached {
     host: crate::host::HostList,
-    _uploads: Vec<Vec<u8>>,
+    _uploads: Option<std::sync::Arc<Vec<Vec<u8>>>>,
     /// The recording's draw state; none with an earlier part of a list cut
     /// at waits (the state goes with the list's last part).
     _state: Option<crate::draw::State>,
@@ -651,6 +651,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
+        let uploads = (!uploads.is_empty()).then(|| std::sync::Arc::new(uploads));
         let spare = spare_state();
         let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
         let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
@@ -661,7 +662,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                     part.waits,
                     Detached {
                         host: part.host,
-                        _uploads: Vec::new(),
+                        _uploads: uploads.clone(),
                         _state: None,
                     },
                 )
@@ -745,6 +746,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
         let earlier = std::mem::take(&mut list.earlier);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
+        let uploads = (!uploads.is_empty()).then(|| std::sync::Arc::new(uploads));
         let spare = spare_state();
         let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
         let mut places = Vec::with_capacity(earlier.len() + 1);
@@ -752,7 +754,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             places.push(taken.len());
             taken.push(Detached {
                 host: part.host,
-                _uploads: Vec::new(),
+                _uploads: uploads.clone(),
                 _state: None,
             });
         }
@@ -1774,6 +1776,148 @@ extern "system" fn clear_dsv(
     };
 }
 
+fn resolve_clear_uav_view(cpu: u64, gpu: u64, resource: This) -> Option<(crate::descriptor::View, This)> {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    let view = crate::descriptor::view(cpu)
+        .or_else(|| crate::descriptor::view(gpu))
+        .filter(|v| matches!(v, crate::descriptor::View::Unordered(..) | crate::descriptor::View::Placed(true, ..)))
+        .or_else(|| {
+            if resource.is_null() {
+                return None;
+            }
+            let copy = crate::resource::host_copy(resource)?;
+            // SAFETY: a live resource.
+            let allow_uav = unsafe { copy.texture.GetDesc() }.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0;
+            (allow_uav || crate::resource::twin_resource(resource).is_some())
+                .then_some(crate::descriptor::View::Unordered(resource as usize, 0, None))
+        })?;
+    let track = if !resource.is_null() {
+        resource
+    } else if let crate::descriptor::View::Unordered(r, ..) = view {
+        r as This
+    } else {
+        resource
+    };
+    Some((view, track))
+}
+
+fn prepare_clear_uav(
+    this: This,
+    gpu: u64,
+    cpu: u64,
+    resource: This,
+    count: u32,
+    rects: *const Rect,
+) -> Option<(
+    crate::descriptor::View,
+    This,
+    windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    windows::Win32::Graphics::Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE,
+    Vec<windows::Win32::Foundation::RECT>,
+)> {
+    if count > 0 && rects.is_null() {
+        return None;
+    }
+    let _list = host_list(this)?;
+    let host = crate::host::host()?;
+    let (view, track) = resolve_clear_uav_view(cpu, gpu, resource)?;
+    let host_cpu = host.uav_slot();
+    let host_res = crate::descriptor::host::make_uav(&view, host_cpu)?;
+    let rects = if count > 0 && !rects.is_null() {
+        // SAFETY: the title passes `count` rectangles, laid out as `RECT`.
+        unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }.to_vec()
+    } else {
+        Vec::new()
+    };
+    Some((view, track, host_res, host_cpu, rects))
+}
+
+fn note_uav_clear_use(
+    list: &crate::host::HostList,
+    view: &crate::descriptor::View,
+    track: This,
+    host_res: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+) {
+    const UNORDERED_ACCESS: u32 = 0x8;
+    if !track.is_null() && crate::resource::host_side(track).is_some() {
+        uses(list, track, UNORDERED_ACCESS);
+    } else if let Some((shadow, addr, len)) = crate::descriptor::host::buffer_copy(view) {
+        shadow.refresh(list, addr, len, crate::askwhy::Ask::sized(crate::askwhy::Who::TableUav, len));
+        shadow.gpu_writes(list, addr, len);
+    }
+    list.keep(host_res);
+}
+
+extern "system" fn clear_uav_uint(
+    this: This,
+    gpu: u64,
+    cpu: u64,
+    resource: This,
+    values: *const [u32; 4],
+    count: u32,
+    rects: *const Rect,
+) {
+    let _zone = larp_tracy::zone_fine!("list: clear uav uint");
+    // SAFETY: the title passes four uints (null is tolerated).
+    let Some(values) = (unsafe { values.as_ref() }) else {
+        return;
+    };
+    let Some((view, track, host_res, host_cpu, rects)) = prepare_clear_uav(this, gpu, cpu, resource, count, rects) else {
+        return;
+    };
+    with_state(this, |list, state| {
+        let Some(host_gpu) = state.stage_clear_uav(list, gpu, host_cpu, &host_res) else {
+            return;
+        };
+        note_uav_clear_use(list, &view, track, &host_res);
+        // SAFETY: an open list; matching shader-visible and non-shader-visible UAV handles for `host_res`.
+        unsafe {
+            list.list.ClearUnorderedAccessViewUint(
+                host_gpu,
+                host_cpu,
+                &host_res,
+                values,
+                &rects,
+            );
+        }
+    });
+}
+
+extern "system" fn clear_uav_float(
+    this: This,
+    gpu: u64,
+    cpu: u64,
+    resource: This,
+    values: *const [f32; 4],
+    count: u32,
+    rects: *const Rect,
+) {
+    let _zone = larp_tracy::zone_fine!("list: clear uav float");
+    // SAFETY: the title passes four floats (null is tolerated).
+    let Some(values) = (unsafe { values.as_ref() }) else {
+        return;
+    };
+    let Some((view, track, host_res, host_cpu, rects)) = prepare_clear_uav(this, gpu, cpu, resource, count, rects) else {
+        return;
+    };
+    with_state(this, |list, state| {
+        let Some(host_gpu) = state.stage_clear_uav(list, gpu, host_cpu, &host_res) else {
+            return;
+        };
+        note_uav_clear_use(list, &view, track, &host_res);
+        // SAFETY: an open list; matching shader-visible and non-shader-visible UAV handles for `host_res`.
+        unsafe {
+            list.list.ClearUnorderedAccessViewFloat(
+                host_gpu,
+                host_cpu,
+                &host_res,
+                values,
+                &rects,
+            );
+        }
+    });
+}
+
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
@@ -2650,7 +2794,7 @@ fn defer_write_on(list: &crate::host::HostList, address: u64, what: Written, byt
 /// layout): IUnknown 3, object 4, device child 1, list 1, graphics list 96
 /// (59 as on PC, then console ones), then versions 1-6 (6 + 1 + 1 + 11 + 3
 /// + 13): 140 slots.
-const METHODS: [(usize, *const ()); 52] = [
+const METHODS: [(usize, *const ()); 54] = [
     (0, list_query as *const ()),
     (2, list_release as *const ()),
     (7, object::parent_device as *const ()),      // 0x38
@@ -2691,6 +2835,8 @@ const METHODS: [(usize, *const ()); 52] = [
     (50, state::targets as *const ()),            // 0x190
     (51, clear_dsv as *const ()),                 // 0x198
     (52, clear_rtv as *const ()),                 // 0x1a0
+    (53, clear_uav_uint as *const ()),            // 0x1a8
+    (54, clear_uav_float as *const ()),           // 0x1b0
     (59, execute_indirect as *const ()),          // 0x1d8 indirect
     (60, copy_memory as *const ()),               // 0x1e0
     (68, state::depth_bounds as *const ()),       // 0x220 depth bounds

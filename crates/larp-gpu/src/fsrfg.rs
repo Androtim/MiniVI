@@ -38,7 +38,9 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12Resource};
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+};
 use windows::core::Interface;
 
 use crate::ffx::{self, Header, OK, Resource};
@@ -58,6 +60,7 @@ const HEADERS_VERSION: u32 = (4 << 22) | 2;
 
 /// `FfxApiBackbufferTransferFunction`.
 const TRANSFER_SRGB: u32 = 0;
+const TRANSFER_PQ: u32 = 1;
 const TRANSFER_SCRGB: u32 = 2;
 
 /// `ffxCreateContextDescFrameGeneration`.
@@ -174,11 +177,10 @@ pub(crate) fn flags(depth_inverted: bool, vectors_jittered: bool, vectors_at_out
     flags
 }
 
-/// The swap chain's colour space is left at DXGI's default, which for a
-/// half-float picture is linear scRGB: the one picture format of ours that
-/// is high dynamic range.
+/// The swap chain's colour space is scRGB (`R16G16B16A16_FLOAT`) or HDR10 PQ (`R10G10B10A2_UNORM` when `hdr_active`).
 fn hdr(picture: DXGI_FORMAT) -> bool {
     picture == DXGI_FORMAT_R16G16B16A16_FLOAT
+        || (picture == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active())
 }
 
 /// A frame generation context of the runtime's.
@@ -355,7 +357,15 @@ impl Context {
         }
         let mut outputs = [Resource::NONE; 4];
         outputs[0] = ffx::resource(f.output, ffx::STATE_UNORDERED_ACCESS);
-        let hdr = hdr(f.format);
+        let pq = f.format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active();
+        let scrgb = f.format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+        let (transfer, luminance) = if pq {
+            (TRANSFER_PQ, [0.0, 10000.0])
+        } else if scrgb {
+            (TRANSFER_SCRGB, [0.0, 80.0])
+        } else {
+            (TRANSFER_SRGB, [0.0, 0.0])
+        };
         let generate = Generate {
             header: Header::new(ffx::DISPATCH_FRAMEGENERATION),
             list: list.as_raw(),
@@ -363,10 +373,9 @@ impl Context {
             outputs,
             count: 1,
             reset: f.reset,
-            // scRGB's 1.0 is 80 nits: a range of 0 to 80 leaves its values
-            // as they are in the runtime's linear colour.
-            transfer: if hdr { TRANSFER_SCRGB } else { TRANSFER_SRGB },
-            luminance: if hdr { [0.0, 80.0] } else { [0.0, 0.0] },
+            // scRGB's 1.0 is 80 nits; PQ uses 0..10000 nits.
+            transfer,
+            luminance,
             rect,
             frame,
         };

@@ -1419,8 +1419,7 @@ extern "system" fn rewrite_view(view: u64, first: u64, mode: u64) -> u64 {
         srv.u32(0x10, first);
         srv.u32(0x14, levels.wrapping_sub(first));
         srv.u32(0x18, 0);
-        // SAFETY: as above.
-        let handle = unsafe { get::<usize>(tex + 0x20) == 0 && layer::is_handle(get::<u64>(tex + 0x18)) };
+        let handle = layer::is_handle(texture_address(tex));
         shifted = flags12 & 0x10 == 0 && !t.tracked(tex) && first != levels.wrapping_sub(1) && !handle;
     } else if dim == 3 && array >= 2 {
         // 0x144ECC79C

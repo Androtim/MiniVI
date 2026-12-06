@@ -264,7 +264,7 @@ fn mip_out(desc: &ResourceDesc, l: &Layout, i: usize) -> MipOut {
             if l.thick {
                 // A 3D tail mip is placed by position, not by offset.
                 out.slice_size = l.alignment / u64::from(l.block[2]);
-                out.tail_position = t.x | t.y << 11;
+                out.tail_position = t.x | (t.y << 11) | (t.z << 22);
             } else {
                 out.offset = u64::from(t.offset);
                 out.slice_size = slice;

@@ -249,9 +249,10 @@ pub(crate) fn behind(
     let mut any_common = false;
     for copy in &sources {
         let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
-        if there.is_empty() {
+        if there.len() < copy.layouts().len() {
             any_common = true;
-        } else {
+        }
+        if !there.is_empty() {
             moved.push(Arc::as_ptr(copy) as usize);
         }
         to.extend(there);
@@ -261,10 +262,13 @@ pub(crate) fn behind(
         // The textures are live (the runs and the work hold them).
         crate::barriers::record_textures(list, &to);
         if any_common {
-            crate::barriers::record_copy_sync(list);
+            crate::barriers::record_copy_sync(list, false);
         }
         buffers::record(list, &kept);
         crate::barriers::record_textures(list, &from);
+        if any_common {
+            crate::barriers::record_copy_sync(list, true);
+        }
         readbacks::record(list, &buffer_copies);
     });
     let Some(list) = list else {

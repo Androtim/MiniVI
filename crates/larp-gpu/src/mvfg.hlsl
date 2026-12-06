@@ -36,6 +36,7 @@ cbuffer Constants : register(b0)
 #define F_NOCORE 64u
 #define F_NOBOTH 128u
 #define F_MVFLIP 256u  // the title's vectors point the other way
+#define F_PQ 512u      // the picture is HDR10 PQ (R10G10B10A2_UNORM)
 #define F_NOFRINGE 0x80000000u
 
 Texture2D<float4> frameA : register(t0);
@@ -67,6 +68,16 @@ float rzB(int2 q) { return rz_of(depthB.Load(int3(clamp(q, int2(0, 0), int2(rsz)
 float rzA(int2 q) { return rz_of(depthA.Load(int3(clamp(q, int2(0, 0), int2(rszA) - 1), 0)).x); }
 float2 mB(int2 q) { return mv_of(mvB, clamp(q, int2(0, 0), int2(rsz) - 1), vscale); }
 float2 mA(int2 q) { return mv_of(mvA, clamp(q, int2(0, 0), int2(rszA) - 1), vscaleA); }
+float3 pq_encode(float3 lin)
+{
+    const float3 y = pow(saturate(lin * (80.0 / 10000.0)), 0.1593017578);
+    return pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), 78.84375);
+}
+float3 pq_decode(float3 e)
+{
+    const float3 p = pow(saturate(e), 1.0 / 78.84375);
+    return pow(max(p - 0.8359375, 0.0) / max(18.8515625 - 18.6875 * p, 1e-6), 1.0 / 0.1593017578) * (10000.0 / 80.0);
+}
 
 #if PASS == 1 // ---------------- prep: dilate B's motion by nearest depth ----------------
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
@@ -216,17 +227,14 @@ void splat(float2 pos, uint key, float4 v)
 #elif PASS == 6 // ---------------- resolve: the generated frame at time t ----------------
 // Colors are worked on in "8-bit units", 0..255 of a display encoding (as stored for the title's 8-bit pictures, PQ
 // for a linear HDR one), so every threshold means what it meant on the PS5.
-float3 pq_encode(float3 lin)
+float4 enc(float4 c)
 {
-    const float3 y = pow(max(lin * (80.0 / 10000.0), 0.0), 0.1593017578);
-    return pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), 78.84375);
+    if ((flags & F_HDR) != 0u)
+        return float4(pq_encode(c.rgb) * 255.0, c.a);
+    if ((flags & F_PQ) != 0u)
+        return float4(saturate(c.rgb) * 255.0, c.a * 255.0);
+    return c * 255.0;
 }
-float3 pq_decode(float3 e)
-{
-    const float3 p = pow(max(e, 0.0), 1.0 / 78.84375);
-    return pow(max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), 1.0 / 0.1593017578) * (10000.0 / 80.0);
-}
-float4 enc(float4 c) { return (flags & F_HDR) != 0u ? float4(pq_encode(c.rgb) * 255.0, c.a) : c * 255.0; }
 float4 fetch(Texture2D<float4> s, int2 q) { return enc(s.Load(int3(clamp(q, int2(0, 0), int2(osz) - 1), 0))); }
 float4 bilinear(Texture2D<float4> s, float2 q) { return enc(s.SampleLevel(linearClamp, q / float2(osz), 0.0)); }
 float3 lp5(Texture2D<float4> s, float2 q)
@@ -244,7 +252,7 @@ float4 out_of(float3 c, float a)
 {
     if ((flags & F_HDR) != 0u)
         return float4(pq_decode(c / 255.0), a);
-    return float4(saturate(c / 255.0), a / 255.0);
+    return float4(saturate(c / 255.0), saturate(a / 255.0));
 }
 // is a texel next to this one clearly nearer than zP? (a background sample taken right beside something nearer
 // carries its color: soft edges)
@@ -491,12 +499,25 @@ bool near_edge(bool inA_, int2 q, float zP)
         return;
     const float4 shown = frameA.Load(int3(p, 0));
     const float3 bare = frameB.Load(int3(p, 0)).rgb;
-    const float3 d = abs(shown.rgb - bare);
+    const bool is_hdr = (flags & F_HDR) != 0u;
+    const bool is_pq = (flags & F_PQ) != 0u;
+    const float3 s_lin = is_pq ? pq_decode(shown.rgb) : shown.rgb;
+    const float3 b_lin = is_pq ? pq_decode(bare) : bare;
+    const float3 d = abs(s_lin - b_lin);
     float w = max(d.r, max(d.g, d.b));
-    if ((flags & F_HDR) != 0u)
-        w /= max(1.0, max(max(shown.r, max(shown.g, shown.b)), max(bare.r, max(bare.g, bare.b))));
+    if (is_hdr || is_pq)
+        w /= max(1.0, max(max(s_lin.r, max(s_lin.g, s_lin.b)), max(b_lin.r, max(b_lin.g, b_lin.b))));
     w = saturate(w * 64.0);
     if (w > 0.0)
-        outImg[p] = lerp(outImg[p], shown, w);
+    {
+        if (is_pq)
+        {
+            const float4 gen = outImg[p];
+            const float3 g_lin = pq_decode(gen.rgb);
+            outImg[p] = float4(pq_encode(lerp(g_lin, s_lin, w)), lerp(gen.a, shown.a, w));
+        }
+        else
+            outImg[p] = lerp(outImg[p], shown, w);
+    }
 }
 #endif

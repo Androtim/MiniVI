@@ -256,6 +256,9 @@ NVF getY(NVF3 rgba)
 #if NIS_HDR_MODE == NIS_HDR_MODE_PQ
     return NVF(0.262f) * rgba.x + NVF(0.678f) * rgba.y + NVF(0.0593f) * rgba.z;
 #elif NIS_HDR_MODE == NIS_HDR_MODE_LINEAR
+    rgba.x = (!isnan(rgba.x) && !isinf(rgba.x)) ? max(rgba.x, NVF(0.0f)) : NVF(0.0f);
+    rgba.y = (!isnan(rgba.y) && !isinf(rgba.y)) ? max(rgba.y, NVF(0.0f)) : NVF(0.0f);
+    rgba.z = (!isnan(rgba.z) && !isinf(rgba.z)) ? max(rgba.z, NVF(0.0f)) : NVF(0.0f);
     return sqrt(max(NVF(0.2126f) * rgba.x + NVF(0.7152f) * rgba.y + NVF(0.0722f) * rgba.z, NVF(0.0f))) * kHDRCompressionFactor;
 #else
     return NVF(0.2126f) * rgba.x + NVF(0.7152f) * rgba.y + NVF(0.0722f) * rgba.z;
@@ -791,17 +794,25 @@ void NVScaler(NVU2 blockIdx, NVU threadIdx)
             NVF4 op = NVF4(YUVtoRGB(NVF3(y, uv)), 1.0f);
 #else
             NVF4 op = NVTEX_SAMPLE(in_texture, samplerLinearClamp, coord);
+#if NIS_HDR_MODE == NIS_HDR_MODE_LINEAR
+            op.x = (!isnan(op.x) && !isinf(op.x)) ? max(op.x, NVF(0.0f)) : NVF(0.0f);
+            op.y = (!isnan(op.y) && !isinf(op.y)) ? max(op.y, NVF(0.0f)) : NVF(0.0f);
+            op.z = (!isnan(op.z) && !isinf(op.z)) ? max(op.z, NVF(0.0f)) : NVF(0.0f);
+#endif
             NVF y = getY(NVF3(op.x, op.y, op.z));
 #endif
 
 #if NIS_HDR_MODE == NIS_HDR_MODE_LINEAR
+            op.x = (!isnan(op.x) && !isinf(op.x)) ? max(op.x, NVF(0.0f)) : NVF(0.0f);
+            op.y = (!isnan(op.y) && !isinf(op.y)) ? max(op.y, NVF(0.0f)) : NVF(0.0f);
+            op.z = (!isnan(op.z) && !isinf(op.z)) ? max(op.z, NVF(0.0f)) : NVF(0.0f);
             const NVF kEps = 1e-4f;
             const NVF kNorm = 1.0f / (NIS_SCALE_FLOAT * kHDRCompressionFactor);
-            const NVF opYN = max(opY, 0.0f) * kNorm;
-            const NVF corr = (opYN * opYN + kEps) / (max(getYLinear(NVF3(op.x, op.y, op.z)), 0.0f) + kEps);
-            op.x *= corr;
-            op.y *= corr;
-            op.z *= corr;
+            const NVF opYN = (!isnan(opY) && !isinf(opY)) ? max(opY, NVF(0.0f)) * kNorm : NVF(0.0f);
+            const NVF corr = clamp((opYN * opYN + kEps) / (max(getYLinear(NVF3(op.x, op.y, op.z)), NVF(0.0f)) + kEps), NVF(0.0f), NVF(4.0f));
+            op.x = clamp(op.x * corr, NVF(0.0f), NVF(65504.0f));
+            op.y = clamp(op.y * corr, NVF(0.0f), NVF(65504.0f));
+            op.z = clamp(op.z * corr, NVF(0.0f), NVF(65504.0f));
 #else
             const NVF corr = opY * (1.0f / NIS_SCALE_FLOAT) - y;
             op.x += corr;
@@ -1000,14 +1011,17 @@ void NVSharpen(NVU2 blockIdx, NVU threadIdx)
             NVF4 op = NVTEX_SAMPLE(in_texture, samplerLinearClamp, coord);
 #endif
 #if NIS_HDR_MODE == NIS_HDR_MODE_LINEAR
+            op.x = (!isnan(op.x) && !isinf(op.x)) ? max(op.x, NVF(0.0f)) : NVF(0.0f);
+            op.y = (!isnan(op.y) && !isinf(op.y)) ? max(op.y, NVF(0.0f)) : NVF(0.0f);
+            op.z = (!isnan(op.z) && !isinf(op.z)) ? max(op.z, NVF(0.0f)) : NVF(0.0f);
             const NVF kEps = 1e-4f * kHDRCompressionFactor * kHDRCompressionFactor;
             NVF newY = p[2][2] + usmY;
-            newY = max(newY, 0.0f);
-            const NVF oldY = p[2][2];
-            const NVF corr = (newY * newY + kEps) / (oldY * oldY + kEps);
-            op.x *= corr;
-            op.y *= corr;
-            op.z *= corr;
+            newY = (!isnan(newY) && !isinf(newY)) ? max(newY, NVF(0.0f)) : NVF(0.0f);
+            const NVF oldY = (!isnan(p[2][2]) && !isinf(p[2][2])) ? max(p[2][2], NVF(0.0f)) : NVF(0.0f);
+            const NVF corr = clamp((newY * newY + kEps) / (oldY * oldY + kEps), NVF(0.0f), NVF(4.0f));
+            op.x = clamp(op.x * corr, NVF(0.0f), NVF(65504.0f));
+            op.y = clamp(op.y * corr, NVF(0.0f), NVF(65504.0f));
+            op.z = clamp(op.z * corr, NVF(0.0f), NVF(65504.0f));
 #else
             op.x += usmY;
             op.y += usmY;

@@ -95,12 +95,18 @@ impl Heap {
         // initialized. Publish only after replaying the queued writes.
         self.host
             .get_or_init(|| {
-                let step = u64::from(increment(self.desc.kind)?);
-                let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
-                for i in pending.drain(..) {
-                    h.mirror(i, self.start + u64::from(i) * step, false);
+                let made = increment(self.desc.kind).and_then(|step| {
+                    let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
+                    for i in pending.drain(..) {
+                        h.mirror(i, self.start + u64::from(i) * u64::from(step), false);
+                    }
+                    Some(h)
+                });
+                if made.is_none() {
+                    pending.clear();
                 }
-                Some(h)
+                pending.shrink_to_fit();
+                made
             })
             .as_ref()
     }
@@ -171,7 +177,7 @@ fn shader_heaps_change(f: impl FnOnce(&mut Vec<(u64, u64, usize)>)) {
 }
 
 /// The shader-visible heap holding `handle`, and the descriptor's index.
-fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
+pub(crate) fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
     // SAFETY: null, or a list published for the run.
     let heaps = unsafe { SHADER_HEAPS_READ.load(std::sync::atomic::Ordering::Acquire).as_ref() }?;
     let &(_, _, at) = heaps
@@ -603,7 +609,7 @@ fn shape_indexed(shape: &Shape, h: u64) -> Result<u32, usize> {
 }
 
 /// Places of a thread's [`SHAPE_NUMBERS`].
-const SHAPE_NUMBERS_KEPT: usize = 1 << 12;
+const SHAPE_NUMBERS_KEPT: usize = 1 << 9;
 
 /// Shapes numbered, by where the number was had: the thread's own list,
 /// [`SHAPE_INDEX`], under [`VIEWS`]' lock (diagnostics builds).

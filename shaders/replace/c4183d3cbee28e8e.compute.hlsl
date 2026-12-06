@@ -729,7 +729,8 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
         precise float ndc_x = mad(fx + fx, s32, -1.0f);      // v16 at 0x160
         if (vis.y != 0u) {
             // 0x174-0x37c.
-            uint obj = (vis.y & 0xffffu) - 1u;
+            bool has_obj = (vis.y & 0xffffu) != 0u;
+            uint obj = has_obj ? ((vis.y & 0xffffu) - 1u) : 0u;
             uint inst = vis.y >> 16u;
             uint instances = table_slot(table0, 1376u), objects = table_slot(table0, 3456u);
             uint key_views = table_slot(table0, 960u);
@@ -743,7 +744,7 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
             nv = octahedral(mad(asfloat(0x3c008081u), float(vis.z >> 24u), -1.0f),
                             mad(asfloat(0x3c008081u), float(vis.w >> 24u), -1.0f));
             uint inst28 = srv(instances).Load(at(instances, inst * 48u + 28u));
-            uint fields = uav(objects).Load(at(objects, obj * 12u + 8u));
+            uint fields = has_obj ? uav(objects).Load(at(objects, obj * 12u + 8u)) : 0u;
             uint key = srv(instances).Load(at(instances, inst * 48u + 32u)) & 0xffffu;
             precise float depth = tex(table_slot(table0, 2368u)).Load(int3(uint(gx), uint(gy), 0)).x;
             uint mask_set = (fields & c1.x) >> (firstbitlow(c1.x) & 31u);
@@ -763,8 +764,8 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
 
             if (!(key == 0u || view == 0xffffffffu || 63u < mask_set)) {
                 // 0x384-0x1530: the triangle's position and normal at the pixel.
-                uint w0 = uav(objects).Load(at(objects, obj * 12u));
-                uint w1 = uav(objects).Load(at(objects, obj * 12u + 4u));
+                uint w0 = has_obj ? uav(objects).Load(at(objects, obj * 12u)) : 0u;
+                uint w1 = has_obj ? uav(objects).Load(at(objects, obj * 12u + 4u)) : 0u;
                 uint3 idx = triangle_indices(w0, vis.x & 0x7ffffu);
                 Vertices v;
                 v.slot = heap_slot(w1 << 5u);
@@ -960,10 +961,11 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     // turned normal over the quad.
     uint cb2 = table_slot(table0, 736u);
     precise float s4 = cb_float(cb2, 0x620u), s2 = cb_float(cb2, 0x6c0u), s3 = cb_float(cb2, 0x6c4u);
-    precise float f24 = 1.0f / (s3 - s2);
+    precise float f24 = (s3 == s2) ? 0.0f : (1.0f / (s3 - s2));
     precise float3 own = float3(r16, r17, r9);
     precise float3 l0 = quad_turned(p.quad, own), l1 = quad_turned(p.quad + 1u, own), l2 = quad_turned(p.quad + 2u, own);
-    precise float hr = 1.0f / ((abs(r17) + abs(r16)) + abs(r9));
+    precise float l1sum = (abs(r17) + abs(r16)) + abs(r9);
+    precise float hr = 1.0f / max(l1sum, 1e-12f);
     precise float k3 = mul_legacy(r16, hr), k4 = mul_legacy(r17, hr), k10 = saturate(mul_legacy(r9, -hr));
     k3 = (0.0f <= k3) ? k10 : -k10;
     k4 = (0.0f <= k4) ? k10 : -k10;
@@ -1005,26 +1007,26 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     precise float u9 = mul_legacy(rv, s4p);
     precise float u22 = mad(-cb_, acc.a20, w22);
     ol = mad(ox2, ox2, ol);
-    u12 = sqrt(u12);
+    u12 = sqrt(max(u12, 0.0f));
     u9 = min(asfloat(0x3e3851ecu), u9);
     ol = mad(oz_, oz_, ol);
-    u2 = sqrt(u2);
+    u2 = sqrt(max(u2, 0.0f));
     precise float f8 = blend_ok ? pv8 : 0.0f;
-    precise float u13 = sqrt(u22);
+    precise float u13 = sqrt(max(u22, 0.0f));
     precise float u21 = 1.0f - u12;
-    precise float u14 = sqrt(u9);
+    precise float u14 = sqrt(max(u9, 0.0f));
     u2 = 1.0f - u2;
     precise float orr = rsqrt(ol);
     precise float u9b = 1.0f - u13;
-    precise float o12 = sqrt(u2);
+    precise float o12 = sqrt(max(u2, 0.0f));
     precise float u2b = u14 + acc.a11;
     precise float h14 = mul_legacy(0.5f, oz_);
     precise float h18 = mul_legacy(0.5f, orr);
-    precise float o9 = sqrt(u9b);
+    precise float o9 = sqrt(max(u9b, 0.0f));
     precise float o11 = saturate(1.0f - u2b);
     precise float enc_z = mad(h14, orr, 0.5f);   // v2
     precise float enc_y = mad(h18, oy2, 0.5f);   // v3
-    precise float o13 = sqrt(u21);
+    precise float o13 = sqrt(max(u21, 0.0f));
     precise float enc_x = mad(h18, ox2, 0.5f);   // v4
 
     // 0x3130-0x3360: the six targets, read and written in place.

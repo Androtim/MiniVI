@@ -27,7 +27,8 @@ pub fn run(
     let cfg = larp_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = larp_loader::prepare(&original)?;
-    let hash = prepared.original_hash.to_hex();
+    let original_hash = prepared.original_hash;
+    let hash = original_hash.to_hex();
     let build = larp_game::identify(&hash);
     match build {
         Some(build) => larp_core::logging::out_line(&format!("build          {} ({hash})", build.label)),
@@ -46,7 +47,6 @@ pub fn run(
     if let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &prepared.original_hash) {
         larp_hle::modules::d3d12x::feed_watchdog_at(heartbeat);
     }
-    quiet_title_watchdog(image.base(), &prepared.original_hash);
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in
@@ -255,6 +255,7 @@ pub fn run(
     if std::env::var("LARP_NO_MODS").as_deref() != Ok("1") {
         crate::mods::title_mapped(image.base(), image.info().size_of_image as u64, exe);
     }
+    quiet_title_watchdog(image.base(), &original_hash);
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
     let code = main
