@@ -1,0 +1,102 @@
+//! Environment-variable feature flags for experimental post-`v1.1.2` GPU
+//! CPU-overhead fast paths.
+//!
+//! Every flag defaults to **OFF** (safe/known-good path) to prevent upstream
+//! regressions (such as all-black world textures reported in `larp` #285 / #252).
+//! Set `<FLAG>=1` (or `on`/`true`/`yes`) to explicitly opt in for A/B testing
+//! without rebuilding:
+//! - `LARP_FAST_HEAP_TABLES`: early `(list.id(), heaps)` cache check in
+//!   `draw::State::heap_buffers` and `view_shifts`.
+//! - `LARP_OPT_COPY_BATCH`: unified `small_and_heap_send` + sorted/coalesced
+//!   copy runs + `COPY_DEST` global enhanced barrier.
+//! - `LARP_OPT_VIEW_MIRROR`: descriptor `null_kind` skip, `strides_held`
+//!   shadowing, and lock-free `is_buffer` bitset.
+//! - `LARP_OPT_LIST_REUSE`: skip `HostList::clear()` on clean reset, guard
+//!   empty `own_back()`, and batch `SPARE_STATES`/`IDLE` locks.
+//! - `LARP_OPT_RELEASE_HELD`: non-blocking `try_lock` + `RECHECK` handoff in
+//!   `queue::release_held` and bounded `larp-reaper` COM drop thread.
+
+use std::sync::OnceLock;
+
+#[inline]
+fn parse_opt_in_flag(value: Option<&std::ffi::OsStr>) -> bool {
+    let Some(raw) = value.and_then(|v| v.to_str()) else {
+        return false;
+    };
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "on" | "true" | "yes"
+    )
+}
+
+#[inline]
+pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
+    *cell.get_or_init(|| {
+        let on = parse_opt_in_flag(std::env::var_os(var).as_deref());
+        tracing::info!(on, "perf: {label} ({var})");
+        on
+    })
+}
+
+/// Opt-in (`LARP_FAST_HEAP_TABLES=1`): early `(list.id(), heaps)` cache check
+/// in `draw::State::heap_buffers` and `view_shifts`. Default: OFF.
+#[inline]
+pub(crate) fn fast_heap_tables() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_FAST_HEAP_TABLES", "fast heap table cache")
+}
+
+/// Opt-in (`LARP_OPT_COPY_BATCH=1`): unified copy-upload batching and
+/// coalescing with `COPY_DEST` enhanced barrier. Default: OFF.
+#[inline]
+pub(crate) fn opt_copy_batch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_COPY_BATCH", "copy-upload batching & coalescing")
+}
+
+/// Opt-in (`LARP_OPT_VIEW_MIRROR=1`): descriptor `null_kind` skip, WC
+/// `strides_held` shadowing, and `is_buffer` bitset. Default: OFF.
+#[inline]
+pub(crate) fn opt_view_mirror() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_VIEW_MIRROR", "descriptor view mirror fast path")
+}
+
+/// Opt-in (`LARP_OPT_LIST_REUSE=1`): command-list reset/recycle fast path.
+/// Default: OFF.
+#[inline]
+pub(crate) fn opt_list_reuse() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_LIST_REUSE", "command-list reset/recycle fast path")
+}
+
+/// Opt-in (`LARP_OPT_RELEASE_HELD=1`): non-blocking `release_held` + bounded
+/// `larp-reaper` COM drop thread. Default: OFF.
+#[inline]
+pub(crate) fn opt_release_held() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_RELEASE_HELD",
+        "non-blocking release_held + bounded COM reaper",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_opt_in_flag;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn experimental_fast_paths_default_off_unless_explicitly_opted_in() {
+        assert!(!parse_opt_in_flag(None));
+        assert!(!parse_opt_in_flag(Some(OsStr::new(""))));
+        assert!(!parse_opt_in_flag(Some(OsStr::new("0"))));
+        assert!(!parse_opt_in_flag(Some(OsStr::new("off"))));
+        assert!(!parse_opt_in_flag(Some(OsStr::new("false"))));
+        assert!(parse_opt_in_flag(Some(OsStr::new("1"))));
+        assert!(parse_opt_in_flag(Some(OsStr::new("on"))));
+        assert!(parse_opt_in_flag(Some(OsStr::new("TRUE"))));
+        assert!(parse_opt_in_flag(Some(OsStr::new(" yes "))));
+    }
+}

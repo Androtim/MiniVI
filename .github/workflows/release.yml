@@ -25,6 +25,40 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      - name: Configure DXC (HLSL 2021 / SM 6.6)
+        shell: pwsh
+        run: |
+          $kits = "C:\Program Files (x86)\Windows Kits\10\bin"
+          $probe = Join-Path $env:RUNNER_TEMP "dxc-probe.hlsl"
+          "[numthreads(1,1,1)] void main() {}" | Set-Content -Path $probe -Encoding ASCII
+          $probeOut = Join-Path $env:RUNNER_TEMP "dxc-probe.dxil"
+          $found = Get-ChildItem -Path $kits -Filter "dxc.exe" -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\dxc\.exe$' } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          $working = $null
+          if ($found) {
+            & $found.FullName -nologo -T cs_6_6 -E main -HV 2021 -O3 $probe -Fo $probeOut *> $null
+            if ($LASTEXITCODE -eq 0 -and (Test-Path $probeOut)) {
+              $working = $found.FullName
+            }
+          }
+          if (-not $working) {
+            Write-Host "System Windows SDK dxc missing or lacks -HV 2021; fetching official Microsoft DXC v1.10.2611."
+            $dxcZip = Join-Path $env:RUNNER_TEMP "dxc.zip"
+            $dxcDir = Join-Path $env:RUNNER_TEMP "dxc"
+            Invoke-WebRequest -Uri "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/dxc_2026_11_26.zip" -OutFile $dxcZip
+            Expand-Archive -Path $dxcZip -DestinationPath $dxcDir -Force
+            $working = (Get-ChildItem -Path $dxcDir -Filter "dxc.exe" -Recurse |
+              Where-Object { $_.FullName -match '\\x64\\dxc\.exe$' } |
+              Select-Object -First 1).FullName
+          }
+          if (-not $working -or -not (Test-Path $working)) {
+            throw "Failed to locate or install working x64 dxc.exe"
+          }
+          Write-Host "Using DXC: $working"
+          "DXC=$working" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
       - name: Policy check
         run: cargo xtask policy
 
@@ -34,8 +68,8 @@ jobs:
       - name: Verify PE32+ exports, standard Windows imports, and SHA-256
         shell: pwsh
         run: |
-          python -c @'
-          import hashlib, pathlib, struct, sys
+          $script = @'
+          import hashlib, pathlib, struct
 
           path = pathlib.Path("target/release/MiniVI.exe")
           data = path.read_bytes()
@@ -45,6 +79,7 @@ jobs:
           opt_size = struct.unpack_from("<H", data, pe + 20)[0]
           opt = pe + 24
           assert struct.unpack_from("<H", data, opt)[0] == 0x20B, "expected PE32+"
+          image_base = struct.unpack_from("<Q", data, opt + 24)[0]
           sec_table = opt + opt_size
 
           def rva_to_off(rva: int) -> int:
@@ -63,26 +98,34 @@ jobs:
           assert exp_rva != 0 and exp_size != 0, "missing export directory"
           exp_off = rva_to_off(exp_rva)
           num_names = struct.unpack_from("<I", data, exp_off + 24)[0]
-          names_rva = struct.unpack_from("<I", data, exp_off + 32)[0]
-          names_off = rva_to_off(names_rva)
-          exports = {
-              read_cstr(rva_to_off(struct.unpack_from("<I", data, names_off + 4 * i)[0]))
-              for i in range(num_names)
-          }
+          funcs_off = rva_to_off(struct.unpack_from("<I", data, exp_off + 28)[0])
+          names_off = rva_to_off(struct.unpack_from("<I", data, exp_off + 32)[0])
+          ords_off = rva_to_off(struct.unpack_from("<I", data, exp_off + 36)[0])
+          exports = {}
+          for i in range(num_names):
+              name = read_cstr(rva_to_off(struct.unpack_from("<I", data, names_off + 4 * i)[0]))
+              ord_idx = struct.unpack_from("<H", data, ords_off + 2 * i)[0]
+              exports[name] = struct.unpack_from("<I", data, funcs_off + 4 * ord_idx)[0]
           for req in ("D3D12SDKVersion", "D3D12SDKPath"):
               assert req in exports, f"missing required export {req}: {sorted(exports)}"
+          sdk_ver = struct.unpack_from("<I", data, rva_to_off(exports["D3D12SDKVersion"]))[0]
+          path_va = struct.unpack_from("<Q", data, rva_to_off(exports["D3D12SDKPath"]))[0]
+          sdk_path = read_cstr(rva_to_off(path_va - image_base))
+          assert sdk_ver == 620, f"unexpected D3D12SDKVersion {sdk_ver}"
+          assert sdk_path == ".\\D3D12\\", f"unexpected D3D12SDKPath {sdk_path!r}"
 
           imp_rva, imp_size = struct.unpack_from("<II", data, opt + 120)
           assert imp_rva != 0 and imp_size != 0, "missing import directory"
           imp_off = rva_to_off(imp_rva)
           allowed = {
-              "advapi32.dll", "bcrypt.dll", "bcryptprimitives.dll", "d3d12.dll",
-              "d3dcompiler_47.dll", "dbghelp.dll", "dxgi.dll", "gdi32.dll",
-              "hid.dll", "kernel32.dll", "msvcrt.dll", "ntdll.dll",
-              "ole32.dll", "oleaut32.dll", "psapi.dll", "rpcrt4.dll",
-              "secur32.dll", "setupapi.dll", "shell32.dll", "shlwapi.dll",
-              "synchronization.dll", "ucrtbase.dll", "user32.dll",
-              "winmm.dll", "wintrust.dll", "ws2_32.dll", "xinput1_4.dll",
+              "advapi32.dll", "bcrypt.dll", "bcryptprimitives.dll", "crypt32.dll",
+              "d3d12.dll", "d3dcompiler_47.dll", "dbghelp.dll", "dwmapi.dll",
+              "dxgi.dll", "gdi32.dll", "hid.dll", "imm32.dll", "kernel32.dll",
+              "msvcrt.dll", "ntdll.dll", "ole32.dll", "oleaut32.dll", "psapi.dll",
+              "rpcrt4.dll", "secur32.dll", "setupapi.dll", "shcore.dll",
+              "shell32.dll", "shlwapi.dll", "synchronization.dll", "ucrtbase.dll",
+              "user32.dll", "uxtheme.dll", "winmm.dll", "wintrust.dll",
+              "ws2_32.dll", "xinput1_4.dll",
           }
           imports = []
           cursor = imp_off
@@ -98,10 +141,14 @@ jobs:
 
           digest = hashlib.sha256(data).hexdigest()
           pathlib.Path("MiniVI.exe.sha256").write_text(f"{digest}  MiniVI.exe\n", encoding="utf-8")
-          print(f"Verified MiniVI.exe ({len(data)} bytes) SHA-256: {digest}")
+          print(f"Verified MiniVI.exe ({len(data)} bytes) D3D12SDKVersion={sdk_ver} SHA-256: {digest}")
           print(f"Exports: {sorted(exports)}")
           print(f"Imports ({len(imports)}): {sorted(set(imports))}")
           '@
+          $py = Join-Path $env:RUNNER_TEMP "verify_pe.py"
+          Set-Content -Path $py -Value $script -Encoding UTF8
+          python $py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -110,35 +157,60 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = $env:GITHUB_REF_NAME
-          $releases = gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=30" | ConvertFrom-Json
+          $isPrerelease = $tag.Contains('-')
+          $warningBanner = @'
+          > [!WARNING]
+          > **Experimental Pre-Release / Test Build — NOT for general use.** Normal users should stay on the latest stable release.
+
+          '@
+          $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          $releases = gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $draft = $releases | Where-Object { $_.tag_name -eq $tag -and $_.draft -eq $true } | Select-Object -First 1
           if ($draft) {
-            Write-Host "Found draft release $($draft.id) for $tag; uploading assets and publishing atomically."
+            Write-Host "Found draft release $($draft.id) for $tag (prerelease=$isPrerelease); uploading assets and publishing atomically."
             gh release upload $tag target/release/MiniVI.exe MiniVI.exe.sha256 --clobber
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            gh release edit $tag --draft=false
+            $editArgs = @('release', 'edit', $tag, '--draft=false')
+            if ($isPrerelease) {
+              $editArgs += '--prerelease'
+              $existingBody = [string]$draft.body
+              if ($existingBody -notmatch 'Experimental Pre-Release / Test Build') {
+                $updatedBody = $warningBanner + $existingBody
+                Set-Content -Path $notesFile -Value $updatedBody -Encoding utf8 -NoNewline
+                $editArgs += @('--notes-file', $notesFile)
+              }
+            }
+            & gh @editArgs
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             exit 0
           }
-          $notes = @"
-          ### MiniVI $tag
+          $notes = @'
+          ### MiniVI __TAG__
 
-          Recommended GUI launcher: **[MiniVI-Launcher](https://github.com/Androtim/MiniVI-Launcher)** (one-click updates, GPU/VRAM-aware defaults, guided dependency setup, and log export).
+          Recommended GUI launcher: **[MiniVI-Launcher](https://github.com/Androtim/MiniVI-Launcher/releases/latest)** (one-click updates, GPU/VRAM-aware defaults, guided dependency setup, and telemetry logs).
 
           #### CLI Usage (`MiniVI.exe`)
-          ``````powershell
-          # Community Lab Spec (1440p internal -> 4K output, DLSS Quality, FG off, RT off)
-          .\MiniVI.exe play --res 4k --dlss quality
-
-          # Default Series X 1440p + DLSS Quality
-          .\MiniVI.exe play
-          ``````
+          ```powershell
+          # Single-file binary with embedded replacement shaders (place Agility SDK D3D12\D3D12Core.dll beside MiniVI.exe)
+          .\MiniVI.exe play "<title_dir>\<title_exe>" --series-s --dlss quality --fps 60
+          ```
 
           Licensed under **GPL-3.0-or-later**. Contains no game executables or assets. See `MiniVI.exe.sha256` for checksum verification.
-          "@
-          gh release create $tag target/release/MiniVI.exe MiniVI.exe.sha256 `
-            --title "MiniVI $tag" `
-            --notes $notes `
-            --generate-notes
+          '@.Replace('__TAG__', $tag)
+          if ($isPrerelease) {
+            $notes = $warningBanner + $notes
+          }
+          Set-Content -Path $notesFile -Value $notes -Encoding utf8 -NoNewline
+          $createArgs = @(
+            'release', 'create', $tag,
+            'target/release/MiniVI.exe', 'MiniVI.exe.sha256',
+            '--title', "MiniVI $tag",
+            '--notes-file', $notesFile,
+            '--generate-notes'
+          )
+          if ($isPrerelease) {
+            $createArgs += '--prerelease'
+          }
+          & gh @createArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

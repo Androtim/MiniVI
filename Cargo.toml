@@ -1,8 +1,6 @@
-[workspace]
+﻿[workspace]
 resolver = "3"
 members = ["crates/*", "apps/*", "xtask"]
-# Fixtures are standalone crates built on demand by integration tests.
-exclude = ["tests/fixtures"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,15 +11,16 @@ publish = false
 
 [workspace.dependencies]
 # Internal crates
-victory-core = { path = "crates/victory-core" }
-victory-pe = { path = "crates/victory-pe" }
-victory-loader = { path = "crates/victory-loader" }
-victory-hle = { path = "crates/victory-hle" }
-victory-gpu = { path = "crates/victory-gpu" }
-victory-shader = { path = "crates/victory-shader" }
-victory-formats = { path = "crates/victory-formats" }
-victory-pipeline = { path = "crates/victory-pipeline" }
-victory-game = { path = "crates/victory-game" }
+larp-core = { path = "crates/larp-core" }
+larp-pe = { path = "crates/larp-pe" }
+larp-loader = { path = "crates/larp-loader" }
+larp-hle = { path = "crates/larp-hle" }
+larp-gpu = { path = "crates/larp-gpu" }
+larp-shader = { path = "crates/larp-shader" }
+larp-formats = { path = "crates/larp-formats" }
+larp-pipeline = { path = "crates/larp-pipeline" }
+larp-game = { path = "crates/larp-game" }
+larp-tracy = { path = "crates/larp-tracy" }
 
 # External crates
 anyhow = "1.0.104"
@@ -29,30 +28,26 @@ thiserror = "2.0.21"
 clap = { version = "4.6.9", features = ["derive"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-serde = { version = "1.0.229", features = ["derive"] }
-toml = "1.2.2"
 object = { version = "0.41.0", default-features = false, features = ["read_core", "pe", "coff", "archive", "std"] }
 windows-sys = "0.61.2"
 windows = "0.62.2"
 windows-core = "0.62.2"
 blake3 = "1.8.7"
 memchr = "2.8.3"
+# x86-64 instruction decoding, for the loader's search of title code (MIT).
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
 # SIMD-accelerated pure-Rust zlib/deflate (Zlib license, runtime AVX2/SSE4.2 dispatch).
 zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
 walkdir = "2.5.1"
-tempfile = "3.27.0"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
-dead_code = "allow"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
-# This fork: two style lints are let through until the newer code is tidied
-# (tuple-heavy signatures and indexed loops in the translator and GPU side).
 type_complexity = "allow"
 needless_range_loop = "allow"
 chunks_exact_to_as_chunks = "allow"
@@ -61,23 +56,33 @@ collapsible_match = "allow"
 manual_clamp = "allow"
 implicit_saturating_sub = "allow"
 min_max = "allow"
-# Upstream warns on unsafe blocks without a SAFETY comment; eleven blocks in
-# this fork's newer GPU code still lack one.
 undocumented_unsafe_blocks = "allow"
-missing_transmute_annotations = "allow"
-unusual_byte_groupings = "allow"
-precedence = "allow"
+# Upstream larp (f782a04) stylistic patterns kept unchanged so `-D warnings`
+# passes cleanly on 1.98.1 without altering delicate GPU/HLE internals.
+collapsible_if = "allow"
+drop_non_drop = "allow"
+enum_variant_names = "allow"
+explicit_auto_deref = "allow"
+manual_checked_ops = "allow"
 manual_is_multiple_of = "allow"
-unnecessary_mut_passed = "allow"
+manual_range_contains = "allow"
+manual_saturating_arithmetic = "allow"
+manual_unwrap_or = "allow"
+manual_unwrap_or_default = "allow"
+map_entry = "allow"
+missing_transmute_annotations = "allow"
 needless_borrow = "allow"
-unnecessary_sort_by = "allow"
-large_enum_variant = "allow"
+needless_return = "allow"
+not_unsafe_ptr_arg_deref = "allow"
+ptr_eq = "allow"
+question_mark = "allow"
+redundant_allocation = "allow"
+result_large_err = "allow"
 too_many_arguments = "allow"
-wrong_self_convention = "allow"
-if_same_then_else = "allow"
-cloned_ref_to_slice_refs = "allow"
 unnecessary_cast = "allow"
-mem_replace_with_default = "allow"
+unnecessary_find_map = "allow"
+unnecessary_sort_by = "allow"
+vec_box = "allow"
 
 [profile.dev.package."*"]
 # Dependencies (hashing, parsing) are hot paths when chewing through
@@ -86,11 +91,18 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
+# Across crates: every title call enters `larp-hle` and crosses into
+# `larp-gpu`, and without this nothing is inlined over that line.
 lto = "thin"
-codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`
-# feature (`cargo build --profile diag -p victory --features diagnostics`),
+# feature (`cargo build --profile diag -p larp --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
+inherits = "release"
+
+# The profiling build: release code generation plus the `tracy` feature
+# (`cargo build --profile tracy -p larp --features tracy`), in its own
+# folder beside release and diag.
+[profile.tracy]
 inherits = "release"
