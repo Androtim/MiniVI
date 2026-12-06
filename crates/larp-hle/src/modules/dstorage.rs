@@ -504,6 +504,15 @@ fn work(scheduler: &'static Scheduler) {
         drop(lanes);
         stats::started(job.queued);
         let result = execute(&job.request, job.into.as_ref());
+        // Once execute() returns, staging bytes are no longer needed; release
+        // them before detile/copy work in mips::landed() so queued lanes can proceed.
+        if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
+            let mut lanes = scheduler.lock();
+            lanes.release_staging(&mut job);
+            if std::mem::take(&mut lanes.starved) {
+                scheduler.work.notify_all();
+            }
+        }
         // A read into a mip handle's transient buffer: its bytes are in
         // (or failed), and the buffer it completes is detiled and its copy
         // queued here, before the status entry after it is written
@@ -524,23 +533,36 @@ fn work(scheduler: &'static Scheduler) {
 }
 
 impl Lanes {
-    /// Starts the next read of the class with the least virtual time, from
-    /// its lane that has started the fewest bytes, if the staging buffer
-    /// has room for it (or nothing else holds any).
+    /// Starts the next fitting read of the class with the least virtual time,
+    /// bypassing lanes whose front request exceeds remaining staging space.
     fn start(&mut self) -> Option<Job> {
-        let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
-        let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let (_, _, id) = busy()
-            .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
-            .min()?;
-        let lane = self.lanes.get_mut(&id)?;
-        let staging = staging_bytes(&lane.reads.front()?.1);
-        if self.staged > 0 && self.staged + staging > self.staging {
-            self.starved = true;
-            stats::refused();
-            return None;
+        let mut any_waiting = false;
+        let mut best: Option<((u64, usize, u64, u64, u64), u64)> = None;
+        for (&id, l) in &self.lanes {
+            let Some((seq, req, _, _)) = l.reads.front() else {
+                continue;
+            };
+            any_waiting = true;
+            let staging = staging_bytes(req);
+            if self.staged > 0 && self.staged.saturating_add(staging) > self.staging {
+                continue;
+            }
+            let key = (self.clock[l.class], l.class, l.clock, *seq, id);
+            if best.is_none_or(|(b_key, _)| key < b_key) {
+                best = Some((key, staging));
+            }
         }
+        let ((_, class, _, _, id), staging) = match best {
+            Some(found) => found,
+            None => {
+                if any_waiting {
+                    self.starved = true;
+                    stats::refused();
+                }
+                return None;
+            }
+        };
+        let lane = self.lanes.get_mut(&id)?;
         let (seq, request, queued, into) = lane.reads.pop_front()?;
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
@@ -557,6 +579,10 @@ impl Lanes {
             staging,
             queued,
         })
+    }
+
+    fn release_staging(&mut self, job: &mut Job) {
+        self.staged -= std::mem::take(&mut job.staging);
     }
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
@@ -1306,5 +1332,92 @@ mod queue_tests {
         assert!(!destination_in_flight(at, 32));
         release(a);
         release(b);
+    }
+
+    #[test]
+    fn hol_bypass_and_early_staging_release() {
+        let (big, small) = (queue_for_test(), queue_for_test());
+        let mut dst_a = [0u8; 64];
+        let mut dst_b = [0u8; 64];
+        let src = [1u8; 64];
+        let req_big = Request {
+            options: 0,
+            destination: dst_a.as_mut_ptr().cast(),
+            _page_offset: 0,
+            destination_size: 2048,
+            source: src.as_ptr().cast(),
+            offset: 0,
+            source_size: 2048,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        let req_small = Request {
+            options: MEMORY_SOURCE,
+            destination: dst_b.as_mut_ptr().cast(),
+            _page_offset: 0,
+            destination_size: 64,
+            source: src.as_ptr().cast(),
+            offset: 0,
+            source_size: 64,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        let mut lanes = Lanes {
+            lanes: HashMap::new(),
+            destinations: destinations::Destinations::default(),
+            next_id: 1,
+            next_seq: 1,
+            staged: STAGING - 1024,
+            staging: STAGING,
+            starved: false,
+            clock: [0; 3],
+            now: 0,
+            lane_now: [0; 3],
+        };
+        lanes.lanes.insert(
+            1,
+            Lane {
+                class: 0,
+                capacity: 8,
+                clock: 0,
+                unsubmitted: Vec::new(),
+                reads: VecDeque::from([(1, req_big, Stamp::now(), Some(Destination::Title))]),
+                statuses: VecDeque::new(),
+                running: BTreeMap::new(),
+                failures: BTreeMap::new(),
+                closed: false,
+            },
+        );
+        lanes.lanes.insert(
+            2,
+            Lane {
+                class: 0,
+                capacity: 8,
+                clock: 10,
+                unsubmitted: Vec::new(),
+                reads: VecDeque::from([(2, req_small, Stamp::now(), Some(Destination::Title))]),
+                statuses: VecDeque::new(),
+                running: BTreeMap::new(),
+                failures: BTreeMap::new(),
+                closed: false,
+            },
+        );
+        // Lane 1 has earlier seq and lower lane clock but needs too much staging;
+        // HoL bypass picks lane 2's fitting MEMORY_SOURCE read instead.
+        let mut job = lanes.start().expect("small fitting request bypasses blocked lane");
+        assert_eq!(job.lane, 2);
+        assert_eq!(job.staging, 0);
+
+        job.staging = 1024;
+        lanes.staged = 1024;
+        lanes.release_staging(&mut job);
+        assert_eq!(job.staging, 0);
+        assert_eq!(lanes.staged, 0);
+        lanes.finish(&job, Ok(()));
+        assert_eq!(lanes.staged, 0);
+        release(big);
+        release(small);
     }
 }

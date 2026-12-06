@@ -2,8 +2,8 @@
 //! - RDNA float fast paths (`LARP_RDNA_FLOAT`), ported from `wizard369op/wizardslop` (`6218545`, GPL-3.0-or-later).
 //! - Loop-limit pixel exit (`LARP_LOOP_LIMIT_KEEP`) and early-depth switch (`LARP_EARLY_DEPTH`), from `6218545`.
 //! - AMD vendor / RDNA generation gating (NVIDIA baseline untouched) for BVH fences (`LARP_BVH_FENCES`),
-//!   uniform heap-index wave reads (`LARP_HEAP_FIRST_LANE`, `iceboerg00/larp-amd` `96aa344` / `f6954fc`),
-//!   non-uniform hash allowlist (`LARP_HEAP_NONUNIFORM`, `wizard369op/wizardslop` `182ee94`), and
+//!   pixel-only uniform heap-index wave reads (`LARP_HEAP_FIRST_LANE`, RDNA 2 default `pixel`),
+//!   non-uniform hash allowlist (`LARP_HEAP_NONUNIFORM`, `wizard369op/wizardslop`), and
 //!   quad-live default (`LARP_QUAD_LIVE`, `iceboerg00/larp-amd` `0f0ccbb`).
 //! - Loop exit folding (`LARP_LOOP_EXIT`) and empty edge block elimination (`LARP_JOIN_EDGES`),
 //!   ported from `gamingwithhomie/larp` PR #247 (GPL-3.0-or-later) and gated on AMD Windows hosts.
@@ -387,7 +387,7 @@ fn amd_vendor_gating_leaves_nvidia_untouched() {
     lower::TEST_WAVE_MAX.set(Some(32));
 
     assert!(!lower::bvh_fences_enabled(), "BVH fences must be off on non-AMD");
-    assert!(!lower::heap_first_lane(), "heap_first_lane must be off on non-AMD");
+    assert_eq!(lower::heap_first_lane(), lower::HeapFirstLane::Off, "heap_first_lane must be off on non-AMD");
     assert_eq!(lower::heap_nonuniform(), lower::HeapNonuniform::None);
     assert!(lower::quad_live_on(), "quad_live must stay enabled on non-AMD");
     assert!(!super::loop_exit(), "loop_exit must be off on non-AMD");
@@ -407,7 +407,11 @@ fn amd_defaults_match_rdna_generations() {
     // RDNA 3 / RDNA 4 (not RDNA 2)
     lower::TEST_RDNA2.set(Some(false));
     assert!(lower::bvh_fences_enabled(), "AMD default enables BVH fences");
-    assert!(lower::heap_first_lane(), "all-AMD default enables heap_first_lane (larp-amd 96aa344)");
+    assert_eq!(
+        lower::heap_first_lane(),
+        lower::HeapFirstLane::Off,
+        "non-RDNA2 AMD must leave heap_first_lane Off"
+    );
     assert_eq!(lower::heap_nonuniform(), lower::HeapNonuniform::None);
     assert!(lower::quad_live_on(), "quad_live stays enabled (larp-amd 0f0ccbb)");
     assert_eq!(super::host_rdna_float(), rdna::ALL);
@@ -421,12 +425,18 @@ fn amd_defaults_match_rdna_generations() {
 
     // RDNA 2 (RX 6000)
     lower::TEST_RDNA2.set(Some(true));
-    assert!(lower::heap_first_lane());
+    assert_eq!(
+        lower::heap_first_lane(),
+        lower::HeapFirstLane::Pixel,
+        "RDNA 2 defaults to pixel-only heap_first_lane"
+    );
     assert_eq!(
         lower::heap_nonuniform(),
         lower::HeapNonuniform::Programs(lower::RDNA2_NONUNIFORM),
-        "RDNA 2 defaults to compute hash 3e28ebd6128bd351 non-uniform (wizardslop 182ee94)"
+        "RDNA 2 defaults to compute hashes non-uniform"
     );
+    assert!(lower::RDNA2_NONUNIFORM.contains(&0x3e28_ebd6_128b_d351));
+    assert!(lower::RDNA2_NONUNIFORM.contains(&0x3e7c_51f5_a390_d0f0));
     assert!(lower::quad_live_on());
 }
 
@@ -454,36 +464,31 @@ fn heap_nonuniform_parser_and_describe_roundtrip() {
 #[test]
 fn heap_handle_gates_wave_read_lane_first_and_nonuniform_by_host() {
     let _reset = ResetGating;
-    let make_handle_shader = |nonuniform_override: Option<lower::HeapNonuniform>, first_lane: bool, hash: u64| {
+    let make_live_handle_shader = |pixel: bool,
+                                   nonuniform_override: Option<lower::HeapNonuniform>,
+                                   first_lane: lower::HeapFirstLane,
+                                   hash: u64| {
         lower::TEST_HEAP_NONUNIFORM.set(nonuniform_override);
         lower::TEST_HEAP_FIRST_LANE.set(Some(first_lane));
         let _hash = by_hash::enter_hash(hash);
 
-        let mut s = super::shader::Shader::new(false);
-        s.threads = Some([64, 1, 1]);
+        let mut s = super::shader::Shader::new(pixel);
+        if !pixel {
+            s.threads = Some([64, 1, 1]);
+        }
         let b = s.entry;
         let zero = s.m.i32(0);
         let i32t = s.t.i32;
-        let idx = s.op(b, "threadId.i32", super::bitcode::Attr::ReadNone, i32t, 93, &[zero]);
-        let _h = s.heap_handle(b, idx, false, false, (11, 0));
-        s.m.terminate(b, super::bitcode::Term::Ret);
-        s.finish()
-    };
-
-    // NVIDIA baseline: neither first-lane read nor non-uniform mark
-    let nv = make_handle_shader(Some(lower::HeapNonuniform::None), false, 0x3e28_ebd6_128b_d351);
-    // Use a rawBufferStore so bitcode::opt::DEAD keeps the created handles alive.
-    let make_live_handle_shader = |nonuniform_override: Option<lower::HeapNonuniform>, first_lane: bool, hash: u64| {
-        lower::TEST_HEAP_NONUNIFORM.set(nonuniform_override);
-        lower::TEST_HEAP_FIRST_LANE.set(Some(first_lane));
-        let _hash = by_hash::enter_hash(hash);
-
-        let mut s = super::shader::Shader::new(false);
-        s.threads = Some([64, 1, 1]);
-        let b = s.entry;
-        let zero = s.m.i32(0);
-        let i32t = s.t.i32;
-        let idx = s.op(b, "threadId.i32", super::bitcode::Attr::ReadNone, i32t, 93, &[zero]);
+        let idx = if pixel {
+            zero
+        } else {
+            s.op(b, "threadId.i32", super::bitcode::Attr::ReadNone, i32t, 93, &[zero])
+        };
+        let idx = if pixel {
+            s.op(b, "binary.i32", super::bitcode::Attr::ReadNone, i32t, 37, &[idx, zero])
+        } else {
+            idx
+        };
         let h = s.heap_handle(b, idx, false, false, (11 | 0x1000, 0));
         let undef = s.m.undef(i32t);
         let mask = s.m.i8(15);
@@ -500,29 +505,85 @@ fn heap_handle_gates_wave_read_lane_first_and_nonuniform_by_host() {
         s.m.terminate(b, super::bitcode::Term::Ret);
         s.finish()
     };
-    let _ = nv;
-    let nv = make_live_handle_shader(Some(lower::HeapNonuniform::None), false, 0x3e28_ebd6_128b_d351);
-    // AMD general uniform index: WaveReadLaneFirst applied
-    let amd_first = make_live_handle_shader(Some(lower::HeapNonuniform::None), true, 0x1111_2222_3333_4444);
-    // RDNA 2 allowlisted compute hash: NonUniformResourceIndex applied
-    let rdna2_listed = make_live_handle_shader(
-        Some(lower::HeapNonuniform::Programs(lower::RDNA2_NONUNIFORM)),
-        true,
+
+    // NVIDIA compute baseline: neither first-lane read nor non-uniform mark
+    let nv = make_live_handle_shader(
+        false,
+        Some(lower::HeapNonuniform::None),
+        lower::HeapFirstLane::Off,
         0x3e28_ebd6_128b_d351,
     );
+    // RDNA 2 default (`Pixel`) skips WaveReadLaneFirst in compute shaders.
+    let rdna2_compute_pixel = make_live_handle_shader(
+        false,
+        Some(lower::HeapNonuniform::None),
+        lower::HeapFirstLane::Pixel,
+        0x1111_2222_3333_4444,
+    );
+    // Explicit `All`: WaveReadLaneFirst applied in compute shaders.
+    let amd_compute_all = make_live_handle_shader(
+        false,
+        Some(lower::HeapNonuniform::None),
+        lower::HeapFirstLane::All,
+        0x1111_2222_3333_4444,
+    );
+    // RDNA 2 allowlisted compute hashes: NonUniformResourceIndex applied.
+    let rdna2_listed_a = make_live_handle_shader(
+        false,
+        Some(lower::HeapNonuniform::Programs(lower::RDNA2_NONUNIFORM)),
+        lower::HeapFirstLane::Pixel,
+        0x3e28_ebd6_128b_d351,
+    );
+    let rdna2_listed_b = make_live_handle_shader(
+        false,
+        Some(lower::HeapNonuniform::Programs(lower::RDNA2_NONUNIFORM)),
+        lower::HeapFirstLane::Pixel,
+        0x3e7c_51f5_a390_d0f0,
+    );
 
-    differ(&nv, &amd_first, "NVIDIA vs AMD heap_first_lane");
-    differ(&amd_first, &rdna2_listed, "heap_first_lane vs allowlisted non-uniform");
+    differ(&nv, &amd_compute_all, "NVIDIA vs All heap_first_lane in compute");
+    differ(&rdna2_compute_pixel, &amd_compute_all, "Pixel vs All heap_first_lane in compute");
+    differ(&amd_compute_all, &rdna2_listed_a, "All heap_first_lane vs allowlisted non-uniform");
     validate(&nv);
-    validate(&amd_first);
-    validate(&rdna2_listed);
+    validate(&rdna2_compute_pixel);
+    validate(&amd_compute_all);
+    validate(&rdna2_listed_a);
+    validate(&rdna2_listed_b);
 
-    if let (Some(nv_txt), Some(amd_txt), Some(nu_txt)) = (dump_dxil(&nv), dump_dxil(&amd_first), dump_dxil(&rdna2_listed)) {
+    // Pixel shader with `Pixel` mode applies WaveReadLaneFirst, differing from `Off`.
+    let px_off = make_live_handle_shader(
+        true,
+        Some(lower::HeapNonuniform::None),
+        lower::HeapFirstLane::Off,
+        0x1111_2222_3333_4444,
+    );
+    let px_pixel = make_live_handle_shader(
+        true,
+        Some(lower::HeapNonuniform::None),
+        lower::HeapFirstLane::Pixel,
+        0x1111_2222_3333_4444,
+    );
+    differ(&px_off, &px_pixel, "Off vs Pixel heap_first_lane in pixel shader");
+    validate(&px_off);
+    validate(&px_pixel);
+
+    if let (Some(nv_txt), Some(px_mode_cs_txt), Some(all_txt), Some(nu_txt), Some(nu_b_txt)) = (
+        dump_dxil(&nv),
+        dump_dxil(&rdna2_compute_pixel),
+        dump_dxil(&amd_compute_all),
+        dump_dxil(&rdna2_listed_a),
+        dump_dxil(&rdna2_listed_b),
+    ) {
         assert!(!nv_txt.contains("waveReadLaneFirst"), "NVIDIA unexpectedly emitted waveReadLaneFirst\n{nv_txt}");
         assert!(nv_txt.contains("createHandleFromHeap(i32 218, i32 %1, i1 false, i1 false)"), "{nv_txt}");
-        assert!(amd_txt.contains("waveReadLaneFirst.i32"), "AMD missing waveReadLaneFirst\n{amd_txt}");
+        assert!(
+            !px_mode_cs_txt.contains("waveReadLaneFirst"),
+            "Pixel mode must not emit waveReadLaneFirst in compute\n{px_mode_cs_txt}"
+        );
+        assert!(all_txt.contains("waveReadLaneFirst.i32"), "All mode missing waveReadLaneFirst\n{all_txt}");
         assert!(!nu_txt.contains("waveReadLaneFirst.i32"), "non-uniform hash must skip waveReadLaneFirst\n{nu_txt}");
-        assert!(nu_txt.contains(", i1 false, i1 true)"), "non-uniform hash must set nonUniform=true\n{nu_txt}");
+        assert!(nu_txt.contains(", i1 false, i1 true)"), "first non-uniform hash must set nonUniform=true\n{nu_txt}");
+        assert!(nu_b_txt.contains(", i1 false, i1 true)"), "second non-uniform hash must set nonUniform=true\n{nu_b_txt}");
     }
 }
 
@@ -562,5 +623,76 @@ fn loop_exit_and_join_edges_fold_latch_exits_and_prune_empty_blocks() {
     if let (Some(off_txt), Some(on_txt)) = (dump_dxil(&off), dump_dxil(&on)) {
         assert!(off_txt.contains("dx.op.discard"), "unfolded latch uses abort_block discard\n{off_txt}");
         assert!(!on_txt.contains("dx.op.discard"), "folded latch leaves through loop exit without discard\n{on_txt}");
+    }
+}
+
+#[test]
+fn f16_interp_emits_omod_clamp_and_write_half() {
+    let translate_f16 = |omod: u32, clamp: bool, opsel: u32| -> Vec<u8> {
+        // v_mov_b32 v3, v1 (pre-populates v3 so write_half preserves the untouched half)
+        let mov_v3_v1 = 0x7E00_0000 | (3 << 17) | (1 << 9) | (256 + 1);
+        // v_interp_p1ll_f16 v2, attr0.x, v0 (opcode 0x342)
+        let p1ll = [0x35 << 26 | 0x342 << 16 | 2, 256 << 9];
+        // v_interp_p2_f16 v3, attr0.x, v1, v2 (opcode 0x35a)
+        let p2 = [
+            0x35 << 26 | 0x35a << 16 | (u32::from(clamp) << 15) | ((opsel & 0xF) << 11) | 3,
+            ((omod & 3) << 27) | ((256 + 1) << 9) | ((256 + 2) << 18),
+        ];
+        let mut words = vec![mov_v3_v1];
+        words.extend(p1ll);
+        words.extend(p2);
+        words.extend(exp_mrt0(3));
+        words.push(S_ENDPGM);
+
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ps {
+                inputs: vec![PsInput {
+                    usage: Usage::Generic,
+                    row: 0,
+                    mask: 0b1111,
+                    attr: 0,
+                    flat: false,
+                    fp16: true,
+                    pack2: false,
+                    row2: 0,
+                }],
+                input_addr: PERSP_CENTER,
+                db_shader_control: 0,
+                patches: vec![],
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let mut texcoord = element("TEXCOORD", 0, Some(0), 4);
+        texcoord.half = true;
+        let isg1 = container::signature(&[texcoord], true);
+        let osg1 = container::signature(&[target()], false);
+        let bytes = dxbc(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
+        let c = Container::parse(&bytes).unwrap();
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).expect("builds IR");
+        let res = resource::track(&p, &native.layout, native.stage, None).expect("tracks resources");
+        let io = io::raise(&p, &native).expect("raises io");
+        let st = structure::structure(&p).expect("structures CFG");
+        super::emit(&c, &native, &p, &st, &io, &res).expect("translates 16-bit interp").dxil
+    };
+
+    let plain = translate_f16(0, false, 0);
+    let mod_clamp_lo = translate_f16(1, true, 0);
+    let mod_clamp_hi = translate_f16(1, true, 8);
+    differ(&plain, &mod_clamp_lo, "plain f16 interp vs omod=2x clamp");
+    differ(&mod_clamp_lo, &mod_clamp_hi, "low-half write vs high-half opsel write");
+    validate(&plain);
+    validate(&mod_clamp_lo);
+    validate(&mod_clamp_hi);
+
+    if let (Some(lo_txt), Some(hi_txt)) = (dump_dxil(&mod_clamp_lo), dump_dxil(&mod_clamp_hi)) {
+        assert!(lo_txt.contains("fmul float") && lo_txt.contains("2.0"), "missing omod mul by 2.0\n{lo_txt}");
+        assert!(lo_txt.contains("dx.op.unary.f32(i32 7"), "missing clamp/saturate\n{lo_txt}");
+        assert!(lo_txt.contains("-65536"), "write_half low must mask high bits (0xFFFF0000)\n{lo_txt}");
+        assert!(hi_txt.contains("shl i32"), "write_half high must shift by 16\n{hi_txt}");
     }
 }

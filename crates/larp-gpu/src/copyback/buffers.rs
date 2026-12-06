@@ -65,9 +65,13 @@
 //! code, and a reader of a released texture's address faults where it
 //! reads, which names it.
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+#[cfg(feature = "diagnostics")]
+use std::collections::VecDeque;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+#[cfg(feature = "diagnostics")]
+use std::sync::Mutex;
+use std::sync::{Arc, LazyLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -188,9 +192,11 @@ pub(crate) struct Kept {
     /// The host texture's subresource 0 in the buffer, at offset 0.
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     /// The frames the copies in the air were sent in, oldest first.
+    #[cfg(feature = "diagnostics")]
     in_air: Mutex<VecDeque<u64>>,
     /// The frame the last copy that has run was sent in, plus one (0:
     /// none has run).
+    #[cfg(feature = "diagnostics")]
     ran_sent: AtomicU64,
     /// The frame the check last judged a read of it in, plus one.
     #[cfg(feature = "diagnostics")]
@@ -223,6 +229,8 @@ struct Kepts {
 }
 
 static KEPT: LazyLock<RwLock<Kepts>> = LazyLock::new(RwLock::default);
+/// Fast lock-free count of tracked live `by_resource` entries.
+static KEPT_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 fn kept() -> std::sync::RwLockReadGuard<'static, Kepts> {
     KEPT.read().unwrap_or_else(|e| e.into_inner())
@@ -293,9 +301,11 @@ fn add(i: usize, n: u64) {
 /// depth or multisampled, at a handle, or has no host copy or buffer.
 pub fn texture_buffer(resource: usize, case: Case) -> Result<usize, &'static str> {
     add(ASKED + case as usize, 1);
-    if let Some(k) = kept().by_resource.get(&resource) {
-        add(AGAIN, 1);
-        return Ok(k.data);
+    if KEPT_COUNT.load(Relaxed) > 0 {
+        if let Some(k) = kept().by_resource.get(&resource) {
+            add(AGAIN, 1);
+            return Ok(k.data);
+        }
     }
     let made = make_kept(resource, case);
     if made.is_err() {
@@ -386,7 +396,9 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
         data: block.data,
         size: block.size,
         footprint,
+        #[cfg(feature = "diagnostics")]
         in_air: Mutex::default(),
+        #[cfg(feature = "diagnostics")]
         ran_sent: AtomicU64::new(0),
         #[cfg(feature = "diagnostics")]
         checked: AtomicU64::new(0),
@@ -401,7 +413,9 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
             release(Block { buffer: k.buffer.clone(), data: k.data, size: k.size });
             return Ok(data);
         }
-        kepts.by_resource.insert(resource, k.clone());
+        if kepts.by_resource.insert(resource, k.clone()).is_none() {
+            KEPT_COUNT.fetch_add(1, Relaxed);
+        }
         #[cfg(feature = "diagnostics")]
         kepts.by_data.insert(data, k.clone());
         if before.is_some() {
@@ -423,7 +437,7 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
 
 /// The title released `resource`: its buffer goes ([`release`]).
 pub(crate) fn forget(resource: usize) {
-    if !kept().by_resource.contains_key(&resource) {
+    if KEPT_COUNT.load(Relaxed) == 0 || !kept().by_resource.contains_key(&resource) {
         return;
     }
     let k = {
@@ -431,12 +445,17 @@ pub(crate) fn forget(resource: usize) {
         let Some(k) = kepts.by_resource.remove(&resource) else {
             return;
         };
+        KEPT_COUNT.fetch_sub(1, Relaxed);
         #[cfg(feature = "diagnostics")]
         kepts.by_data.remove(&k.data);
         kepts.first.retain(|(f, _)| !Arc::ptr_eq(f, &k));
         k
     };
-    release(Block { buffer: k.buffer.clone(), data: k.data, size: k.size });
+    let block = match Arc::try_unwrap(k) {
+        Ok(k) => Block { buffer: k.buffer, data: k.data, size: k.size },
+        Err(k) => Block { buffer: k.buffer.clone(), data: k.data, size: k.size },
+    };
+    release(block);
 }
 
 /// The buffers to copy behind a submission of `runs`: of each texture the
@@ -444,6 +463,9 @@ pub(crate) fn forget(resource: usize) {
 /// submission with a host copy already made.
 pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> {
     let mut work: Vec<(Arc<Kept>, Arc<HostTexture>)> = Vec::new();
+    if KEPT_COUNT.load(Relaxed) == 0 {
+        return work;
+    }
     let any_first = {
         let kepts = kept();
         if kepts.by_resource.is_empty() {
@@ -462,9 +484,11 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
     };
     if any_first {
         let mut first = std::mem::take(&mut kept_mut().first);
-        first.retain(|(f, _)| !work.iter().any(|(w, _)| Arc::ptr_eq(w, f)));
-        add(FIRST_COPIES, first.len() as u64);
-        work.extend(first);
+        if !first.is_empty() {
+            first.retain(|(f, _)| !work.iter().any(|(w, _)| Arc::ptr_eq(w, f)));
+            add(FIRST_COPIES, first.len() as u64);
+            work.extend(first);
+        }
     }
     work
 }
@@ -494,10 +518,12 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[(Arc<Kept>, Arc<H
 }
 
 /// The copies of `work` were recorded behind a submission sent in `frame`.
+#[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
 pub(super) fn sent(work: &[(Arc<Kept>, Arc<HostTexture>)], frame: u64) {
     for (k, _) in work {
         add(COPIES_BY + k.case as usize, 1);
         add(COPY_BYTES_BY + k.case as usize, k.size);
+        #[cfg(feature = "diagnostics")]
         k.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back(frame);
     }
 }
@@ -505,6 +531,9 @@ pub(super) fn sent(work: &[(Arc<Kept>, Arc<HostTexture>)], frame: u64) {
 /// The copies of `work` were not recorded (no list behind): each is owed
 /// behind the next submission, while its texture lives.
 pub(super) fn not_recorded(work: &[(Arc<Kept>, Arc<HostTexture>)]) {
+    if work.is_empty() {
+        return;
+    }
     add(NOT_RECORDED, work.len() as u64);
     let mut kepts = kept_mut();
     for (k, copy) in work {
@@ -516,9 +545,13 @@ pub(super) fn not_recorded(work: &[(Arc<Kept>, Arc<HostTexture>)]) {
 
 /// A copy sent in `frame` has run (its submission's lists have): counted,
 /// nothing else to do.
+#[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
 pub(super) fn ran(k: &Kept, frame: u64) {
-    k.in_air.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
-    k.ran_sent.store(frame + 1, Relaxed);
+    #[cfg(feature = "diagnostics")]
+    {
+        k.in_air.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+        k.ran_sent.store(frame + 1, Relaxed);
+    }
     let waited = crate::frame::current().saturating_sub(frame);
     add(RAN, 1);
     add(LATENCY_FRAMES, waited);

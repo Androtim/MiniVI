@@ -218,9 +218,27 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
         .map(Some)
 }
 
+/// Resolves per-run `LARP_SET_<KEY>` overrides for settings targeting title fields
+/// without a dedicated environment variable.
+fn env_override(s: &Setting, get: impl FnOnce(&str) -> Option<String>) -> Option<(String, f64)> {
+    if !matches!(s.target, Target::Field { .. }) {
+        return None;
+    }
+    let var = format!("LARP_SET_{}", s.key.to_ascii_uppercase());
+    let text = get(&var)?;
+    let trimmed = text.trim();
+    let Some(i) = parse(s, trimmed).flatten() else {
+        tracing::warn!("settings: {var}={text} is not a value this option takes, not used");
+        return None;
+    };
+    Some((trimmed.to_owned(), s.choices[i].value))
+}
+
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
-    let var = s.env?;
+    let Some(var) = s.env else {
+        return env_override(s, |name| std::env::var(name).ok());
+    };
     let text = if matches!(s.target, Target::OutputSize { .. }) {
         ["LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE", var]
             .into_iter()
@@ -534,9 +552,13 @@ pub fn load(path: PathBuf) {
     let fixed: Vec<String> = opts
         .iter()
         .filter_map(|o| {
-            o.env
-                .as_ref()
-                .map(|(t, _)| format!("{}={t} ({})", o.def.key, o.def.env.unwrap_or_default()))
+            o.env.as_ref().map(|(t, _)| {
+                let var = o
+                    .def
+                    .env
+                    .map_or_else(|| format!("LARP_SET_{}", o.def.key.to_ascii_uppercase()), str::to_owned);
+                format!("{}={t} ({var})", o.def.key)
+            })
         })
         .collect();
     println!(
@@ -954,7 +976,7 @@ fn thread() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::effective_block_value;
+    use super::{SETTINGS, Target, effective_block_value, env_override};
 
     #[test]
     fn taa_bypass_follows_external_upscaler_and_explicit_overrides() {
@@ -969,5 +991,38 @@ mod tests {
         assert_eq!(effective_block_value("taa", None, true, true), None);
         // Other settings are unaffected.
         assert_eq!(effective_block_value("sharpen", None, true, false), None);
+    }
+
+    #[test]
+    fn larp_set_key_overrides_field_settings_only() {
+        let field_setting = SETTINGS
+            .iter()
+            .find(|s| s.env.is_none() && matches!(s.target, Target::Field { .. }) && s.choices.len() >= 2)
+            .expect("table has a field setting without a dedicated env var");
+        let expected_var = format!("LARP_SET_{}", field_setting.key.to_ascii_uppercase());
+        let choice = &field_setting.choices[1];
+
+        let mut seen_var = None;
+        let resolved = env_override(field_setting, |name| {
+            seen_var = Some(name.to_owned());
+            Some(format!(" {} ", choice.text.to_ascii_uppercase()))
+        });
+        assert_eq!(seen_var.as_deref(), Some(expected_var.as_str()));
+        assert_eq!(resolved, Some((choice.text.to_ascii_uppercase(), choice.value)));
+
+        // "default" or invalid choices do not produce an env override.
+        assert_eq!(env_override(field_setting, |_| Some("default".to_owned())), None);
+        assert_eq!(env_override(field_setting, |_| Some("not_a_valid_choice".to_owned())), None);
+
+        // Non-field targets ignore LARP_SET_<KEY>.
+        if let Some(non_field) = SETTINGS
+            .iter()
+            .find(|s| !matches!(s.target, Target::Field { .. }) && !s.choices.is_empty())
+        {
+            assert_eq!(
+                env_override(non_field, |_| Some(non_field.choices[0].text.to_owned())),
+                None
+            );
+        }
     }
 }

@@ -65,7 +65,7 @@ struct BuildInputs<'a> {
     host_uses_wave32: bool,
     host_wave64: bool,
     bvh_fences: bool,
-    heap_first_lane: bool,
+    heap_first_lane: &'a str,
     quad_live: bool,
     loop_exit: bool,
     join_edges: bool,
@@ -98,7 +98,6 @@ fn build_key(inputs: &BuildInputs<'_>) -> [u8; 32] {
         u8::from(inputs.host_uses_wave32),
         u8::from(inputs.host_wave64),
         u8::from(inputs.bvh_fences),
-        u8::from(inputs.heap_first_lane),
         u8::from(inputs.quad_live),
         u8::from(inputs.loop_exit),
         u8::from(inputs.join_edges),
@@ -106,6 +105,8 @@ fn build_key(inputs: &BuildInputs<'_>) -> [u8; 32] {
         u8::from(inputs.loop_limit_keep),
     ]);
     hash.update(&inputs.host_rdna_float.to_le_bytes());
+    hash.update(&(inputs.heap_first_lane.len() as u32).to_le_bytes());
+    hash.update(inputs.heap_first_lane.as_bytes());
     hash.update(&(inputs.heap_nonuniform.len() as u32).to_le_bytes());
     hash.update(inputs.heap_nonuniform.as_bytes());
     // So are the switches a translation reads: without them here a
@@ -157,7 +158,7 @@ fn build_with(sources: &[&str], encode_version: u32, epoch: u32) -> [u8; 32] {
         host_uses_wave32: larp_shader::emit::host_uses_wave32(),
         host_wave64: larp_shader::emit::host_wave64(),
         bvh_fences: larp_shader::emit::bvh_fences_enabled(),
-        heap_first_lane: larp_shader::emit::heap_first_lane(),
+        heap_first_lane: larp_shader::emit::heap_first_lane().describe(),
         quad_live: larp_shader::emit::quad_live_on(),
         loop_exit: larp_shader::emit::loop_exit(),
         join_edges: larp_shader::emit::join_edges(),
@@ -526,7 +527,7 @@ mod tests {
             host_uses_wave32: true,
             host_wave64: false,
             bvh_fences: false,
-            heap_first_lane: false,
+            heap_first_lane: "0",
             quad_live: true,
             loop_exit: false,
             join_edges: false,
@@ -593,6 +594,10 @@ mod tests {
         let mut changed_rdna = sample_inputs(&["translator_a", "translator_b"], &switches);
         changed_rdna.host_rdna_float = 0xf;
         assert_ne!(base, build_key(&changed_rdna));
+
+        let mut changed_first_lane = sample_inputs(&["translator_a", "translator_b"], &switches);
+        changed_first_lane.heap_first_lane = "pixel";
+        assert_ne!(base, build_key(&changed_first_lane));
 
         let mut changed_nonuniform = sample_inputs(&["translator_a", "translator_b"], &switches);
         changed_nonuniform.heap_nonuniform = "compute";

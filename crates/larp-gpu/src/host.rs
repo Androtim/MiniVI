@@ -1153,6 +1153,11 @@ static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
 /// card reached it with nothing newer sent; the next send to that queue
 /// ends that queue's idle stretch.
 static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+static CARD_CLOCK_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn card_clock_needed() -> bool {
+    tracing::enabled!(tracing::Level::DEBUG) || crate::overlay::shown()
+}
 
 /// Of the thread that holds the submission lock: the microseconds it has
 /// worked so far (preparing, copying back; not its waits for the card), and
@@ -1162,6 +1167,10 @@ static WORKING: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::
 /// The thread that holds the submission lock starts (`on`) or stops
 /// working; whether it worked until now.
 fn working(on: bool) -> bool {
+    if !card_clock_needed() {
+        WORKING[1].store(0, Ordering::Relaxed);
+        return false;
+    }
     let now = now_us() + 1;
     let since = WORKING[1].swap(if on { now } else { 0 }, Ordering::Relaxed);
     if since != 0 {
@@ -1180,6 +1189,9 @@ fn worked() -> u64 {
 /// The thread that holds the submission lock stood waiting for the card
 /// from `since` until now ([`CARD_CLOCK_US`]).
 fn stood(since: std::time::Instant) {
+    if !card_clock_needed() {
+        return;
+    }
     CARD_CLOCK_US[2].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
 
@@ -1191,6 +1203,8 @@ struct CardClock {
     /// queue's wait for the other names.
     host: [ID3D12Fence; 2],
     state: Mutex<ClockState>,
+    /// True while timing is paused because neither debug logging nor overlay is active.
+    paused: std::sync::atomic::AtomicBool,
     /// Per queue: a signal was sent.
     sent: [std::sync::Condvar; 2],
     /// Per queue: a wait for the other queue was put on it.
@@ -1400,8 +1414,12 @@ fn presents_ahead_line() {
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
 /// frame's time. Returns the card's busy share by this count, in percent.
 fn card_clock_line(frames: f64, ms: f64) -> f64 {
+    let active = CARD_CLOCK_ACTIVE.swap(false, Ordering::Relaxed);
     let [idle, behind, stood, both, graphics, compute] =
         CARD_CLOCK_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+    if !active {
+        return f64::NAN;
+    }
     let busy = if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 };
     tracing::debug!(
         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
@@ -1677,6 +1695,27 @@ fn selected_adapter() -> Option<windows::core::IUnknown> {
     None
 }
 
+fn high_performance_adapter() -> Option<windows::core::IUnknown> {
+    // SAFETY: standard DXGI factory/adapter enumeration with valid COM smart pointers.
+    unsafe {
+        let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        let adapter: IDXGIAdapter1 = factory
+            .EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+            .ok()?;
+        if let Ok(desc) = adapter.GetDesc1() {
+            let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+            let name = String::from_utf16_lossy(&desc.Description[..end]);
+            tracing::info!(
+                adapter = %name,
+                vendor = format_args!("{:#06x}", desc.VendorId),
+                device = format_args!("{:#06x}", desc.DeviceId),
+                "host device: selected high-performance DXGI adapter"
+            );
+        }
+        adapter.cast().ok()
+    }
+}
+
 fn create() -> windows::core::Result<Host> {
     // Before the device: vkd3d-proton reads its options when it is made.
     crate::pipeline::prepare_host();
@@ -1734,8 +1773,17 @@ fn create() -> windows::core::Result<Host> {
             crate::slfg::init();
         }
         let chosen = selected_adapter();
+        let preferred = if chosen.is_some() { chosen } else { high_performance_adapter() };
         let mut device: Option<ID3D12Device> = None;
-        D3D12CreateDevice(chosen.as_ref(), D3D_FEATURE_LEVEL_12_0, &mut device)?;
+        if let Err(err) = D3D12CreateDevice(preferred.as_ref(), D3D_FEATURE_LEVEL_12_0, &mut device) {
+            if preferred.is_some() {
+                tracing::warn!(%err, "host device: D3D12CreateDevice failed on preferred adapter, retrying default");
+                device = None;
+                D3D12CreateDevice(None::<&windows::core::IUnknown>, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+            } else {
+                return Err(err);
+            }
+        }
         let device = device.ok_or_else(windows::core::Error::empty)?;
         crate::tdr::log();
         #[cfg(feature = "aftermath")]
@@ -1802,7 +1850,7 @@ fn create() -> windows::core::Result<Host> {
                 rdna2,
                 rdna4,
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),
-                heap_first_lane = larp_shader::emit::heap_first_lane(),
+                heap_first_lane = larp_shader::emit::heap_first_lane().describe(),
                 heap_nonuniform = larp_shader::emit::heap_nonuniform().describe(),
                 quad_live = larp_shader::emit::quad_live_on(),
                 loop_exit = larp_shader::emit::loop_exit(),
@@ -6304,10 +6352,17 @@ impl Host {
         }
     }
 
-    /// The card's clock ([`CARD_CLOCK_US`]), made at the first send.
+    /// The card's clock ([`CARD_CLOCK_US`]), made lazily when debugging or the
+    /// perf overlay is active.
     fn card_clock(&self) -> Option<&'static CardClock> {
         static CLOCK: OnceLock<Option<CardClock>> = OnceLock::new();
         static WATCH: std::sync::Once = std::sync::Once::new();
+        if !card_clock_needed() {
+            if let Some(Some(clock)) = CLOCK.get() {
+                clock.paused.store(true, Ordering::Release);
+            }
+            return None;
+        }
         let clock = CLOCK
             .get_or_init(|| {
                 // SAFETY: plain fences on our device.
@@ -6324,11 +6379,23 @@ impl Host {
                         held: [None; 2],
                         both: None,
                     }),
+                    paused: std::sync::atomic::AtomicBool::new(false),
                     sent: [std::sync::Condvar::new(), std::sync::Condvar::new()],
                     waits: [std::sync::Condvar::new(), std::sync::Condvar::new()],
                 })
             })
             .as_ref()?;
+        if clock.paused.swap(false, Ordering::AcqRel) {
+            let now = std::time::Instant::now();
+            let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.idle = [Some(now); 2];
+            state.none = None;
+            state.held = [None; 2];
+            state.both = None;
+            for w in &mut state.waits {
+                w.clear();
+            }
+        }
         WATCH.call_once(|| {
             for queue in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
                 let name = format!("larp-card-clock-{}", crate::queues::name(queue));
@@ -7313,6 +7380,7 @@ impl Host {
         let Some(clock) = self.card_clock() else {
             return;
         };
+        CARD_CLOCK_ACTIVE.store(true, Ordering::Relaxed);
         let _host = crate::submitzones::within(crate::submitzones::Kind::Host);
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
         state.sent[queue] += 1;

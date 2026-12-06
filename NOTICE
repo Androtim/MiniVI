@@ -8,7 +8,8 @@ Upstream Foundations & Attributions
 -----------------------------------
 
 1. gamingwithhomie/larp (commit f782a04; PR #247 / commit 12eddd4; PR #276;
-   PR #452, #518, #519, #526 [xmem.rs], #531 [build.rs / subrender.rs], #595)
+   PR #452, #518, #519, #525, #526, #531 [build.rs / subrender.rs], #590,
+   #595, #600)
    - License: GPL-3.0-or-later
    - Repository: https://github.com/gamingwithhomie/larp
    - Contribution: Core v2 runtime workspace (`apps/larp`, `crates/larp-*`,
@@ -22,14 +23,24 @@ Upstream Foundations & Attributions
      `LARP_NVIDIA_SHADOW_REPLACE`), PR #518 (ZerefDragnee1l: guarded external
      upscaler game-TAA auto-bypass, `LARP_KEEP_GAME_TAA`), PR #519
      (ZerefDragnee1l: direct barrier layouts, copyback global sync, water/fog
-     shader guards, NIS luminance NaN clamp), PR #526 (ZerefDragnee1l:
-     `xmem.rs` `SEC_RESERVE` physical pages, slice recycling, and non-blocking
-     `PHYSICAL` wait across remapping), PR #531 (ZerefDragnee1l: bounded
-     parallel DXC shader builds via `LARP_DXC_JOBS` and `subrender`
-     `dirty_words` bounds check), and PR #595 (Bruno Magalhães / `brunofgmag`:
-     D3D12MA empty texture heap retention preventing late-read `0x887A0005`
-     device removals, adapted with dynamic headroom scaling, 256 MiB
-     hysteresis, gradual eviction, and tight-budget spare protection).
+     shader guards, NIS luminance NaN clamp), PR #525 (surgical CPU preparing
+     and descriptor-slot optimizations: 64-bit dynamic descriptor slot bitset,
+     `KEPT_COUNT`, `slotfree` unstamped cursor, lazy `CardClock`,
+     high-performance DXGI adapter fallback, `draw.rs` scratch buffers /
+     `BYTES` flag / cached `Picks::spans`, `select_nth` overlay percentiles,
+     and `watch.rs` `trim_found`), PR #526 (ZerefDragnee1l: `xmem.rs`
+     `SEC_RESERVE` physical pages / slice recycling / non-blocking `PHYSICAL`
+     wait, `dstorage` HoL bypass and early staging release, shared `xasync`
+     timer, lock-free XMA state/IMDCT/overlap optimizations, `apu` converter
+     head cursor, and `dsp` split-ring convolution), PR #531 (ZerefDragnee1l:
+     bounded parallel DXC shader builds via `LARP_DXC_JOBS` and `subrender`
+     `dirty_words` bounds check), PR #590 (Streamline frame-generation
+     projection matrix and size-change history reset fix), PR #595 (Bruno
+     Magalhães / `brunofgmag`: D3D12MA empty texture heap retention preventing
+     late-read `0x887A0005` device removals, adapted with dynamic headroom
+     scaling, 256 MiB hysteresis, gradual eviction, and tight-budget spare
+     protection), and PR #600 (16-bit interpolation `omod`, `clamp`, and
+     `write_half` lowering fix).
 
 2. CNF / initial `larp` (`1c2a608`) and Darner contributors
    - License: GPL-3.0-or-later
@@ -54,16 +65,17 @@ Upstream Foundations & Attributions
      reads across AMD GPUs (`LARP_HEAP_FIRST_LANE`), RDNA 2 `LARP_QUAD_LIVE`
      restoration, and FidelityFX provider override (`LARP_FSR_VERSION`).
 
-5. wizard369op/wizardslop (`6401c09`, `6218545`, `038d9de`, `182ee94`)
+5. wizard369op/wizardslop (`6401c09`, `6218545`, `038d9de`, `182ee94`, `e32cea6`, `8a3eed0`)
    - License: GPL-3.0-or-later
    - Repository: https://github.com/wizard369op/wizardslop
    - Contribution: AMD RDNA float fast paths (`LARP_RDNA_FLOAT`), partial
      64-lane `half_sum` wave reductions, `MASK_ELSEWHERE` numeric retry,
      32-lane fallback (`LARP_HOST_MAX_WAVE`, `LARP_HOST_RDNA`), RDNA 2 / RDNA 4
-     detection, per-program `NonUniformResourceIndex` hash allowlisting
-     (`LARP_HEAP_NONUNIFORM`), `LARP_EARLY_DEPTH`, `LARP_LOOP_LIMIT_KEEP`,
-     and low-4 GiB placeholder reservation for 32-bit title allocations
-     (`LARP_LOW_MEMORY`).
+     detection, pixel-only `HeapFirstLane` (`0`/`pixel`/`all`) and
+     `3e7c51f5a390d0f0` non-uniform hash addition (`LARP_HEAP_NONUNIFORM`),
+     RX 9000 `06a8af4c912176a2` default pipeline skip (`LARP_SKIP_PIPELINES`),
+     `LARP_EARLY_DEPTH`, `LARP_LOOP_LIMIT_KEEP`, and low-4 GiB placeholder
+     reservation for 32-bit title allocations (`LARP_LOW_MEMORY`).
 
 6. Tim-van-Oudheusden/VIctory-xmem-RDNA3 (`05604e2`, `f55a0e2`) & ReTerryDavis/ReVIctory (PR #37 / `073fc17`)
    - License: GPL-3.0-or-later
@@ -80,6 +92,12 @@ Upstream Foundations & Attributions
      `LARP_DSP_GAIN`, `LARP_DSP_CONVOLVE`) eliminating convolution overdrive
      clipping, all-core menu pipeline pre-compilation, and 90-second stuck
      pipeline timeout safeguards.
+
+8. Zelbrad/VIda-LARP (`6426a77`)
+   - License: GPL-3.0-or-later
+   - Repository: https://github.com/Zelbrad/VIda-LARP
+   - Contribution: Per-run `LARP_SET_<KEY>` environment overrides for title
+     field settings (`crates/larp-hle/src/settings.rs`).
 
 Third-Party Code Included in Source Tree
 ----------------------------------------
