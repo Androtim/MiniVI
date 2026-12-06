@@ -256,6 +256,13 @@ Upstream Foundations & Attributions
       resolutions (#1146); and physical-pixel swap-chain vs monitor comparison
       (#1218).
 
+14. gamingwithhomie/larp (PR #1090; commit `cedb20e1`, `brunofgmag`)
+    - License: GPL-3.0-or-later
+    - Repository: https://github.com/gamingwithhomie/larp
+    - Contribution: Replacement compute shader `1aa247ed3653b616.compute.hlsl`
+      (`water_shading:CS_TransmissionVolumetrics_GenerateTiles`), eliminating
+      32-lane wave mosaic dark water tiles around local lights.
+
 Third-Party Code Included in Source Tree
 ----------------------------------------
 

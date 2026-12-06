@@ -20,7 +20,7 @@ jobs:
 
             Please also include:
             - **GPU & VRAM**, **Windows version** (10 or 11)
-            - **MiniVI preset / launcher flags** (`--series-s`, `--res`, `--dlss`, `--framegen`, `--fps`, custom `VICTORY_*` / `LARP_*` vars) and **commit SHA**
+            - **MiniXS preset / launcher flags** (`--series-s`, `--res`, `--dlss`, `--framegen`, `--fps`, custom `VICTORY_*` / `LARP_*` vars) and **commit SHA**
 
             *(Clean-room policy: please only attach text logs/screenshots — do not upload copyrighted game files or executables.)*
         with:

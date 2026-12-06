@@ -92,6 +92,7 @@ fn register_batch() -> Vec<Arc<Shader>> {
 
 #[test]
 fn catalog_shares_registered_shader_payloads() {
+    let _turn = created_test_turn();
     let dir = TestDir::new();
     super::super::blobs::use_pipeline_cache(dir.0.clone());
     let live = register_batch();

@@ -931,7 +931,7 @@ fn upsert_ini_key(text: &str, key: &str, aliases: &[&str], value: &str) -> Strin
     }
     if !replaced {
         if out_lines.is_empty() {
-            out_lines.push("# Mouse & Keyboard controls for MiniVI (editable live via F1/F10 -> Controls)".to_owned());
+            out_lines.push("# Mouse & Keyboard controls for MiniXS (editable live via F1/F10 -> Controls)".to_owned());
         }
         out_lines.push(format!("{key} = {value}"));
     }
@@ -1653,7 +1653,7 @@ pub(crate) fn set_profile(p: Profile) -> Result<PathBuf, String> {
 
 fn default_controls_ini_text() -> String {
     let mut lines = vec![
-        "# Mouse & Keyboard controls for MiniVI (editable live via F1/F10 -> Controls)".to_owned(),
+        "# Mouse & Keyboard controls for MiniXS (editable live via F1/F10 -> Controls)".to_owned(),
         "enabled = 1".to_owned(),
         "sensitivity = 1.00".to_owned(),
         "invert_y = 0".to_owned(),
@@ -1936,6 +1936,9 @@ fn clip_cursor_to_client_center(hwnd: windows_sys::Win32::Foundation::HWND) {
     unsafe {
         let mut rc = RECT::default();
         if GetClientRect(hwnd, &mut rc) == 0 {
+            return;
+        }
+        if rc.right <= rc.left || rc.bottom <= rc.top {
             return;
         }
         let mut center = POINT {

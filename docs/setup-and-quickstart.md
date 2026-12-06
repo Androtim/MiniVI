@@ -1,6 +1,6 @@
 # Setup, Quick Start & Save Migration Guide
 
-> **Notice:** This repository contains **only** the open-source `MiniVI.exe` compatibility layer (`GPL-3.0-or-later`). It contains **no** game files, assets, or proprietary SDK DLLs.
+> **Notice:** This repository contains **only** the open-source `MiniXS.exe` compatibility layer (`GPL-3.0-or-later`). It contains **no** game files, assets, or proprietary SDK DLLs.
 
 ---
 
@@ -8,12 +8,12 @@
 
 Recommended way to install and run: use **[MiniVI-Launcher](https://github.com/Androtim/MiniVI-Launcher/releases/latest)**, which manages the Agility SDK (`D3D12\D3D12Core.dll`), optional upscaler/frame-gen runtimes (`dlss\`, `fsr\`), preset selection, and log export automatically.
 
-For standalone or manual setups, `MiniVI.exe` embeds all compiled replacement shaders (`shader-replace`) directly inside the executable, so no external `shader-replace\` folder is required (an adjacent `shader-replace\` folder or `LARP_SHADER_REPLACE=<dir>` still overrides it if present).
+For standalone or manual setups, `MiniXS.exe` embeds all compiled replacement shaders (`shader-replace`) directly inside the executable, so no external `shader-replace\` folder is required (an adjacent `shader-replace\` folder or `LARP_SHADER_REPLACE=<dir>` still overrides it if present).
 
-Expected runtime folder layout beside `MiniVI.exe`:
+Expected runtime folder layout beside `MiniXS.exe`:
 ```text
 <install-dir>\
-├── MiniVI.exe
+├── MiniXS.exe
 ├── D3D12\                  (Agility SDK 1.620.2 D3D12Core.dll — required)
 │   └── D3D12Core.dll
 ├── dlss\                   (optional — NVIDIA NGX / Streamline DLLs)
@@ -35,24 +35,24 @@ Open **Windows PowerShell as Administrator** and run one command matching your G
 
 - **For 12 GB+ VRAM cards:**
   ```powershell
-  .\MiniVI.exe nv-profile --mb 2048 --exe MiniVI.exe
+  .\MiniXS.exe nv-profile --mb 2048 --exe MiniXS.exe
   ```
 - **For 8–10 GB VRAM cards:**
   ```powershell
-  .\MiniVI.exe nv-profile --mb 1024 --exe MiniVI.exe
+  .\MiniXS.exe nv-profile --mb 1024 --exe MiniXS.exe
   ```
 
-*(Inspect current state anytime without Admin rights using `.\MiniVI.exe nv-profile --exe MiniVI.exe`.)*
+*(Inspect current state anytime without Admin rights using `.\MiniXS.exe nv-profile --exe MiniXS.exe`.)*
 
 ### Step 2 — Laptop / Dual-GPU Systems: Force Dedicated GPU
 If your PC has both an integrated GPU and a dedicated RTX / Radeon GPU:
 1. Open **Windows Settings > System > Display > Graphics**.
-2. Add `MiniVI.exe` and set GPU preference to **High Performance**.
+2. Add `MiniXS.exe` and set GPU preference to **High Performance**.
 
-### Step 3 — Launch via `MiniVI.exe play` (or `MiniVI-Launcher`)
+### Step 3 — Launch via `MiniXS.exe play` (or `MiniVI-Launcher`)
 
 ```powershell
-.\MiniVI.exe play "<title_dir>\<title_exe>" --series-s --dlss quality --fps 60
+.\MiniXS.exe play "<title_dir>\<title_exe>" --series-s --dlss quality --fps 60
 ```
 
 | GPU VRAM | Recommended Profile | Recommended Budget (`--stream-budget`) | Recommended `F1` / `F10` Menu Settings |
@@ -71,7 +71,7 @@ input is handed to the title cleanly.
 
 ---
 
-## 3. Updating GPU Drivers or `MiniVI.exe`
+## 3. Updating GPU Drivers or `MiniXS.exe`
 
 Deleting the shader/pipeline cache folder after a GPU driver update ensures old driver-specific pipeline blobs are rebuilt cleanly. *(Clearing cache never removes save data under `%LOCALAPPDATA%\victory\data\<TitleId>\` or `LARP_DATA_DIR`.)*
 

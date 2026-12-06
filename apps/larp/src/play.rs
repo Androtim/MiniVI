@@ -1,10 +1,10 @@
-//! Compatibility layer for `MiniVI.exe play` (`MiniVI-Launcher` and `GTAVI-Bench`).
+//! Compatibility layer for `MiniXS.exe play` (`MiniVI-Launcher` and `GTAVI-Bench`).
 //!
-//! Translates MiniVI v1 flags (`--series-s`, `--res`, `--dlss`, `--framegen`,
+//! Translates MiniVI v1 / MiniXS flags (`--series-s`, `--res`, `--dlss`, `--framegen`,
 //! `--framegen-ready`, `--fg-type`, `--fps`, `--preload`, `--stream-budget`,
 //! repeatable `--set KEY=VAL`) and `VICTORY_*` environment variables into native
 //! `LARP_*` settings when explicit `LARP_*` overrides are unset, opens a
-//! `minivi-play-YYYYMMDD-HHMMSS.log` session log, and stamps `MiniVI v2.0 (<sha>)`.
+//! `minivi-play-YYYYMMDD-HHMMSS.log` session log, and stamps `MiniXS v2.0.0 (<sha>)`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ use clap::Args;
 
 use crate::Console;
 
-/// Arguments accepted by `MiniVI.exe play`.
+/// Arguments accepted by `MiniXS.exe play`.
 #[derive(Args, Debug, Clone)]
 pub struct PlayArgs {
     /// Path to the title executable (`LARP_GAME_DIR` / `VICTORY_HOME` searched if omitted).
@@ -190,9 +190,9 @@ static LIVE_FILE_PATH: OnceLock<PathBuf> = OnceLock::new();
 /// Active play session summary written into `LARP_LIVE_FILE` heartbeats.
 static LIVE_HEADER: OnceLock<String> = OnceLock::new();
 
-/// Returns `"MiniVI v2.0 (<short-sha>)"` compiled into this binary.
+/// Returns `"MiniXS v2.0.0 (<short-sha>)"` compiled into this binary.
 pub fn build_stamp() -> String {
-    format!("MiniVI v2.0 ({})", env!("MINIVI_GIT_SHA"))
+    format!("MiniXS v2.0.0 ({})", env!("MINIXS_GIT_SHA"))
 }
 
 /// Applies `VICTORY_*` -> `LARP_*` translations for non-`play` invocations too.
@@ -939,7 +939,7 @@ fn maybe_convert_keys_file(path: &Path) -> Result<Option<PathBuf>> {
     Ok(Some(script_path))
 }
 
-/// Converts a MiniVI `VICTORY_KEYS_FILE` into `larp`'s `LARP_INPUT_SCRIPT` format.
+/// Converts a `VICTORY_KEYS_FILE` into `larp`'s `LARP_INPUT_SCRIPT` format.
 /// Lines already using `larp` (`<t>s ...` / `f<frame> ...`) pass through unchanged.
 pub fn convert_keys_file_to_input_script(text: &str) -> String {
     let mut out = String::from("# Generated from VICTORY_KEYS_FILE\n");
@@ -1050,14 +1050,14 @@ mod tests {
     }
 
     fn base_args() -> PlayArgs {
-        let TestCmd::Play(args) = TestCli::parse_from(["MiniVI", "play", "C:\\title\\app.exe"]).cmd;
+        let TestCmd::Play(args) = TestCli::parse_from(["MiniXS", "play", "C:\\title\\app.exe"]).cmd;
         args
     }
 
     #[test]
     fn parses_all_minivi_launcher_and_bench_flags() {
         let parsed = TestCli::try_parse_from([
-            "MiniVI",
+            "MiniXS",
             "play",
             "C:\\game\\title.exe",
             "--series-s",
@@ -1081,7 +1081,7 @@ mod tests {
             "--",
             "-arg1",
         ])
-        .expect("parse MiniVI play");
+        .expect("parse MiniXS play");
         let TestCmd::Play(a) = parsed.cmd;
         assert_eq!(a.exe.as_deref(), Some(Path::new("C:\\game\\title.exe")));
         assert!(a.series_s);
@@ -1139,7 +1139,7 @@ mod tests {
     #[test]
     fn set_victory_vars_and_cli_flags_build_expected_plan() {
         let TestCmd::Play(args) = TestCli::parse_from([
-            "MiniVI",
+            "MiniXS",
             "play",
             "title.exe",
             "--series-s",
@@ -1180,7 +1180,7 @@ mod tests {
     #[test]
     fn launcher_fsr_upscaler_and_dred_modes_translate_cleanly() {
         let TestCmd::Play(args) = TestCli::parse_from([
-            "MiniVI",
+            "MiniXS",
             "play",
             "title.exe",
             "--dlss",
@@ -1250,7 +1250,7 @@ mod tests {
     #[test]
     fn empty_larp_env_vars_do_not_suppress_cli_flags_or_keys_file() {
         let TestCmd::Play(args) = TestCli::parse_from([
-            "MiniVI",
+            "MiniXS",
             "play",
             "title.exe",
             "--res",

@@ -2,7 +2,7 @@
 
 ---
 
-### 1. Why is `MiniVI v2.0` (`larp` foundation) much lower in RAM usage and higher in FPS than v1? How does it handle UMA?
+### 1. Why is `MiniXS v2.0.0` (`larp` foundation) much lower in RAM usage and higher in FPS than v1? How does it handle UMA?
 Console titles target a 16 GB **Unified Memory Architecture (UMA)** where CPU and GPU share physical RAM. Earlier layers spent significant CPU/PCIe time page-guarding and mirroring memory every frame. The v2 (`larp`) engine eliminates most of that overhead in four ways:
 1. **Direct Graphics Heap Feed (`heapfeed.rs`):** Feeds the title's graphics heap into a single GPU buffer over the async copy queue without byte-by-byte CPU diffing.
 2. **D3D12 Tiled / Reserved Resources (`sparse.rs`):** Ray-tracing acceleration structures (BVH), triangle position pools, and streamed geometry use hardware tiled resources (`Tier 2+`), committing physical VRAM tiles only where used.
@@ -21,13 +21,13 @@ Console titles target a 16 GB **Unified Memory Architecture (UMA)** where CPU an
 ---
 
 ### 3. Do I still need NVIDIA Profile Inspector?
-- **No** — run `.\MiniVI.exe nv-profile --mb 2048 --exe MiniVI.exe` (or `1024` on 8 GB cards) from an **Administrator PowerShell** once so the NVIDIA shader heap (`0x001ABC0F`) applies specifically to **`MiniVI.exe`**!
-- Manual Profile Inspector configurations targeting `victory.exe` do not cover `MiniVI.exe` unless `MiniVI.exe` is added to the driver profile.
+- **No** — run `.\MiniXS.exe nv-profile --mb 2048 --exe MiniXS.exe` (or `1024` on 8 GB cards) from an **Administrator PowerShell** once so the NVIDIA shader heap (`0x001ABC0F`) applies specifically to **`MiniXS.exe`**!
+- Manual Profile Inspector configurations targeting `victory.exe` do not cover `MiniXS.exe` unless `MiniXS.exe` is added to the driver profile.
 
 ---
 
 ### 4. Why does a low-VRAM (8 GB) GPU crash after a few minutes or hitch while moving quickly?
-1. Verify `.\MiniVI.exe nv-profile --exe MiniVI.exe` reports `1024 MiB` or `2048 MiB` for `MiniVI.exe`.
+1. Verify `.\MiniXS.exe nv-profile --exe MiniXS.exe` reports `1024 MiB` or `2048 MiB` for `MiniXS.exe`.
 2. Launch with `--series-s` and pass `--stream-budget 2200` (or `2500`) so streamed mip/geometry residency fits inside 8 GB VRAM.
 3. Press **`F1`** or **`F10`** in-game and set **Texture Detail** to `-1` (1 level down) if VRAM pressure stays near 100%.
 4. Ensure your system has an SSD-backed Windows pagefile (System Managed or 16–32 GB).
@@ -41,7 +41,7 @@ Console titles target a 16 GB **Unified Memory Architecture (UMA)** where CPU an
 ---
 
 ### 6. Building from source
-Every line of `MiniVI` is open-source (`GPL-3.0-or-later`). Install Rust (`rustup`, matching `rust-toolchain.toml`), Visual Studio C++ Build Tools + Windows SDK (with `dxc.exe`), and build with:
+Every line of `MiniXS` is open-source (`GPL-3.0-or-later`). Install Rust (`rustup`, matching `rust-toolchain.toml`), Visual Studio C++ Build Tools + Windows SDK (with `dxc.exe`), and build with:
 ```powershell
-cargo build --release --locked --bin MiniVI
+cargo build --release --locked --bin MiniXS
 ```

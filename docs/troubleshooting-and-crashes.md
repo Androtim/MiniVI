@@ -8,9 +8,9 @@ Use this guide to diagnose startup errors, exit codes, and device removals using
 
 | Exit Code (Decimal) | Hex Code | Meaning | Primary Fix |
 |---|---|---|---|
-| **`-2005270523`** | `0x887A0005` | `DXGI_ERROR_DEVICE_REMOVED` (GPU hung / driver reset) | **NVIDIA:** Run `MiniVI.exe nv-profile --mb 2048 --exe MiniVI.exe` (or `1024`) as Admin.<br>**AMD / Low VRAM:** Use `--series-s`, set `--stream-budget 2500`, clear cache. |
+| **`-2005270523`** | `0x887A0005` | `DXGI_ERROR_DEVICE_REMOVED` (GPU hung / driver reset) | **NVIDIA:** Run `MiniXS.exe nv-profile --mb 2048 --exe MiniXS.exe` (or `1024`) as Admin.<br>**AMD / Low VRAM:** Use `--series-s`, set `--stream-budget 2500`, clear cache. |
 | **`-1073741819`** | `0xC0000005` | Access Violation (e.g. during driver shader compilation) | Clear the shader cache directory after driver updates and relaunch. |
-| **`-1073740791`** | `0xC0000409` | Intentional abort (`WaterTarget: no host copy of the texture; stopping`) | **Laptops / Dual-GPU:** Force `MiniVI.exe` to **High Performance GPU** in Windows Graphics Settings.<br>**8 GB GPUs:** Use `--series-s` and `--stream-budget 2500`. |
+| **`-1073740791`** | `0xC0000409` | Intentional abort (`WaterTarget: no host copy of the texture; stopping`) | **Laptops / Dual-GPU:** Force `MiniXS.exe` to **High Performance GPU** in Windows Graphics Settings.<br>**8 GB GPUs:** Use `--series-s` and `--stream-budget 2500`. |
 | **`-2147483645`** | `0x80000003` | Title assertion / breakpoint (`int3`) | Check the offset in `<data_dir>\<TitleId>\crashes.log` and Section 3 below. |
 
 ---
@@ -20,7 +20,7 @@ Use this guide to diagnose startup errors, exit codes, and device removals using
 ### A. `exit -2005270523` (`0x887A0005` / `0x887A0006` Device Removed)
 - **NVIDIA GPUs:** Often caused by NVIDIA's default 512 MiB driver shader heap filling up right after the loading screen. Run from **Administrator PowerShell**:
   ```powershell
-  .\MiniVI.exe nv-profile --mb 2048 --exe MiniVI.exe
+  .\MiniXS.exe nv-profile --mb 2048 --exe MiniXS.exe
   ```
   *(Use `--mb 1024` on 8 GB cards.)* Ensure **Resizable BAR** and Windows **HAGS** are enabled.
 - **Isolating device removals:** Set one override at a time:
@@ -29,11 +29,11 @@ Use this guide to diagnose startup errors, exit codes, and device removals using
   3. `LARP_SHADER_REPLACE=0` — disables replacement shaders to test translated shaders alone.
 
 ### B. `exit -1073741819` on AMD RDNA Drivers
-1. Delete the cache directory after updating GPU drivers or `MiniVI.exe` so stale cached DXIL blobs are not reused.
+1. Delete the cache directory after updating GPU drivers or `MiniXS.exe` so stale cached DXIL blobs are not reused.
 2. Skip an offending shader hash for testing with `LARP_LEAVE_OUT=<16-hex-hash>`.
 
 ### C. `exit -1073740791` (`WaterTarget`)
-- **Dual-GPU / iGPU Systems:** Windows may default to the integrated GPU. Set `MiniVI.exe` to **High Performance** under **Windows Settings > System > Display > Graphics**.
+- **Dual-GPU / iGPU Systems:** Windows may default to the integrated GPU. Set `MiniXS.exe` to **High Performance** under **Windows Settings > System > Display > Graphics**.
 - **Low VRAM (6–8 GB):** Pass `--series-s` and `--stream-budget 2000`, and close VRAM-heavy background apps.
 
 ---
@@ -45,7 +45,7 @@ Inspect `<data_dir>\<TitleId>\crashes.log` (`#0` at the end of the file):
 - **Settings / Resolution assertion after changing `resolution`:** Keep output resolution at the console preset default (`1080p` on `--series-s`, `4K` on Series X) unless running an explicitly supported mode like `3440x1440`, and adjust internal quality with `--dlss` (`quality` / `balanced` / `performance`). Removing the custom `resolution` line in `<data_dir>\<TitleId>\settings.ini` restores defaults.
 - **Native DLAA on Series S (`1920x1080` at scale `1.0`):** Switch `upscaler_scale` in `settings.ini` (or `F1` / `F10`) to `quality` (`0.67`) or `performance` (`0.5`), or use Series X mode.
 - **Audio device initialization failure:** Ensure a working default Windows audio playback endpoint is available before launch.
-- **Missing / corrupted title files in `<title_dir>`:** Verify the integrity of the local title directory passed to `MiniVI.exe play`.
+- **Missing / corrupted title files in `<title_dir>`:** Verify the integrity of the local title directory passed to `MiniXS.exe play`.
 - **30-second stall watchdog:** Usually triggered during heavy first-run compilation or slow disk I/O; cached pipeline blobs persist across runs so a relaunch continues from where it stopped.
 
 ---
@@ -60,4 +60,4 @@ Inspect `<data_dir>\<TitleId>\crashes.log` (`#0` at the end of the file):
 
 ## 5. Collecting Bug Reports (`zip-logs`)
 
-Run `.\MiniVI.exe zip-logs` to bundle recent logs and configuration files into a `.zip` with Windows usernames stripped out, and attach it alongside your GPU model, VRAM, driver version, CPU, RAM, and launch arguments.
+Run `.\MiniXS.exe zip-logs` to bundle recent logs and configuration files into a `.zip` with Windows usernames stripped out, and attach it alongside your GPU model, VRAM, driver version, CPU, RAM, and launch arguments.

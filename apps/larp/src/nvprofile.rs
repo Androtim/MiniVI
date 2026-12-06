@@ -89,7 +89,7 @@ pub fn bytes_of(mb: u32) -> u32 {
 
 pub fn exe_names(own: Option<&str>, extra: &[String]) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
-    let candidates = ["MiniVI.exe", "larp.exe"]
+    let candidates = ["MiniXS.exe", "MiniVI.exe", "larp.exe"]
         .into_iter()
         .chain(own)
         .chain(extra.iter().map(String::as_str));
@@ -416,5 +416,11 @@ mod tests {
     fn write_failed_keeps_plain_format_for_other_errors() {
         let err = write_failed("NvAPI_DRS_SaveSettings", SETTING_NOT_FOUND).to_string();
         assert_eq!(err, "NvAPI_DRS_SaveSettings failed (-160)");
+    }
+
+    #[test]
+    fn exe_names_cover_minixs_minivi_and_larp_without_duplicates() {
+        let names = super::exe_names(Some("C:\\bin\\MiniXS.exe"), &["MiniVI.exe".to_owned(), "custom".to_owned()]);
+        assert_eq!(names, vec!["MiniXS.exe", "MiniVI.exe", "larp.exe", "custom.exe"]);
     }
 }

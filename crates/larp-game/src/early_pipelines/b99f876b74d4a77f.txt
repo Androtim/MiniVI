@@ -4,9 +4,9 @@
 # gives a title pipeline (pipeline/make.rs, Pending::new), BLAKE3 of the
 # stage names and the BLAKE3 identities of its shader containers, and of
 # the graphics state the title describes; no byte of the title is in it.
-# These are the keys both of two cold runs from an empty cache asked for,
-# from the loading screen to some minutes into the first mission (2,118
-# and 1,995 keys, 1,970 in both).
+# These are the keys observed on cold runs from an empty cache (3,573 keys,
+# expanded from the original 1,970-key intersection across the loading screen
+# and into the first mission).
 # A key that no longer matches (a change to what makes a key) is not used;
 # a cache's own early list, once written, is used instead of this one.
 0002de32eb160820dc1658b25b67dd56
