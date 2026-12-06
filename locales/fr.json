@@ -151,6 +151,7 @@
     "menu.when.reset": "immédiat(reset)",
     "menu.when.start": "proch. lanc.",
     "overlay.compiling_pipelines": "Compilation des pipelines",
+    "overlay.loading_cached_pipelines": "Chargement des pipelines en cache",
     "perf.01pct_low": "0,1% low",
     "perf.1pct_low": "1% low",
     "perf.compiling": "compilation",

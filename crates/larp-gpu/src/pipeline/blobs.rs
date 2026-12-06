@@ -201,6 +201,18 @@ pub(crate) fn prepare_host() {
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
 
+/// Host pipelines satisfied from cached blobs on disk since the start
+/// (created from a cached blob or skipped during menu warmup because a blob
+/// is already on disk).
+pub(crate) fn cached_hits() -> u64 {
+    LOADED.load(Relaxed) + PASSED_OVER.load(Relaxed)
+}
+
+/// Host pipelines compiled cold without a usable cached blob since the start.
+pub(crate) fn cache_misses() -> u64 {
+    MADE.load(Relaxed)
+}
+
 /// The pipeline creations running now: thread, what (load, make), the
 /// pipeline, and since when (`crate::host::now_us`).
 static CALLS: Mutex<Vec<(u32, &'static str, String, u64)>> = Mutex::new(Vec::new());
@@ -739,4 +751,37 @@ fn say(at: &str) {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report() {
     say("the diagnostics report");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blob_names_are_content_addressed_and_deterministic() {
+        let root = b"root-signature-bytes";
+        let vs = b"vs-dxil-bytes";
+        let ps = b"ps-dxil-bytes";
+        let state = "graphics-state-text";
+
+        let a = name("graphics", root, &[vs, ps], state);
+        let b = name("graphics", root, &[vs, ps], state);
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 32);
+
+        // Sensitive to kind, root signature, shader bytecode, and state.
+        assert_ne!(a, name("mesh triangles", root, &[vs, ps], state));
+        assert_ne!(a, name("graphics", b"other-root", &[vs, ps], state));
+        assert_ne!(a, name("graphics", root, &[b"vs-dxil-v2", ps], state));
+        assert_ne!(a, name("graphics", root, &[vs, ps], "other-state"));
+    }
+
+    #[test]
+    fn blob_header_validates_tag_length_and_hash() {
+        let blob = b"synthetic-vkd3d-or-d3d12-pso-blob";
+        let hdr = header(blob);
+        assert_eq!(&hdr[..8], TAG);
+        assert_eq!(u64::from_le_bytes(hdr[8..16].try_into().unwrap()), blob.len() as u64);
+        assert_eq!(&hdr[16..], &blake3::hash(blob).as_bytes()[..16]);
+    }
 }

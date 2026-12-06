@@ -151,6 +151,7 @@
     "menu.when.reset": "hemen(sıfırla)",
     "menu.when.start": "sonraki açılış",
     "overlay.compiling_pipelines": "Ardışık düzenler derleniyor",
+    "overlay.loading_cached_pipelines": "Önbellekten ardışık düzenler yükleniyor",
     "perf.01pct_low": "%0,1 düşük",
     "perf.1pct_low": "%1 düşük",
     "perf.compiling": "derleniyor",

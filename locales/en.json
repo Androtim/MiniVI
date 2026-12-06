@@ -151,6 +151,7 @@
     "menu.when.reset": "now, resets",
     "menu.when.start": "next start",
     "overlay.compiling_pipelines": "Compiling pipelines",
+    "overlay.loading_cached_pipelines": "Loading cached pipelines",
     "perf.01pct_low": "0.1% low",
     "perf.1pct_low": "1% low",
     "perf.compiling": "compiling",

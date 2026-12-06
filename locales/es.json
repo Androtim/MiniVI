@@ -151,6 +151,7 @@
     "menu.when.reset": "ahora, reinicia",
     "menu.when.start": "próximo inicio",
     "overlay.compiling_pipelines": "Compilando pipelines",
+    "overlay.loading_cached_pipelines": "Cargando pipelines en caché",
     "perf.01pct_low": "0,1% mín.",
     "perf.1pct_low": "1% mín.",
     "perf.compiling": "compilando",

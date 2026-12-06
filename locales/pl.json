@@ -151,6 +151,7 @@
     "menu.when.reset": "teraz(reset)",
     "menu.when.start": "nast. start",
     "overlay.compiling_pipelines": "Kompilacja potoków",
+    "overlay.loading_cached_pipelines": "Wczytywanie cache potoków",
     "perf.01pct_low": "0,1% low",
     "perf.1pct_low": "1% low",
     "perf.compiling": "kompilacja",
