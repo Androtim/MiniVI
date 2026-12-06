@@ -2824,14 +2824,14 @@ const KEPT_OPEN: u64 = 2;
 struct Objects {
     filled: BTreeMap<u64, Filled>,
     /// By resource.
-    fed: std::collections::HashMap<usize, Fed>,
+    fed: crate::host::FastMap<usize, Fed>,
     /// By resource: Maps not yet closed by an Unmap.
-    open: std::collections::HashMap<usize, Open>,
+    open: crate::host::FastMap<usize, Open>,
     /// Each video player's set at its last write-back.
-    last_set: std::collections::HashMap<usize, u32>,
+    last_set: crate::host::FastMap<usize, u32>,
     /// With diagnostics: what is known of each title texture, by resource.
     #[cfg(feature = "diagnostics")]
-    seen: std::collections::HashMap<usize, Seen>,
+    seen: crate::host::FastMap<usize, Seen>,
 }
 
 static OBJECTS: Mutex<Option<Objects>> = Mutex::new(None);

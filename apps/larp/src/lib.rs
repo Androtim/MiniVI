@@ -269,6 +269,7 @@ pub fn run_cli() -> Result<()> {
             None
         }
     };
+    agility::choose();
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();

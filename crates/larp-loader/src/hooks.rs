@@ -22,3 +22,27 @@ const HEARTBEAT: usize = 0x71b6338;
 pub fn watchdog_heartbeat(base: usize, hash: &blake3::Hash) -> Option<usize> {
     hash.to_hex().starts_with(KNOWN_BUILD).then_some(base + HEARTBEAT)
 }
+
+/// The watchdog's quit flag (bit 0 of the byte at title+0x71b6340): set,
+/// its thread leaves before it counts.
+const WATCHDOG_QUIT: usize = 0x71b6340;
+
+/// Where the watchdog kills the process (title+0x23cf683):
+/// `mov dword ptr [0], 0x4d8bd421`.
+const WATCHDOG_TRAP: usize = 0x23cf683;
+const WATCHDOG_TRAP_BYTES: [u8; 11] = [0xc7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x21, 0xd4, 0x8b, 0x4d];
+
+/// The address of the title's watchdog quit flag ([`WATCHDOG_QUIT`]) in the
+/// image at `base` whose original BLAKE3 is `hash`, when the watchdog's trap
+/// is where it was found; `None` for another build.
+pub fn watchdog_quit_flag(base: usize, hash: &blake3::Hash) -> Option<usize> {
+    if !hash.to_hex().starts_with(KNOWN_BUILD) {
+        return None;
+    }
+    // SAFETY: inside the mapped image of the build the offsets were read
+    // from; code is readable.
+    let found = unsafe {
+        std::slice::from_raw_parts((base + WATCHDOG_TRAP) as *const u8, WATCHDOG_TRAP_BYTES.len())
+    };
+    (found == WATCHDOG_TRAP_BYTES).then_some(base + WATCHDOG_QUIT)
+}
