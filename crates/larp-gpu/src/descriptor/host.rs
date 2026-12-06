@@ -2177,7 +2177,7 @@ impl HostHeap {
             } else if let Some(title) = super::structure_address(&view) {
                 // A structure view: the host top level at its address
                 // (`crate::rt`, programs that pick it from the heap).
-                crate::rt::show(handle, title, self.cpu(index)).map(|k| (Some(k), 0))
+                crate::rt::show(handle, title, self.cpu(index)).map(|k| (Some(k), larp_shader::emit::SHIFT_STRUCTURE))
             } else if let Some(found) = judged {
                 // A placed texture of the registry (every such record was
                 // judged above): the texture `crate::texevents::hold` found
@@ -2641,7 +2641,8 @@ fn raw_window(offset: u64, first: u64, count: u32, element: u32) -> Option<(u64,
 /// never read back.
 pub(crate) struct Shifts {
     card: *mut u32,
-    /// The shift each dword holds (0, 4, 8 or 12: `raw_window`).
+    /// The shift each dword holds (0, 4, 8 or 12: `raw_window`; or
+    /// `SHIFT_STRUCTURE` for a structure view).
     held: Box<[std::sync::atomic::AtomicU8]>,
 }
 // SAFETY: the mapping stands for the run; a slot's dword has one writer at a
