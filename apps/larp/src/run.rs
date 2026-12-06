@@ -18,6 +18,10 @@ pub fn run(
     use larp_hle::{HleResolver, HostPolicy};
     use larp_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
+    // The low 4 GiB for the title's 32-bit memory, where the host's own
+    // memory would fill it (Windows' bottom-up address randomization off):
+    // first, before the title's file is read.
+    larp_hle::keep_low_memory();
     // A title that relaunched itself: the old process must be gone first.
     larp_hle::modules::lifecycle::wait_for_previous();
     let cfg = larp_core::Config::load()?;

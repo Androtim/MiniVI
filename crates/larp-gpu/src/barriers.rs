@@ -121,6 +121,8 @@ const LAYOUT_RESOLVE_SOURCE: u32 = 9;
 const LAYOUT_RESOLVE_DEST: u32 = 10;
 const LAYOUT_SHADING_RATE_SOURCE: u32 = 11;
 const LAYOUT_DIRECT_GENERIC_READ: u32 = 19;
+const LAYOUT_DIRECT_UNORDERED_ACCESS: u32 = 20;
+const LAYOUT_DIRECT_SHADER_RESOURCE: u32 = 21;
 const LAYOUT_DISPLAYED: u32 = 31;
 
 /// The sync bits the title's sync mapping gives (`gctx_state_code_to_barrier_sync`
@@ -227,15 +229,22 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
     let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
     match layout {
         LAYOUT_DISPLAYED => (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL),
-        LAYOUT_UNORDERED_ACCESS if depth_unordered => {
+        LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS if depth_unordered => {
             if access == ACCESS_NO_ACCESS {
                 (LAYOUT_COMMON, access, sync)
             } else {
                 (LAYOUT_COMMON, ACCESS_COMMON, with_copy(sync))
             }
         }
-        LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ => {
-            let layout = if layout == LAYOUT_SHADER_RESOURCE { LAYOUT_GENERIC_READ } else { layout };
+        LAYOUT_SHADER_RESOURCE
+        | LAYOUT_DIRECT_SHADER_RESOURCE
+        | LAYOUT_GENERIC_READ
+        | LAYOUT_DIRECT_GENERIC_READ => {
+            let layout = match layout {
+                LAYOUT_SHADER_RESOURCE => LAYOUT_GENERIC_READ,
+                LAYOUT_DIRECT_SHADER_RESOURCE => LAYOUT_DIRECT_GENERIC_READ,
+                _ => layout,
+            };
             if access != ACCESS_NO_ACCESS && access & ACCESS_SHADER_RESOURCE != 0 {
                 (layout, access | ACCESS_COPY_SOURCE, with_copy(sync))
             } else {
@@ -366,8 +375,19 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
     if barriers.is_empty() {
         return;
     }
+    record_on(list, &[], barriers);
+}
+
+/// One `Barrier` call of a global copy sync (`SYNC_ALL` -> `SYNC_COPY`,
+/// `ACCESS_COMMON` -> `ACCESS_COMMON`; D3D12 refuses `[ACCESS_COMMON,
+/// ACCESS_COPY_SOURCE]`) into `list`, a list of the layer's own.
+pub(crate) fn record_copy_sync(list: &ID3D12GraphicsCommandList) {
+    record_on(list, &[Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] }], &[]);
+}
+
+fn record_on(list: &ID3D12GraphicsCommandList, globals: &[Global], textures: &[Texture]) {
     match list.cast::<ID3D12GraphicsCommandList7>() {
-        Ok(list7) => record(&list7, &[], barriers),
+        Ok(list7) => record(&list7, globals, textures),
         Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
     }
 }
@@ -766,10 +786,11 @@ impl Read {
             // barrier, which orders the twin's writes and reads as the
             // entry orders the depth texture's.
             self.take(Global { sync: r.sync, access: r.access });
+            let unordered = |layout| matches!(layout, LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS);
             let [from, to] = r.layout;
-            if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
+            if unordered(to) && !unordered(from) && from != LAYOUT_UNDEFINED {
                 self.twins.push((true, at, twin, r.sub));
-            } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
+            } else if unordered(from) && !unordered(to) && to != LAYOUT_UNDEFINED {
                 self.twins.push((false, at, twin, r.sub));
             }
         }

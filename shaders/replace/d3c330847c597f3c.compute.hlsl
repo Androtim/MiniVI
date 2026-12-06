@@ -180,7 +180,7 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     precise float rh = 1.0f / float(cb1.y);
     uint px = tx << 4u, py = ty << 4u;
     float fx0 = float(px), fy0 = float(py);
-    float fx1 = float(px | 15u), fy1 = float(py | 15u);
+    float fx1 = float(min(px | 15u, cb1.x - 1u)), fy1 = float(min(py | 15u, cb1.y - 1u));
     float xl = mad(legacy(fx0, rw), 2.0f, -1.0f);
     float yt = mad(legacy(fy0, rh), -2.0f, 1.0f);
     precise float sx1 = fx1 * rw, sy1 = fy1 * rh;               // 0x184, 0x188: legacy multiplies, see the header

@@ -395,13 +395,14 @@ uint2 group_min_max(bool act, uint lo, uint hi)
 struct Sums { float3 s, t; float n; };
 Sums group_sums(bool act, float3 s, float3 t)
 {
-    meet_put(0u, asuint(WaveActiveSum(act ? s.x : 0.0f)));
-    meet_put(1u, asuint(WaveActiveSum(act ? s.y : 0.0f)));
-    meet_put(2u, asuint(WaveActiveSum(act ? s.z : 0.0f)));
-    meet_put(3u, asuint(WaveActiveSum(act ? t.x : 0.0f)));
-    meet_put(4u, asuint(WaveActiveSum(act ? t.y : 0.0f)));
-    meet_put(5u, asuint(WaveActiveSum(act ? t.z : 0.0f)));
-    meet_put(6u, WaveActiveCountBits(act));
+    bool ok = act && all(isfinite(s)) && all(isfinite(t));
+    meet_put(0u, asuint(WaveActiveSum(ok ? s.x : 0.0f)));
+    meet_put(1u, asuint(WaveActiveSum(ok ? s.y : 0.0f)));
+    meet_put(2u, asuint(WaveActiveSum(ok ? s.z : 0.0f)));
+    meet_put(3u, asuint(WaveActiveSum(ok ? t.x : 0.0f)));
+    meet_put(4u, asuint(WaveActiveSum(ok ? t.y : 0.0f)));
+    meet_put(5u, asuint(WaveActiveSum(ok ? t.z : 0.0f)));
+    meet_put(6u, WaveActiveCountBits(ok));
     GroupMemoryBarrierWithGroupSync();
     P float3 rs = float3(asfloat(meet_get(0u, 0u)), asfloat(meet_get(0u, 1u)), asfloat(meet_get(0u, 2u)));
     P float3 rt = float3(asfloat(meet_get(0u, 3u)), asfloat(meet_get(0u, 4u)), asfloat(meet_get(0u, 5u)));
@@ -611,7 +612,7 @@ Setup setup(uint lx, uint ly, uint3 gid)
     float s55 = cbv_f(b2c0, 0xe8u);
     P float vy = lmul(vl, ny);                                    // 0xa50
     P float fogt = lmul(asfloat(0xb903126fu), c0.z);              // 0x9ec
-    fogt = log2(fogt);                                            // 0xa0c
+    fogt = log2(max(fogt, 0.0f));                                 // 0xa0c
     uint s53 = cbv_u(a980, 0x73cu);
     float3 c730 = float3(cbv_f(a980, 0x730u), cbv_f(a980, 0x734u), cbv_f(a980, 0x738u));
     float3 c740 = float3(cbv_f(a980, 0x740u), cbv_f(a980, 0x744u), cbv_f(a980, 0x748u));
@@ -1971,7 +1972,7 @@ int slice_of(float t)
     P float k = lmul(asfloat(0x42880000u), d250);
     P float x = sat(lmul(t, r));
     x = mad(x, d254, 1.0f);
-    x = log2(x);
+    x = log2(max(x, 1e-30f));
     x = lmul(k, x);
     return int(x);
 }
@@ -1980,13 +1981,16 @@ int slice_of(float t)
 // 0x4e80-0x4ed4, 0x52b0-0x530c, 0x5750-0x57ac): the loop stops at z == top, z >= top.
 void store_slices(int lo, int top, float3 sumS, float3 sumT, float count, uint fx, uint fy)
 {
-    if (lo > top) return;
+    int z = max(lo, 0);
+    top = min(top, 67);
+    if (z > top || !(count > 0.0f)) return;
     P float r = rcp_c(count);
     P float3 aS = float3(lmul(sumS.x, r), lmul(sumS.y, r), lmul(sumS.z, r));
     P float3 aT = float3(lmul(sumT.x, r), lmul(sumT.y, r), lmul(sumT.z, r));
+    aS = select(isfinite(aS), aS, 0.0f);
+    aT = select(isfinite(aT), aT, 1.0f);
     RWTexture3D<float4> v1e0 = ResourceDescriptorHeap[sB_1e0];
     RWTexture3D<float4> v200 = ResourceDescriptorHeap[sB_200];
-    int z = lo;
     for (;;) {
         v1e0[uint3(fx, fy, uint(z))] = float4(aS, 0.0f);
         v200[uint3(fx, fy, uint(z))] = float4(aT, 0.0f);
@@ -2006,14 +2010,14 @@ void run_copy(bool inc, uint lx, uint ly)
     if (lx == 0u && ly == 0u) { g_lds[0] = 0u; g_lds[1] = 0xffffffffu; }
     GroupMemoryBarrierWithGroupSync();
     uint key = (ly << 8u) | lx;                                   // 0x36c
-    if (inc) {
+    bool go = inc && K.go;                                        // the lanes that march
+    if (go) {
         InterlockedMin(g_lds[1], (f16_bits(K.z21) << 16u) | key); // 0x3c0
         InterlockedMax(g_lds[0], (f16_bits(K.dist) << 16u) | key);// 0x414
     }
     GroupMemoryBarrierWithGroupSync();
     uint kmax = g_lds[0], kmin = g_lds[1];                        // 0x4b4
     // LDS is written again only by the next copy, after that copy's first meeting.
-    bool go = inc && K.go;                                        // the lanes that march
     bool chosen = go && lx == (kmax & 0xffu) && ly == ((kmax >> 8u) & 0xffu);   // 0x4f4, 0x4fc, 0x524
     bool first = go && lx == (kmin & 0xffu) && ly == ((kmin >> 8u) & 0xffu);   // 0x534, 0x50c, 0x544
 

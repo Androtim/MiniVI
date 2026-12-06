@@ -7,7 +7,8 @@ MiniVI is distributed under the GNU General Public License, version 3 or later
 Upstream Foundations & Attributions
 -----------------------------------
 
-1. gamingwithhomie/larp (commit f782a04; PR #247 / commit 12eddd4; PR #276)
+1. gamingwithhomie/larp (commit f782a04; PR #247 / commit 12eddd4; PR #276;
+   PR #452, #518, #519, #526 [xmem.rs], #531 [build.rs / subrender.rs], #595)
    - License: GPL-3.0-or-later
    - Repository: https://github.com/gamingwithhomie/larp
    - Contribution: Core v2 runtime workspace (`apps/larp`, `crates/larp-*`,
@@ -15,8 +16,20 @@ Upstream Foundations & Attributions
      disk-backed PSO release architecture, DXR hardware ray tracing translation,
      DLSS / FSR / DittoSR / Streamline backends, F9/F10 overlay UI, HID input,
      HLSL replacement shaders, PR #247 loop exit folding (`LARP_LOOP_EXIT`) and
-     empty edge elimination (`LARP_JOIN_EDGES`), and PR #276 ("Account for
-     bounce and intermediate buffers in the storage staging gate").
+     empty edge elimination (`LARP_JOIN_EDGES`), PR #276 ("Account for
+     bounce and intermediate buffers in the storage staging gate"), PR #452
+     (ZerefDragnee1l: NVIDIA 616.x `191ecaed66eea3b1` OOM fallback,
+     `LARP_NVIDIA_SHADOW_REPLACE`), PR #518 (ZerefDragnee1l: guarded external
+     upscaler game-TAA auto-bypass, `LARP_KEEP_GAME_TAA`), PR #519
+     (ZerefDragnee1l: direct barrier layouts, copyback global sync, water/fog
+     shader guards, NIS luminance NaN clamp), PR #526 (ZerefDragnee1l:
+     `xmem.rs` `SEC_RESERVE` physical pages, slice recycling, and non-blocking
+     `PHYSICAL` wait across remapping), PR #531 (ZerefDragnee1l: bounded
+     parallel DXC shader builds via `LARP_DXC_JOBS` and `subrender`
+     `dirty_words` bounds check), and PR #595 (Bruno Magalhães / `brunofgmag`:
+     D3D12MA empty texture heap retention preventing late-read `0x887A0005`
+     device removals, adapted with dynamic headroom scaling, 256 MiB
+     hysteresis, gradual eviction, and tight-budget spare protection).
 
 2. CNF / initial `larp` (`1c2a608`) and Darner contributors
    - License: GPL-3.0-or-later
@@ -48,7 +61,9 @@ Upstream Foundations & Attributions
      64-lane `half_sum` wave reductions, `MASK_ELSEWHERE` numeric retry,
      32-lane fallback (`LARP_HOST_MAX_WAVE`, `LARP_HOST_RDNA`), RDNA 2 / RDNA 4
      detection, per-program `NonUniformResourceIndex` hash allowlisting
-     (`LARP_HEAP_NONUNIFORM`), `LARP_EARLY_DEPTH`, and `LARP_LOOP_LIMIT_KEEP`.
+     (`LARP_HEAP_NONUNIFORM`), `LARP_EARLY_DEPTH`, `LARP_LOOP_LIMIT_KEEP`,
+     and low-4 GiB placeholder reservation for 32-bit title allocations
+     (`LARP_LOW_MEMORY`).
 
 6. Tim-van-Oudheusden/VIctory-xmem-RDNA3 (`05604e2`, `f55a0e2`) & ReTerryDavis/ReVIctory (PR #37 / `073fc17`)
    - License: GPL-3.0-or-later

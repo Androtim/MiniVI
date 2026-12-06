@@ -246,9 +246,12 @@ pub(crate) fn behind(
     // copy reads it, where those do not hold that, and back.
     let mut to = Vec::new();
     let mut from = Vec::new();
+    let mut any_common = false;
     for copy in &sources {
         let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
-        if !there.is_empty() {
+        if there.is_empty() {
+            any_common = true;
+        } else {
             moved.push(Arc::as_ptr(copy) as usize);
         }
         to.extend(there);
@@ -257,6 +260,9 @@ pub(crate) fn behind(
     let list = last.record_behind(|list| {
         // The textures are live (the runs and the work hold them).
         crate::barriers::record_textures(list, &to);
+        if any_common {
+            crate::barriers::record_copy_sync(list);
+        }
         buffers::record(list, &kept);
         crate::barriers::record_textures(list, &from);
         readbacks::record(list, &buffer_copies);

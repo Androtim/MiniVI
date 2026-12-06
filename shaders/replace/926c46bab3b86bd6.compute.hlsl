@@ -357,9 +357,10 @@ struct Sums { float3 S; float3 T; uint n; };
 Sums meet_sums(bool act, float3 S, float3 T)
 {
     uint m = meet_begin();
-    float sx = WaveActiveSum(act ? S.x : 0.0f), sy = WaveActiveSum(act ? S.y : 0.0f), sz = WaveActiveSum(act ? S.z : 0.0f);
-    float tx = WaveActiveSum(act ? T.x : 0.0f), ty = WaveActiveSum(act ? T.y : 0.0f), tz = WaveActiveSum(act ? T.z : 0.0f);
-    uint n = WaveActiveCountBits(act);
+    bool ok = act && all(isfinite(S)) && all(isfinite(T));
+    float sx = WaveActiveSum(ok ? S.x : 0.0f), sy = WaveActiveSum(ok ? S.y : 0.0f), sz = WaveActiveSum(ok ? S.z : 0.0f);
+    float tx = WaveActiveSum(ok ? T.x : 0.0f), ty = WaveActiveSum(ok ? T.y : 0.0f), tz = WaveActiveSum(ok ? T.z : 0.0f);
+    uint n = WaveActiveCountBits(ok);
     if (WaveIsFirstLane()) {
         g_meet[m][wave_id][0] = asuint(sx); g_meet[m][wave_id][1] = asuint(sy); g_meet[m][wave_id][2] = asuint(sz);
         g_meet[m][wave_id][3] = asuint(tx); g_meet[m][wave_id][4] = asuint(ty); g_meet[m][wave_id][5] = asuint(tz);
@@ -491,7 +492,7 @@ Setup setup(uint lx, uint ly, uint3 gid)
     k.sun_dir = float3(raw_kf(a180, 0xecu), raw_kf(a180, 0xf0u), raw_kf(a180, 0xf4u));
     float s10c8 = cbv_f(b1c0, 0xc8u);
     P float fogt = lmul(asfloat(0xb903126fu), s10c8);             // 0x44c
-    fogt = log2(fogt);                                            // 0x46c
+    fogt = log2(max(fogt, 0.0f));                                 // 0x46c
     P float ml = rsqrt(m2);                                       // 0x470
     P float gph = clamp(k.sun_dir.z, asfloat(0x38d1b717u), 1.0f); // 0x474
     fogt = lmul(0.25f, fogt);                                     // 0x480
@@ -1696,7 +1697,7 @@ int slice_of(float t)
     P float k = lmul(asfloat(0x42880000u), d250);
     P float x = sat(lmul(t, r));
     x = mad(x, d254, 1.0f);
-    x = log2(x);
+    x = log2(max(x, 1e-30f));
     x = lmul(k, x);
     return int(x);
 }
@@ -1704,14 +1705,16 @@ int slice_of(float t)
 // The chosen lane's stores of the averages into slices lo..min(hi + 1, 67) (0x41ec-0x4270 and the two after).
 void store_slices(int lo, int hi1, float3 sumS, float3 sumT, uint count, uint fx, uint fy)
 {
+    int z = max(lo, 0);
     int top = min(hi1 + 1, 67);
-    if (lo > top) return;
+    if (z > top || count == 0u) return;
     P float r = rcp_c(float(count));
     P float3 aS = float3(lmul(sumS.x, r), lmul(sumS.y, r), lmul(sumS.z, r));
     P float3 aT = float3(lmul(sumT.x, r), lmul(sumT.y, r), lmul(sumT.z, r));
+    aS = select(isfinite(aS), aS, 0.0f);
+    aT = select(isfinite(aT), aT, 1.0f);
     RWTexture3D<float4> v120 = ResourceDescriptorHeap[sB_120];
     RWTexture3D<float4> v140 = ResourceDescriptorHeap[sB_140];
-    int z = lo;
     for (;;) {                                                    // at most 68 slices
         v120[uint3(fx, fy, uint(z))] = float4(aS, 0.0f);
         v140[uint3(fx, fy, uint(z))] = float4(aT, 0.0f);
@@ -2135,7 +2138,7 @@ void run_copy(bool inc, uint lx, uint ly)
                 zr = rcp_c(zr);
                 zr = sat(lmul(tt, zr));
                 zr = lmul(float(d514), zr);
-                uint zi = min(uint(zr), d514 - 1u);               // 0x21d8
+                uint zi = min(uint(zr), max(d514, 1u) - 1u);      // 0x21d8
                 uint cidx = y83 + zi + x85;                       // 0x21dc
                 c13 = cidx * 13u;                                 // 0x21e4, 0x21ec
             }

@@ -171,15 +171,34 @@ extern "C" void larp_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) {
     *taken = own.Stats.AllocationBytes;
 }
 
-// The pools' heaps: their count and bytes (a pass over them, for a line said now and then). What
-// `larp_d3d12ma_bytes` counts beyond these bytes is in heaps of one texture.
-extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) {
+// The pools' heaps: their count and bytes (a pass over them, for a line said now and then), and how
+// many of them are empty and kept. What `larp_d3d12ma_bytes` counts beyond these bytes is in heaps
+// of one texture.
+extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes, UINT64* spare) {
     *count = 0;
     *bytes = 0;
+    *spare = 0;
     for (D3D12MA::Pool* pool : heaps->pools) {
         D3D12MA::Statistics s = {};
         pool->GetStatistics(&s);
         *count += s.BlockCount;
         *bytes += s.BlockBytes;
+        *spare += pool->GetEmptyBlockCount();
     }
+}
+
+// How many empty heaps each pool keeps instead of giving them back to the driver (the number is
+// `crate::cardmem`'s word); releases at most `max_release` oldest empty heaps past `count` across
+// all pools per tick, returning nonzero if any pool still has excess empty heaps to trim.
+extern "C" BOOL larp_d3d12ma_spares(Heaps* heaps, UINT64 count, UINT64 max_release) {
+    bool has_more = false;
+    UINT64 remaining = max_release;
+    for (D3D12MA::Pool* pool : heaps->pools) {
+        size_t released = 0;
+        if (pool->SetSpareBlocks(static_cast<size_t>(count), static_cast<size_t>(remaining), &released)) {
+            has_more = true;
+        }
+        remaining = (released < remaining) ? (remaining - released) : 0;
+    }
+    return has_more ? 1 : 0;
 }

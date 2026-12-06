@@ -677,10 +677,39 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
     Ok(with)
 }
 
+/// Checks whether the `191ecaed66eea3b1` replacement shader should be skipped
+/// on native Windows NVIDIA drivers in the affected `616.00..621.00` range
+/// (issue #249 compiler OOM), unless overridden via `LARP_NVIDIA_SHADOW_REPLACE`.
+fn skip_nvidia_shadow_oom(hash: &str, stage: &str) -> bool {
+    if stage != "compute" || hash != "191ecaed66eea3b1" {
+        return false;
+    }
+    match std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok().as_deref().map(str::trim) {
+        Some("1") => return false,
+        Some("0") => return true,
+        _ => {}
+    }
+    let Some(version) = crate::host::host().and_then(|h| h.nvidia_driver_version()) else {
+        return false;
+    };
+    if (61600..62100).contains(&version) {
+        tracing::warn!(
+            hash,
+            driver = format_args!("{}.{:02}", version / 100, version % 100),
+            "shader replacement skipped on NVIDIA 616.x driver to avoid compiler OOM (#249); falling back to translated shader (set LARP_NVIDIA_SHADOW_REPLACE=1 to force)"
+        );
+        return true;
+    }
+    false
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
+    if skip_nvidia_shadow_oom(hash, stage) {
+        return None;
+    }
     let file = file(hash, stage)?;
     let with = match with_views(host, &file.views) {
         Ok(with) => with,
