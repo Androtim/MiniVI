@@ -484,6 +484,9 @@ pub(crate) fn end(list: &crate::host::HostList, heap: This, kind: u32, index: u3
 /// queries open there: they note it. `what` describes the host pipeline
 /// and targets it drew with (diagnostics).
 pub(crate) fn drawn(list: &crate::host::HostList, ran: bool, what: impl FnOnce() -> String) {
+    if !list.queries().open() {
+        return;
+    }
     let mut q = list.queries().state();
     if q.open.is_empty() {
         return;

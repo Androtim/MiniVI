@@ -37,6 +37,19 @@ pub fn run(
 
     let images = cfg.cache_subdir("images")?;
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    let early = larp_game::early_pipelines(&hash);
+    if !early.is_empty() {
+        let keys: Vec<String> = early
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(str::to_owned)
+            .collect();
+        if !keys.is_empty() {
+            larp_core::logging::out_line(&format!("pipelines      seeded {} early/used keys", keys.len()));
+            larp_hle::modules::d3d12x::seed_used_pipelines(keys);
+        }
+    }
     // Our replacement shaders, before the title starts.
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     // DirectStorage's decoded results, beside the translations.
@@ -616,7 +629,12 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 8] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 9] = [
+        ("controls", "LARP_CONTROLS", |v| match v {
+            "mnk" => Some("mnk"),
+            "pad" => Some("pad"),
+            _ => None,
+        }),
         ("prompts", "LARP_PROMPTS", |v| match v {
             "xbox" => Some("xbox"),
             "playstation" => Some("playstation"),
@@ -645,14 +663,15 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let budget = |key: &str| value(key).and_then(|v| v.parse::<u64>().ok()).filter(|&mb| mb > 0);
     let env_stream = std::env::var("LARP_STREAM_BUDGET").ok();
     let stream = match stream {
-        Some(mb) => (mb > 0).then_some(mb),
+        // Preserve Some(0) so `pager::lower_budget` treats explicit `--stream-budget 0` as uncapped.
+        Some(mb) => Some(mb),
         None => match env_stream.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => {
                 if matches!(
                     raw.to_ascii_lowercase().as_str(),
                     "0" | "off" | "none" | "unlimited" | "uncapped"
                 ) {
-                    None
+                    Some(0)
                 } else {
                     raw.parse::<u64>().ok().filter(|&mb| mb > 0).or_else(|| budget("stream_budget"))
                 }

@@ -43,7 +43,8 @@ use std::ffi::{CStr, CString};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
@@ -174,6 +175,42 @@ impl Noted {
 }
 
 static NOTED: Mutex<Option<Noted>> = Mutex::new(None);
+/// Lock-free dirty flags checked from [`super::blobs::save_soon`] on the
+/// render/submit thread without taking [`NOTED`].
+static CATALOG_DIRTY: AtomicBool = AtomicBool::new(false);
+static USED_DIRTY: AtomicBool = AtomicBool::new(false);
+static HAS_SEEDED_USED: AtomicBool = AtomicBool::new(false);
+static SEEDED_USED: RwLock<Option<HashSet<String>>> = RwLock::new(None);
+
+/// Seeds built-in early / frequently used pipeline keys so Launch #1 keeps
+/// matching graphics PSOs resident during menu warmup before a local
+/// `used-pipelines.txt` exists.
+pub(crate) fn seed_used<I>(keys: I)
+where
+    I: IntoIterator,
+    I::Item: Into<String>,
+{
+    let mut map = SEEDED_USED.write().unwrap_or_else(|e| e.into_inner());
+    let set = map.get_or_insert_with(HashSet::new);
+    for key in keys {
+        let s = key.into();
+        if !s.is_empty() {
+            set.insert(s);
+        }
+    }
+    HAS_SEEDED_USED.store(!set.is_empty(), Ordering::Release);
+}
+
+pub(crate) fn is_seeded_used(key: &str) -> bool {
+    if !HAS_SEEDED_USED.load(Ordering::Acquire) {
+        return false;
+    }
+    SEEDED_USED
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|s| s.contains(key))
+}
 
 /// The title created the pipeline with `key`, described by `record`, of
 /// `shaders`: put aside for the next save, with the containers of its
@@ -184,10 +221,15 @@ pub(crate) fn note(key: &str, record: &Record, shaders: &[Arc<Shader>]) {
         return;
     }
     let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
-    noted.get_or_insert_with(Noted::default).note(key, record, shaders);
+    let entry = noted.get_or_insert_with(Noted::default);
+    let prev = entry.fresh.len() + entry.fresh_shaders.len();
+    entry.note(key, record, shaders);
+    if entry.fresh.len() + entry.fresh_shaders.len() > prev {
+        CATALOG_DIRTY.store(true, Ordering::Release);
+    }
 }
 
-fn note_key_into(key: &str, select: fn(&mut Noted) -> (&mut HashSet<String>, &mut Vec<String>)) {
+fn note_key_into(key: &str, dirty: &AtomicBool, select: fn(&mut Noted) -> (&mut HashSet<String>, &mut Vec<String>)) {
     if super::blobs::dir().is_none() {
         return;
     }
@@ -195,27 +237,34 @@ fn note_key_into(key: &str, select: fn(&mut Noted) -> (&mut HashSet<String>, &mu
     let (seen, fresh) = select(noted.get_or_insert_with(Noted::default));
     if seen.insert(key.to_owned()) {
         fresh.push(key.to_owned());
+        dirty.store(true, Ordering::Release);
     }
 }
 
 /// A draw asked for the quad mask variant of the pipeline with `key`.
 pub(crate) fn note_quad(key: &str) {
-    note_key_into(key, |n| (&mut n.quads, &mut n.fresh_quads));
+    note_key_into(key, &CATALOG_DIRTY, |n| (&mut n.quads, &mut n.fresh_quads));
 }
 
 /// A draw or dispatch asked for the pipeline with `key` (`p.asked != u64::MAX`).
 pub(crate) fn note_used(key: &str) {
-    note_key_into(key, |n| (&mut n.used, &mut n.fresh_used));
+    note_key_into(key, &USED_DIRTY, |n| (&mut n.used, &mut n.fresh_used));
 }
 
-/// Whether anything waits for a save.
+/// Whether catalog creations, shader containers, or quad variants wait for a save (lock-free).
+pub(crate) fn catalog_waiting() -> bool {
+    CATALOG_DIRTY.load(Ordering::Acquire)
+}
+
+/// Whether newly drawn/dispatched `used` keys wait for periodic flush (lock-free).
+pub(crate) fn used_waiting() -> bool {
+    USED_DIRTY.load(Ordering::Acquire)
+}
+
+/// Whether anything waits for a save (lock-free).
+#[allow(dead_code)]
 pub(crate) fn waiting() -> bool {
-    NOTED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|n| {
-        !n.fresh.is_empty()
-            || !n.fresh_shaders.is_empty()
-            || !n.fresh_quads.is_empty()
-            || !n.fresh_used.is_empty()
-    })
+    catalog_waiting() || used_waiting()
 }
 
 /// The files as the saves of this run know them: the keys of the list's
@@ -373,19 +422,28 @@ fn append_shaders(path: &Path, whole: u64, shaders: &[Arc<Shader>]) -> io::Resul
     append_shaders_with_sync(path, whole, shaders, true)
 }
 
-/// Periodic catalog save: appends using `flush()` only (`sync_data()` deferred
-/// until [`save`] at end / preload completion).
+/// Periodic catalog/used-keys save: appends selected pending sets using
+/// `flush()` only (`sync_data()` deferred until [`save`] at end / preload exit).
+pub(crate) fn save_periodic_parts(flush_catalog: bool, flush_used: bool) -> Option<io::Result<(usize, usize)>> {
+    save_with_sync(flush_catalog, flush_used, false)
+}
+
+/// Periodic catalog save: appends both catalog and used keys using `flush()` only.
+#[allow(dead_code)]
 pub(crate) fn save_periodic() -> Option<io::Result<(usize, usize)>> {
-    save_with_sync(false)
+    save_with_sync(true, true, false)
 }
 
-/// Final durable catalog save: appends and calls `sync_data()` on disk files.
+/// Final durable catalog save: appends all pending sets and calls `sync_data()` on disk files.
 pub(crate) fn save() -> Option<io::Result<(usize, usize)>> {
-    save_with_sync(true)
+    save_with_sync(true, true, true)
 }
 
-fn save_with_sync(sync: bool) -> Option<io::Result<(usize, usize)>> {
+fn save_with_sync(flush_catalog: bool, flush_used: bool, sync: bool) -> Option<io::Result<(usize, usize)>> {
     let dir = super::blobs::dir()?;
+    if !flush_catalog && !flush_used && !sync {
+        return None;
+    }
     // Held over the writes: one save at a time.
     let mut disk = DISK.lock().unwrap_or_else(|e| e.into_inner());
     let res = save_to_sync(
@@ -393,6 +451,8 @@ fn save_with_sync(sync: bool) -> Option<io::Result<(usize, usize)>> {
         &mut disk,
         &NOTED,
         |path, whole, shaders| append_shaders_with_sync(path, whole, shaders, sync),
+        flush_catalog,
+        flush_used,
         sync,
     );
     if sync
@@ -417,7 +477,7 @@ fn save_to(
     noted: &Mutex<Option<Noted>>,
     append_shaders: impl FnOnce(&Path, u64, &[Arc<Shader>]) -> io::Result<u64>,
 ) -> Option<io::Result<(usize, usize)>> {
-    save_to_sync(dir, disk, noted, append_shaders, true)
+    save_to_sync(dir, disk, noted, append_shaders, true, true, true)
 }
 
 fn save_to_sync(
@@ -425,27 +485,51 @@ fn save_to_sync(
     disk: &mut Option<Disk>,
     noted: &Mutex<Option<Noted>>,
     append_shaders: impl FnOnce(&Path, u64, &[Arc<Shader>]) -> io::Result<u64>,
+    flush_catalog: bool,
+    flush_used: bool,
     sync: bool,
 ) -> Option<io::Result<(usize, usize)>> {
     let (fresh, fresh_shaders, fresh_quads, fresh_used) = {
         let mut noted = noted.lock().unwrap_or_else(|e| e.into_inner());
         let noted = noted.as_mut()?;
-        (
-            std::mem::take(&mut noted.fresh),
-            std::mem::take(&mut noted.fresh_shaders),
-            std::mem::take(&mut noted.fresh_quads),
-            std::mem::take(&mut noted.fresh_used),
-        )
+        let (f, fs, fq) = if flush_catalog {
+            CATALOG_DIRTY.store(false, Ordering::Release);
+            (
+                std::mem::take(&mut noted.fresh),
+                std::mem::take(&mut noted.fresh_shaders),
+                std::mem::take(&mut noted.fresh_quads),
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+        let fu = if flush_used {
+            USED_DIRTY.store(false, Ordering::Release);
+            std::mem::take(&mut noted.fresh_used)
+        } else {
+            Vec::new()
+        };
+        (f, fs, fq, fu)
     };
     if fresh.is_empty() && fresh_shaders.is_empty() && fresh_quads.is_empty() && fresh_used.is_empty() {
         return None;
     }
-    let put_back = |new_shaders, new, new_quads: Vec<String>, new_used: Vec<String>| {
+    let put_back = |new_shaders: Vec<Arc<Shader>>,
+                    new: Vec<(String, Vec<u8>)>,
+                    new_quads: Vec<String>,
+                    new_used: Vec<String>| {
+        let restore_cat = !new_shaders.is_empty() || !new.is_empty() || !new_quads.is_empty();
+        let restore_used = !new_used.is_empty();
         if let Some(noted) = noted.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            noted.fresh_shaders.extend::<Vec<_>>(new_shaders);
-            noted.fresh.extend::<Vec<_>>(new);
+            noted.fresh_shaders.extend(new_shaders);
+            noted.fresh.extend(new);
             noted.fresh_quads.extend(new_quads);
             noted.fresh_used.extend(new_used);
+            if restore_cat {
+                CATALOG_DIRTY.store(true, Ordering::Release);
+            }
+            if restore_used {
+                USED_DIRTY.store(true, Ordering::Release);
+            }
         }
     };
     let disk = match disk {
@@ -508,12 +592,18 @@ fn save_to_sync(
         }
     }
     if !new_used.is_empty() {
+        let added_used = new_used.len();
         match append_key_lines(dir, USED_FILE, &new_used, sync) {
             Ok(()) => {
                 disk.used.extend(new_used);
                 if !sync {
                     disk.pending_sync = true;
                 }
+                tracing::debug!(
+                    added_used,
+                    total_used = disk.used.len(),
+                    "used pipelines: flushed newly drawn/dispatched keys"
+                );
             }
             Err(e) => {
                 put_back(Vec::new(), Vec::new(), Vec::new(), new_used);
@@ -938,5 +1028,43 @@ mod tests {
             assert_eq!(expected.get_or_insert(digest), &digest);
             println!("listed resolver cached={fast} records={} references={used} containers={} ms={:.2}", recipes.len(), stored.0.len(), began.elapsed().as_secs_f64() * 1000.0);
         }
+    }
+
+    #[test]
+    fn selective_used_flush_persists_without_forcing_catalog_and_keeps_seeded_separate() {
+        let dir = registration_tests::TestDir::new();
+        seed_used(["aaaa1111aaaa1111aaaa1111aaaa1111"]);
+        assert!(is_seeded_used("aaaa1111aaaa1111aaaa1111aaaa1111"));
+        assert!(!is_seeded_used("bbbb2222bbbb2222bbbb2222bbbb2222"));
+
+        let noted: Mutex<Option<Noted>> = Mutex::new(Some(Noted::default()));
+        {
+            let mut n = noted.lock().unwrap();
+            let entry = n.as_mut().unwrap();
+            entry.fresh_quads.push("quad_key_pending".into());
+            entry.fresh_used.push("aaaa1111aaaa1111aaaa1111aaaa1111".into());
+            entry.fresh_used.push("cccc3333cccc3333cccc3333cccc3333".into());
+            CATALOG_DIRTY.store(true, Ordering::Release);
+            USED_DIRTY.store(true, Ordering::Release);
+        }
+        let mut disk: Option<Disk> = None;
+        // Flushing only used-pipelines.txt leaves quad-pipelines.txt pending.
+        let res = save_to_sync(&dir.0, &mut disk, &noted, |_, _, _| Ok(0), false, true, false);
+        assert!(matches!(res, Some(Ok((0, 0)))));
+        assert!(!used_waiting());
+        assert!(catalog_waiting());
+        let saved_used = read_key_lines(&dir.0, USED_FILE);
+        assert!(saved_used.contains("aaaa1111aaaa1111aaaa1111aaaa1111"));
+        assert!(saved_used.contains("cccc3333cccc3333cccc3333cccc3333"));
+        assert!(read_key_lines(&dir.0, QUADS_FILE).is_empty());
+
+        // Final full flush persists the pending quad key too.
+        let res2 = save_to_sync(&dir.0, &mut disk, &noted, |_, _, _| Ok(0), true, true, true);
+        assert!(matches!(res2, Some(Ok((0, 0)))));
+        assert!(!catalog_waiting());
+        assert!(read_key_lines(&dir.0, QUADS_FILE).contains("quad_key_pending"));
+
+        *SEEDED_USED.write().unwrap() = None;
+        HAS_SEEDED_USED.store(false, Ordering::Release);
     }
 }

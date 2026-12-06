@@ -269,6 +269,11 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
+    // Below the host RAM floor, a new card copy is not made either: the copy
+    // stays on the host. Uploads that return host memory are never gated on this.
+    if !crate::host::host_ram_ok() {
+        return None;
+    }
     // Only while the card has room by the layer's budget
     // (`crate::cardmem::may_place`), and [`CARD_MOST`] at most.
     if !crate::cardmem::may_place(size) {
@@ -739,15 +744,22 @@ fn trim_snapshot_pool(pool: &mut Vec<Vec<u8>>, max_bytes: usize, allow_single_ov
     evicted
 }
 
-/// Returns a snapshot buffer to the pool: at most 8 kept, the largest, and
-/// of those the largest one and the next ones up to `KEPT` bytes in all.
+/// Maximum total capacity (64 MiB) and single-buffer ceiling retained in [`POOL`].
+const SNAPSHOT_POOL_KEPT: usize = 64 << 20;
+
+/// Returns a snapshot buffer to the pool: refuses zero-capacity buffers and
+/// single buffers larger than [`SNAPSHOT_POOL_KEPT`], keeps at most 8 buffers
+/// totaling at most [`SNAPSHOT_POOL_KEPT`] bytes, and drops evictions outside
+/// [`POOL`]'s lock.
 fn give_back(v: Vec<u8>) {
-    const KEPT: usize = 512 << 20;
+    if v.capacity() == 0 || v.capacity() > SNAPSHOT_POOL_KEPT {
+        return;
+    }
     POOL_USED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
     let evicted = {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         pool.push(v);
-        trim_snapshot_pool(&mut pool, KEPT, true)
+        trim_snapshot_pool(&mut pool, SNAPSHOT_POOL_KEPT, false)
     };
     drop(evicted);
 }
@@ -3676,6 +3688,16 @@ static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
     sends: Vec::new(),
     staging: crate::staging::Staging::new("upload memory of buffer objects and taken buffers", crate::bufobj::upload_memory),
 });
+
+pub(crate) fn trim_uploads(finished: u64, now: u64) {
+    let released = match OWNED_SENDS.try_lock() {
+        Ok(mut sends) => sends.staging.trim(finished, now),
+        Err(_) => return,
+    };
+    if !released.is_empty() {
+        tracing::debug!(arenas = released.len(), "buffer objects: released idle upload arenas");
+    }
+}
 /// Whether [`OWNED_SENDS`] may hold any (asked at every submission).
 static OWNED_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -4872,6 +4894,36 @@ mod leak_bound_tests {
         let evicted_all = trim_snapshot_pool(&mut pool, 0, false);
         assert!(pool.is_empty());
         assert!(!evicted_all.is_empty());
+    }
+
+    #[test]
+    fn snapshot_pool_caps_at_kept_and_rejects_oversized_single_buffers() {
+        let _drain = std::mem::take(&mut *super::POOL.lock().unwrap_or_else(|e| e.into_inner()));
+        // Single buffer > 64 MiB must be refused, not kept.
+        super::give_back(Vec::with_capacity(super::SNAPSHOT_POOL_KEPT + 4096));
+        assert!(super::POOL.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+
+        // Returning 3 * 30 MiB = 90 MiB keeps total <= 64 MiB (at most 2 buffers = 60 MiB).
+        for _ in 0..3 {
+            super::give_back(Vec::with_capacity(30 << 20));
+        }
+        {
+            let pool = super::POOL.lock().unwrap_or_else(|e| e.into_inner());
+            let total: usize = pool.iter().map(Vec::capacity).sum();
+            assert!(
+                total <= super::SNAPSHOT_POOL_KEPT,
+                "total {total} exceeded {}",
+                super::SNAPSHOT_POOL_KEPT
+            );
+            assert_eq!(pool.len(), 2);
+        }
+
+        // Reuse pops a matching buffer.
+        let reused = super::pooled(20 << 20);
+        assert!(reused.capacity() >= (20 << 20));
+        assert_eq!(super::POOL.lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
+        drop(reused);
+        let _drain = std::mem::take(&mut *super::POOL.lock().unwrap_or_else(|e| e.into_inner()));
     }
 
     #[test]

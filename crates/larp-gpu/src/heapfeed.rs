@@ -267,6 +267,16 @@ fn feed() -> std::sync::MutexGuard<'static, Feed> {
     FEED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+pub(crate) fn trim_uploads(finished: u64, now: u64) {
+    let released = match FEED.try_lock() {
+        Ok(mut feed) => feed.staging.trim(finished, now),
+        Err(_) => return,
+    };
+    if !released.is_empty() {
+        tracing::debug!(arenas = released.len(), "fed graphics heap: released idle upload arenas");
+    }
+}
+
 /// The heap's title range `[start, end)` once its card buffer is made (0, 0
 /// before): asked with no lock. Set once, under the feed's lock.
 static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];

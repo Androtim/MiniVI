@@ -1,6 +1,7 @@
-//! Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), for the supported build
-//! (RVAs from the preferred base `0x140000000`). Off by default: the mouse
-//! then keeps turning the right stick (`gameinput::mouse`).
+//! Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`, default on when MnK is
+//! active), for the supported build (RVAs from the preferred base `0x140000000`).
+//! Set `LARP_MOUSE_CAMERA=stick` (or `0`/`off`/`emulated`) to restore emulated
+//! right-stick camera control (`gameinput::mouse`).
 //!
 //! Ported from Darner (`crates/darner-hle/src/mousehook.rs`, GPL-3.0,
 //! TrustNo1, git.gtahub.st/trustno1/Darner): the look hook and the radial
@@ -214,7 +215,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     }
     let _ = std::panic::catch_unwind(|| {
         let base = BASE.load(Ordering::Relaxed);
-        let sens = *CAMERA_SENS * mouse::look_sensitivity();
+        let sens = *CAMERA_SENS * mouse::camera_look_sensitivity();
         let invert_y = mouse::look_invert_y();
         // SAFETY: `block` is the live `LookInputBlock` whose callee just
         // filled `+0x00..+0x38`; `base + ENGINE_TIME_MS` lies inside mapped `.data`.

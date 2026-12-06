@@ -41,6 +41,16 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
     larp_gpu::shader_cache::use_shader_cache(dir);
 }
 
+/// Seeds built-in early / frequently used pipeline keys so a first launch keeps
+/// matching graphics PSOs resident during menu warmup before `used-pipelines.txt` exists.
+pub fn seed_used_pipelines<I>(keys: I)
+where
+    I: IntoIterator,
+    I::Item: Into<String>,
+{
+    larp_gpu::pipeline::seed_used_pipelines(keys);
+}
+
 pub use larp_gpu::pipeline::{save_pipeline_cache, stacks_at_stall, wait_until_all_made};
 /// Our own compiled shaders in place of translations, for the run's start and the offline
 /// translator.

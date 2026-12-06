@@ -235,6 +235,27 @@ Upstream Foundations & Attributions
       for audio/timing threads) and runtime contention reductions integrated
       in Wave 2.0-G3.
 
+13. gamingwithhomie/larp (PR #1070, #1084, #1122, #1146, #1162, #1200, #1202, #1207, #1218, #1256, #1278, #1434, #1458; commits `b76c36ce`, `1cb294f7`, `6d3ec940`)
+    - License: GPL-3.0-or-later
+    - Repository: https://github.com/gamingwithhomie/larp
+    - Contribution: Wave 2.0-G4 runtime, VRAM, input, and HDR improvements —
+      guarded game TAA bypass with external upscalers (`b76c36ce`); `RwLock`
+      RT structure reads and cached `empty_gpu`/`counts_gpu` addresses
+      (#1202); hoisted `TRIANGLES` 3x4 transform loads (#1278); idle `query::drawn`
+      skip & `#[cfg(feature = "diagnostics")]` gating in `halves.rs` (#1200);
+      last-writer fast path for repeated identical copy spans (#1070); earlier
+      mip ceiling enforcement (`LARP_KEPT_MIPS_MB`) & 5 s idle upload arena
+      trim (#1256); `LARP_HOST_RAM_FLOOR_MB` card-copy RAM floor (#1162);
+      auto stream-budget lowering under 10 GiB when unset (#1122); 64 MiB
+      snapshot pool cap & outside-lock eviction drops (#1434); direct 1:1
+      mouse camera default (`1cb294f7`); 1x1 centre-locked mouse capture
+      (#1084); Modern/Classic/Custom control profiles, vehicle controls,
+      walk key, LMB melee, ADS sensitivity, puzzle stick-drag keys, and
+      pilot-seat flight keys (#1207, #1458); `controls` input-mode menu row &
+      locale strings (`6d3ec940`); HDR10 base-plane selection for custom
+      resolutions (#1146); and physical-pixel swap-chain vs monitor comparison
+      (#1218).
+
 Third-Party Code Included in Source Tree
 ----------------------------------------
 

@@ -59,7 +59,7 @@ If your PC has both an integrated GPU and a dedicated RTX / Radeon GPU:
 |---|---|---|---|
 | **16–32 GB** | Series X (`4K` output) | default | DLSS/FSR Quality, Frame Gen 2x–4x, Reflex On |
 | **12 GB** | `--series-s` *(or Series X w/ budget)* | `3000` (if Series X) | DLSS/FSR Quality or Balanced, Frame Gen 2x |
-| **8–10 GB** | **`--series-s`** | `2500` | DLSS Quality or Balanced, Frame Gen 2x, Texture Detail Default / `-1` |
+| **8–10 GB** | **`--series-s`** | `2500` *(8 GB cards: auto-tuned on direct `run` if unset)* | DLSS Quality or Balanced, Frame Gen 2x, Texture Detail Default / `-1` |
 | **6 GB** | **`--series-s`** | `1500` | DLSS Performance, Texture Detail `-2` |
 
 ### Step 4 — Wait for Startup Pipeline Compilation

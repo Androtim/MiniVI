@@ -46,7 +46,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "mouse_camera",
         store: Store::Controls,
-        values: &[("stick", "look.mouse_camera.stick"), ("direct", "look.mouse_camera.direct")],
+        values: &[("direct", "look.mouse_camera.direct"), ("stick", "look.mouse_camera.stick")],
         first: Some("LARP_MOUSE_CAMERA"),
     },
     Start {
@@ -57,6 +57,12 @@ pub(super) const STARTS: &[Start] = &[
     },
     Start { key: "invert_y", store: Store::Controls, values: OFF_ON, first: Some("LARP_MOUSE_INVERT_Y") },
     Start { key: "wheel_invert", store: Store::Controls, values: OFF_ON, first: Some("LARP_WHEEL_SCROLL_INVERT") },
+    Start {
+        key: "controls",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("mnk", "look.controls.mnk"), ("pad", "look.controls.pad")],
+        first: Some("LARP_CONTROLS"),
+    },
     Start {
         key: "prompts",
         store: Store::Menu,
