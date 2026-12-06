@@ -4219,6 +4219,7 @@ impl State {
     #[allow(clippy::too_many_arguments)]
     fn ambient_table_handle(
         &mut self,
+        list: &HostList,
         heap_key: usize,
         host: &crate::descriptor::host::HostHeap,
         staged_here: bool,
@@ -4227,30 +4228,26 @@ impl State {
         table: u64,
         view: &View,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
-        if offset.is_multiple_of(8)
-            && let Some(built) = self.table_slots[1]
-                .get(usize::from(slot))
-                .filter(|s| s.table == table)
-                .and_then(|s| match s.described {
-                    Described::Transient(_) => Some(&*s.built),
-                    Described::Persistent(i) => self.persistent.get(&i).map(|b| &**b),
-                    Described::None => None,
-                })
-            && built.made
-        {
-            let k = (offset / 8) as usize;
-            if let Some(&word) = built.words.get(k)
-                && let Some(&at_i) = built.at.get(k)
-                && at_i > 0
-                && let Some(&meta) = built.entries.get(usize::from(at_i - 1))
-                && built.records.get(usize::from(at_i - 1)).is_some_and(Option::is_some)
-                && (meta & BYTES) == 0
-                && matches!(Own::of(meta), Own::None | Own::View)
-            {
-                let handle = host.gpu_handle(word);
-                if handle.ptr != 0 {
-                    return Some(handle);
-                }
+        let check = BuiltCheck {
+            part: self.part,
+            list: list.id(),
+            live: self.live.serial(),
+            heap: heap_key,
+            moved: crate::descriptor::stage::moved(),
+            title_null: host.title_null(),
+        };
+        if let Some(word) = ambient_built_word(
+            &self.table_slots[1],
+            &self.persistent,
+            slot,
+            offset,
+            table,
+            check,
+            crate::tablefill::writes,
+        ) {
+            let handle = host.gpu_handle(word);
+            if handle.ptr != 0 {
+                return Some(handle);
             }
         }
         let slot_handle = table + u64::from(offset) * 4;
@@ -4289,7 +4286,10 @@ impl State {
             _ => 0,
         };
         // Alpha reflections are enabled unless `LARP_AMBIENT_SPECULAR_ALPHA=0`.
-        let alpha_too = !std::env::var("LARP_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "0");
+        static ALPHA_TOO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let alpha_too = *ALPHA_TOO.get_or_init(|| {
+            !std::env::var("LARP_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "0")
+        });
         if role == Role::Miss
             && !(layer == crate::ambient::MISS_OPAQUE || (alpha_too && layer == crate::ambient::MISS_ALPHA))
         {
@@ -4561,13 +4561,13 @@ impl State {
             None
         };
         let image = image_cand.and_then(|(d, slot, offset, table, _, view)| {
-            let h = self.ambient_table_handle(heap_key, host_heap, staged_here, slot, offset, table, &view)?;
+            let h = self.ambient_table_handle(list, heap_key, host_heap, staged_here, slot, offset, table, &view)?;
             Some((d, h))
         });
         let depth = match role {
             Role::Radiance | Role::Air | Role::Alpha => image,
             Role::Resolve | Role::Miss => depth_cand.and_then(|(d, slot, offset, table, _, view)| {
-                let h = self.ambient_table_handle(heap_key, host_heap, staged_here, slot, offset, table, &view)?;
+                let h = self.ambient_table_handle(list, heap_key, host_heap, staged_here, slot, offset, table, &view)?;
                 Some((d, h))
             }),
         };
@@ -4624,7 +4624,7 @@ impl State {
             return false;
         }
         let stencil = stencil_cand.and_then(|(_, slot, offset, table, _, view)| {
-            self.ambient_table_handle(heap_key, host_heap, staged_here, slot, offset, table, &view)
+            self.ambient_table_handle(list, heap_key, host_heap, staged_here, slot, offset, table, &view)
         });
         let ran = crate::ambient::after(list, role, &Views {
             image,
@@ -8134,6 +8134,63 @@ fn is_resolve_stencil_resource(d: &D3D12_RESOURCE_DESC, width: u64, height: u32)
         )
 }
 
+/// State/list freshness invariants required before reusing a built table word in
+/// [`State::ambient_table_handle`].
+#[derive(Clone, Copy)]
+struct BuiltCheck {
+    part: u64,
+    list: u64,
+    live: u64,
+    heap: usize,
+    moved: u64,
+    title_null: u32,
+}
+
+/// Resolves a non-null host descriptor heap index from a standing [`Built`]
+/// table list for compute `(slot, offset)` when its list identity, heap,
+/// persistent write count, and staged-move generation all match `check`.
+fn ambient_built_word(
+    slots: &[SlotTable],
+    persistent: &crate::host::FastMap<u32, Box<Built>>,
+    slot: u8,
+    offset: u32,
+    table: u64,
+    check: BuiltCheck,
+    writes_of: impl FnOnce(u32) -> u64,
+) -> Option<u32> {
+    if !offset.is_multiple_of(8) {
+        return None;
+    }
+    let s = slots.get(usize::from(slot)).filter(|s| s.table == table)?;
+    let (built, writes) = match s.described {
+        Described::Transient(_) => (&*s.built, 0),
+        Described::Persistent(i) => (&**persistent.get(&i)?, writes_of(i)),
+        Described::None => return None,
+    };
+    let fresh = built.made
+        && built.part == check.part
+        && built.list == check.list
+        && built.live == check.live
+        && built.heap == check.heap
+        && built.writes == writes
+        && built.counts.moved == check.moved;
+    if !fresh {
+        return None;
+    }
+    let k = (offset / 8) as usize;
+    let &word = built.words.get(k)?;
+    if word == check.title_null {
+        return None;
+    }
+    let &at_i = built.at.get(k).filter(|&&i| i > 0)?;
+    let entry_idx = usize::from(at_i - 1);
+    let &meta = built.entries.get(entry_idx)?;
+    if !built.records.get(entry_idx).is_some_and(Option::is_some) {
+        return None;
+    }
+    ((meta & BYTES) == 0 && matches!(Own::of(meta), Own::None | Own::View)).then_some(word)
+}
+
 #[cfg(test)]
 mod ambient_draw_tests {
     use super::*;
@@ -8225,5 +8282,114 @@ mod ambient_draw_tests {
             let bad = make_desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1920, 1080, 1, bad_fmt);
             assert!(!is_resolve_stencil_resource(&bad, 1920, 1080));
         }
+    }
+
+    #[test]
+    fn ambient_built_word_requires_full_freshness_and_non_null_slot() {
+        let check = BuiltCheck {
+            part: 2,
+            list: 10,
+            live: 4,
+            heap: 0x1000,
+            moved: 7,
+            title_null: 999,
+        };
+        let make_built = |word: u32, own: Own, bytes: bool, writes: u64| {
+            let meta = ((own as u32) << OWN_SHIFT) | if bytes { BYTES } else { 0 };
+            Built {
+                made: true,
+                part: check.part,
+                list: check.list,
+                live: check.live,
+                heap: check.heap,
+                writes,
+                counts: Counts { moved: check.moved, ..Counts::default() },
+                words: vec![0, word],
+                at: vec![0, 1],
+                entries: vec![meta],
+                records: vec![Some([1, 2, 3, 4])],
+                ..Built::default()
+            }
+        };
+
+        let transient_slots = vec![SlotTable {
+            table: 0xABCD,
+            described: Described::Transient(1),
+            built: Box::new(make_built(42, Own::None, false, 0)),
+        }];
+        let mut persistent = crate::host::FastMap::default();
+        assert_eq!(
+            ambient_built_word(&transient_slots, &persistent, 0, 8, 0xABCD, check, |_| 0),
+            Some(42)
+        );
+        assert_eq!(
+            ambient_built_word(&transient_slots, &persistent, 0, 4, 0xABCD, check, |_| 0),
+            None
+        );
+        assert_eq!(
+            ambient_built_word(&transient_slots, &persistent, 0, 8, 0xBEEF, check, |_| 0),
+            None
+        );
+
+        let mut stale_slots = vec![SlotTable {
+            table: 0xABCD,
+            described: Described::Transient(1),
+            built: Box::new(make_built(42, Own::View, false, 0)),
+        }];
+        assert_eq!(
+            ambient_built_word(&stale_slots, &persistent, 0, 8, 0xABCD, check, |_| 0),
+            Some(42)
+        );
+        stale_slots[0].built.part = 1;
+        assert_eq!(ambient_built_word(&stale_slots, &persistent, 0, 8, 0xABCD, check, |_| 0), None);
+        stale_slots[0].built.part = check.part;
+        stale_slots[0].built.list = 99;
+        assert_eq!(ambient_built_word(&stale_slots, &persistent, 0, 8, 0xABCD, check, |_| 0), None);
+        stale_slots[0].built.list = check.list;
+        stale_slots[0].built.live = 3;
+        assert_eq!(ambient_built_word(&stale_slots, &persistent, 0, 8, 0xABCD, check, |_| 0), None);
+        stale_slots[0].built.live = check.live;
+        stale_slots[0].built.heap = 0x2000;
+        assert_eq!(ambient_built_word(&stale_slots, &persistent, 0, 8, 0xABCD, check, |_| 0), None);
+        stale_slots[0].built.heap = check.heap;
+        stale_slots[0].built.counts.moved = 6;
+        assert_eq!(ambient_built_word(&stale_slots, &persistent, 0, 8, 0xABCD, check, |_| 0), None);
+        stale_slots[0].built.counts.moved = check.moved;
+        stale_slots[0].built.made = false;
+        assert_eq!(ambient_built_word(&stale_slots, &persistent, 0, 8, 0xABCD, check, |_| 0), None);
+        stale_slots[0].built.made = true;
+
+        // Null slots must fall through to stage::take / self.single() + make_held().
+        stale_slots[0].built.words[1] = check.title_null;
+        assert_eq!(ambient_built_word(&stale_slots, &persistent, 0, 8, 0xABCD, check, |_| 0), None);
+
+        // Persistent table checks writes count from tablefill::writes(i).
+        persistent.insert(5, Box::new(make_built(77, Own::None, false, 12)));
+        let persistent_slots = vec![SlotTable {
+            table: 0xABCD,
+            described: Described::Persistent(5),
+            built: Box::default(),
+        }];
+        assert_eq!(
+            ambient_built_word(&persistent_slots, &persistent, 0, 8, 0xABCD, check, |i| {
+                assert_eq!(i, 5);
+                12
+            }),
+            Some(77)
+        );
+        assert_eq!(
+            ambient_built_word(&persistent_slots, &persistent, 0, 8, 0xABCD, check, |_| 13),
+            None
+        );
+
+        let none_slots = vec![SlotTable {
+            table: 0xABCD,
+            described: Described::None,
+            built: Box::new(make_built(42, Own::None, false, 0)),
+        }];
+        assert_eq!(
+            ambient_built_word(&none_slots, &persistent, 0, 8, 0xABCD, check, |_| 0),
+            None
+        );
     }
 }
