@@ -7,15 +7,16 @@ MiniVI is distributed under the GNU General Public License, version 3 or later
 Upstream Foundations & Attributions
 -----------------------------------
 
-1. gamingwithhomie/larp (commit f782a04 & follow-up PR #276)
+1. gamingwithhomie/larp (commit f782a04; PR #247 / commit 12eddd4; PR #276)
    - License: GPL-3.0-or-later
    - Repository: https://github.com/gamingwithhomie/larp
    - Contribution: Core v2 runtime workspace (`apps/larp`, `crates/larp-*`,
      `shaders/`, `locales/`), UMA heap-feed / tiled-resource / pooled-texture /
      disk-backed PSO release architecture, DXR hardware ray tracing translation,
      DLSS / FSR / DittoSR / Streamline backends, F9/F10 overlay UI, HID input,
-     HLSL replacement shaders, and upstream PR #276 ("Account for bounce and
-     intermediate buffers in the storage staging gate").
+     HLSL replacement shaders, PR #247 loop exit folding (`LARP_LOOP_EXIT`) and
+     empty edge elimination (`LARP_JOIN_EDGES`), and PR #276 ("Account for
+     bounce and intermediate buffers in the storage staging gate").
 
 2. CNF / initial `larp` (`1c2a608`) and Darner contributors
    - License: GPL-3.0-or-later
@@ -27,8 +28,43 @@ Upstream Foundations & Attributions
    - License: GPL-3.0-or-later
    - Contribution: Clean-room asset policy tooling (`xtask`, `docs/asset-policy.md`),
      MiniVI CLI (`play`) & `VICTORY_*` environment translation layer, single-file
-     embedded `shader-replace` packaging, PE32+ release verification, and
-     MiniVI-Launcher / GTAVI-Bench integration.
+     embedded `shader-replace` packaging, PE32+ release verification, Wave 8B
+     (`1193611`) bounded APU/DSP audio offload workers, and MiniVI-Launcher /
+     GTAVI-Bench integration.
+
+4. iceboerg00/larp-amd (`19bb0d2`, `05e4140`, `f6954fc`, `96aa344`, `0f0ccbb`)
+   - License: GPL-3.0-or-later
+   - Repository: https://github.com/iceboerg00/larp-amd
+   - Contribution: AMD Radeon GPU workarounds — BVH structure builder atomic
+     UAV memory fences (`LARP_BVH_FENCES`), 4 GiB element SRV null-view guard on
+     devices lacking byte-offset views, uniform heap-index `WaveReadLaneFirst`
+     reads across AMD GPUs (`LARP_HEAP_FIRST_LANE`), RDNA 2 `LARP_QUAD_LIVE`
+     restoration, and FidelityFX provider override (`LARP_FSR_VERSION`).
+
+5. wizard369op/wizardslop (`6401c09`, `6218545`, `038d9de`, `182ee94`)
+   - License: GPL-3.0-or-later
+   - Repository: https://github.com/wizard369op/wizardslop
+   - Contribution: AMD RDNA float fast paths (`LARP_RDNA_FLOAT`), partial
+     64-lane `half_sum` wave reductions, `MASK_ELSEWHERE` numeric retry,
+     32-lane fallback (`LARP_HOST_MAX_WAVE`, `LARP_HOST_RDNA`), RDNA 2 / RDNA 4
+     detection, per-program `NonUniformResourceIndex` hash allowlisting
+     (`LARP_HEAP_NONUNIFORM`), `LARP_EARLY_DEPTH`, and `LARP_LOOP_LIMIT_KEEP`.
+
+6. Tim-van-Oudheusden/VIctory-xmem-RDNA3 (`05604e2`, `f55a0e2`) & ReTerryDavis/ReVIctory (PR #37 / `073fc17`)
+   - License: GPL-3.0-or-later
+   - Repositories: https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3,
+     https://github.com/ReTerryDavis/ReVIctory
+   - Contribution: Offloading APU Opus decoding and DSP block convolutions
+     off the title's mixing thread (`LARP_AUDIO_OFFLOAD`, `LARP_APU_ASYNC`,
+     `LARP_DSP_ASYNC`).
+
+7. Gimzzy Contributors
+   - License: GPL-3.0-or-later
+   - Contribution: Design inspiration (reimplemented clean-room in MiniVI) for
+     unity (`audio_gain = 1`) DSP IFFT normalization (`1.0 / FFT_SIZE`,
+     `LARP_DSP_GAIN`, `LARP_DSP_CONVOLVE`) eliminating convolution overdrive
+     clipping, all-core menu pipeline pre-compilation, and 90-second stuck
+     pipeline timeout safeguards.
 
 Third-Party Code Included in Source Tree
 ----------------------------------------

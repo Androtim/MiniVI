@@ -601,8 +601,16 @@ pub fn translate_victory_vars(env: &BTreeMap<String, String>) -> BTreeMap<String
         ("VICTORY_LIVE_FILE", "LARP_LIVE_FILE"),
         ("VICTORY_STREAMLINE_DIR", "LARP_STREAMLINE_DIR"),
         ("VICTORY_FIDELITYFX_DIR", "LARP_FSR_PATH"),
+        ("VICTORY_FSR_VERSION", "LARP_FSR_VERSION"),
         ("VICTORY_MFG_UNLOCKER_DLL", "LARP_MFG_UNLOCKER_DLL"),
         ("VICTORY_STREAM_BUDGET", "LARP_STREAM_BUDGET"),
+        ("VICTORY_AUDIO_OFFLOAD", "LARP_AUDIO_OFFLOAD"),
+        ("VICTORY_APU_ASYNC", "LARP_APU_ASYNC"),
+        ("VICTORY_APU_THREADS", "LARP_APU_THREADS"),
+        ("VICTORY_DSP_ASYNC", "LARP_DSP_ASYNC"),
+        ("VICTORY_DSP_THREADS", "LARP_DSP_THREADS"),
+        ("VICTORY_DSP_CONVOLVE", "LARP_DSP_CONVOLVE"),
+        ("VICTORY_DSP_GAIN", "LARP_DSP_GAIN"),
     ] {
         if !has_larp(larp)
             && let Some(val) = get_vic(vic)
@@ -1375,5 +1383,26 @@ mod tests {
         })
         .expect("adapter forwarded plan");
         assert_eq!(plan_adapter.stream_budget, Some(2500));
+    }
+
+    #[test]
+    fn audio_and_fsr_victory_env_mappings_populate_larp_vars() {
+        let mut base = BTreeMap::new();
+        base.insert("VICTORY_AUDIO_OFFLOAD".into(), "0".into());
+        base.insert("VICTORY_APU_THREADS".into(), "6".into());
+        base.insert("VICTORY_DSP_THREADS".into(), "4".into());
+        base.insert("VICTORY_DSP_CONVOLVE".into(), "0".into());
+        base.insert("VICTORY_DSP_GAIN".into(), "0.75".into());
+        base.insert("VICTORY_FSR_VERSION".into(), "3".into());
+        // Explicit LARP_* takes precedence over VICTORY_*.
+        base.insert("LARP_DSP_GAIN".into(), "0.5".into());
+
+        let plan = build_play_plan(&base_args(), &base).expect("plan");
+        assert_eq!(plan.updates.get("LARP_AUDIO_OFFLOAD").map(String::as_str), Some("0"));
+        assert_eq!(plan.updates.get("LARP_APU_THREADS").map(String::as_str), Some("6"));
+        assert_eq!(plan.updates.get("LARP_DSP_THREADS").map(String::as_str), Some("4"));
+        assert_eq!(plan.updates.get("LARP_DSP_CONVOLVE").map(String::as_str), Some("0"));
+        assert_eq!(plan.updates.get("LARP_FSR_VERSION").map(String::as_str), Some("3"));
+        assert!(!plan.updates.contains_key("LARP_DSP_GAIN"));
     }
 }

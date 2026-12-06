@@ -650,6 +650,30 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
+        // On AMD hosts (`super::lower::heap_first_lane`, `heap_nonuniform`): a heap index
+        // that is not a constant is marked non-uniform in the programs named for it (RDNA 2
+        // compute `3e28ebd6128bd351`), and read as one value for the wave first in the others,
+        // ahead of the clamps below, so that the driver makes the handle from a scalar (not in
+        // a compute program lowered in lane pairs, which takes no added wave operation in a
+        // lane branch).
+        let compute = self.threads.is_some() && self.mesh.is_none();
+        let (index, nonuniform) = if nonuniform || matches!(index, V::Const(_)) {
+            (index, nonuniform)
+        } else if match super::lower::heap_nonuniform() {
+            super::lower::HeapNonuniform::None => false,
+            super::lower::HeapNonuniform::Compute => compute,
+            super::lower::HeapNonuniform::All => true,
+            super::lower::HeapNonuniform::Programs(list) => list.contains(&super::by_hash::current_hash()),
+        } {
+            (index, true)
+        } else if super::lower::heap_first_lane() && !super::lower::in_lane_pairs() {
+            self.flags |= flags::WAVE_OPS;
+            let i32t = self.t.i32;
+            let first = self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[index]);
+            (first, false)
+        } else {
+            (index, false)
+        };
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
@@ -1073,6 +1097,11 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
+        // (`LARP_JOIN_EDGES`: one exit block for a loop whose exits all lead
+        // to one join, as DXC writes them; before the latches are made one)
+        if super::join_edges() {
+            self.m.skip_empty_edges();
+        }
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
         self.m.single_latches();

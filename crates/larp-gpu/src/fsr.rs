@@ -241,9 +241,39 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
     let Some(api) = ffx::api(library) else { return refused("no FidelityFX runtime", ffx::ERROR) };
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
     let version = title_version(desc);
-    let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
+    let mut override_desc = std::env::var("LARP_FSR_VERSION")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .and_then(|want| {
+            let versions = ffx::versions(library, ffx::CREATE_UPSCALE);
+            select_override_version(&want, &versions).map(|(id, name)| {
+                tracing::info!(
+                    requested = %want,
+                    selected = %name,
+                    id = format_args!("{id:#x}"),
+                    "FSR: overriding upscaler version (LARP_FSR_VERSION)"
+                );
+                ffx::OverrideVersion {
+                    header: Header::new(ffx::OVERRIDE_VERSION),
+                    version_id: id,
+                }
+            })
+        });
+    let override_ptr = override_desc
+        .as_mut()
+        .map_or(std::ptr::null_mut(), |ov| &raw mut ov.header);
+    let mut version_desc = UpscaleVersion {
+        header: Header {
+            kind: ffx::CREATE_UPSCALE_VERSION,
+            next: override_ptr,
+        },
+        version: version.unwrap_or(0),
+    };
     if version.is_some() {
-        backend.header.next = &mut version_desc.header;
+        backend.header.next = &raw mut version_desc.header;
+    } else if !override_ptr.is_null() {
+        backend.header.next = override_ptr;
     }
     let mut create = CreateUpscale {
         header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
@@ -458,4 +488,41 @@ pub(crate) fn report(frames: f64) -> String {
         DESTROYED.load(Relaxed),
         REFUSED.load(Relaxed),
     )
+}
+
+/// Selects the FidelityFX provider matching an exact version string or major/prefix (e.g. `"3"` -> `"3.1.4"`).
+fn select_override_version<'a>(want: &str, versions: &'a [(u64, String)]) -> Option<(u64, &'a str)> {
+    let want = want.trim();
+    if want.is_empty() {
+        return None;
+    }
+    versions
+        .iter()
+        .find(|(_, name)| name == want)
+        .or_else(|| {
+            versions.iter().find(|(_, name)| {
+                name.strip_prefix(want)
+                    .is_some_and(|rest| rest.starts_with('.'))
+            })
+        })
+        .map(|(id, name)| (*id, name.as_str()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_override_version;
+
+    #[test]
+    fn select_override_version_matches_exact_or_dot_prefix() {
+        let offered = vec![
+            (0x401, "4.0.1".to_owned()),
+            (0x314, "3.1.4".to_owned()),
+            (0x302, "30.2.0".to_owned()),
+        ];
+        assert_eq!(select_override_version("3", &offered), Some((0x314, "3.1.4")));
+        assert_eq!(select_override_version("4.0.1", &offered), Some((0x401, "4.0.1")));
+        assert_eq!(select_override_version(" 3.1 ", &offered), Some((0x314, "3.1.4")));
+        assert_eq!(select_override_version("2", &offered), None);
+        assert_eq!(select_override_version("", &offered), None);
+    }
 }

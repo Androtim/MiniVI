@@ -71,7 +71,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_TRAINER` | `0`, `1` | `0` | Maps Z-ROX shared controller-hold page at `0x5A52_4F58_0000`. |
 | `LARP_AMD_GLASS_PREPASS` | `0`, `1` | `0` | Keeps breakable-glass shader `cad3ecfdcdcf2a7d` on AMD GPUs when `1` (skipped by default on AMD to prevent `amdxc64` crash). |
 | `LARP_LEAVE_OUT` | `<hash1>,<hash2>` | unset | Comma-separated 16-hex-char shader hashes whose pipelines should be skipped. |
-| `LARP_PRELOAD_THREADS` | `low`, `medium`, `high`, `max`, `<1..32>` | `high` (75%) | Worker thread count for background shader/pipeline compilation. |
+| `LARP_PRELOAD_THREADS` | `low`, `medium`, `high`, `max`, `<1..32>` | `<= 16` (> 16 GiB RAM) / `<= 8` (<= 16 GiB RAM), reserving up to 2 CPUs | Worker thread count for background shader/pipeline compilation. When unset, temporary menu workers run below normal priority during the menu hold and exit once play begins, leaving 75% (capped by RAM) for gameplay. |
 | `LARP_PRELOAD` | `0`, `1` | `0` | Pipeline preload run: makes the pipelines earlier runs listed, saves the list and blobs, then exits before any input, so the next start's menu hold is short. `LARP_PRELOAD_FLUSH_S` (default `10`) is the wait for the blob writer before exiting. |
 | `LARP_WORKER_STACK_MB` | `0`, `<1..1024>` | `64` under Wine, Rust default elsewhere | Stack size of the pipeline worker threads. Under Wine, vkd3d-proton's DXIL to SPIR-V translation can recurse past the 2 MiB default. Reserved, not committed. `0` = Rust default (2 MiB). |
 | `LARP_GUARD_HOT` | `<ms>`, `0` | `20` under Wine, `0` elsewhere | A guarded memory block the title writes again within this time of its guarding stays unguarded that long and is re-copied at each refresh instead. Fewer write faults and protection changes, which are far more costly under Wine. `0` = off. |
@@ -91,3 +91,22 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_OPT_VIEW_MIRROR` | `1`/`on` to enable (takes effect on restart) | off | Experimental path skipping redundant `null_for` D3D12 calls via per-slot `null_kind`, shadowing `strides` to avoid no-op WC GPU memory flushes, and using a lock-free `is_buffer` bitset in `HostHeap::note_buffer`. |
 | `LARP_OPT_LIST_REUSE` | `1`/`on` to enable (takes effect on restart) | off | Experimental path skipping redundant `HostList::clear()` in `HostList::reset()` on already-released lists, guarding empty `own_back()`, and batching `SPARE_STATES`/`IDLE` locks in `list::recycle()`. |
 | `LARP_OPT_RELEASE_HELD` | `1`/`on` to enable (takes effect on restart) | off | Experimental path skipping contention on `RELEASING` during speculative `queue::release_held` calls (`try_lock` + `RECHECK` handoff), and dropping completed release-only COM uploads/shadows on a bounded low-priority `larp-reaper` thread. |
+| `LARP_BVH_FENCES` | `0`, `1` | `1` on AMD, `0` on NVIDIA | Shader translation: emits a UAV memory fence (`dx.op.barrier(2)`) before atomics in spilled BVH builders. Cached in shader key. |
+| `LARP_HEAP_FIRST_LANE` | `0`, `1` | `1` on AMD, `0` on NVIDIA | Shader translation: reads non-constant uniform heap indices once per wave (`WaveReadLaneFirst`) before `createHandleFromHeap`. Cached in shader key. |
+| `LARP_HEAP_NONUNIFORM` | `0`/`none`, `compute`, `all`, `<hash>,...` | `3e28ebd6128bd351` on RDNA 2, `none` elsewhere | Shader translation: marks non-constant heap indices as `NonUniformResourceIndex` for matching programs. Cached in shader key. |
+| `LARP_QUAD_LIVE` | `0`, `1` | `1` | Shader translation: controls pixel live-quad helper tests (`0` disables, `1` restores default). Cached in shader key. |
+| `LARP_RDNA_FLOAT` | bitmask (`0`..`15` or `0x0`..`0xf`) | `15` on AMD RDNA, `0` elsewhere | Shader translation: RDNA native float forms (`1` max/min, `2` legacy mul, `4` med3, `8` fract). Cached in shader key. |
+| `LARP_LOOP_EXIT` | `0`, `1` | `1` on AMD Windows (outside Wine), `0` elsewhere | Shader translation: folds dedicated single-predecessor loop latches through the loop's exit to reduce AMD VGPR register pressure. Cached in shader key. |
+| `LARP_JOIN_EDGES` | `0`, `1` | `1` on AMD Windows (outside Wine), `0` elsewhere | Shader translation: omits empty edge blocks leading into joins to reduce AMD VGPR pressure. Cached in shader key. |
+| `LARP_EARLY_DEPTH` | `0`, `1` | `1` | Shader translation: controls `ForceEarlyDepthStencil` on eligible pixel programs (`0` disables). Cached in shader key. |
+| `LARP_LOOP_LIMIT_KEEP` | `0`, `1` | `0` | Shader translation: pixel lanes reaching the loop iteration limit return without `discard` when `1`. Cached in shader key. |
+| `LARP_HOST_MAX_WAVE` | `32`, `64` | GPU max wave width | Overrides the maximum wave width assumed during shader translation when supported by the adapter. |
+| `LARP_HOST_RDNA` | `0`, `1` | `0` | `larp translate`: enables AMD RDNA float forms offline without creating a D3D12 device. |
+| `LARP_FSR_VERSION` | version prefix (e.g. `3`, `3.1`, `4.0.1`) | runtime default | Forces a specific FidelityFX upscaler provider version via `ffxOverrideVersion` (`VICTORY_FSR_VERSION` maps here). |
+| `LARP_AUDIO_OFFLOAD` | `0`, `1` | `1` | Global toggle for asynchronous APU Opus decode and DSP convolution worker threads (`VICTORY_AUDIO_OFFLOAD` maps here). |
+| `LARP_APU_ASYNC` | `0`, `1` | `1` | Offloads APU Opus decoding and sample-rate conversion to bounded worker threads (`VICTORY_APU_ASYNC` maps here). |
+| `LARP_APU_THREADS` | `1..16` | `4` | Worker thread count for asynchronous APU decoding (`VICTORY_APU_THREADS` maps here). |
+| `LARP_DSP_ASYNC` | `0`, `1` | `1` | Offloads mono 1024-sample DSP convolutions to bounded worker threads (`VICTORY_DSP_ASYNC` maps here). |
+| `LARP_DSP_THREADS` | `1..8` | `2` | Worker thread count for asynchronous DSP convolution (`VICTORY_DSP_THREADS` maps here). |
+| `LARP_DSP_CONVOLVE` | `0`/`off`/`false`/`no` to silence, `1` | `1` | Enables or mutes mono audio DSP convolutions (`VICTORY_DSP_CONVOLVE` maps here). |
+| `LARP_DSP_GAIN` | `0.0..4.0` | `1.0` | Linear gain multiplier applied to computed mono DSP convolutions on top of the `1 / FFT_SIZE` IFFT scale (`VICTORY_DSP_GAIN` maps here). |

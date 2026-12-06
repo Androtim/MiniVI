@@ -114,13 +114,18 @@ mod shader;
 mod threading;
 pub mod validator;
 mod wave;
+#[cfg(test)]
+mod amd_tests;
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{host_uses_wave32, set_host_max_wave};
+pub use lower::{
+    HeapNonuniform, bvh_fences_enabled, heap_first_lane, heap_nonuniform, host_uses_wave32, host_wave64,
+    quad_live_on, set_host_amd, set_host_max_wave, set_host_rdna, set_host_rdna2, set_host_rdna4,
+};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
@@ -171,6 +176,100 @@ pub fn loop_report() -> bool {
     })
 }
 
+/// `LARP_EARLY_DEPTH=0` (on unless `=0`; part of the shader cache's key, [`crate::SWITCHES`]):
+/// whether a pixel program whose console word says its depth and stencil tests ran before it
+/// (`DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER`) and that exports no depth, stencil or coverage
+/// declares `ShaderFlags.ForceEarlyDepthStencil`.
+pub fn early_depth_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = EARLY_DEPTH_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_EARLY_DEPTH").is_none_or(|v| v != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`early_depth_on`].
+    pub(crate) static EARLY_DEPTH_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For a test's thread alone: [`loop_limit_keep`].
+    pub(crate) static LOOP_KEEP_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For a test's thread alone: [`loop_exit`].
+    pub(crate) static LOOP_EXIT_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For a test's thread alone: [`join_edges`].
+    pub(crate) static JOIN_EDGES_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_LOOP_LIMIT_KEEP=1` (off by default; part of the shader cache's key, [`crate::SWITCHES`]):
+/// a pixel program's lane that reaches the loop limit returns what it wrote without `discard`.
+pub fn loop_limit_keep() -> bool {
+    #[cfg(test)]
+    if let Some(on) = LOOP_KEEP_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_LOOP_LIMIT_KEEP").is_some_and(|v| v == "1"))
+}
+
+/// Whether this process runs under Wine (`ntdll.dll` exports `wine_get_version`).
+fn on_wine() -> bool {
+    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WINE.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+            // SAFETY: plain lookups in ntdll, always loaded.
+            unsafe {
+                let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+                !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    })
+}
+
+/// An AMD-only translator switch that is on by default on AMD Windows hosts (off on NVIDIA
+/// and under Wine / vkd3d-proton): `1` forces on, `0` forces off, anything else keeps the
+/// host-gated default.
+fn amd_windows_asked(name: &str) -> Option<bool> {
+    lower::parse_bool_env(name)
+}
+
+/// `LARP_LOOP_EXIT`: a loop whose back edge is a latch block of its own meets its iteration
+/// limit in the predecessor branch and leaves through the loop's own exit instead of emitting
+/// a per-latch `abort_block` return inside the loop, reducing AMD VGPR pressure (ported from
+/// `gamingwithhomie/larp` PR #247 / cool_fox `6becc5fc2`, gated on AMD Windows hosts so NVIDIA
+/// is untouched; `0|1` overrides).
+pub fn loop_exit() -> bool {
+    #[cfg(test)]
+    if let Some(on) = LOOP_EXIT_HERE.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ASKED
+        .get_or_init(|| amd_windows_asked("LARP_LOOP_EXIT"))
+        .unwrap_or_else(|| lower::host_amd() && !on_wine())
+}
+
+/// `LARP_JOIN_EDGES`: empty edge blocks are left out of the DXIL module
+/// ([`bitcode::Module::skip_empty_edges`]), cutting AMD VGPR pressure on multi-exit loops
+/// (ported from `gamingwithhomie/larp` PR #247 / cool_fox `1e316adbe`, gated on AMD Windows
+/// hosts so NVIDIA is untouched; `0|1` overrides).
+pub fn join_edges() -> bool {
+    #[cfg(test)]
+    if let Some(on) = JOIN_EDGES_HERE.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ASKED
+        .get_or_init(|| amd_windows_asked("LARP_JOIN_EDGES"))
+        .unwrap_or_else(|| lower::host_amd() && !on_wine())
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
@@ -191,6 +290,48 @@ pub fn loop_report() -> bool {
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
+}
+
+/// On an AMD RDNA host ([`set_host_rdna`]): which console float instructions are emitted as
+/// single RDNA-native host operations (`LARP_RDNA_FLOAT`, bitmask of [`rdna`]; all on by
+/// default on RDNA hosts, `0` on non-RDNA hosts). Ported from `wizard369op/wizardslop`
+/// `6218545` (GPL-3.0-or-later).
+pub fn rdna_float() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| {
+        let value = std::env::var_os("LARP_RDNA_FLOAT");
+        parse_set(value.as_deref().and_then(std::ffi::OsStr::to_str), rdna::ALL, rdna::ALL)
+    })
+}
+
+/// The bits of [`rdna_float`] active on this host (`0` on non-RDNA hosts): for the shader cache key.
+pub fn host_rdna_float() -> u32 {
+    lower::host_rdna()
+}
+
+/// Bit flags for [`rdna_float`].
+pub mod rdna {
+    /// `v_max_f32` / `v_min_f32`: host FMax/FMin without signed-zero normalization.
+    pub const MAX_MIN: u32 = 1;
+    /// `v_mul_legacy_f32`: plain product when finite/non-zero, or single comparison when one factor can be 0/NaN/Inf.
+    pub const LEGACY: u32 = 2;
+    /// `v_med3_f32` between two ordered constants: minimum of maximum.
+    pub const MED3: u32 = 4;
+    /// `v_fract_f32`: host Frc as-is.
+    pub const FRACT: u32 = 8;
+    /// All RDNA float forms enabled.
+    pub const ALL: u32 = 15;
+}
+
+/// Parses a decimal or `0x`-hexadecimal bitmask; returns `unset` when missing or unparseable.
+fn parse_set(value: Option<&str>, unset: u32, all: u32) -> u32 {
+    let parsed = value
+        .map(str::trim)
+        .and_then(|v| match v.strip_prefix("0x") {
+            Some(hex) => u32::from_str_radix(hex, 16).ok(),
+            None => v.parse().ok(),
+        });
+    parsed.map_or(unset, |n| n & all)
 }
 
 /// `LARP_SHADER_OPT`'s value; every pass when it is unset or
@@ -324,6 +465,36 @@ pub struct UserData {
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    let first = translate_once(container);
+    // On a host running 64-lane waves (AMD RDNA): a program refused in the 64-lane form is
+    // retried once in the 32-lane form (which RDNA also runs natively).
+    WAVE32_FORM.set(None);
+    match first {
+        Err(ShaderError::Unsupported { offset, what }) if lower::host_wave64() => {
+            match lower::with_wave32(|| translate_once(container)) {
+                Ok(shader) => {
+                    WAVE32_FORM.set(Some((offset, what)));
+                    Ok(shader)
+                }
+                Err(_) => first,
+            }
+        }
+        other => other,
+    }
+}
+
+thread_local! {
+    /// See [`wave32_form`].
+    static WAVE32_FORM: std::cell::Cell<Option<(usize, &'static str)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Why the 64-lane form refused the last [`translate`] on this thread when the 32-lane retry
+/// succeeded; `None` if 64-lane succeeded or translation failed.
+pub fn wave32_form() -> Option<(usize, &'static str)> {
+    WAVE32_FORM.get()
+}
+
+fn translate_once(container: &[u8]) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: translate");
     let c = Container::parse(container)?;
     let native = translated_program(&c)?;
@@ -336,7 +507,12 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
             Err(e) => sites::note(by_hash::hash(&c), &format!("translated with its walks: {e}")),
         }
     }
-    translate_built(&c, &native, &p)
+    match translate_built(&c, &native, &p) {
+        Err(ShaderError::Unsupported { what, .. }) if what == lower::MASK_ELSEWHERE => {
+            lower::with_mask_ops_on_numbers(|| translate_built(&c, &native, &p))
+        }
+        other => other,
+    }
 }
 
 /// [`translate`] of a pixel program's container, as the variant that takes the
@@ -502,6 +678,23 @@ fn translate_structured(c: &Container, native: &NativeProgram, p: &ir::Program) 
     let io = io::raise(p, native)?;
     let st = st?;
     emit(c, native, p, &st, &io, &res)
+}
+
+/// [`emit`] with the [`lower::MASK_ELSEWHERE`] retry used by [`translate`], for standalone tools.
+pub fn emit_with_retries(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
+    match emit(c, native, p, st, io, res) {
+        Err(ShaderError::Unsupported { what, .. }) if what == lower::MASK_ELSEWHERE => {
+            lower::with_mask_ops_on_numbers(|| emit(c, native, p, st, io, res))
+        }
+        other => other,
+    }
 }
 
 /// Emits a program whose earlier stages already ran.

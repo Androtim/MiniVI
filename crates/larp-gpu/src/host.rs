@@ -506,15 +506,24 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
     (now >> 32).saturating_sub(moment >> 32) >= frames && tenths * 100 >= ms
 }
 
-/// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
-pub(crate) fn available_physical_ram() -> Option<u64> {
+fn memory_status() -> Option<windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: a sized structure.
     let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some(m.ullAvailPhys)
+    ok.then_some(m)
+}
+
+/// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
+pub(crate) fn available_physical_ram() -> Option<u64> {
+    memory_status().map(|m| m.ullAvailPhys)
+}
+
+/// Total physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
+pub(crate) fn total_physical_ram() -> Option<u64> {
+    memory_status().map(|m| m.ullTotalPhys)
 }
 
 /// Effective idle timeout (in milliseconds) for system-RAM caches (loose
@@ -1738,6 +1747,15 @@ fn create() -> windows::core::Result<Host> {
         // same shot took 1,000-1,200 ms a frame, and 830-950 ms from the
         // moment they stopped (one run), but whether
         // the card is slower with the shaders it then keeps is not known.
+        let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
+            .ok();
+        let card = adapter
+            .as_ref()
+            .and_then(|a| a.GetDesc1().ok())
+            .map(|d| (d.VendorId, d.DeviceId));
+        let is_amd = card.is_some_and(|(vendor, _)| vendor == 0x1002);
+        larp_shader::emit::set_host_amd(is_amd);
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
@@ -1746,7 +1764,51 @@ fn create() -> windows::core::Result<Host> {
             .is_ok()
         {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
-            larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
+            let asked = std::env::var("LARP_HOST_MAX_WAVE").ok().and_then(|v| v.trim().parse::<u32>().ok());
+            let widest = match asked {
+                Some(n) if n >= o1.WaveLaneCountMin && n <= o1.WaveLaneCountMax => {
+                    tracing::info!(
+                        lanes = n,
+                        "host device: translating for waves of at most {n} lanes (LARP_HOST_MAX_WAVE)"
+                    );
+                    n
+                }
+                Some(n) => {
+                    tracing::warn!(
+                        asked = n,
+                        "host device: LARP_HOST_MAX_WAVE outside the card's wave sizes, not used"
+                    );
+                    o1.WaveLaneCountMax
+                }
+                None => o1.WaveLaneCountMax,
+            };
+            larp_shader::emit::set_host_max_wave(widest);
+            let rdna = is_amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64;
+            larp_shader::emit::set_host_rdna(rdna);
+            if rdna {
+                tracing::info!(
+                    forms = larp_shader::emit::host_rdna_float(),
+                    "host device: AMD RDNA float forms active: {:#x} of 0xf (LARP_RDNA_FLOAT; NVIDIA unaffected)",
+                    larp_shader::emit::host_rdna_float()
+                );
+            }
+        }
+        let rdna4 = card.is_some_and(|(vendor, id)| vendor == 0x1002 && id & 0xff00 == 0x7500);
+        larp_shader::emit::set_host_rdna4(rdna4);
+        let rdna2 = is_amd && !rdna4 && !crate::byteviews::offered(&device);
+        larp_shader::emit::set_host_rdna2(rdna2);
+        if is_amd {
+            tracing::info!(
+                rdna2,
+                rdna4,
+                bvh_fences = larp_shader::emit::bvh_fences_enabled(),
+                heap_first_lane = larp_shader::emit::heap_first_lane(),
+                heap_nonuniform = larp_shader::emit::heap_nonuniform().describe(),
+                quad_live = larp_shader::emit::quad_live_on(),
+                loop_exit = larp_shader::emit::loop_exit(),
+                join_edges = larp_shader::emit::join_edges(),
+                "host device: AMD Radeon detected (AMD workarounds active; NVIDIA unaffected)"
+            );
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
@@ -1774,9 +1836,6 @@ fn create() -> windows::core::Result<Host> {
         let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-        let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
-            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
-            .ok();
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
