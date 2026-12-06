@@ -151,6 +151,7 @@
     "menu.when.reset": "立即生效(重置)",
     "menu.when.start": "下次启动",
     "overlay.compiling_pipelines": "正在编译管线",
+    "overlay.loading_cached_pipelines": "正在加载已缓存管线",
     "perf.01pct_low": "0.1% 低帧",
     "perf.1pct_low": "1% 低帧",
     "perf.compiling": "编译中",

@@ -1025,28 +1025,56 @@ fn finished() {
 const SHOWN_FROM: u64 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProgressMode {
+    Compiling,
+    LoadingCached,
+}
+
+impl ProgressMode {
+    fn from_counts(hits: u64, misses: u64) -> Self {
+        if hits > 0 && (misses == 0 || u128::from(hits) >= u128::from(misses) * 4) {
+            Self::LoadingCached
+        } else {
+            Self::Compiling
+        }
+    }
+
+    fn i18n_key(self) -> &'static str {
+        match self {
+            Self::Compiling => "overlay.compiling_pipelines",
+            Self::LoadingCached => "overlay.loading_cached_pipelines",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProgressStep {
     None,
-    Show { made: u64, of: u64 },
+    Show { made: u64, of: u64, mode: ProgressMode },
     Hide,
     Drained { release_hold: bool, made: u64, hide: bool },
     StuckTimeout { release_hold: bool, made: u64, waiting: u64, hide: bool },
 }
 
 /// Pure state machine driving [`progress`], keeping stalled tails suppressed after timeout
-/// until non-stalled work arrives and finishes.
+/// until non-stalled work arrives and finishes, and tracking per-batch cache hits vs misses
+/// so the HUD accurately distinguishes cached loads from cold compiles.
 struct ProgressState {
     batch_from: u64,
+    batch_hits_from: u64,
+    batch_misses_from: u64,
     stuck_waiting: u64,
     empty_since: Option<Instant>,
-    shown: Option<(u64, u64)>,
+    shown: Option<(u64, u64, ProgressMode)>,
     stuck: StuckTracker,
 }
 
 impl ProgressState {
-    fn new(finished_total: u64, now: Instant) -> Self {
+    fn new(finished_total: u64, hits_total: u64, misses_total: u64, now: Instant) -> Self {
         Self {
             batch_from: finished_total,
+            batch_hits_from: hits_total,
+            batch_misses_from: misses_total,
             stuck_waiting: 0,
             empty_since: None,
             shown: None,
@@ -1054,10 +1082,19 @@ impl ProgressState {
         }
     }
 
+    fn reset_batch(&mut self, finished_total: u64, hits_total: u64, misses_total: u64, now: Instant) {
+        self.batch_from = finished_total;
+        self.batch_hits_from = hits_total;
+        self.batch_misses_from = misses_total;
+        self.stuck = StuckTracker::new(finished_total, now);
+    }
+
     fn step(
         &mut self,
         waiting: u64,
         finished_total: u64,
+        hits_total: u64,
+        misses_total: u64,
         hold: bool,
         listed_queued: bool,
         now: Instant,
@@ -1069,8 +1106,7 @@ impl ProgressState {
             && self.stuck.observe(finished_total, effective_waiting, now)
         {
             self.stuck_waiting = waiting;
-            self.batch_from = finished_total;
-            self.stuck = StuckTracker::new(finished_total, now);
+            self.reset_batch(finished_total, hits_total, misses_total, now);
             self.empty_since = None;
             let hide = self.shown.take().is_some();
             return ProgressStep::StuckTimeout {
@@ -1085,8 +1121,7 @@ impl ProgressState {
             let since = *self.empty_since.get_or_insert(now);
             let release_hold = hold && listed_queued && now.saturating_duration_since(since) >= HOLD_EMPTY;
             if !hold || release_hold {
-                self.batch_from = finished_total;
-                self.stuck = StuckTracker::new(finished_total, now);
+                self.reset_batch(finished_total, hits_total, misses_total, now);
                 let hide = self.shown.take().is_some();
                 return ProgressStep::Drained {
                     release_hold,
@@ -1098,15 +1133,17 @@ impl ProgressState {
             self.empty_since = None;
             if !hold && effective_waiting == 0 {
                 self.stuck_waiting = waiting;
-                self.batch_from = finished_total;
-                self.stuck = StuckTracker::new(finished_total, now);
+                self.reset_batch(finished_total, hits_total, misses_total, now);
                 let hide = self.shown.take().is_some();
                 return if hide { ProgressStep::Hide } else { ProgressStep::None };
             }
         }
-        if (hold || of >= SHOWN_FROM) && self.shown != Some((made, of)) {
-            self.shown = Some((made, of));
-            return ProgressStep::Show { made, of };
+        let batch_hits = hits_total.saturating_sub(self.batch_hits_from);
+        let batch_misses = misses_total.saturating_sub(self.batch_misses_from);
+        let mode = ProgressMode::from_counts(batch_hits, batch_misses);
+        if (hold || of >= SHOWN_FROM) && self.shown != Some((made, of, mode)) {
+            self.shown = Some((made, of, mode));
+            return ProgressStep::Show { made, of, mode };
         }
         if !hold && self.shown.is_none() {
             self.stuck = StuckTracker::new(finished_total, now);
@@ -1121,18 +1158,25 @@ impl ProgressState {
 /// later for a batch of [`SHOWN_FROM`] or more), and that ends the hold.
 fn progress() {
     let spawned = std::thread::Builder::new().name("larp-pipelines-progress".into()).spawn(|| {
-        let mut state = ProgressState::new(FINISHED.load(Ordering::Relaxed), Instant::now());
+        let mut state = ProgressState::new(
+            FINISHED.load(Ordering::Relaxed),
+            super::blobs::cached_hits(),
+            super::blobs::cache_misses(),
+            Instant::now(),
+        );
         loop {
             std::thread::sleep(Duration::from_millis(250));
             let now = Instant::now();
             let waiting = WAITING.load(Ordering::Relaxed);
             let finished_total = FINISHED.load(Ordering::Relaxed);
+            let hits_total = super::blobs::cached_hits();
+            let misses_total = super::blobs::cache_misses();
             let hold = HOLD.load(Ordering::Acquire);
             let listed_queued = LISTED_QUEUED.load(Ordering::Relaxed);
-            match state.step(waiting, finished_total, hold, listed_queued, now) {
+            match state.step(waiting, finished_total, hits_total, misses_total, hold, listed_queued, now) {
                 ProgressStep::None => {}
-                ProgressStep::Show { made, of } => {
-                    crate::overlay::show_at_top(progress_panel(made, of));
+                ProgressStep::Show { made, of, mode } => {
+                    crate::overlay::show_at_top(progress_panel(made, of, mode));
                 }
                 ProgressStep::Hide => {
                     crate::overlay::hide_top();
@@ -1200,21 +1244,27 @@ fn progress() {
 }
 
 /// The progress panel: the count, and a bar under it.
-fn progress_panel(made: u64, of: u64) -> crate::overlay::Panel {
+fn progress_panel(made: u64, of: u64, mode: ProgressMode) -> crate::overlay::Panel {
     use crate::overlay::{Band, Panel, Row, Span, Tone};
-    const COLUMNS: u16 = 40;
-    let title = larp_core::i18n::text("overlay.compiling_pipelines");
+    const MIN_COLUMNS: u16 = 40;
+    let title = larp_core::i18n::text(mode.i18n_key());
     let count = format!("{made} / {of}");
+    let title_w = larp_core::i18n::display_width(title) as u16;
     let count_w = larp_core::i18n::display_width(&count) as u16;
-    let filled = if of == 0 { u16::MAX } else { (made * u64::from(u16::MAX) / of) as u16 };
+    let columns = MIN_COLUMNS.max(title_w.saturating_add(2).saturating_add(count_w));
+    let filled = if of == 0 {
+        u16::MAX
+    } else {
+        ((u128::from(made) * u128::from(u16::MAX)) / u128::from(of)).min(u128::from(u16::MAX)) as u16
+    };
     Panel {
-        columns: COLUMNS,
+        columns,
         rows: vec![
             Row {
                 band: Band::Plain,
                 spans: vec![
                     Span { column: 0, text: title.into(), tone: Tone::Text },
-                    Span { column: COLUMNS.saturating_sub(count_w), text: count, tone: Tone::Value },
+                    Span { column: columns.saturating_sub(count_w), text: count, tone: Tone::Value },
                 ],
             },
             Row { band: Band::Meter { parts: vec![(filled, [120, 170, 255])], mark: None, thick: 4 }, spans: Vec::new() },
@@ -1660,22 +1710,26 @@ mod tests {
     #[test]
     fn progress_bar_does_not_reappear_on_next_tick_after_90s_timeout() {
         let t0 = Instant::now();
-        let mut state = ProgressState::new(0, t0);
+        let mut state = ProgressState::new(0, 0, 0, t0);
 
         // Initial menu batch displays progress bar; 12 pipelines (>= SHOWN_FROM) remain stuck.
         assert_eq!(
-            state.step(12, 1000, true, true, t0),
-            ProgressStep::Show { made: 1000, of: 1012 }
+            state.step(12, 1000, 0, 1000, true, true, t0),
+            ProgressStep::Show {
+                made: 1000,
+                of: 1012,
+                mode: ProgressMode::Compiling,
+            }
         );
         assert_eq!(
-            state.step(12, 1000, true, true, t0 + Duration::from_secs(89)),
+            state.step(12, 1000, 0, 1000, true, true, t0 + Duration::from_secs(89)),
             ProgressStep::None
         );
 
         // At 90s, timeout fires, releases hold, and hides the overlay.
         let t_timeout = t0 + Duration::from_secs(90);
         assert_eq!(
-            state.step(12, 1000, true, true, t_timeout),
+            state.step(12, 1000, 0, 1000, true, true, t_timeout),
             ProgressStep::StuckTimeout {
                 release_hold: true,
                 made: 1000,
@@ -1687,36 +1741,44 @@ mod tests {
         // On the very next 250ms tick (and later), even though waiting == 12 >= SHOWN_FROM,
         // the bar must NOT reappear for the stalled tail.
         assert_eq!(
-            state.step(12, 1000, false, true, t_timeout + Duration::from_millis(250)),
+            state.step(12, 1000, 0, 1000, false, true, t_timeout + Duration::from_millis(250)),
             ProgressStep::None
         );
         assert_eq!(
-            state.step(12, 1000, false, true, t_timeout + Duration::from_secs(10)),
+            state.step(12, 1000, 0, 1000, false, true, t_timeout + Duration::from_secs(10)),
             ProgressStep::None
         );
 
         // A small (< SHOWN_FROM) in-play addition on top of the stalled tail stays suppressed.
         assert_eq!(
-            state.step(17, 1000, false, true, t_timeout + Duration::from_secs(11)),
+            state.step(17, 1000, 0, 1000, false, true, t_timeout + Duration::from_secs(11)),
             ProgressStep::None
         );
 
         // When a larger batch (>= SHOWN_FROM) arrives, only the new non-stalled work is shown
         // and the bar hides cleanly once those finish.
         assert_eq!(
-            state.step(32, 1000, false, true, t_timeout + Duration::from_secs(12)),
-            ProgressStep::Show { made: 0, of: 20 }
+            state.step(32, 1000, 0, 1000, false, true, t_timeout + Duration::from_secs(12)),
+            ProgressStep::Show {
+                made: 0,
+                of: 20,
+                mode: ProgressMode::Compiling,
+            }
         );
         assert_eq!(
-            state.step(22, 1010, false, true, t_timeout + Duration::from_secs(13)),
-            ProgressStep::Show { made: 10, of: 20 }
+            state.step(22, 1010, 0, 1010, false, true, t_timeout + Duration::from_secs(13)),
+            ProgressStep::Show {
+                made: 10,
+                of: 20,
+                mode: ProgressMode::Compiling,
+            }
         );
         assert_eq!(
-            state.step(12, 1020, false, true, t_timeout + Duration::from_secs(14)),
+            state.step(12, 1020, 0, 1020, false, true, t_timeout + Duration::from_secs(14)),
             ProgressStep::Hide
         );
         assert_eq!(
-            state.step(12, 1020, false, true, t_timeout + Duration::from_millis(14_250)),
+            state.step(12, 1020, 0, 1020, false, true, t_timeout + Duration::from_millis(14_250)),
             ProgressStep::None
         );
     }
@@ -1724,24 +1786,32 @@ mod tests {
     #[test]
     fn progress_bar_times_out_and_stays_hidden_if_later_batch_stalls() {
         let t0 = Instant::now();
-        let mut state = ProgressState::new(100, t0);
+        let mut state = ProgressState::new(100, 0, 100, t0);
 
         // A later gameplay batch (hold = false) shows the progress bar and stalls at 12 left.
         assert_eq!(
-            state.step(30, 100, false, true, t0),
-            ProgressStep::Show { made: 0, of: 30 }
+            state.step(30, 100, 0, 100, false, true, t0),
+            ProgressStep::Show {
+                made: 0,
+                of: 30,
+                mode: ProgressMode::Compiling,
+            }
         );
         assert_eq!(
-            state.step(12, 118, false, true, t0 + Duration::from_secs(1)),
-            ProgressStep::Show { made: 18, of: 30 }
+            state.step(12, 118, 0, 118, false, true, t0 + Duration::from_secs(1)),
+            ProgressStep::Show {
+                made: 18,
+                of: 30,
+                mode: ProgressMode::Compiling,
+            }
         );
         assert_eq!(
-            state.step(12, 118, false, true, t0 + Duration::from_secs(90)),
+            state.step(12, 118, 0, 118, false, true, t0 + Duration::from_secs(90)),
             ProgressStep::None
         );
         let t_timeout = t0 + Duration::from_secs(91);
         assert_eq!(
-            state.step(12, 118, false, true, t_timeout),
+            state.step(12, 118, 0, 118, false, true, t_timeout),
             ProgressStep::StuckTimeout {
                 release_hold: false,
                 made: 18,
@@ -1752,8 +1822,105 @@ mod tests {
 
         // Next tick must remain hidden.
         assert_eq!(
-            state.step(12, 118, false, true, t_timeout + Duration::from_millis(250)),
+            state.step(12, 118, 0, 118, false, true, t_timeout + Duration::from_millis(250)),
             ProgressStep::None
         );
+    }
+
+    #[test]
+    fn progress_mode_distinguishes_warm_cache_load_from_cold_compile() {
+        assert_eq!(ProgressMode::from_counts(0, 0), ProgressMode::Compiling);
+        assert_eq!(ProgressMode::from_counts(1, 0), ProgressMode::LoadingCached);
+        assert_eq!(ProgressMode::from_counts(57_435, 0), ProgressMode::LoadingCached);
+        assert_eq!(ProgressMode::from_counts(400, 100), ProgressMode::LoadingCached);
+        assert_eq!(ProgressMode::from_counts(399, 100), ProgressMode::Compiling);
+        assert_eq!(ProgressMode::from_counts(0, 5_000), ProgressMode::Compiling);
+        assert_eq!(ProgressMode::from_counts(u64::MAX, u64::MAX), ProgressMode::Compiling);
+    }
+
+    #[test]
+    fn progress_state_tracks_batch_cache_mode_across_warm_preload_and_later_cold_batch() {
+        let t0 = Instant::now();
+        let mut state = ProgressState::new(0, 0, 0, t0);
+
+        // Warm menu preload: hits dominate, HUD selects LoadingCached.
+        assert_eq!(
+            state.step(3_188, 57_435, 57_435, 0, true, true, t0),
+            ProgressStep::Show {
+                made: 57_435,
+                of: 60_623,
+                mode: ProgressMode::LoadingCached,
+            }
+        );
+
+        // Preload reaches 100%, updates bar, and holds for HOLD_EMPTY before releasing.
+        let t1 = t0 + Duration::from_secs(1);
+        assert_eq!(
+            state.step(0, 60_623, 60_623, 0, true, true, t1),
+            ProgressStep::Show {
+                made: 60_623,
+                of: 60_623,
+                mode: ProgressMode::LoadingCached,
+            }
+        );
+        assert_eq!(
+            state.step(0, 60_623, 60_623, 0, true, true, t1 + Duration::from_secs(1)),
+            ProgressStep::None
+        );
+        assert_eq!(
+            state.step(0, 60_623, 60_623, 0, true, true, t1 + HOLD_EMPTY),
+            ProgressStep::Drained {
+                release_hold: true,
+                made: 60_623,
+                hide: true,
+            }
+        );
+
+        // Later cold gameplay batch: earlier warm hits must NOT bleed into the new batch.
+        let t2 = t1 + HOLD_EMPTY + Duration::from_secs(5);
+        assert_eq!(
+            state.step(50, 60_623, 60_623, 0, false, true, t2),
+            ProgressStep::Show {
+                made: 0,
+                of: 50,
+                mode: ProgressMode::Compiling,
+            }
+        );
+        assert_eq!(
+            state.step(20, 60_653, 60_623, 30, false, true, t2 + Duration::from_secs(1)),
+            ProgressStep::Show {
+                made: 30,
+                of: 50,
+                mode: ProgressMode::Compiling,
+            }
+        );
+    }
+
+    #[test]
+    fn progress_panel_selects_expected_label_and_avoids_overlap() {
+        for (mode, expected_label) in [
+            (ProgressMode::LoadingCached, "Loading cached pipelines"),
+            (ProgressMode::Compiling, "Compiling pipelines"),
+        ] {
+            let panel = progress_panel(57_435, 60_623, mode);
+            assert!(panel.columns >= 40);
+            let spans = &panel.rows[0].spans;
+            assert_eq!(spans.len(), 2);
+            assert_eq!(spans[0].column, 0);
+            assert_eq!(spans[0].text, expected_label);
+            assert_eq!(spans[1].text, "57435 / 60623");
+            let title_w = larp_core::i18n::display_width(&spans[0].text) as u16;
+            let count_w = larp_core::i18n::display_width(&spans[1].text) as u16;
+            assert!(spans[0].column + title_w + 2 <= spans[1].column);
+            assert_eq!(spans[1].column + count_w, panel.columns);
+        }
+
+        // Large 6-digit counts expand panel width safely instead of overflowing or overlapping.
+        let wide = progress_panel(100_000, 120_000, ProgressMode::LoadingCached);
+        let spans = &wide.rows[0].spans;
+        let title_w = larp_core::i18n::display_width(&spans[0].text) as u16;
+        let count_w = larp_core::i18n::display_width(&spans[1].text) as u16;
+        assert!(spans[0].column + title_w + 2 <= spans[1].column);
+        assert_eq!(spans[1].column + count_w, wide.columns);
     }
 }
