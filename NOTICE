@@ -188,7 +188,7 @@ Upstream Foundations & Attributions
      fallback (`crates/larp-gpu/src/ambient.rs`) for `LARP_HW_RT=0` and
      non-DXR GPUs, adapted to v2.0 enhanced barriers and descriptor tables.
 
-10. gamingwithhomie/larp (PR #755, #779, #1036, #1040, #1041, #1055, #1056, #1057; commits `5b29228`, `ba931de`, `9d68c33`)
+10. gamingwithhomie/larp (PR #755, #779, #1036, #1040, #1041, #1055, #1056, #1057; commits `5b29228`, `0a931de`, `9d68c33`)
     - License: GPL-3.0-or-later
     - Repository: https://github.com/gamingwithhomie/larp
     - Contribution: Surgical runtime and startup optimizations re-applied
@@ -206,7 +206,7 @@ Upstream Foundations & Attributions
       `sync_heaps`, targeted RT copy scratch UAV barriers, `retire_release` in
       shadow & staged descriptor drops (with >= 32 view threshold reap), and
       lock-free `RangeSet` + `ANY_TAKEN` release clearing in `regions.rs`
-      (`5b29228`, `ba931de`, `9d68c33`, fitted without bypassing MiniVI's
+      (`5b29228`, `0a931de`, `9d68c33`, fitted without bypassing MiniVI's
       11-reclaimer GPU-idle `sweep_settle` invariant).
 
 11. RicerBoy/DropItLikeItsHot (commits `fbd2a3a4`, `84779706`, `f0be0ee2`, `a3a70673`, `3438e265`, `dae497b1`, `96212805`, `e3889c0c`, `0ccc025c`)

@@ -189,14 +189,31 @@ struct Entry {
 
 static STORE: OnceLock<Store> = OnceLock::new();
 
+/// Parses `LARP_DSTORAGE_CACHE_GB` into a byte cap, or `None` when disabled
+/// (`0`, `off`, `false`, `no`, case-insensitive).
+fn parse_cap_bytes(raw: Option<&str>) -> Option<u64> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some(DEFAULT_CAP_GB << 30);
+    };
+    if matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") {
+        return None;
+    }
+    let gb = match trimmed.parse::<u64>() {
+        Ok(0) => return None,
+        Ok(n) => n,
+        Err(_) => DEFAULT_CAP_GB,
+    };
+    Some(gb.saturating_mul(1 << 30))
+}
+
 /// Keeps decoded results in `dir` (a folder of the cache) across runs. The
 /// store is read on a thread of its own; until it is, nothing is served.
 pub(crate) fn open(dir: PathBuf) {
-    let cap = std::env::var("LARP_DSTORAGE_CACHE_GB")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(DEFAULT_CAP_GB)
-        .saturating_mul(1 << 30);
+    let raw = std::env::var("LARP_DSTORAGE_CACHE_GB").ok();
+    let Some(cap) = parse_cap_bytes(raw.as_deref()) else {
+        tracing::info!("dstorage store: disabled (LARP_DSTORAGE_CACHE_GB)");
+        return;
+    };
     let store = Store {
         data: dir.join("data.bin"),
         cap,
@@ -1075,6 +1092,22 @@ mod tests {
         assert_eq!(get_entry(&store, &f, 9 * 4096, n as u32), None);
         drop((store, files));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_cap_parsing_honors_disable_values() {
+        assert_eq!(parse_cap_bytes(None), Some(DEFAULT_CAP_GB << 30));
+        assert_eq!(parse_cap_bytes(Some("")), Some(DEFAULT_CAP_GB << 30));
+        assert_eq!(parse_cap_bytes(Some("   ")), Some(DEFAULT_CAP_GB << 30));
+        assert_eq!(parse_cap_bytes(Some("invalid")), Some(DEFAULT_CAP_GB << 30));
+
+        for off in ["0", " 0 ", "00", "off", "OFF", " Off ", "false", "False", "no", " NO "] {
+            assert_eq!(parse_cap_bytes(Some(off)), None, "{off:?}");
+        }
+
+        assert_eq!(parse_cap_bytes(Some("1")), Some(1 << 30));
+        assert_eq!(parse_cap_bytes(Some(" 16 ")), Some(16 << 30));
+        assert_eq!(parse_cap_bytes(Some(&u64::MAX.to_string())), Some(u64::MAX));
     }
 
     #[test]

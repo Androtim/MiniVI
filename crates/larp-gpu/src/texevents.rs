@@ -1272,6 +1272,8 @@ const WATCH_MOST: usize = 256;
 
 /// Addresses whose last read lacked levels ([`filled_watch`]).
 static LACKING: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+/// Round-robin cursor into [`LACKING`] so > [`WATCH_MOST`] entries cannot starve higher addresses.
+static WATCH_CURSOR: AtomicU64 = AtomicU64::new(0);
 /// Counts: reads lacking levels, slots remade on level gain, re-reads scheduled.
 static FILLED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
@@ -1307,6 +1309,18 @@ fn filled_read(late: &Late, before: u32) {
     with_queue(|q| q.remakes.extend(slots));
 }
 
+fn take_watch_batch(set: &BTreeSet<u64>, cursor: &AtomicU64, limit: usize) -> Vec<u64> {
+    if set.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let start = cursor.load(Relaxed);
+    let addresses: Vec<u64> = set.range(start..).chain(set.range(..start)).copied().take(limit).collect();
+    if let Some(&last_seen) = addresses.last() {
+        cursor.store(last_seen.wrapping_add(1), Relaxed);
+    }
+    addresses
+}
+
 /// Every [`WATCH_FRAMES`] frames (at a drain): entries lacking levels are
 /// re-checked, and any that gained finer levels are re-read.
 fn filled_watch() {
@@ -1316,7 +1330,10 @@ fn filled_watch() {
     if frame < last + WATCH_FRAMES || LAST.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
     }
-    let addresses: Vec<u64> = lacking().iter().copied().take(WATCH_MOST).collect();
+    let addresses = {
+        let set = lacking();
+        take_watch_batch(&set, &WATCH_CURSOR, WATCH_MOST)
+    };
     let mut done = Vec::new();
     for address in addresses {
         let Some((shape, hosted)) = with_registry(|r| r.entries.get(&address).map(|e| (e.shape.clone(), e.hosted.clone())))
@@ -5138,5 +5155,27 @@ mod tests {
         assert_eq!(shown_from_levels(0, 3, 12), 3);
         assert_eq!(shown_from_levels(2, 11, 12), 11);
         assert_eq!(shown_from_levels(2, 12, 12), 2);
+    }
+
+    #[test]
+    fn filled_watch_round_robins_past_watch_most() {
+        use std::collections::BTreeSet;
+        use std::sync::atomic::AtomicU64;
+        use super::{WATCH_MOST, take_watch_batch};
+
+        let mut set: BTreeSet<u64> = (1..=600).collect();
+        set.insert(u64::MAX);
+        let cursor = AtomicU64::new(0);
+
+        let b1 = take_watch_batch(&set, &cursor, WATCH_MOST);
+        let b2 = take_watch_batch(&set, &cursor, WATCH_MOST);
+        let b3 = take_watch_batch(&set, &cursor, WATCH_MOST);
+        assert_eq!(b1.len(), WATCH_MOST);
+        assert_eq!(b2.len(), WATCH_MOST);
+        assert_eq!(b3.len(), WATCH_MOST);
+
+        let seen: BTreeSet<u64> = b1.into_iter().chain(b2).chain(b3).collect();
+        assert_eq!(seen.len(), set.len(), "every entry including high addresses and u64::MAX must be visited");
+        assert!(seen.contains(&u64::MAX));
     }
 }

@@ -183,10 +183,7 @@ impl Pending {
         let keep = made.is_none() || compute || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
-            if asked {
-                true
-            } else if self.used.load(Ordering::Relaxed) && reserve_used_resident_slot() {
-                self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+            if asked || (self.used.load(Ordering::Relaxed) && reserve_used_resident_slot()) {
                 true
             } else {
                 self.warmed.store(true, Ordering::Relaxed);
@@ -1139,11 +1136,16 @@ fn flush_listed_batch(
 }
 
 fn listed() {
-    if SHUTDOWN.load(Ordering::Acquire) {
-        LISTED_QUEUED.store(true, Ordering::Relaxed);
-        return;
+    {
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if SHUTDOWN.load(Ordering::Acquire) {
+            LISTED_QUEUED.store(true, Ordering::Relaxed);
+            return;
+        }
+        HOLD.store(true, Ordering::Release);
+        THROTTLED.notify_all();
+        AVAILABLE.notify_all();
     }
-    HOLD.store(true, Ordering::Release);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         const LISTED_BATCH: usize = 1024;
         let began = Instant::now();
@@ -1280,6 +1282,7 @@ fn begin_shutdown() {
     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     SHUTDOWN.store(true, Ordering::Release);
     AVAILABLE.notify_all();
+    THROTTLED.notify_all();
 }
 
 /// Whether the title gets no input yet: from its first creation of a
@@ -1342,6 +1345,15 @@ impl StuckTracker {
 /// fed meanwhile, [`feeder`]).
 static AT_PHASES: AtomicBool = AtomicBool::new(false);
 
+fn set_at_phases(on: bool) {
+    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    AT_PHASES.store(on, Ordering::Release);
+    if on {
+        THROTTLED.notify_all();
+    }
+    AVAILABLE.notify_all();
+}
+
 /// Returns when no pipeline is queued or being made: called on the
 /// title's thread where the title itself waits for all its pipeline jobs,
 /// at the end of the routine that builds its render phases
@@ -1358,11 +1370,7 @@ pub fn wait_until_all_made() {
     let began = Instant::now();
     let waiting = WAITING.load(Ordering::Relaxed);
     feeder();
-    {
-        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        AT_PHASES.store(true, Ordering::Release);
-        AVAILABLE.notify_all();
-    }
+    set_at_phases(true);
     let mut stuck = StuckTracker::new(FINISHED.load(Ordering::Relaxed), Instant::now());
     while WAITING.load(Ordering::Relaxed) > 0 {
         let waiting_now = WAITING.load(Ordering::Relaxed);
@@ -1377,11 +1385,7 @@ pub fn wait_until_all_made() {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    {
-        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        AT_PHASES.store(false, Ordering::Release);
-        AVAILABLE.notify_all();
-    }
+    set_at_phases(false);
     tracing::info!(
         queued_at_its_start = waiting,
         ms = began.elapsed().as_millis() as u64,
@@ -1815,6 +1819,7 @@ impl Queue {
 
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 static AVAILABLE: Condvar = Condvar::new();
+static THROTTLED: Condvar = Condvar::new();
 
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
 /// changes and worker claims happen under the same lock.
@@ -1849,14 +1854,16 @@ fn start_at(p: &Arc<Pending>, priority: u8, front: bool) {
     }
 }
 
-fn next_for_with(
+fn next_for_with_hook(
     queue: &Mutex<Queue>,
     available: &Condvar,
+    throttled: &Condvar,
     shutdown: &AtomicBool,
     hold: &AtomicBool,
     phases: &AtomicBool,
     worker_index: usize,
     in_world_cap: usize,
+    mut on_park: impl FnMut(bool),
 ) -> Option<Arc<Pending>> {
     let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
     loop {
@@ -1866,15 +1873,53 @@ fn next_for_with(
         let can_work = hold.load(Ordering::Acquire)
             || phases.load(Ordering::Acquire)
             || worker_index < in_world_cap;
-        if can_work && let Some(p) = guard.pop() {
+        if !can_work {
+            on_park(true);
+            guard = throttled.wait(guard).unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
+        if let Some(p) = guard.pop() {
             return Some(p);
         }
+        on_park(false);
         guard = available.wait(guard).unwrap_or_else(|e| e.into_inner());
     }
 }
 
+fn next_for_with(
+    queue: &Mutex<Queue>,
+    available: &Condvar,
+    throttled: &Condvar,
+    shutdown: &AtomicBool,
+    hold: &AtomicBool,
+    phases: &AtomicBool,
+    worker_index: usize,
+    in_world_cap: usize,
+) -> Option<Arc<Pending>> {
+    next_for_with_hook(
+        queue,
+        available,
+        throttled,
+        shutdown,
+        hold,
+        phases,
+        worker_index,
+        in_world_cap,
+        |_| {},
+    )
+}
+
 fn next_for(worker_index: usize, in_world_cap: usize) -> Option<Arc<Pending>> {
-    next_for_with(&QUEUE, &AVAILABLE, &SHUTDOWN, &HOLD, &AT_PHASES, worker_index, in_world_cap)
+    next_for_with(
+        &QUEUE,
+        &AVAILABLE,
+        &THROTTLED,
+        &SHUTDOWN,
+        &HOLD,
+        &AT_PHASES,
+        worker_index,
+        in_world_cap,
+    )
 }
 
 /// Computes `(in_play_workers, extra_menu_workers)`: reserves up to 2 logical CPUs
@@ -2503,7 +2548,8 @@ mod tests {
     #[test]
     fn shutdown_wakes_permanent_and_temporary_workers_without_releasing_hold() {
         let queue = Arc::new(Mutex::new(Queue::new()));
-        let cv = Arc::new(Condvar::new());
+        let available = Arc::new(Condvar::new());
+        let throttled = Arc::new(Condvar::new());
         let shutdown = Arc::new(AtomicBool::new(false));
         let hold = Arc::new(AtomicBool::new(true));
         let phases = Arc::new(AtomicBool::new(false));
@@ -2511,12 +2557,13 @@ mod tests {
         let mut handles = Vec::new();
         for worker_index in [0usize, 10] {
             let q = Arc::clone(&queue);
-            let c = Arc::clone(&cv);
+            let a = Arc::clone(&available);
+            let t = Arc::clone(&throttled);
             let s = Arc::clone(&shutdown);
             let h = Arc::clone(&hold);
             let ph = Arc::clone(&phases);
             handles.push(std::thread::spawn(move || {
-                next_for_with(&q, &c, &s, &h, &ph, worker_index, 2)
+                next_for_with(&q, &a, &t, &s, &h, &ph, worker_index, 2)
             }));
         }
 
@@ -2525,13 +2572,191 @@ mod tests {
         {
             let _g = queue.lock().unwrap_or_else(|e| e.into_inner());
             shutdown.store(true, Ordering::Release);
-            cv.notify_all();
+            available.notify_all();
+            throttled.notify_all();
         }
 
         for handle in handles {
             assert!(handle.join().unwrap().is_none());
         }
         assert!(hold.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn available_notify_one_wakes_eligible_worker_with_throttled_workers_parked() {
+        let queue = Arc::new(Mutex::new(Queue::new()));
+        let available = Arc::new(Condvar::new());
+        let throttled = Arc::new(Condvar::new());
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let hold = Arc::new(AtomicBool::new(false));
+        let phases = Arc::new(AtomicBool::new(false));
+        let parked_throttled = Arc::new(AtomicUsize::new(0));
+        let parked_available = Arc::new(AtomicUsize::new(0));
+        let throttled_popped = Arc::new(AtomicUsize::new(0));
+
+        const IN_WORLD_CAP: usize = 2;
+        const THROTTLED_WORKERS: usize = 14;
+        const ROUNDS: usize = 16;
+
+        let mut throttled_handles = Vec::new();
+        for worker_index in IN_WORLD_CAP..(IN_WORLD_CAP + THROTTLED_WORKERS) {
+            let q = Arc::clone(&queue);
+            let a = Arc::clone(&available);
+            let t = Arc::clone(&throttled);
+            let s = Arc::clone(&shutdown);
+            let h = Arc::clone(&hold);
+            let ph = Arc::clone(&phases);
+            let pt = Arc::clone(&parked_throttled);
+            let popped = Arc::clone(&throttled_popped);
+            throttled_handles.push(std::thread::spawn(move || {
+                let res = next_for_with_hook(&q, &a, &t, &s, &h, &ph, worker_index, IN_WORLD_CAP, |is_throttled| {
+                    assert!(is_throttled, "throttled worker must never park on AVAILABLE");
+                    pt.fetch_add(1, Ordering::Release);
+                });
+                if res.is_some() {
+                    popped.fetch_add(1, Ordering::Relaxed);
+                }
+            }));
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let eligible_handle = {
+            let q = Arc::clone(&queue);
+            let a = Arc::clone(&available);
+            let t = Arc::clone(&throttled);
+            let s = Arc::clone(&shutdown);
+            let h = Arc::clone(&hold);
+            let ph = Arc::clone(&phases);
+            let pa = Arc::clone(&parked_available);
+            std::thread::spawn(move || {
+                while let Some(p) = next_for_with_hook(&q, &a, &t, &s, &h, &ph, 0, IN_WORLD_CAP, |is_throttled| {
+                    assert!(!is_throttled, "eligible worker must park on AVAILABLE");
+                    pa.fetch_add(1, Ordering::Release);
+                }) {
+                    tx.send(p).unwrap();
+                }
+            })
+        };
+
+        for round in 1..=ROUNDS {
+            while parked_throttled.load(Ordering::Acquire) < THROTTLED_WORKERS
+                || parked_available.load(Ordering::Acquire) < round
+            {
+                std::thread::yield_now();
+            }
+            {
+                let mut g = queue.lock().unwrap_or_else(|e| e.into_inner());
+                let p = Arc::new(Pending::new(Vec::new(), None));
+                assert_eq!(g.push_at(&p, REQUESTED, true), Some(true));
+                available.notify_one();
+            }
+            let got = rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap_or_else(|e| panic!("round {round}: eligible worker missed wakeup: {e}"));
+            assert_eq!(got.queue_state.load(Ordering::Relaxed), MAKING);
+        }
+
+        {
+            let _g = queue.lock().unwrap_or_else(|e| e.into_inner());
+            shutdown.store(true, Ordering::Release);
+            available.notify_all();
+            throttled.notify_all();
+        }
+        eligible_handle.join().unwrap();
+        for handle in throttled_handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(throttled_popped.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn hold_phases_and_shutdown_transitions_wake_throttled_workers_without_race() {
+        let queue = Arc::new(Mutex::new(Queue::new()));
+        let available = Arc::new(Condvar::new());
+        let throttled = Arc::new(Condvar::new());
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let hold = Arc::new(AtomicBool::new(false));
+        let phases = Arc::new(AtomicBool::new(false));
+        let parked_throttled = Arc::new(AtomicUsize::new(0));
+        let parked_available = Arc::new(AtomicUsize::new(0));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = {
+            let q = Arc::clone(&queue);
+            let a = Arc::clone(&available);
+            let t = Arc::clone(&throttled);
+            let s = Arc::clone(&shutdown);
+            let h = Arc::clone(&hold);
+            let ph = Arc::clone(&phases);
+            let pt = Arc::clone(&parked_throttled);
+            let pa = Arc::clone(&parked_available);
+            std::thread::spawn(move || {
+                while let Some(p) = next_for_with_hook(&q, &a, &t, &s, &h, &ph, 4, 2, |is_throttled| {
+                    if is_throttled {
+                        pt.fetch_add(1, Ordering::Release);
+                    } else {
+                        pa.fetch_add(1, Ordering::Release);
+                    }
+                }) {
+                    tx.send(p).unwrap();
+                }
+            })
+        };
+
+        // 1. Throttled worker parks on THROTTLED; HOLD -> true wakes it to pop work.
+        while parked_throttled.load(Ordering::Acquire) < 1 {
+            std::thread::yield_now();
+        }
+        {
+            let mut g = queue.lock().unwrap_or_else(|e| e.into_inner());
+            let p = Arc::new(Pending::new(Vec::new(), None));
+            g.push_at(&p, QUEUED, false);
+            hold.store(true, Ordering::Release);
+            throttled.notify_all();
+        }
+        rx.recv_timeout(Duration::from_secs(2)).expect("HOLD=true must wake throttled worker");
+
+        // 2. While HOLD=true, worker parks on AVAILABLE; HOLD -> false + AVAILABLE.notify_all() moves it back to THROTTLED.
+        while parked_available.load(Ordering::Acquire) < 1 {
+            std::thread::yield_now();
+        }
+        {
+            let _g = queue.lock().unwrap_or_else(|e| e.into_inner());
+            hold.store(false, Ordering::Release);
+            available.notify_all();
+        }
+        while parked_throttled.load(Ordering::Acquire) < 2 {
+            std::thread::yield_now();
+        }
+
+        // 3. AT_PHASES -> true wakes the throttled worker again.
+        {
+            let mut g = queue.lock().unwrap_or_else(|e| e.into_inner());
+            let p = Arc::new(Pending::new(Vec::new(), None));
+            g.push_at(&p, QUEUED, false);
+            phases.store(true, Ordering::Release);
+            throttled.notify_all();
+        }
+        rx.recv_timeout(Duration::from_secs(2)).expect("AT_PHASES=true must wake throttled worker");
+
+        // 4. AT_PHASES -> false parks back on THROTTLED; SHUTDOWN -> true + THROTTLED.notify_all() exits cleanly.
+        while parked_available.load(Ordering::Acquire) < 2 {
+            std::thread::yield_now();
+        }
+        {
+            let _g = queue.lock().unwrap_or_else(|e| e.into_inner());
+            phases.store(false, Ordering::Release);
+            available.notify_all();
+        }
+        while parked_throttled.load(Ordering::Acquire) < 3 {
+            std::thread::yield_now();
+        }
+        {
+            let _g = queue.lock().unwrap_or_else(|e| e.into_inner());
+            shutdown.store(true, Ordering::Release);
+            throttled.notify_all();
+        }
+        worker.join().unwrap();
     }
 
     #[test]
