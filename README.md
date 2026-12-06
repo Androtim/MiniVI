@@ -1,6 +1,9 @@
 # MiniVI
 
-**MiniVI** (`MiniVI.exe`) is an experimental **Xbox Series** (**Scarlett** / **GDK**) Windows compatibility layer tuned for **8 GB VRAM** GPUs and **16–32 GB system RAM** hosts. Rebased onto upstream `VIctory` / `foxhound` / `VIctory-NVIDIA` (`64d4931`), MiniVI combines CPU/texqueue speedups, NVIDIA DLSS Super Resolution, 2x–6x DLSS / FSR 3 Frame Generation, water lighting (`VICTORY_LOOPS_WAVE`), Audio DSP mono convolutions, DualSense + DualShock 4 rumble, the `F1` instant-save settings menu, and the `F3` stats overlay with strict DXGI VRAM governance, level-by-level reserved mip streaming, title hang-watchdog disarmament, and BVH traversal fixes.
+**MiniVI** (`MiniVI.exe`) is an experimental **Xbox Series** (**Scarlett** / **GDK**) compatibility layer for Windows 10/11 built around one core mission: achieving the **lowest possible system resource footprint (VRAM, system RAM, and CPU overhead)** across both **NVIDIA** and **AMD** GPUs — keeping **6–8 GB GPUs and 16 GB PCs** rock-solid while giving **12–24 GB+ systems** maximum headroom and stability. Rebased onto upstream `VIctory` / `foxhound` / `VIctory-NVIDIA` (`64d4931`), MiniVI combines CPU/texqueue speedups, NVIDIA DLSS Super Resolution, 2x–6x DLSS / FSR 3 Frame Generation, water lighting (`VICTORY_LOOPS_WAVE`), Audio DSP mono convolutions, DualSense + DualShock 4 rumble, the `F1` instant-save settings menu, and the `F3` stats overlay with strict DXGI VRAM governance, level-by-level reserved mip streaming, title hang-watchdog disarmament, and BVH traversal fixes.
+
+> [!NOTE]
+> **MiniVI v2.0 (In Active Tester Preview on branch [`v2.0`](https://github.com/Androtim/MiniVI/tree/v2.0)):** Rebased onto audited [`gamingwithhomie/larp`](https://github.com/gamingwithhomie/larp) (`GPL-3.0-or-later`) with flat `<10 GB` system RAM leak fixes, smart DXGI VRAM auto-presets, 1st-class AMD Radeon RDNA 2/3/4 support, and async audio offload — available to registered testers via **[MiniVI-Launcher](https://github.com/Androtim/MiniVI-Launcher)** while `main` (`v1`) stays stable for general users.
 
 > **Strictly Clean-Room / Source-Only Repository:** Zero executables, asset archives, keys, screenshots, or binary artifacts are included. All runtime title directories and optional third-party SDKs reside locally outside this repository. Automated `cargo xtask policy` checks block leaked binaries or prohibited strings on every commit. See [docs/asset-policy.md](docs/asset-policy.md).
 
@@ -11,7 +14,7 @@
 ### Recommended: GUI Launcher (`MiniVI-Launcher`)
 For everyday users and testers, **[MiniVI-Launcher](https://github.com/Androtim/MiniVI-Launcher)** is the easiest way to install, update, and launch MiniVI:
 - **One-click updates** directly from [Androtim/MiniVI Releases](https://github.com/Androtim/MiniVI/releases) (`MiniVI.exe`)
-- **Automatic GPU/VRAM-aware settings** scaling cleanly from 8 GiB to 16 GiB+ cards
+- **Automatic GPU/VRAM-aware settings** scaling cleanly from 6–8 GB GPUs to 12–24+ GB cards
 - **Guided first-time setup** for NVIDIA DLSS / AMD FSR 3 / Windows 10 D3D12 Agility SDK dependencies and shader preloading
 - **One-click sanitized log & bug report export**
 
@@ -82,18 +85,27 @@ cargo build --locked --profile diag --features diagnostics --bin MiniVI
 
 ---
 
-## 8 GB VRAM / 16–32 GB RAM Hardening (MiniVI Layer)
+## Minimal Resource Footprint Architecture (MiniVI Layer)
 
-- **Reserved Mip Streaming & Reclaim (`tiles.rs`, `texture.rs`, `resource.rs`):** Enables `VICTORY_LEVELS_ON_DEMAND=1`, `VICTORY_LEVELS_ALL=1`, `VICTORY_LEVELS_MAX_DIM`, `VICTORY_LEVELS_RECLAIM=1` (returning unheld standard tiles via `retire`), `256 KiB` tile floor on `<= 9 GiB` GPUs, and optional `VICTORY_TEXTURE_MIP_DROP`.
-- **VRAM-Scaled Headroom (`resource.rs`, `memory.rs`, `shadow.rs`):** Caps reserved render-target headroom at `<= budget / 4` on `<= 9 GiB` cards while preserving upstream settle decay (`targets_seen`/`targets_kept`), scales address-indexed RT/BVH page limits (`most_pages_for`, `spare_pages_for`, `VICTORY_BVH_FAULTS_ALL`), and scales card-memory shadow budgets (`memory_card_budget`).
-- **Bounded Host Pools & RAM Pressure Trimming (`host.rs`, `list.rs`, `shadow.rs`, `texback.rs`):** Adds bounded `ReadbackPool` (`VICTORY_READBACK_POOL=1`, `VICTORY_READBACK_POOL_MB=64`), RAM-aware CPU snapshot pooling (`snapshot_pool_bytes`, `trim_snapshot_pool`), and idle command-list pool trimming (`trim_on_pressure`, `VICTORY_LIST_POOL_MOST`) under `residency::pressured()`.
+MiniVI minimizes VRAM, system RAM, and CPU overhead across all hardware tiers — keeping **6–8 GB GPUs and 16 GB PCs** rock-solid while giving **12–24 GB+ systems** maximum headroom and stability:
+
+- **Reserved Mip Streaming & Reclaim (`tiles.rs`, `texture.rs`, `resource.rs`):** Enables `VICTORY_LEVELS_ON_DEMAND=1`, `VICTORY_LEVELS_ALL=1`, `VICTORY_LEVELS_MAX_DIM`, `VICTORY_LEVELS_RECLAIM=1` (returning unheld standard tiles via `retire`), a `256 KiB` tile floor on `<= 9 GiB` GPUs that scales up cleanly on higher-VRAM GPUs, and optional `VICTORY_TEXTURE_MIP_DROP`.
+- **VRAM-Scaled Headroom (`resource.rs`, `memory.rs`, `shadow.rs`):** Avoids unnecessary VRAM over-allocation by capping reserved render-target headroom at `<= budget / 4` on `<= 9 GiB` cards while preserving upstream settle decay (`targets_seen`/`targets_kept`) and full headroom on 12–24+ GB cards, scaling address-indexed RT/BVH page limits (`most_pages_for`, `spare_pages_for`, `VICTORY_BVH_FAULTS_ALL`), and scaling card-memory shadow budgets (`memory_card_budget`).
+- **Bounded Host Pools & RAM Pressure Trimming (`host.rs`, `list.rs`, `shadow.rs`, `texback.rs`):** Keeps host memory usage lean across all system RAM tiers via bounded `ReadbackPool` (`VICTORY_READBACK_POOL=1`, `VICTORY_READBACK_POOL_MB=64`), RAM-aware CPU snapshot pooling (`snapshot_pool_bytes`, `trim_snapshot_pool`), and idle command-list pool trimming (`trim_on_pressure`, `VICTORY_LIST_POOL_MOST`) under `residency::pressured()`.
 - **Watchdog & Shader Completeness (`victory-loader`, `victory-shader`):** Disarms the title hang watchdog (`VICTORY_NO_WATCHDOG=1`), preserves full hair/lighting/world shader coverage alongside upstream `VICTORY_EARLY_DEPTH=1`, `VICTORY_AMBIENT_SPECULAR=1`, and `VICTORY_LEAVE_OUT`, fixes `-1` BVH instance/procedural returns, and allowlists 6 validated `group=64` culling and volumetric water compute kernels for wave32.
+
+---
+
+## Community & Support
+
+- **Official MiniVI Fluxer Server:** [fluxer.gg/o5Ugo5X2](https://fluxer.gg/o5Ugo5X2) — tester discussions, `v2.0` preview feedback, troubleshooting, and community support.
+- **GUI Launcher (`MiniVI-Launcher`):** [github.com/Androtim/MiniVI-Launcher](https://github.com/Androtim/MiniVI-Launcher) — recommended companion for one-click updates (including `v2.0` tester preview builds), dependency setup, and sanitized log exports.
 
 ---
 
 ## Contributing, Bug Reports & Pull Requests
 
-When opening an **Issue** or **Pull Request** (or sharing performance/stability logs), please include both your **hardware rig specs** and the **exact run settings** you used. Behavior and bottlenecks differ drastically between configurations (for example, `1080p + Ray Tracing + DLSS + Frame Generation` vs. `720p + no RT + no Frame Generation`, or `8 GB VRAM` vs. `16+ GB VRAM`).
+When opening an **Issue** or **Pull Request** (or sharing performance/stability logs), please include both your **hardware rig specs** and the **exact run settings** you used. Behavior and bottlenecks differ drastically between configurations (for example, `1080p + Ray Tracing + DLSS + Frame Generation` vs. `720p + no RT + no Frame Generation`, or `6–8 GB VRAM` vs. `12–24+ GB VRAM`).
 
 Please include:
 1. **Rig Specs:** CPU, GPU + VRAM size, system RAM, Windows version, and GPU driver version.
