@@ -17,8 +17,9 @@
 //! and none is free, or the piece is a buffer of its own, it says what is
 //! wanted ([`Want`]). The user lets its lock go, has it made
 //! ([`Want::make`]), takes the lock again and cuts the piece from what was
-//! made ([`Staging::cut_with`]). Arenas are only ever added: one made by a
-//! thread that another thread's arena overtook meanwhile is a spare.
+//! made ([`Staging::cut_with`]). Idle finished arenas past the warm working
+//! set are periodically reclaimed via [`Staging::reclaim_idle`], keeping
+//! indices of active pieces stable via `Option` slots.
 //!
 //! What the users keep for it: a piece's bytes are read and its copy queued
 //! in one section of the user's lock, the cut included, so that a later
@@ -46,8 +47,8 @@ pub(crate) struct Piece {
 }
 
 /// One arena of upload memory.
-struct Arena {
-    buffer: ID3D12Resource,
+struct Arena<B = ID3D12Resource> {
+    buffer: B,
     data: *mut u8,
     /// Bytes cut since it was last (re)started.
     used: u64,
@@ -60,7 +61,7 @@ struct Arena {
 
 /// A user's arenas.
 pub(crate) struct Staging {
-    arenas: Vec<Arena>,
+    arenas: Vec<Option<Arena>>,
     /// The arena pieces are cut from now.
     current: Option<usize>,
     /// The name its arenas are given on the host.
@@ -92,18 +93,25 @@ impl Staging {
             return Err(want(true));
         }
         let piece = len.max(1).next_multiple_of(16);
-        if self.current.is_none_or(|i| self.arenas[i].used + piece > ARENA) {
+        if self.current.is_none_or(|i| self.arenas[i].as_ref().is_none_or(|a| a.used + piece > ARENA)) {
             let finished = crate::host::finished();
             let current = self.current;
             let free = self
                 .arenas
                 .iter()
                 .enumerate()
-                .position(|(i, a)| Some(i) != current && a.waiting == 0 && a.sent_in <= finished);
+                .position(|(i, slot)| {
+                    Some(i) != current
+                        && slot
+                            .as_ref()
+                            .is_some_and(|a| a.waiting == 0 && a.sent_in <= finished)
+                });
             let Some(i) = free else {
                 return Err(want(false));
             };
-            self.arenas[i].used = 0;
+            if let Some(a) = &mut self.arenas[i] {
+                a.used = 0;
+            }
             self.current = Some(i);
         }
         Ok(self.cut_current(piece))
@@ -127,10 +135,11 @@ impl Staging {
         if len > ARENA_PIECE_MOST {
             return Err(made);
         }
-        self.arenas.push(Arena { buffer: made.buffer, data: made.data, used: 0, waiting: 0, sent_in: 0 });
+        let fresh = Arena { buffer: made.buffer, data: made.data, used: 0, waiting: 0, sent_in: 0 };
+        let idx = insert_arena(&mut self.arenas, fresh);
         let piece = len.max(1).next_multiple_of(16);
-        if self.current.is_none_or(|i| self.arenas[i].used + piece > ARENA) {
-            self.current = Some(self.arenas.len() - 1);
+        if self.current.is_none_or(|i| self.arenas[i].as_ref().is_none_or(|a| a.used + piece > ARENA)) {
+            self.current = Some(idx);
         }
         Ok(self.cut_current(piece))
     }
@@ -153,7 +162,7 @@ impl Staging {
     /// room for it.
     fn cut_current(&mut self, piece: u64) -> Piece {
         let i = self.current.expect("an arena with room is current");
-        let a = &mut self.arenas[i];
+        let a = self.arenas[i].as_mut().expect("current arena slot is populated");
         let at = a.used;
         a.used += piece;
         a.waiting += 1;
@@ -165,12 +174,77 @@ impl Staging {
     /// submission `number`: the arena is used again once that one has
     /// finished. Nothing for a buffer of its own.
     pub(crate) fn taken(&mut self, arena: Option<usize>, number: u64) {
-        if let Some(i) = arena {
-            let a = &mut self.arenas[i];
+        if let Some(i) = arena
+            && let Some(a) = self.arenas.get_mut(i).and_then(Option::as_mut)
+        {
             a.waiting = a.waiting.saturating_sub(1);
             a.sent_in = a.sent_in.max(number);
         }
     }
+
+    /// Reclaims excess idle 16 MiB upload arenas whose last submission has
+    /// finished (`waiting == 0 && sent_in <= finished`), returning the backing
+    /// `ID3D12Resource` handles for the caller to drop *outside* the staging
+    /// lock. Keeps at most `keep_idle` idle arenas warm (prioritizing `current`).
+    pub(crate) fn reclaim_idle(&mut self, finished: u64, keep_idle: usize) -> Vec<ID3D12Resource> {
+        reclaim_idle_slots(&mut self.arenas, &mut self.current, finished, keep_idle)
+    }
+}
+
+/// Inserts `fresh` into the first cleared (`None`) slot if one exists so that
+/// slot indices stay bounded after bursts and `Piece::arena` indices remain stable.
+fn insert_arena<B>(arenas: &mut Vec<Option<Arena<B>>>, fresh: Arena<B>) -> usize {
+    if let Some(i) = arenas.iter().position(Option::is_none) {
+        arenas[i] = Some(fresh);
+        i
+    } else {
+        arenas.push(Some(fresh));
+        arenas.len() - 1
+    }
+}
+
+/// Reclaims idle `Arena<B>` slots past `keep_idle`, returning their backing
+/// buffers without shifting existing slot indices.
+fn reclaim_idle_slots<B>(
+    arenas: &mut Vec<Option<Arena<B>>>,
+    current: &mut Option<usize>,
+    finished: u64,
+    keep_idle: usize,
+) -> Vec<B> {
+    let is_idle = |a: &Arena<B>| a.waiting == 0 && a.sent_in <= finished;
+    let mut kept_idle = 0usize;
+    if keep_idle > 0
+        && let Some(cur) = *current
+        && arenas.get(cur).and_then(Option::as_ref).is_some_and(is_idle)
+    {
+        kept_idle = 1;
+    }
+    let mut reclaimed = Vec::new();
+    for (i, slot) in arenas.iter_mut().enumerate() {
+        if *current == Some(i) && keep_idle > 0 {
+            continue;
+        }
+        let Some(a) = slot.as_ref() else {
+            continue;
+        };
+        if !is_idle(a) {
+            continue;
+        }
+        if kept_idle < keep_idle {
+            kept_idle += 1;
+            continue;
+        }
+        if let Some(removed) = slot.take() {
+            if *current == Some(i) {
+                *current = None;
+            }
+            reclaimed.push(removed.buffer);
+        }
+    }
+    while arenas.last().is_some_and(Option::is_none) {
+        arenas.pop();
+    }
+    reclaimed
 }
 
 /// Upload memory a [`Staging::cut`] wants made: an arena, or a buffer of
@@ -204,4 +278,45 @@ pub(crate) struct Made {
     data: *mut u8,
     own: bool,
     len: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Arena, insert_arena, reclaim_idle_slots};
+
+    fn dummy_arena(waiting: u32, sent_in: u64, id: u32) -> Arena<u32> {
+        Arena { buffer: id, data: std::ptr::null_mut(), used: 0, waiting, sent_in }
+    }
+
+    #[test]
+    fn reclaim_idle_evicts_excess_finished_arenas_and_preserves_active_indices() {
+        let mut arenas = vec![
+            Some(dummy_arena(0, 10, 1)),
+            Some(dummy_arena(1, 10, 2)), // still has waiting piece
+            Some(dummy_arena(0, 11, 3)),
+            Some(dummy_arena(0, 20, 4)), // sent_in > finished (15)
+            Some(dummy_arena(0, 12, 5)),
+        ];
+        let mut current = Some(4);
+
+        // Keep 2 idle arenas (current slot 4 counts as 1, slot 0 is 2nd; slot 2 is evicted).
+        let evicted = reclaim_idle_slots(&mut arenas, &mut current, 15, 2);
+        assert_eq!(evicted, vec![3]);
+        assert_eq!(current, Some(4));
+        assert!(arenas[1].is_some());
+        assert!(arenas[2].is_none());
+        assert!(arenas[3].is_some());
+
+        // Inserting a new arena reuses hole at index 2 rather than growing the Vec.
+        let reused_idx = insert_arena(&mut arenas, dummy_arena(0, 15, 6));
+        assert_eq!(reused_idx, 2);
+        assert_eq!(arenas.len(), 5);
+
+        // Under aggressive pressure (keep_idle = 0), all finished idle arenas including current drain
+        // and trailing None slots pop cleanly once tail slots are cleared.
+        let evicted_all = reclaim_idle_slots(&mut arenas, &mut current, 20, 0);
+        assert_eq!(evicted_all, vec![1, 6, 4, 5]);
+        assert_eq!(current, None);
+        assert_eq!(arenas.len(), 2); // slot 1 (waiting=1) keeps its exact index!
+    }
 }

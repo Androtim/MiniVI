@@ -1665,3 +1665,11 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         }
     }
 }
+
+/// Reclaims excess idle 16 MiB upload arenas held by the fed heap staging pool
+/// outside its lock so streaming bursts do not stay committed in RAM.
+pub(crate) fn reclaim_idle(keep_idle: usize) {
+    let finished = crate::host::finished();
+    let reclaimed = feed().staging.reclaim_idle(finished, keep_idle);
+    drop(reclaimed);
+}

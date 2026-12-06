@@ -7,14 +7,15 @@ MiniVI is distributed under the GNU General Public License, version 3 or later
 Upstream Foundations & Attributions
 -----------------------------------
 
-1. gamingwithhomie/larp (commit f782a04)
+1. gamingwithhomie/larp (commit f782a04 & follow-up PR #276)
    - License: GPL-3.0-or-later
    - Repository: https://github.com/gamingwithhomie/larp
    - Contribution: Core v2 runtime workspace (`apps/larp`, `crates/larp-*`,
      `shaders/`, `locales/`), UMA heap-feed / tiled-resource / pooled-texture /
      disk-backed PSO release architecture, DXR hardware ray tracing translation,
      DLSS / FSR / DittoSR / Streamline backends, F9/F10 overlay UI, HID input,
-     and HLSL replacement shaders.
+     HLSL replacement shaders, and upstream PR #276 ("Account for bounce and
+     intermediate buffers in the storage staging gate").
 
 2. CNF / initial `larp` (`1c2a608`) and Darner contributors
    - License: GPL-3.0-or-later
@@ -34,3 +35,6 @@ Third-Party Code Included in Source Tree
 
 - Direct3D 12 Memory Allocator (D3D12MA) by AMD (`crates/larp-gpu/d3d12ma/`):
   MIT License (see header in `crates/larp-gpu/d3d12ma/D3D12MemAlloc.h`).
+
+- mimalloc (`mimalloc` crate / Microsoft mimalloc allocator):
+  MIT License.

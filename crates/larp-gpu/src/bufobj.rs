@@ -805,11 +805,18 @@ pub(crate) mod check {
             s.clear();
             s.resize(object.len, 0);
             crate::finals::reading(crate::finals::Reader::Check);
-            if !crate::host::read_title(object.start as *const u8, &mut s) {
-                return None;
+            let out = if !crate::host::read_title(object.start as *const u8, &mut s) {
+                None
+            } else {
+                add(CHECK_BYTES, object.len as u64);
+                Some(hash(&s))
+            };
+            const THREAD_SCRATCH_KEEP: usize = 4 << 20;
+            s.clear();
+            if s.capacity() > THREAD_SCRATCH_KEEP {
+                s.shrink_to(THREAD_SCRATCH_KEEP);
             }
-            add(CHECK_BYTES, object.len as u64);
-            Some(hash(&s))
+            out
         })
     }
 

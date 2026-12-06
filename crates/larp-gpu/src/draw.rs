@@ -3446,8 +3446,7 @@ impl State {
         // copies of its memory changed (`descriptor::stage::changes_in`).
         // At a heap's first pass, and after more releases or changes than
         // their logs keep, it looks at all of them.
-        static KEPT: std::sync::Mutex<Option<std::collections::HashMap<usize, Picks>>> = std::sync::Mutex::new(None);
-        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        let mut kept = KEPT_HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
         let picks = kept
             .get_or_insert_with(Default::default)
             .entry(std::ptr::from_ref(host) as usize)
@@ -3650,6 +3649,7 @@ impl State {
             }
             shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
         }
+        prune_stale_whole(whole, frame);
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
@@ -7209,6 +7209,26 @@ pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
     unsafe { list.list.OMSetStencilRef(reference) };
 }
 
+static KEPT_HEAP_PICKS: std::sync::Mutex<Option<std::collections::HashMap<usize, Picks>>> =
+    std::sync::Mutex::new(None);
+
+/// Removes a destroyed descriptor heap's cached buffer picks so its `Arc<Shadow>`
+/// spans (and any 4 MiB loose windows it viewed) can be reclaimed immediately.
+pub(crate) fn forget_heap(host_heap: usize) {
+    let removed = KEPT_HEAP_PICKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|map| map.remove(&host_heap));
+    drop(removed);
+}
+
+fn prune_stale_whole(whole: &mut crate::host::FastMap<usize, u64>, frame: u64) {
+    if whole.len() > 256 {
+        whole.retain(|_, &mut last| last >= frame);
+    }
+}
+
 pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
@@ -7219,5 +7239,32 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     {
         // SAFETY: an open list on a device that supports depth bounds.
         unsafe { l1.OMSetDepthBounds(min, max) };
+    }
+}
+
+#[cfg(test)]
+mod heap_pick_cleanup_tests {
+    use super::{KEPT_HEAP_PICKS, Picks, forget_heap, prune_stale_whole};
+
+    #[test]
+    fn forget_heap_evicts_destroyed_heap_picks_and_prunes_stale_whole_frames() {
+        let addr = 0xDEAD_BEEF_usize;
+        {
+            let mut lock = KEPT_HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+            lock.get_or_insert_with(Default::default).insert(addr, Picks::default());
+            assert!(lock.as_ref().unwrap().contains_key(&addr));
+        }
+        forget_heap(addr);
+        let lock = KEPT_HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!lock.as_ref().is_some_and(|m| m.contains_key(&addr)));
+
+        let mut whole = crate::host::FastMap::default();
+        for id in 0..300usize {
+            whole.insert(id, 10);
+        }
+        whole.insert(999, 25);
+        prune_stale_whole(&mut whole, 25);
+        assert_eq!(whole.len(), 1);
+        assert_eq!(whole.get(&999), Some(&25));
     }
 }
