@@ -32,6 +32,7 @@ mod heaps;
 mod sparse;
 pub mod cardmem;
 mod hostmem;
+mod drivercache;
 mod poolheap;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
@@ -81,6 +82,7 @@ mod halves;
 pub mod hdr;
 pub(crate) mod hudless;
 mod host;
+mod hostcaps;
 pub mod nvapi;
 mod indirect;
 pub mod list;
@@ -114,6 +116,8 @@ mod nullviews;
 mod skinstat;
 pub mod signature;
 pub mod texevents;
+/// The title's culling chain waits for its pipelines (`LARP_CULL_FIRST`).
+mod cullfirst;
 #[cfg(feature = "diagnostics")]
 mod pickwatch;
 #[cfg(feature = "diagnostics")]
@@ -202,3 +206,10 @@ pub use watch::{
     title_memory_remapping,
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };
+
+/// A switch that is on by default unless disabled (`0`, `off`, `false`, or `no`).
+pub(crate) fn switch_on(name: &str) -> bool {
+    std::env::var(name).map_or(true, |v| {
+        !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
+    })
+}

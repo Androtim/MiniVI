@@ -67,6 +67,8 @@ pub(crate) struct Shader {
     quad: OnceLock<Option<Translated>>,
     /// The indirect-light role of a compute program ([`crate::ambient`]), never cached on disk.
     pub(crate) ambient: Option<crate::ambient::Role>,
+    /// Part of the title's culling chain, by its program's name (`crate::cullfirst`).
+    pub(crate) cull: bool,
 }
 
 impl std::fmt::Debug for Shader {
@@ -117,6 +119,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
+                cull: crate::cullfirst::of_container(stage, bytes),
             })
         })
         .clone()
@@ -395,6 +398,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         translated,
         quad: OnceLock::new(),
         ambient: None,
+        cull: first.cull,
     }))
 }
 
@@ -603,13 +607,14 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 /// program's variant in place of the program (`Shader::quad_translated`), or a
 /// pixel stage that kills by the mask where it has none, and the sample mask
 /// all enabled (the quad mask takes the pipeline's place). Queued on first use;
-/// `None` while it is being made, or if it cannot be made.
+/// never blocks (`make::try_ready`), so an uncompiled variant falls back to
+/// drawing whole (`State::quad_pipeline`).
 pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
     }
     let p = pipeline(this);
-    make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
+    make::try_ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
 }
 
 /// Host pipelines queued and not made yet.
@@ -670,10 +675,28 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
     if hashes.is_empty() {
         return None;
     }
+    // (`LARP_CULL_FIRST`) The culling chain is never skipped: draws would read another frame's counts.
+    if crate::cullfirst::on() && shaders.iter().any(|shader| shader.cull) {
+        return None;
+    }
     shaders
         .iter()
         .find(|shader| hashes.contains(&shader.hash))
         .map(|shader| shader.hash.as_str())
+}
+
+/// When the host refused the title's pipeline `this` for good (no host pipeline will be made):
+/// its shaders, by stage, hash and the title's name.
+pub(crate) fn refused(this: This) -> Option<String> {
+    if this.is_null() || !make::refused(&pipeline(this).host) {
+        return None;
+    }
+    let shaders = &pipeline(this).shaders;
+    let named: Vec<String> = shaders
+        .iter()
+        .map(|s| format!("{} {} {}", s.stage, s.hash, make::entry_name(&s.container).unwrap_or("?")))
+        .collect();
+    Some(named.join(", "))
 }
 
 pub(crate) fn is_skipped(this: This) -> bool {
@@ -981,6 +1004,11 @@ pub(crate) fn removal_note() -> String {
 /// (`crate::stall`).
 pub fn stacks_at_stall(dump: fn()) {
     crate::stall::stacks_with(dump);
+}
+
+/// The pipeline cache folder, if there is one.
+pub(crate) fn cache_dir() -> Option<&'static std::path::PathBuf> {
+    blobs::dir()
 }
 
 /// Keeps compiled host pipelines, and the list of the pipelines the title

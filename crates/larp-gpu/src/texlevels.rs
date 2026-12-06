@@ -34,11 +34,8 @@ pub(crate) const NEVER: usize = 2;
 pub(crate) const MISSING: usize = 3;
 pub(crate) const OBJ_FED: usize = 4;
 pub(crate) const OBJ_MISSING: usize = 5;
-/// A texture's first level with all bytes there at its last read
-/// (`crate::texevents`' `present`): no read of it went into a copy yet.
-pub(crate) const NEVER_READ: u32 = u32::MAX;
-/// Its last read found not even the smallest level's bytes all there.
-pub(crate) const NONE_THERE: u32 = u32::MAX - 1;
+/// Defined in `crate::texevents` since `LARP_FILLED_LEVELS` reads them in all builds.
+pub(crate) use crate::texevents::{NEVER_READ, NONE_THERE};
 
 /// Not a kind of its own: a registry view whose first level is finer than
 /// the host texture holds (the view is clamped to the levels held, so the

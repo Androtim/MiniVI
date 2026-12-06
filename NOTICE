@@ -188,7 +188,7 @@ Upstream Foundations & Attributions
      fallback (`crates/larp-gpu/src/ambient.rs`) for `LARP_HW_RT=0` and
      non-DXR GPUs, adapted to v2.0 enhanced barriers and descriptor tables.
 
-10. gamingwithhomie/larp (PR #755, #779, #1036, #1040, #1041, #1055, #1056, #1057)
+10. gamingwithhomie/larp (PR #755, #779, #1036, #1040, #1041, #1055, #1056, #1057; commits `5b29228`, `ba931de`, `9d68c33`)
     - License: GPL-3.0-or-later
     - Repository: https://github.com/gamingwithhomie/larp
     - Contribution: Surgical runtime and startup optimizations re-applied
@@ -197,11 +197,43 @@ Upstream Foundations & Attributions
       hoisting (#1041); truthy `LARP_PRELOAD` and trimmed `LARP_PRELOAD_FLUSH_S`
       (#1036); `nv-profile` `-137` elevation hint (#1055); native `16:10`
       modes and 16:9 HUD viewport letterboxing (#1057); `F1` / `F10` HDR
-      toggle (#1040); and zero-shader-cache startup fast paths (`Host::root_signatures`,
+      toggle (#1040); zero-shader-cache startup fast paths (`Host::root_signatures`,
       `Translated::plan`, `program_store_flags`, `GraphicsState::hash_description`,
       `rect_gs_cache`, `ListedShaders` parallel hashing & `seed_disk`,
       compute-first `flush_listed_batch`, `known_on_disk` O(1) PSO index,
-      and 4-shard lazy-dir PSO writer in `blobs.rs`) (#779, #1056).
+      and 4-shard lazy-dir PSO writer in `blobs.rs`) (#779, #1056); and
+      runtime CPU/memory wins — stack `[Option<ID3D12DescriptorHeap>; 2]` in
+      `sync_heaps`, targeted RT copy scratch UAV barriers, `retire_release` in
+      shadow & staged descriptor drops (with >= 32 view threshold reap), and
+      lock-free `RangeSet` + `ANY_TAKEN` release clearing in `regions.rs`
+      (`5b29228`, `ba931de`, `9d68c33`, fitted without bypassing MiniVI's
+      11-reclaimer GPU-idle `sweep_settle` invariant).
+
+11. RicerBoy/DropItLikeItsHot (commits `fbd2a3a4`, `84779706`, `f0be0ee2`, `a3a70673`, `3438e265`, `dae497b1`, `96212805`, `e3889c0c`, `0ccc025c`)
+    - License: GPL-3.0-or-later
+    - Repository: https://github.com/RicerBoy/DropItLikeItsHot
+    - Contribution: NVIDIA DXCache background `VirtualUnlock` working-set
+      trimmer with pressure re-trim (`drivercache.rs`), 64 KiB host list reuse
+      cap (`LARP_LIST_KEEP_KB`) and per-frame `WHOLE` clear, non-blocking
+      in-world graphics & quad PSO compilation (`make::try_ready`,
+      `GraphicsState::screen_pass`, `LARP_COMPILE_ASYNC`, `LARP_CULL_FIRST`,
+      `used-pipelines.txt` persistence), DirectStorage ring-buffer unpacked
+      disk cache (`LARP_DSTORAGE_CACHE_GB`, `LARP_DSTORAGE_HIT_DIRECT` on
+      transient `Destination::Buffer` only), mapped texture mip-level clamps
+      (`LARP_FILLED_LEVELS`, release-enabled `mapped_bytes`), `ExecuteIndirect`
+      compute-refusal argument guarding + DRED-next-start safety & adapter
+      capabilities reporting (`indirect.rs`, `hostcaps.rs`, `LARP_REFUSE_PIPELINES`),
+      and XMA lead buffering + dry-hold + cross-buffer frame stitching
+      (`LARP_AUDIO_PRIORITY`, `LARP_AUDIO_BUFFER_MS`, `LARP_XMA_HOLD_MS`,
+      `LARP_XMA_REFILL`, `LARP_XMA_CARRY`, `LARP_XMA_KEEP_DRY`, fitted to
+      MiniVI's decoupled `voice`/`ring` locking and dynamic `avrt.dll` loading).
+
+12. JustNowaa/JustCity (title thread-priority clamp & lock-free region tracking design)
+    - License: GPL-3.0-or-later
+    - Contribution: `SetThreadPriority` HLE non-`TIME_CRITICAL` title thread
+      clamp (`LARP_TITLE_PRIORITY_MAX`, preserving `THREAD_PRIORITY_TIME_CRITICAL`
+      for audio/timing threads) and runtime contention reductions integrated
+      in Wave 2.0-G3.
 
 Third-Party Code Included in Source Tree
 ----------------------------------------

@@ -65,6 +65,9 @@ mod off {
     pub(crate) fn status_written(_: Stamp) {}
     pub(crate) fn depth(_: usize) {}
     pub(crate) fn refused() {}
+    pub(crate) fn locked<T>(f: impl FnOnce() -> T) -> T {
+        f()
+    }
 }
 
 #[cfg(feature = "diagnostics")]
@@ -114,7 +117,54 @@ mod on {
     static STATUS_US: Mutex<Vec<u32>> = Mutex::new(Vec::new());
     static SINCE: Mutex<Option<Instant>> = Mutex::new(None);
 
+    /// `LARP_DSTORAGE_STAGES=1` (off by default): beside the phases, records worker CPU time,
+    /// scheduler lock wait, and page faults while requests run.
+    fn stages() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("LARP_DSTORAGE_STAGES").is_ok_and(|v| v.trim() == "1"))
+    }
+
+    static CPU_NS: AtomicU64 = AtomicU64::new(0);
+    static LOCK_NS: AtomicU64 = AtomicU64::new(0);
+    static FAULTS_IN: AtomicU64 = AtomicU64::new(0);
+    static FAULTS_SEEN: AtomicU64 = AtomicU64::new(0);
+
+    fn thread_cpu() -> u64 {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+        // SAFETY: current thread handle and valid out pointers.
+        unsafe { GetThreadTimes(GetCurrentThread(), &mut created, &mut exited, &mut kernel, &mut user) };
+        let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+        ticks(kernel) + ticks(user)
+    }
+
+    fn process_faults() -> u64 {
+        use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut c = PROCESS_MEMORY_COUNTERS {
+            cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: current process handle and sized struct.
+        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+        u64::from(c.PageFaultCount)
+    }
+
+    pub(crate) fn locked<T>(f: impl FnOnce() -> T) -> T {
+        if !stages() {
+            return f();
+        }
+        let asked = Instant::now();
+        let result = f();
+        LOCK_NS.fetch_add(asked.elapsed().as_nanos() as u64, Relaxed);
+        result
+    }
+
     thread_local! {
+        static CPU_AT: Cell<u64> = const { Cell::new(0) };
+        static FAULTS_AT: Cell<u64> = const { Cell::new(0) };
         /// The phase this worker is in and since when, and the nanoseconds
         /// charged to each phase of its request so far.
         static NOW: Cell<(Option<Phase>, Option<Instant>)> = const { Cell::new((None, None)) };
@@ -145,6 +195,9 @@ mod on {
 
     /// A worker takes a request submitted at `queued`.
     pub(crate) fn started(queued: Stamp) {
+        if stages() {
+            FAULTS_AT.set(process_faults());
+        }
         push(&QUEUE_US, queued.0.elapsed().as_micros());
         SINCE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Instant::now);
     }
@@ -158,6 +211,14 @@ mod on {
     /// A worker has run `request`.
     pub(crate) fn finished(request: &Request, served: Served) {
         boundary(None);
+        if stages() {
+            let cpu = thread_cpu();
+            if CPU_AT.get() != 0 {
+                CPU_NS.fetch_add((cpu - CPU_AT.get()) * 100, Relaxed);
+            }
+            CPU_AT.set(cpu);
+            FAULTS_IN.fetch_add(process_faults().saturating_sub(FAULTS_AT.get()), Relaxed);
+        }
         let spent = SPENT.replace([0; PHASES]);
         let options = request.options;
         let bc = ((options & BCPACK) >> 1) as usize;
@@ -298,6 +359,19 @@ mod on {
             busy as f64 / 1e9 / seconds,
             served.join("; ")
         );
+        if stages() {
+            let faults = process_faults();
+            let all = faults.saturating_sub(FAULTS_SEEN.swap(faults, Relaxed));
+            tracing::debug!(
+                "dstorage stages (LARP_DSTORAGE_STAGES), seconds a second: workers' processor time {:.2} (busy {:.2}), \
+                 the scheduler's lock {:.3}; page faults while requests ran {} (the process's {:.0} a second)",
+                take(&CPU_NS) as f64 / 1e9 / seconds,
+                busy as f64 / 1e9 / seconds,
+                take(&LOCK_NS) as f64 / 1e9 / seconds,
+                take(&FAULTS_IN),
+                all as f64 / seconds,
+            );
+        }
         let (waiting, running) = super::super::depth_now();
         tracing::debug!(
             "dstorage waits: in the queue {}; Submit to status entry {}; queue now {waiting} waiting, {running} \

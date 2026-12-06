@@ -234,6 +234,18 @@ impl GraphicsState {
         true
     }
 
+    /// Whether the draws are a pass over the screen:
+    /// no vertex input, no depth or stencil test, a target, triangles. Such
+    /// passes fill what later passes and frames read, so one is never
+    /// skipped while its pipeline is made (`make::ready`).
+    pub(crate) fn screen_pass(&self) -> bool {
+        self.inputs.is_empty()
+            && (self.depth_format == DXGI_FORMAT_UNKNOWN
+                || (!self.depth.DepthEnable.as_bool() && !self.depth.StencilEnable.as_bool()))
+            && self.targets.NumRenderTargets > 0
+            && self.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+    }
+
     /// Everything the state holds, as text: part of a pipeline's name in
     /// its blob on disk and of the key a title pipeline has across runs.
     pub(crate) fn describe(&self) -> String {
@@ -603,9 +615,38 @@ pub(crate) struct HostPipeline {
     /// A quad mask variant (`super::quad_pipeline`) of a title pipeline with
     /// no pixel stage, which it was given (`super::quad_mask_stage`).
     pub(crate) quad_stage: bool,
-    /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
+    /// Its marks in the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+}
+
+/// `LARP_REFUSE_PIPELINES=<hash>[:all],...` (a test switch): compute programs whose
+/// pipelines are treated as refused by the host (`E_INVALIDARG`) for testing
+/// indirect-execution safety guards (`crate::indirect`).
+fn refusal_asked(hash: &str) -> bool {
+    static LISTED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    LISTED
+        .get_or_init(|| refusals(&std::env::var("LARP_REFUSE_PIPELINES").unwrap_or_default()))
+        .iter()
+        .any(|h| h == hash)
+}
+
+/// The entries of `LARP_REFUSE_PIPELINES`: 16-digit lowercase hashes (an optional
+/// `:all` suffix is accepted and stripped).
+fn refusals(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .filter_map(|e| {
+            let hash = e.strip_suffix(":all").unwrap_or(e);
+            let ok = hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit());
+            if !ok {
+                tracing::warn!(entry = e, "LARP_REFUSE_PIPELINES: expects 16-digit shader hashes, this one is ignored");
+            }
+            ok.then(|| hash.to_ascii_lowercase())
+        })
+        .collect()
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -837,15 +878,19 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let made = super::blobs::pipeline(
-                &name,
-                "compute",
-                // SAFETY: the description points at live data; the cached
-                // blob outlives the call.
-                |cached| unsafe {
-                    host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
-                },
-            );
+            let made = if refusal_asked(&shaders[0].hash) {
+                Err(windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG))
+            } else {
+                super::blobs::pipeline(
+                    &name,
+                    "compute",
+                    // SAFETY: the description points at live data; the cached
+                    // blob outlives the call.
+                    |cached| unsafe {
+                        host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
+                    },
+                )
+            };
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => {
@@ -1553,5 +1598,34 @@ mod tests {
             ..GraphicsState::default()
         };
         assert_hash_matches_describe(&target_var);
+    }
+
+    #[test]
+    fn a_pass_over_the_screen_is_told_from_geometry() {
+        let mut g = GraphicsState { topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, ..Default::default() };
+        g.targets.NumRenderTargets = 1;
+        assert!(g.screen_pass());
+        // Depth bound but not tested: still over the screen (the default tests it).
+        g.depth_format = DXGI_FORMAT_D32_FLOAT;
+        assert!(!g.screen_pass());
+        g.depth.DepthEnable = false.into();
+        assert!(g.screen_pass());
+        g.depth.StencilEnable = true.into();
+        assert!(!g.screen_pass(), "stencil tested: geometry");
+        g.depth.StencilEnable = false.into();
+        g.inputs.push(D3D12_INPUT_ELEMENT_DESC::default());
+        assert!(!g.screen_pass(), "vertex input: geometry");
+        g.inputs.clear();
+        g.targets.NumRenderTargets = 0;
+        assert!(!g.screen_pass(), "no target: a depth-only pass");
+    }
+
+    #[test]
+    fn refusals_are_read_by_hash() {
+        assert_eq!(
+            super::refusals(" eae3498e6553afa8, 67353810417F6C19:all,,bad,4e9b58cc637d9272:all "),
+            ["eae3498e6553afa8", "67353810417f6c19", "4e9b58cc637d9272"]
+        );
+        assert!(super::refusals("").is_empty());
     }
 }

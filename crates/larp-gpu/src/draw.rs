@@ -2396,16 +2396,21 @@ impl State {
         Quad::Pixels(pixels, fields.iter().any(|&f| f != 0 && f != all))
     }
 
-    /// A draw with the bound pipeline whose quad sample mask enables no pixel
+    /// Resolves the bound title pipeline once per draw so `make::ready()` runs at most once.
+    fn resolve_pipeline<'a>(&self) -> Option<&'a HostPipeline> {
+        if crate::pipeline::is_skipped(self.pipeline as This) {
+            return None;
+        }
+        crate::pipeline::host_pipeline(self.pipeline as This)
+    }
+
+    /// A draw with resolved pipeline `p` whose quad sample mask enables no pixel
     /// and whose first stage stores nothing: it is not recorded (no pixel of
     /// it exists, and its vertices leave nothing behind).
-    fn masked_out(&mut self) -> bool {
+    fn masked_out_with(&mut self, p: &HostPipeline) -> bool {
         if self.quad_mask.is_none() {
             return false;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            return false;
-        };
         let out = matches!(self.quad_class(p), Quad::Pixels(0, _))
             && !p.stages.first().is_some_and(|s| s.translated().stores || s.translated().stores_images);
         #[cfg(feature = "diagnostics")]
@@ -2462,16 +2467,21 @@ impl State {
 
     fn sync_heaps(&mut self, list: &HostList) {
         if self.host_heaps != self.heaps {
-            let heaps: Vec<Option<ID3D12DescriptorHeap>> = self
-                .heaps
-                .iter()
-                .filter(|&&h| h != 0)
-                .filter_map(|&h| crate::descriptor::heap(h as This).host())
-                .map(|h| Some(h.heap.clone()))
-                .collect();
-            heaps.iter().flatten().for_each(|h| list.keep(h));
+            let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
+            let mut n = 0usize;
+            for &h in &self.heaps {
+                if h != 0
+                    && let Some(host_heap) = crate::descriptor::heap(h as This).host()
+                {
+                    list.keep(&host_heap.heap);
+                    if n < heaps.len() {
+                        heaps[n] = Some(host_heap.heap.clone());
+                        n += 1;
+                    }
+                }
+            }
             // SAFETY: an open list and shader-visible heaps.
-            unsafe { list.list.SetDescriptorHeaps(&heaps) };
+            unsafe { list.list.SetDescriptorHeaps(&heaps[..n]) };
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
         }
@@ -2950,20 +2960,9 @@ impl State {
             .find(|h| h.index(handle).is_some())
     }
 
-    /// Brings the host list up to date for a draw; false if the draw cannot
-    /// run on the host.
-    fn prepare(&mut self, list: &HostList, indexed: bool) -> bool {
-        self.prepare_for(list, indexed, false)
-    }
-
-    /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
-    fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
-        if crate::pipeline::is_skipped(self.pipeline as This) {
-            return false;
-        }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            return false;
-        };
+    /// As [`State::prepare_for_with`], using already-resolved pipeline `p` so
+    /// [`crate::pipeline::host_pipeline`] is invoked at most once per draw.
+    fn prepare_for_with(&mut self, list: &HostList, indexed: bool, mesh: bool, p: &HostPipeline) -> bool {
         if p.compute || p.mesh != mesh {
             once!(mesh, "draw: a draw or mesh dispatch with another kind of pipeline is dropped");
             return false;
@@ -3895,9 +3894,12 @@ impl State {
         // the garbage ended runs (the card stopped answering 14-90 frames
         // into the opening cutscene; with every frame it ran on). The pass
         // costs some 30 ms a frame this way.
-        static WHOLE: std::sync::Mutex<Option<crate::host::FastMap<usize, u64>>> = std::sync::Mutex::new(None);
+        // Only this frame's refreshes matter (`EVERY` is 1): clear the map on
+        // each frame transition instead of keeping entries across frames.
+        static WHOLE: std::sync::Mutex<Option<(u64, crate::host::FastMap<usize, u64>)>> = std::sync::Mutex::new(None);
         let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
-        let whole = whole.get_or_insert_with(Default::default);
+        let (seen_frame, whole) = whole.get_or_insert_with(|| (frame, Default::default()));
+        clear_whole_if_new_frame(seen_frame, whole, frame);
         for (shadow, from, to) in &spans {
             if shadow.unwatched() {
                 // By the copy's number: a copy made where one let go was
@@ -3914,7 +3916,6 @@ impl State {
             }
             shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
         }
-        prune_stale_whole(whole, frame);
         let span_count = spans.len() as u64;
         spans.reuse();
         self.scratch.heap_spans = spans;
@@ -4115,6 +4116,9 @@ impl State {
                 "dispatch: dropped, no host pipeline"
             );
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            if let Some(shaders) = crate::pipeline::refused(self.pipeline as This) {
+                crate::indirect::guard(&shaders);
+            }
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -5421,7 +5425,8 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
-        if self.masked_out() {
+        let p = self.resolve_pipeline();
+        if p.is_some_and(|p| self.masked_out_with(p)) {
             return;
         }
         // More than 65,535 groups in a dimension is undefined on the host
@@ -5435,7 +5440,7 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let ran = self.prepare_for(list, false, true)
+        let ran = p.is_some_and(|p| self.prepare_for_with(list, false, true, p))
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
                     #[cfg(feature = "diagnostics")]
@@ -5461,7 +5466,7 @@ impl State {
                 }
                 Err(_) => false,
             };
-        self.queried(list, ran);
+        self.queried_with(list, ran, p);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -6781,14 +6786,11 @@ impl State {
     /// `triangle`: one triangle, one instance (the composite's shape).
     /// Only copies and barriers are recorded; the target is moved back to
     /// a render target by the draw's own preparation.
-    fn before_shown_target(&self, list: &HostList, triangle: bool) {
+    fn before_shown_target(&self, list: &HostList, triangle: bool, p: &HostPipeline) {
         if self.depth != 0 {
             return;
         }
         let &[target] = self.targets.as_slice() else {
-            return;
-        };
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return;
         };
         if p.compute || p.mesh {
@@ -6805,19 +6807,22 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
-        if self.masked_out() {
+        let p = self.resolve_pipeline();
+        if p.is_some_and(|p| self.masked_out_with(p)) {
             return;
         }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
-        if crate::hudless::wanted() {
-            self.before_shown_target(list, vertices == 3 && instances == 1);
+        if crate::hudless::wanted()
+            && let Some(p) = p
+        {
+            self.before_shown_target(list, vertices == 3 && instances == 1, p);
         }
-        let ready = self.prepare(list, false);
+        let ready = p.is_some_and(|p| self.prepare_for_with(list, false, false, p));
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
-        let rects = self.topology == RECTANGLES && !self.completes_rects();
-        let ran = ready && (!rects || self.rectangles(list, vertices, first));
+        let rects = self.topology == RECTANGLES && !p.is_some_and(|p| p.rects);
+        let ran = ready && (!rects || p.is_some_and(|p| self.rectangles(list, p, vertices, first)));
         if rects {
             // (the expansion set vertex buffers of its own on the host list)
             self.input_vertex = None;
@@ -6840,7 +6845,11 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let recorded =
                 self.record_before(list, false, || format!("draw {count}x{instances} from {from} instance {first_instance}"));
-            let frontend = if count == 3 && instances == 1 { self.native_frontend_viewport() } else { None };
+            let frontend = if count == 3 && instances == 1 {
+                p.and_then(|p| self.native_frontend_viewport(p))
+            } else {
+                None
+            };
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
@@ -6860,7 +6869,7 @@ impl State {
             self.note_views(list, false, None);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
-        self.queried(list, ran);
+        self.queried_with(list, ran, p);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -6872,11 +6881,11 @@ impl State {
     /// occlusion queries open there note it (`crate::query::drawn`), with
     /// the host pipeline's depth, stencil and blend state and the targets
     /// it drew into (diagnostics).
-    pub(crate) fn queried(&self, list: &HostList, ran: bool) {
+    pub(crate) fn queried_with(&self, list: &HostList, ran: bool, p: Option<&HostPipeline>) {
         if !list.queries().open() {
             return;
         }
-        crate::query::drawn(list, ran, || match crate::pipeline::host_pipeline(self.pipeline as This) {
+        crate::query::drawn(list, ran, || match p {
             Some(p) if ran => format!(
                 "{}; {} colour targets, depth target {}",
                 if p.state.is_empty() { "no state" } else { &p.state },
@@ -6887,14 +6896,8 @@ impl State {
         });
     }
 
-    /// Whether the bound pipeline completes rectangles itself, in the
-    /// geometry stage rectangle pipelines get (`HostPipeline::rects`).
-    fn completes_rects(&self) -> bool {
-        crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
-    }
-
     /// Draw the legacy frontend projection on its authored canvas (Darner / DexNom).
-    fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {
+    fn native_frontend_viewport(&self, pipeline: &HostPipeline) -> Option<D3D12_VIEWPORT> {
         let &(width, height) = larp_core::NATIVE_OUTPUT.get()?;
         if self.depth != 0 {
             return None;
@@ -6905,7 +6908,6 @@ impl State {
         if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, width as f32, height as f32) {
             return None;
         }
-        let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
         if !pipeline.stages.iter().any(|stage| stage.shader.hash == "0602c2384acbb3b2")
             || !pipeline.stages.iter().any(|stage| stage.shader.hash == "a78d088fa55aa495")
         {
@@ -6939,10 +6941,7 @@ impl State {
 
     /// Binds vertex buffers holding the rectangles of vertices `first..first
     /// + count` as triangles, made when the list is submitted.
-    fn rectangles(&self, list: &HostList, count: u32, first: u32) -> bool {
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            return false;
-        };
+    fn rectangles(&self, list: &HostList, p: &HostPipeline, count: u32, first: u32) -> bool {
         let rects = u64::from(count / 3);
         for slot in 0..32 {
             let elements: Vec<(u32, u32)> = p
@@ -7037,21 +7036,24 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
-        if self.masked_out() {
+        let p = self.resolve_pipeline();
+        if p.is_some_and(|p| self.masked_out_with(p)) {
             return;
         }
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         // Indexed rectangles are drawn by the rectangle geometry stage
         // alone (nothing expands them on the CPU).
-        let lost = self.topology == RECTANGLES && !self.completes_rects();
+        let lost = self.topology == RECTANGLES && !p.is_some_and(|p| p.rects);
         if lost {
             once!("rectangles: indexed ones not drawn");
         }
-        if crate::hudless::wanted() {
-            self.before_shown_target(list, false);
+        if crate::hudless::wanted()
+            && let Some(p) = p
+        {
+            self.before_shown_target(list, false, p);
         }
-        let ran = !lost && self.prepare(list, true);
+        let ran = !lost && p.is_some_and(|p| self.prepare_for_with(list, true, false, p));
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
@@ -7078,7 +7080,7 @@ impl State {
             self.note_views(list, false, None);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
-        self.queried(list, ran);
+        self.queried_with(list, ran, p);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -7101,30 +7103,58 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        const DISPATCH: u32 = 2;
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
+            if kind != DISPATCH {
+                self.queried_with(list, false, None);
+            }
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) {
+            if kind != DISPATCH {
+                self.queried_with(list, false, None);
+            }
             return false;
         }
+        let p = crate::pipeline::host_pipeline(self.pipeline as This);
+        let ran = self.execute_indirect_with(list, (kind, stride, max), arguments, count, p);
+        if kind != DISPATCH {
+            self.queried_with(list, ran, p);
+        }
+        ran
+    }
+
+    fn execute_indirect_with(
+        &mut self,
+        list: &HostList,
+        (kind, stride, max): (u32, u32, u32),
+        arguments: u64,
+        count: Option<u64>,
+        p: Option<&HostPipeline>,
+    ) -> bool {
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
         const MESH: u32 = 10;
         // (done: nothing of it exists)
-        if kind != DISPATCH && self.masked_out() {
+        if kind != DISPATCH && p.is_some_and(|p| self.masked_out_with(p)) {
             return true;
         }
         #[cfg(feature = "diagnostics")]
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = p else {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
+            if kind == DISPATCH
+                && let Some(shaders) = crate::pipeline::refused(self.pipeline as This)
+            {
+                crate::indirect::guard(&shaders);
+            }
             return false;
         };
         // Indirect rectangles (the title's tiled lighting, 256
@@ -7246,9 +7276,15 @@ impl State {
             // apply to it. Records executed in parts are clamped: a clamp
             // binds a compute pipeline of its own and copies clamped active
             // records into a place of a scratch buffer.
-            let unclamped = parts.is_none();
+            // (After a refused program's dispatch was dropped, every record is clamped:
+            // `crate::indirect::guard`.)
+            let guarded = parts.is_none() && crate::indirect::guarded();
+            let unclamped = parts.is_none() && !guarded;
             let bounded = if parts.is_some() {
                 crate::indirect::bound_split(list, (&args.buffer, offset))
+            } else if guarded {
+                let count = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+                crate::indirect::bound(list, (&args.buffer, offset), count, (kind, stride, max))
             } else {
                 Some((args.buffer.clone(), offset))
             };
@@ -7277,8 +7313,8 @@ impl State {
             (bounded, at)
         };
         let ran = match kind {
-            DRAW | INDEXED => self.prepare(list, kind == INDEXED),
-            MESH => self.prepare_for(list, false, true),
+            DRAW | INDEXED => self.prepare_for_with(list, kind == INDEXED, false, p),
+            MESH => self.prepare_for_with(list, false, true, p),
             DISPATCH => self.bind(list, p, true),
             _ => false,
         };
@@ -8025,9 +8061,10 @@ pub(crate) fn forget_heap(host_heap: usize) {
     drop(removed);
 }
 
-fn prune_stale_whole(whole: &mut crate::host::FastMap<usize, u64>, frame: u64) {
-    if whole.len() > 256 {
-        whole.retain(|_, &mut last| last >= frame);
+fn clear_whole_if_new_frame(seen_frame: &mut u64, whole: &mut crate::host::FastMap<usize, u64>, frame: u64) {
+    if *seen_frame != frame {
+        *seen_frame = frame;
+        whole.clear();
     }
 }
 
@@ -8046,10 +8083,10 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 
 #[cfg(test)]
 mod heap_pick_cleanup_tests {
-    use super::{KEPT_HEAP_PICKS, Picks, forget_heap, prune_stale_whole};
+    use super::{KEPT_HEAP_PICKS, Picks, clear_whole_if_new_frame, forget_heap};
 
     #[test]
-    fn forget_heap_evicts_destroyed_heap_picks_and_prunes_stale_whole_frames() {
+    fn forget_heap_evicts_destroyed_heap_picks_and_clears_whole_on_new_frame() {
         let addr = 0xDEAD_BEEF_usize;
         {
             let mut lock = KEPT_HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
@@ -8060,14 +8097,16 @@ mod heap_pick_cleanup_tests {
         let lock = KEPT_HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
         assert!(!lock.as_ref().is_some_and(|m| m.contains_key(&addr)));
 
+        let mut seen_frame = 24u64;
         let mut whole = crate::host::FastMap::default();
         for id in 0..300usize {
-            whole.insert(id, 10);
+            whole.insert(id, 24);
         }
-        whole.insert(999, 25);
-        prune_stale_whole(&mut whole, 25);
-        assert_eq!(whole.len(), 1);
-        assert_eq!(whole.get(&999), Some(&25));
+        clear_whole_if_new_frame(&mut seen_frame, &mut whole, 24);
+        assert_eq!(whole.len(), 300);
+        clear_whole_if_new_frame(&mut seen_frame, &mut whole, 25);
+        assert_eq!(seen_frame, 25);
+        assert!(whole.is_empty());
     }
 }
 
