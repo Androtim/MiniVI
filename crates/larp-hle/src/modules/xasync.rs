@@ -189,9 +189,7 @@ impl Pool {
         }
         let mut state = lock(&self.state);
         state.tasks.push_back(task);
-        if state.idle > 0 {
-            self.ready.notify_one();
-        } else if state.tasks.len() > state.spawning {
+        if state.tasks.len() > state.idle + state.spawning {
             state.spawning += 1;
             drop(state);
             if let Err(e) = std::thread::Builder::new()
@@ -202,9 +200,14 @@ impl Pool {
                     self.work(true)
                 })
             {
-                lock(&self.state).spawning -= 1;
+                let mut state = lock(&self.state);
+                state.spawning -= 1;
+                self.ready.notify_one();
+                drop(state);
                 tracing::warn!(error = %e, "xasync: worker thread not started");
             }
+        } else {
+            self.ready.notify_one();
         }
     }
 
@@ -283,6 +286,26 @@ static TIMER: Timer = Timer {
 
 impl Timer {
     fn schedule(&'static self, due: Instant, queue: Arc<Queue>, port: u32, task: Task) -> bool {
+        self.schedule_with(due, queue, port, task, || {
+            std::thread::Builder::new()
+                .name("xasync: timer".into())
+                .spawn(move || {
+                    larp_tracy::thread_name("xasync: timer");
+                    super::placement::title_thread();
+                    self.run();
+                })
+                .map(|_| ())
+        })
+    }
+
+    fn schedule_with(
+        &'static self,
+        due: Instant,
+        queue: Arc<Queue>,
+        port: u32,
+        task: Task,
+        spawn: impl FnOnce() -> std::io::Result<()>,
+    ) -> bool {
         let mut state = lock(&self.state);
         if queue.terminated.load(Ordering::Acquire) {
             return false;
@@ -300,15 +323,9 @@ impl Timer {
         if !state.thread_started {
             state.thread_started = true;
             drop(state);
-            if let Err(e) = std::thread::Builder::new()
-                .name("xasync: timer".into())
-                .spawn(move || {
-                    larp_tracy::thread_name("xasync: timer");
-                    super::placement::title_thread();
-                    self.run();
-                })
-            {
+            if let Err(e) = spawn() {
                 let mut state = lock(&self.state);
+                state.heap.retain(|Reverse(item)| item.seq != seq);
                 state.thread_started = false;
                 tracing::warn!(error = %e, "xasync: delayed timer thread not started");
                 return false;
@@ -340,7 +357,6 @@ impl Timer {
 
     fn run(&'static self) {
         loop {
-            let now = Instant::now();
             let due_task = {
                 let mut state = lock(&self.state);
                 loop {
@@ -352,6 +368,7 @@ impl Timer {
                         state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
                         continue;
                     };
+                    let now = Instant::now();
                     if top.due <= now {
                         break state.heap.pop().map(|Reverse(t)| t);
                     }
@@ -1222,3 +1239,218 @@ static VTABLE: Methods<31> = Methods([
     m_check_thread as *const (),       // 0xe8
     missing::<30> as *const (),        // 0xf0
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pool_submit_spawns_second_worker_while_one_idle() {
+        struct Task1Ctx {
+            arrived: Mutex<usize>,
+            cv: Condvar,
+            t1_thread: Mutex<Option<std::thread::ThreadId>>,
+            t1_done: Mutex<bool>,
+            done_cv: Condvar,
+        }
+        struct Task2Ctx {
+            shared: Arc<Task1Ctx>,
+            t2_thread: Mutex<Option<std::thread::ThreadId>>,
+        }
+
+        extern "system" fn warmup(ctx: *mut c_void, _canceled: bool) {
+            // SAFETY: boxed `Arc<(Mutex<bool>, Condvar)>` handed to `submit`.
+            let sig = unsafe { Arc::from_raw(ctx.cast::<(Mutex<bool>, Condvar)>()) };
+            *lock(&sig.0) = true;
+            sig.1.notify_all();
+        }
+        extern "system" fn task1(ctx: *mut c_void, _canceled: bool) {
+            // SAFETY: boxed `Arc<Task1Ctx>` handed to `submit`.
+            let shared = unsafe { Arc::from_raw(ctx.cast::<Task1Ctx>()) };
+            *lock(&shared.t1_thread) = Some(std::thread::current().id());
+            let mut arrived = lock(&shared.arrived);
+            *arrived += 1;
+            shared.cv.notify_all();
+            let (guard, timeout) = shared
+                .cv
+                .wait_timeout_while(arrived, Duration::from_secs(3), |n| *n < 2)
+                .unwrap_or_else(|e| e.into_inner());
+            drop(guard);
+            assert!(!timeout.timed_out(), "task1 timed out waiting on task2 (deadlock)");
+            *lock(&shared.t1_done) = true;
+            shared.done_cv.notify_all();
+        }
+        extern "system" fn task2(ctx: *mut c_void, _canceled: bool) {
+            // SAFETY: boxed `Arc<Task2Ctx>` handed to `submit`.
+            let ctx = unsafe { Arc::from_raw(ctx.cast::<Task2Ctx>()) };
+            *lock(&ctx.t2_thread) = Some(std::thread::current().id());
+            let mut arrived = lock(&ctx.shared.arrived);
+            *arrived += 1;
+            ctx.shared.cv.notify_all();
+        }
+
+        let pool: &'static Pool = Box::leak(Box::new(Pool {
+            state: Mutex::new(PoolState {
+                tasks: VecDeque::new(),
+                idle: 0,
+                spawning: 0,
+            }),
+            ready: Condvar::new(),
+        }));
+
+        // Warm up one worker and wait until it is parked idle (`idle == 1`).
+        let warm_sig = Arc::new((Mutex::new(false), Condvar::new()));
+        pool.submit(Task::new(Arc::into_raw(warm_sig.clone()).cast_mut().cast(), warmup));
+        let done = lock(&warm_sig.0);
+        let (done, res) = warm_sig
+            .1
+            .wait_timeout_while(done, Duration::from_secs(3), |d| !*d)
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(*done && !res.timed_out(), "warmup task timed out");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while lock(&pool.state).idle != 1 {
+            assert!(Instant::now() < deadline, "worker did not become idle");
+            std::thread::yield_now();
+        }
+
+        let shared = Arc::new(Task1Ctx {
+            arrived: Mutex::new(0),
+            cv: Condvar::new(),
+            t1_thread: Mutex::new(None),
+            t1_done: Mutex::new(false),
+            done_cv: Condvar::new(),
+        });
+        let ctx2 = Arc::new(Task2Ctx {
+            shared: shared.clone(),
+            t2_thread: Mutex::new(None),
+        });
+
+        // Submit both tasks back-to-back while `idle == 1`: task 1 blocks on task 2.
+        pool.submit(Task::new(Arc::into_raw(shared.clone()).cast_mut().cast(), task1));
+        pool.submit(Task::new(Arc::into_raw(ctx2.clone()).cast_mut().cast(), task2));
+
+        let done = lock(&shared.t1_done);
+        let (done, wait_res) = shared
+            .done_cv
+            .wait_timeout_while(done, Duration::from_secs(3), |d| !*d)
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(*done && !wait_res.timed_out(), "pool deadlocked with 1 idle worker");
+
+        let t1 = lock(&shared.t1_thread).expect("task1 ran");
+        let t2 = lock(&ctx2.t2_thread).expect("task2 ran");
+        assert_ne!(t1, t2, "task2 must run on a newly spawned 2nd worker");
+    }
+
+    #[test]
+    fn timer_does_not_delay_after_idle() {
+        extern "system" fn record_fire(ctx: *mut c_void, canceled: bool) {
+            assert!(!canceled);
+            // SAFETY: boxed `Arc<(Mutex<Option<Instant>>, Condvar)>` handed to `schedule`.
+            let sig = unsafe { Arc::from_raw(ctx.cast::<(Mutex<Option<Instant>>, Condvar)>()) };
+            *lock(&sig.0) = Some(Instant::now());
+            sig.1.notify_all();
+        }
+
+        let timer: &'static Timer = Box::leak(Box::new(Timer {
+            state: Mutex::new(TimerState {
+                heap: BinaryHeap::new(),
+                next_seq: 0,
+                thread_started: false,
+            }),
+            changed: Condvar::new(),
+        }));
+        let q = Queue::new([Port::new(Mode::Immediate), Port::new(Mode::Immediate)]);
+
+        // Start the timer thread with a short initial task, then let it sit idle.
+        let warm = Arc::new((Mutex::new(None::<Instant>), Condvar::new()));
+        assert!(timer.schedule(
+            Instant::now() + Duration::from_millis(1),
+            q.clone(),
+            WORK,
+            Task::new(Arc::into_raw(warm.clone()).cast_mut().cast(), record_fire),
+        ));
+        let (g, res) = warm
+            .1
+            .wait_timeout_while(lock(&warm.0), Duration::from_secs(2), |t| t.is_none())
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(g.is_some() && !res.timed_out(), "warmup timer task did not fire");
+
+        // Leave the timer thread blocked in `changed.wait` well past 80 ms (>= 80 ms)
+        // so stale pre-sleep `now` would push firing past 150 ms.
+        std::thread::sleep(Duration::from_millis(200));
+
+        let sig = Arc::new((Mutex::new(None::<Instant>), Condvar::new()));
+        let scheduled_at = Instant::now();
+        assert!(timer.schedule(
+            scheduled_at + Duration::from_millis(20),
+            q,
+            WORK,
+            Task::new(Arc::into_raw(sig.clone()).cast_mut().cast(), record_fire),
+        ));
+        let (fired, res) = sig
+            .1
+            .wait_timeout_while(lock(&sig.0), Duration::from_secs(1), |t| t.is_none())
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(!res.timed_out(), "delayed task timed out");
+        let elapsed = fired.expect("timestamp set").saturating_duration_since(scheduled_at);
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "timer delayed by prior idle period: elapsed={elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn timer_schedule_spawn_failure_removes_entry() {
+        extern "system" fn count_run(ctx: *mut c_void, _canceled: bool) {
+            // SAFETY: `&AtomicUsize` living in test stack for duration of test.
+            let counter = unsafe { &*ctx.cast::<AtomicUsize>() };
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let timer: &'static Timer = Box::leak(Box::new(Timer {
+            state: Mutex::new(TimerState {
+                heap: BinaryHeap::new(),
+                next_seq: 0,
+                thread_started: false,
+            }),
+            changed: Condvar::new(),
+        }));
+        let q = Queue::new([Port::new(Mode::Immediate), Port::new(Mode::Immediate)]);
+        let leaked_count = AtomicUsize::new(0);
+        let ok = timer.schedule_with(
+            Instant::now() + Duration::from_millis(1),
+            q.clone(),
+            WORK,
+            Task::new((&raw const leaked_count).cast_mut().cast(), count_run),
+            || Err(std::io::Error::other("injected spawn error")),
+        );
+        assert!(!ok);
+        {
+            let state = lock(&timer.state);
+            assert!(state.heap.is_empty(), "aborted entry leaked in timer heap");
+            assert!(!state.thread_started);
+        }
+
+        // Subsequent successful schedule must start the timer and fire only the 2nd task.
+        let ran = Arc::new((Mutex::new(false), Condvar::new()));
+        extern "system" fn mark_done(ctx: *mut c_void, _canceled: bool) {
+            // SAFETY: boxed `Arc<(Mutex<bool>, Condvar)>` handed to `schedule`.
+            let sig = unsafe { Arc::from_raw(ctx.cast::<(Mutex<bool>, Condvar)>()) };
+            *lock(&sig.0) = true;
+            sig.1.notify_all();
+        }
+        assert!(timer.schedule(
+            Instant::now() + Duration::from_millis(15),
+            q,
+            WORK,
+            Task::new(Arc::into_raw(ran.clone()).cast_mut().cast(), mark_done),
+        ));
+        let (done, res) = ran
+            .1
+            .wait_timeout_while(lock(&ran.0), Duration::from_secs(2), |d| !*d)
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(*done && !res.timed_out());
+        assert_eq!(leaked_count.load(Ordering::SeqCst), 0);
+    }
+}

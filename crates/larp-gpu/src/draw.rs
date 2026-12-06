@@ -3759,6 +3759,7 @@ impl State {
         }
         prune_stale_whole(whole, frame);
         let span_count = spans.len() as u64;
+        spans.reuse();
         self.scratch.heap_spans = spans;
         HEAP_PASS_VIEWS[0].fetch_add(slot_count, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(span_count, Ordering::Relaxed);
