@@ -24,25 +24,26 @@
 
 1. Download **[MiniXS-Launcher](https://github.com/Androtim/MiniXS-Launcher/releases/latest)**.
 2. Let the launcher manage runtime updates, Agility SDK (`D3D12\D3D12Core.dll`), optional upscaler/frame-gen libraries (`dlss\`, `fsr\`), GPU/VRAM-aware presets, and sanitized log bundles automatically.
-3. Point the launcher at your local `eboot.bin` / `app` directory and launch.
+3. Point the launcher at your local `<title_dir>\<title_exe>` (Xbox Series / GDK title executable) and launch.
 
 ### Option 2 — Standalone CLI (`MiniXS.exe`)
 
 1. Download the latest `MiniXS.exe` build from [GitHub Releases](https://github.com/Androtim/MiniXS/releases/latest).
-2. Place required runtime companion folders beside `MiniXS.exe`:
-   - `D3D12\D3D12Core.dll` (Agility SDK `1.620.0+`, exported as `D3D12SDKVersion=620`)
-   - Optional `dlss\` and/or `fsr\` runtime DLLs if enabling DLSS or FSR frame generation
-3. Pre-warm the shader cache (optional, avoids first-run compilation hitching):
+2. Install the D3D12 Agility SDK (`D3D12\D3D12Core.dll`, exported as `D3D12SDKVersion=620`) beside `MiniXS.exe` (plus optional `dlss\` / `fsr\` runtime DLLs if enabling DLSS or FSR frame generation):
    ```powershell
-   .\MiniXS.exe shaders
+   .\MiniXS.exe get-d3d12
+   ```
+3. Optional shader cache pre-warming (avoids first-run pipeline compilation hitching):
+   ```powershell
+   .\MiniXS.exe play "<title_dir>\<title_exe>" --preload
    ```
 4. Launch:
    ```powershell
-   .\MiniXS.exe play "<path-to-eboot.bin>" -Profile series-x -Height 1080
+   .\MiniXS.exe play "<title_dir>\<title_exe>" --series-s --dlss quality --fps 60
    ```
-   On NVIDIA GPUs, you can also apply the bundled driver profile once (Run as Administrator):
+   On NVIDIA GPUs, configure the bundled driver shader-cache profile once (Run as Administrator; use `--mb 1024` for 8 GB GPUs, or pass `--exe MiniXS.exe` without `--mb` to inspect status):
    ```powershell
-   .\MiniXS.exe nv-profile
+   .\MiniXS.exe nv-profile --mb 2048 --exe MiniXS.exe
    ```
 
 See [Setup & Quickstart](docs/setup-and-quickstart.md) for full CLI flags, Agility SDK / upscaler layout, and preset examples.
