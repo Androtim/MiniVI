@@ -89,6 +89,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_SKIP_INTRO` | `0`, `1` | `0` | Skips startup Bink movies until the title presents its first frame (no-ops Bink calls during intro without altering disk files). |
 | `LARP_SKIP_BINK` | `0`, `1` | `0` | Turns Bink movie playback calls into immediate no-ops for the entire run. |
 | `LARP_TITLE_WATCHDOG` | `0` | unset (active) | Set `0` to tell the title's 30-second frame-loop watchdog thread on the known build to exit so long stalls do not abort at `+0x23cf683`. |
+| `LARP_CHILD_GUARD` | `0`, `1` | `1` (active) | Guards null-vtable child-entity traversal crashes (`0xc0000005` at `+0xdab0f1`/`+0xdab162` on the supported build) via clean-room entry stubs (`0` disables). |
 | `LARP_STACKS_AT_KILL` | `0`, `1` | `0` | Prints every thread's unwound stack to stderr on the first intentional zero-address write crash to help diagnose stalled threads. |
 | `LARP_IME_DETACH` | `0`, `1` | `1` | Detaches Windows IME context association on the title window so CJK/IME key presses do not stall input (`0` disables). |
 | `LARP_SOUND_THREADS` | `0`, `1` | `1` | Registers audio playback/decoder threads in Windows MMCSS `"Pro Audio"` via dynamically loaded `avrt.dll` (with `THREAD_PRIORITY_ABOVE_NORMAL` fallback) and paces 1–2 ms waits (`0` disables). |
@@ -109,6 +110,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_DRIVER_CACHE_PRESSURE_MB` | `<MiB>`, `0` | `3072` | Available physical RAM threshold (MiB) below which an out-of-schedule NVIDIA `dxcache` working-set trim triggers immediately (`0` disables pressure re-trims). |
 | `LARP_LIST_KEEP_KB` | `<KiB>` | `64` | Maximum retained capacity per host command-list CPU staging vector across resets (prevents long-session heap growth). |
 | `LARP_FILLED_LEVELS` | `0`, `1` | `1` | Clamps texture SRVs to mip levels whose pages are mapped, eliminating black streamed-mip flashes (`0` disables). |
+| `LARP_PRESENT_WAIT` | `0`, `1`, `3` | `0` (off) | Opt-in GPU frame completion wait to eliminate black-texture flicker from late CPU overlap (`0` = off, `1` = wait after `present_ahead` in `Host::present`, `3` = record `PRESENT_PENDING` at `present_ahead` and wait after `card_before` before `sends_signal`). |
 | `LARP_TITLE_PRIORITY_MAX` | `-1..=2`, `off`, `none` | `0` | Upper clamp for non-`TIME_CRITICAL` title threads in `SetThreadPriority` HLE (`off` or `none` disables clamping; `THREAD_PRIORITY_TIME_CRITICAL` is always preserved). |
 | `LARP_LANGUAGE` | `auto`, `en`, `de`, `fr`, `es`, `pl`, `pt-BR`, `tr`, `zh-CN`, `zh-TW` | `auto` (OS UI) | UI/overlay/CLI language (also switchable live in the `F1` / `F10` menu or via `--lang`). |
 | `LARP_DSTORAGE_WORKERS` | `<1..64>` | logical cores | Worker thread count for DirectStorage decompression. |

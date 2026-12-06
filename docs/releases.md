@@ -1,19 +1,19 @@
 # Releases — Channels & Verification
 
-Releases are published on [GitHub Releases](https://github.com/Androtim/MiniVI/releases).
+Releases are published on [GitHub Releases](https://github.com/Androtim/MiniXS/releases).
 
 ## Channels
 
 | Channel | Tag Pattern | Who it's for |
 |---|---|---|
-| **Stable** | `vX.Y.Z` (or date tag without `-`, marked **Latest**) | General players and `MiniVI-Launcher` auto-updates. |
+| **Stable** | `vX.Y.Z` (or date tag without `-`, marked **Latest**) | General players and `MiniXS-Launcher` auto-updates. |
 | **Pre-release / Test** | Tags containing `-` (e.g. `v2.0.0-alpha.1`, `v2.0.0-rc.1`, marked **Pre-release** with a `> [!WARNING]` banner) | Early testing and benchmarking only — ignored by `/releases/latest` and launcher stable auto-updates. |
 
 ## Single-File Binary & Optional Companions
 
 `MiniXS.exe` embeds compiled replacement shaders (`shader-replace`) directly inside the executable, so no separate `shader-replace\` folder is required at runtime.
 
-Runtime companion folders beside `MiniXS.exe` (typically managed by **[MiniVI-Launcher](https://github.com/Androtim/MiniVI-Launcher/releases/latest)**):
+Runtime companion folders beside `MiniXS.exe` (typically managed by **[MiniXS-Launcher](https://github.com/Androtim/MiniXS-Launcher/releases/latest)**):
 - `D3D12\D3D12Core.dll` (Direct3D 12 Agility SDK 1.620.2)
 - `dlss\` / `fsr\` (optional host upscaler / frame-generation DLLs)
 
