@@ -2518,9 +2518,6 @@ extern "system" fn execute_indirect(
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         with_state(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
-            if kind != DISPATCH {
-                s.queried(list, ran);
-            }
         });
     } else {
         #[cfg(feature = "diagnostics")]

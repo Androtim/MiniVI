@@ -492,7 +492,7 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
 /// at the start of its memory, and their pages are mapped first), none of
 /// one not there. With neither the first nor the last page committed the
 /// answer is none without a look at the pages between (two queries).
-#[cfg(feature = "diagnostics")]
+/// Every build reads this for `LARP_FILLED_LEVELS` (`crate::texevents`).
 pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;

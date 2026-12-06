@@ -569,7 +569,7 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
             entry.spans.add(at, end_at, scratch);
             runs.last_mut().unwrap().push(i);
         }
-        if run_map.capacity().saturating_mul(std::mem::size_of::<(usize, GenSpans)>()) > KEEP_BYTES {
+        if run_map.capacity().saturating_mul(std::mem::size_of::<(usize, GenSpans)>()) > keep_bytes() {
             run_map.clear();
             run_map.shrink_to_fit();
         }
@@ -2154,6 +2154,7 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        crate::hostcaps::report(&device, adapter.as_ref());
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
@@ -2977,16 +2978,55 @@ fn record_twin_copy(
 /// without, the program of each of the title's draws and dispatches
 /// ([`HostList::note_program`]), so the report of either names the programs
 /// the card stood in.
+///
+/// Unset, it is on for the one start after a run whose device was removed
+/// without it ([`DRED_MARK`] in the pipeline cache folder): the next
+/// removal is then reported with the card's breadcrumbs. `0`/`off`/`false`/`no`
+/// keeps it off.
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("LARP_D3D12_DRED").is_ok_and(|v| {
-            !matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "" | "0" | "false" | "off" | "no"
-            )
-        })
+        let mark = crate::pipeline::cache_dir().map(|d| d.join(DRED_MARK));
+        let marked = mark.as_ref().is_some_and(|m| m.exists());
+        let env = std::env::var("LARP_D3D12_DRED").ok();
+        let on = dred_wanted(env.as_deref(), marked);
+        if on && marked && env.as_deref().map(str::trim).is_none_or(str::is_empty) {
+            let _ = mark.as_ref().map(std::fs::remove_file);
+            tracing::warn!(
+                "device-removed data: on for this start, as the last run's device was removed without it \
+                 (LARP_D3D12_DRED=0 keeps it off)"
+            );
+        }
+        on
     })
+}
+
+/// The file whose presence enables device-removed data for the next start ([`dred_on`]).
+const DRED_MARK: &str = "dred-next-start";
+
+/// [`dred_on`] from `LARP_D3D12_DRED` (`env`) and the mark of a removal without it.
+fn dred_wanted(env: Option<&str>, marked: bool) -> bool {
+    match env.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) => !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
+        None => marked,
+    }
+}
+
+/// The device was removed with device-removed data off: schedule DRED for the
+/// next start ([`dred_on`]), unless `LARP_D3D12_DRED` explicitly disables it.
+fn dred_next_start() -> &'static str {
+    if std::env::var("LARP_D3D12_DRED")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+    {
+        return "; no breadcrumbs (device-removed data off by LARP_D3D12_DRED)";
+    }
+    match crate::pipeline::cache_dir().map(|d| std::fs::write(d.join(DRED_MARK), b"")) {
+        Some(Ok(())) => {
+            "; no breadcrumbs (device-removed data was off: the next start turns it on once; LARP_D3D12_DRED=1 always)"
+        }
+        _ => "; no breadcrumbs (device-removed data was off: LARP_D3D12_DRED=1 turns it on)",
+    }
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
@@ -4001,7 +4041,31 @@ impl Deferred {
 /// through `crate::list`'s idle ones; rtoff1 had 887 alive), and bounds
 /// what clearing a map costs (it walks the map's whole capacity). Not
 /// measured: how large lists' containers grow.
-pub(crate) const KEEP_BYTES: usize = 256 << 10;
+/// Some 50 containers a list and ~1,000 host lists alive can retain multi-GB
+/// heap capacity over long sessions, so the per-container keep cap is
+/// `LARP_LIST_KEEP_KB` KiB ([`KEEP_KB`] = 64 by default; 256 as before).
+pub(crate) fn keep_bytes() -> usize {
+    static KEEP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+    match KEEP.load(Ordering::Relaxed) {
+        usize::MAX => {
+            let kb = std::env::var("LARP_LIST_KEEP_KB")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(KEEP_KB);
+            let bytes = kb_to_bytes(kb);
+            KEEP.store(bytes, Ordering::Relaxed);
+            bytes
+        }
+        bytes => bytes,
+    }
+}
+
+/// Default per-container reuse capacity ceiling in KiB (`LARP_LIST_KEEP_KB`).
+const KEEP_KB: usize = 64;
+
+fn kb_to_bytes(kb: usize) -> usize {
+    kb.saturating_mul(1 << 10).min(usize::MAX - 1)
+}
 
 /// The per-list maps' and sets' hasher: their keys are pointers,
 /// addresses and small numbers the layer makes, each mixed once
@@ -4010,7 +4074,7 @@ pub(crate) type FastHash = std::hash::BuildHasherDefault<crate::descriptor::stag
 pub(crate) type FastMap<K, V> = std::collections::HashMap<K, V, FastHash>;
 pub(crate) type FastSet<K> = std::collections::HashSet<K, FastHash>;
 
-/// Emptied for the next use, with its capacity kept up to [`KEEP_BYTES`].
+/// Emptied for the next use, with its capacity kept up to [`keep_bytes`].
 /// The elements are dropped in the same order either way.
 pub(crate) trait Reuse {
     fn reuse(&mut self);
@@ -4018,7 +4082,7 @@ pub(crate) trait Reuse {
 
 impl<T> Reuse for Vec<T> {
     fn reuse(&mut self) {
-        if self.capacity().saturating_mul(std::mem::size_of::<T>()) > KEEP_BYTES {
+        if self.capacity().saturating_mul(std::mem::size_of::<T>()) > keep_bytes() {
             *self = Vec::new();
         } else {
             self.clear();
@@ -4028,7 +4092,7 @@ impl<T> Reuse for Vec<T> {
 
 impl<K, V, S: Default> Reuse for std::collections::HashMap<K, V, S> {
     fn reuse(&mut self) {
-        if self.capacity().saturating_mul(std::mem::size_of::<(K, V)>()) > KEEP_BYTES {
+        if self.capacity().saturating_mul(std::mem::size_of::<(K, V)>()) > keep_bytes() {
             *self = Self::default();
         } else {
             self.clear();
@@ -4038,7 +4102,7 @@ impl<K, V, S: Default> Reuse for std::collections::HashMap<K, V, S> {
 
 impl<K, S: Default> Reuse for std::collections::HashSet<K, S> {
     fn reuse(&mut self) {
-        if self.capacity().saturating_mul(std::mem::size_of::<K>()) > KEEP_BYTES {
+        if self.capacity().saturating_mul(std::mem::size_of::<K>()) > keep_bytes() {
             *self = Self::default();
         } else {
             self.clear();
@@ -7554,6 +7618,10 @@ impl Host {
         for handle in drained.mirrors {
             crate::descriptor::mirror_now(handle);
         }
+        // (`LARP_FILLED_LEVELS`) Slots whose texture's first level with bytes changed.
+        for handle in drained.remakes {
+            crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
+        }
     }
 
     /// [`Host::texture_send`]'s part for the mip handles (`crate::mips`):
@@ -10307,9 +10375,12 @@ impl Host {
     /// command in a diagnostics build, the program in one without; or, in
     /// lists that never started, the pipelines they bind).
     fn removal_data(&self, runs: &[&HostList]) -> String {
+        if !dred_on() {
+            return dred_next_start().to_owned();
+        }
         let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
             // vkd3d-proton has only the settings, as stubs: no data.
-            return if dred_on() { "; no device-removed data from this D3D12".to_owned() } else { String::new() };
+            return "; no device-removed data from this D3D12".to_owned();
         };
         let mut text = String::new();
         let mut fault_va = None;
@@ -13444,6 +13515,7 @@ impl Meter {
         crate::nullviews::line(frames);
         crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb);
         crate::hostmem::second();
+        crate::drivercache::second();
         crate::heapfeed::line(frames);
         copy_line(frames);
         presents_ahead_line();
@@ -15041,7 +15113,7 @@ mod ram_leak_and_telemetry_tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{KEEP_BYTES, Reuse, Spare, format_ram_commit, sweep_aux_pool, trim_spare_from};
+    use super::{Reuse, Spare, format_ram_commit, kb_to_bytes, keep_bytes, sweep_aux_pool, trim_spare_from};
 
     #[test]
     fn spare_trim_to_evicts_oldest_until_budget() {
@@ -15119,11 +15191,24 @@ mod ram_leak_and_telemetry_tests {
 
     #[test]
     fn reuse_drops_oversized_spike_capacity() {
-        let mut spike: Vec<u64> = Vec::with_capacity((KEEP_BYTES / 8) + 1024);
+        assert_eq!(kb_to_bytes(64), 64 << 10);
+        let bound = keep_bytes();
+        let mut spike: Vec<u64> = Vec::with_capacity((bound / 8) + 1024);
         spike.push(42);
         spike.reuse();
         assert!(spike.is_empty());
         assert_eq!(spike.capacity(), 0);
+    }
+
+    #[test]
+    fn device_removed_data_follows_switch_and_mark() {
+        use super::dred_wanted;
+        assert!(dred_wanted(Some("1"), false));
+        assert!(!dred_wanted(Some("0"), true));
+        assert!(!dred_wanted(Some("off"), true));
+        assert!(dred_wanted(Some(""), true));
+        assert!(dred_wanted(None, true));
+        assert!(!dred_wanted(None, false));
     }
 
     #[test]
