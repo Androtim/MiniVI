@@ -30,7 +30,7 @@ impl TestDir {
 
 impl Drop for TestDir {
     fn drop(&mut self) {
-        for file in [FILE, SHADERS_FILE, QUADS_FILE] {
+        for file in [FILE, SHADERS_FILE, QUADS_FILE, USED_FILE] {
             let _ = std::fs::remove_file(self.0.join(file));
         }
         let _ = std::fs::remove_dir(&self.0);

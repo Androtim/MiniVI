@@ -1548,9 +1548,9 @@ fn let_go_idle_with(now_ms: u64, avail: Option<u64>) {
     for shadow in gone {
         LET_GO[0].fetch_add(1, Ordering::Relaxed);
         LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
-        // Nothing runs now and nothing names it: freed at once unless a
-        // submission is running after all.
-        crate::host::retire(shadow);
+        // Hand off release-only Shadow drop to bounded larp-reaper once
+        // in-flight submissions complete (never blocks the submit thread).
+        crate::host::retire_release(shadow.len as usize, shadow);
     }
 
     // Prune dead Weak<Shadow> entries from CARDED even when card_dirty is inactive,

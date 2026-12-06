@@ -287,9 +287,18 @@ fn vkd3d_host() -> Option<&'static str> {
 }
 
 /// Appends the title's creations the list on disk lacks
-/// (`super::created::save`), and says so.
+/// (`super::created::save` with `sync_data`), and says so.
 pub(crate) fn save_created() {
-    match super::created::save() {
+    log_created(super::created::save());
+}
+
+/// Periodic catalog flush (`flush()` only) run off the blob writer shards.
+fn save_created_periodic() {
+    log_created(super::created::save_periodic());
+}
+
+fn log_created(res: Option<std::io::Result<(usize, usize)>>) {
+    match res {
         Some(Ok((new, listed))) if new > 0 => {
             tracing::debug!(new, listed, "pipeline creations: listed for the next start")
         }
@@ -733,8 +742,6 @@ enum Job {
         blob: Arc<[u8]>,
         replace: bool,
     },
-    /// The list of the title's creations, and the counts' line after it.
-    Created,
 }
 
 /// Maximum queued pipeline blob bytes awaiting background disk write.
@@ -824,6 +831,53 @@ struct Writer {
 
 static WRITERS: OnceLock<Option<Vec<Writer>>> = OnceLock::new();
 
+/// Dedicated background writer for periodic catalog updates so periodic
+/// 20s catalog saves never block blob writer shards.
+struct CatalogWriter {
+    sender: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
+    handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+static CATALOG_WRITER: OnceLock<Option<CatalogWriter>> = OnceLock::new();
+
+fn catalog_writer() -> Option<&'static CatalogWriter> {
+    if super::make::shutting_down() {
+        return None;
+    }
+    CATALOG_WRITER
+        .get_or_init(|| {
+            if super::make::shutting_down() {
+                return None;
+            }
+            let (sender, jobs) = std::sync::mpsc::sync_channel::<()>(1);
+            let spawned = std::thread::Builder::new().name("larp-pipeline-catalog".into()).spawn(move || {
+                // SAFETY: a plain call on our own thread.
+                unsafe {
+                    use windows::Win32::System::Threading::*;
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+                }
+                while let Ok(()) = jobs.recv() {
+                    if super::make::shutting_down() {
+                        break;
+                    }
+                    save_created_periodic();
+                    say("a save of the list");
+                }
+            });
+            match spawned {
+                Ok(handle) => Some(CatalogWriter {
+                    sender: Mutex::new(Some(sender)),
+                    handle: Mutex::new(Some(handle)),
+                }),
+                Err(e) => {
+                    tracing::warn!(error = %e, "pipeline blobs: no catalog writer thread");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
 fn writers() -> Option<&'static [Writer]> {
     if super::make::shutting_down() {
         return None;
@@ -846,23 +900,16 @@ fn writers() -> Option<&'static [Writer]> {
                             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                         }
                         for job in jobs {
-                            match job {
-                                Job::Entry {
-                                    dir,
-                                    pending,
-                                    known_on_disk,
-                                    name,
-                                    blob,
-                                    replace,
-                                } => {
-                                    write_with_index(&dir, &name, &blob, replace, Some(&known_on_disk));
-                                    forget(&pending, &name, &blob);
-                                }
-                                Job::Created => {
-                                    save_created();
-                                    say("a save of the list");
-                                }
-                            }
+                            let Job::Entry {
+                                dir,
+                                pending,
+                                known_on_disk,
+                                name,
+                                blob,
+                                replace,
+                            } = job;
+                            write_with_index(&dir, &name, &blob, replace, Some(&known_on_disk));
+                            forget(&pending, &name, &blob);
                         }
                     });
                 match spawned {
@@ -967,11 +1014,15 @@ pub(crate) fn save_soon() {
     }
     LAST.store(now, Relaxed);
     WRITTEN.store(written, Relaxed);
-    send(0, Job::Created);
+    if let Some(cw) = catalog_writer()
+        && let Some(sender) = cw.sender.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+    {
+        let _ = sender.try_send(());
+    }
 }
 
 /// Drains queued blob writes up to `timeout` and cleanly closes/joins all
-/// writer shard threads before preload exit.
+/// writer shard threads and the periodic catalog writer before preload exit.
 pub(crate) fn flush_and_stop(timeout: Duration) {
     let began = Instant::now();
     while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < timeout {
@@ -987,6 +1038,12 @@ pub(crate) fn flush_and_stop(timeout: Duration) {
                     let _ = handle.join();
                 }
             }
+        }
+    }
+    if let Some(Some(cw)) = CATALOG_WRITER.get() {
+        drop(cw.sender.lock().unwrap_or_else(|e| e.into_inner()).take());
+        if let Some(handle) = cw.handle.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = handle.join();
         }
     }
 }

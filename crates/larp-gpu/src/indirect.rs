@@ -430,6 +430,45 @@ pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Optio
     clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at))
 }
 
+/// Set once a dispatch of a compute program the host refused was dropped ([`guard`]).
+static GUARDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A dispatch of a compute program the host refused (`shaders`, as named) was dropped:
+/// what it would have written -- indirect arguments and counts among them -- may still
+/// hold stale values or uninitialized memory that later indirect executions read. From
+/// now on every indirect execution's records are bounded by the clamp ([`bound`]) before
+/// the GPU reads them so runaway counts cannot stall the device.
+pub(crate) fn guard(shaders: &str) {
+    if !GUARDED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::error!(
+            shaders,
+            "indirect execution: a dispatch of a program the host refused was dropped; every indirect \
+             execution's records are bounded from now on"
+        );
+    }
+}
+
+/// Whether [`guard`] has been called.
+pub(crate) fn guarded() -> bool {
+    GUARDED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Records, in `list`, the clamp of the `records` records of PC kind `kind`
+/// (0 draw, 1 indexed draw, 2 dispatch, 10 mesh dispatch) `stride` bytes apart at `src`,
+/// counted by the word at `count` if given, into a place of the list's scratch buffer
+/// ([`clamp_into_at`]).
+pub(crate) fn bound(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+) -> Option<(ID3D12Resource, u64)> {
+    let bytes = validate_layout(spec, src.1, count.map(|c| c.1))?;
+    let (c, budget) = (clamp()?, list.budget()?);
+    let (dst, at) = list.indirect_slot(bytes)?;
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, 0).then_some((dst, at))
+}
+
 /// Bits of the clamp's `has_count`.
 const IN_PARTS: u32 = 4;
 /// The check of a record executed as made ([`record_check`]).
