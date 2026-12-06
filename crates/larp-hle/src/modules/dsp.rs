@@ -306,16 +306,32 @@ impl ConvolutionState {
             .copy_from_slice(&self.fft_buf[..HALF_BINS]);
 
         self.fft_buf[..HALF_BINS].fill(Complex::ZERO);
-        for k in 0..self.num_partitions {
-            let slot = (self.ring_head + self.num_partitions - k) % self.num_partitions;
-            let x_part = &self.ring[slot * HALF_BINS..(slot + 1) * HALF_BINS];
-            let ir_part = &self.ir_partitions[k * HALF_BINS..(k + 1) * HALF_BINS];
+        let split = (self.ring_head + 1) * HALF_BINS;
+        let (ring_head_half, ring_tail_half) = self.ring.split_at(split);
+        let (ir_front, ir_back) = self.ir_partitions.split_at(ring_head_half.len());
+        for (x_part, ir_part) in ring_head_half
+            .chunks_exact(HALF_BINS)
+            .rev()
+            .zip(ir_front.chunks_exact(HALF_BINS))
+        {
+            for b in 0..HALF_BINS {
+                x_part[b].mul_add_to(ir_part[b], &mut self.fft_buf[b]);
+            }
+        }
+        for (x_part, ir_part) in ring_tail_half
+            .chunks_exact(HALF_BINS)
+            .rev()
+            .zip(ir_back.chunks_exact(HALF_BINS))
+        {
             for b in 0..HALF_BINS {
                 x_part[b].mul_add_to(ir_part[b], &mut self.fft_buf[b]);
             }
         }
 
-        self.ring_head = (self.ring_head + 1) % self.num_partitions;
+        self.ring_head += 1;
+        if self.ring_head == self.num_partitions {
+            self.ring_head = 0;
+        }
 
         self.fft_buf[HALF_BINS] = Complex::ZERO;
         for b in 1..HALF_BINS {

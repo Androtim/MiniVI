@@ -75,7 +75,22 @@ struct Waiting {
     stamp: u64,
 }
 
-static QUEUE: Mutex<VecDeque<Waiting>> = Mutex::new(VecDeque::new());
+struct Queue {
+    entries: VecDeque<Waiting>,
+    /// Index of the first entry with `stamp == 0`; entries before it already hold a stamp.
+    unstamped: usize,
+}
+
+impl Queue {
+    const fn new() -> Self {
+        Self {
+            entries: VecDeque::new(),
+            unstamped: 0,
+        }
+    }
+}
+
+static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 
 /// `desc_view_pool_free` as it was (`apps/larp` `hooks`), as an address;
 /// 0 until the detour is placed.
@@ -132,51 +147,39 @@ pub fn defer(slot: u64) {
     let frame = crate::frame::current();
     {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        q.push_back(Waiting { slot, frame, stamp: 0 });
-        MOST.fetch_max(q.len() as u64, Relaxed);
+        q.entries.push_back(Waiting { slot, frame, stamp: 0 });
+        MOST.fetch_max(q.entries.len() as u64, Relaxed);
     }
     send();
 }
 
-/// Pushes the slots whose wait is over (module comment), each after the
-/// layer's hold on its host slot is ended; from [`defer`] and once a
-/// submission (`Host::submit`). The holds are ended outside the queue's
-/// lock: ending one takes the registry's lock and makes the host slot.
-pub(crate) fn send() {
-    let push = PUSH.load(Relaxed);
-    if push == 0 {
-        return;
+fn drain_locked(q: &mut Queue, frame: u64, started: u64, finished: u64) -> (Vec<u64>, u64) {
+    // Oldest first, so the frames and the stamps rise along the queue.
+    while q.unstamped < q.entries.len() {
+        let w = &mut q.entries[q.unstamped];
+        if frame < w.frame + FRAMES {
+            break;
+        }
+        w.stamp = started.max(1);
+        q.unstamped += 1;
     }
-    let frame = crate::frame::current();
-    let (started, finished) = (crate::host::started(), crate::host::finished());
     let mut ready = Vec::new();
     let mut early = 0u64;
-    {
-        let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        if q.is_empty() {
-            return;
+    while let Some(w) = q.entries.front() {
+        let over = q.entries.len() > LIMIT;
+        if !over && (w.stamp == 0 || finished < w.stamp) {
+            break;
         }
-        // Oldest first, so the frames and the stamps rise along the queue.
-        for w in q.iter_mut() {
-            if w.stamp != 0 {
-                continue;
-            }
-            if frame < w.frame + FRAMES {
-                break;
-            }
-            w.stamp = started.max(1);
-        }
-        while let Some(w) = q.front() {
-            let over = q.len() > LIMIT;
-            if !over && (w.stamp == 0 || finished < w.stamp) {
-                break;
-            }
-            early += u64::from(over && (w.stamp == 0 || finished < w.stamp));
-            FRAME[WAITED_FRAMES].fetch_add(frame.saturating_sub(w.frame), Relaxed);
-            ready.push(w.slot);
-            q.pop_front();
-        }
+        early += u64::from(over && (w.stamp == 0 || finished < w.stamp));
+        FRAME[WAITED_FRAMES].fetch_add(frame.saturating_sub(w.frame), Relaxed);
+        ready.push(w.slot);
+        q.entries.pop_front();
+        q.unstamped = q.unstamped.saturating_sub(1);
     }
+    (ready, early)
+}
+
+fn finish_send(push: usize, ready: Vec<u64>, early: u64) {
     if early > 0 {
         FRAME[EARLY].fetch_add(early, Relaxed);
         if EARLY_SAID.swap(1, Relaxed) == 0 {
@@ -205,6 +208,27 @@ pub(crate) fn send() {
         crate::descriptor::view_slot_returning(slot);
         push(slot);
     }
+}
+
+/// Pushes the slots whose wait is over (module comment), each after the
+/// layer's hold on its host slot is ended; from [`defer`] and once a
+/// submission (`Host::submit`). The holds are ended outside the queue's
+/// lock: ending one takes the registry's lock and makes the host slot.
+pub(crate) fn send() {
+    let push = PUSH.load(Relaxed);
+    if push == 0 {
+        return;
+    }
+    let frame = crate::frame::current();
+    let (started, finished) = (crate::host::started(), crate::host::finished());
+    let (ready, early) = {
+        let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if q.entries.is_empty() {
+            return;
+        }
+        drain_locked(&mut q, frame, started, finished)
+    };
+    finish_send(push, ready, early);
 }
 
 /// Diagnostics: the host slot of the title slot at `handle` was made null;
@@ -267,7 +291,7 @@ pub(crate) fn line(frames: f64) {
     #[cfg(feature = "diagnostics")]
     {
         let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64);
-        let waiting = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let waiting = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).entries.len();
         if c[DEFERRED] > 0.0 || waiting > 0 {
             tracing::debug!(
                 "freed view slots per frame: {:.1} held back from the title's pool, {:.1} given back (after {:.1} frames \

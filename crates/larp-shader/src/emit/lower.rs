@@ -2000,7 +2000,7 @@ thread_local! {
     /// Per-thread test override for [`bvh_fences_enabled`].
     pub(super) static TEST_BVH_FENCES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Per-thread test override for [`heap_first_lane`].
-    pub(super) static TEST_HEAP_FIRST_LANE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_HEAP_FIRST_LANE: std::cell::Cell<Option<HeapFirstLane>> = const { std::cell::Cell::new(None) };
     /// Per-thread test override for [`heap_nonuniform`].
     pub(super) static TEST_HEAP_NONUNIFORM: std::cell::Cell<Option<HeapNonuniform>> = const { std::cell::Cell::new(None) };
     /// Per-thread test override for [`quad_live_on`].
@@ -2059,6 +2059,11 @@ pub fn set_host_rdna4(on: bool) {
     HOST_RDNA4.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether the host is an AMD RDNA 4 card, as [`set_host_rdna4`] last set it.
+pub fn host_rdna4() -> bool {
+    HOST_RDNA4.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(super) fn parse_bool_env(name: &str) -> Option<bool> {
     match std::env::var(name).ok().as_deref().map(str::trim) {
         Some("1") => Some(true),
@@ -2079,18 +2084,47 @@ pub fn bvh_fences_enabled() -> bool {
     ASKED.get_or_init(|| parse_bool_env("LARP_BVH_FENCES")).unwrap_or_else(host_amd)
 }
 
-/// Whether a heap index that is not marked non-uniform is read as one value for the wave
-/// (`WaveReadLaneFirst`) before its handle is made ([`super::shader::Shader::heap_handle`]),
-/// in programs [`heap_nonuniform`] leaves uniform: on by default on AMD hosts
-/// (`iceboerg00/larp-amd` `96aa344` / `f6954fc`), off elsewhere; `LARP_HEAP_FIRST_LANE=0|1`
-/// overrides.
-pub fn heap_first_lane() -> bool {
-    #[cfg(test)]
-    if let Some(on) = TEST_HEAP_FIRST_LANE.get() {
-        return on;
+/// In which programs a heap index that is not marked non-uniform is read as one value for the
+/// wave (`WaveReadLaneFirst`) before its handle is made ([`heap_first_lane`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeapFirstLane {
+    /// In none.
+    Off,
+    /// In pixel programs.
+    Pixel,
+    /// In every program (except compute programs lowered in lane pairs).
+    All,
+}
+
+impl HeapFirstLane {
+    /// Formats this setting as `LARP_HEAP_FIRST_LANE` writes it: `0`, `pixel` or `all`.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Off => "0",
+            Self::Pixel => "pixel",
+            Self::All => "all",
+        }
     }
-    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    ASKED.get_or_init(|| parse_bool_env("LARP_HEAP_FIRST_LANE")).unwrap_or_else(host_amd)
+}
+
+/// In which programs a heap index that is not marked non-uniform is read as one value for the
+/// wave (`WaveReadLaneFirst`) before its handle is made ([`super::shader::Shader::heap_handle`]),
+/// among those [`heap_nonuniform`] leaves uniform: pixel programs on an RX 6000 host
+/// ([`set_host_rdna2`]), none elsewhere. `LARP_HEAP_FIRST_LANE` overrides: `0` none, `1` or
+/// `pixel` pixel programs, `all` every program (except compute programs lowered in lane pairs).
+pub fn heap_first_lane() -> HeapFirstLane {
+    #[cfg(test)]
+    if let Some(mode) = TEST_HEAP_FIRST_LANE.get() {
+        return mode;
+    }
+    static ASKED: std::sync::OnceLock<Option<HeapFirstLane>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_HEAP_FIRST_LANE").ok().as_deref().map(str::trim) {
+        Some("1" | "pixel") => Some(HeapFirstLane::Pixel),
+        Some("all") => Some(HeapFirstLane::All),
+        Some("0") => Some(HeapFirstLane::Off),
+        _ => None,
+    });
+    asked.unwrap_or_else(|| if host_amd() && host_rdna2() { HeapFirstLane::Pixel } else { HeapFirstLane::Off })
 }
 
 /// Which programs mark every non-constant heap handle as non-uniform (`NonUniformResourceIndex`).
@@ -2119,8 +2153,8 @@ impl HeapNonuniform {
 }
 
 /// Programs an RX 6000 host marks non-uniform by default ([`heap_nonuniform`]): compute
-/// `3e28ebd6128bd351` (ported from `wizard369op/wizardslop` `182ee94`, GPL-3.0-or-later).
-pub(super) const RDNA2_NONUNIFORM: &[u64] = &[0x3e28_ebd6_128b_d351];
+/// `3e28ebd6128bd351` and `3e7c51f5a390d0f0` (ported from `wizard369op/wizardslop`, GPL-3.0-or-later).
+pub(super) const RDNA2_NONUNIFORM: &[u64] = &[0x3e28_ebd6_128b_d351, 0x3e7c_51f5_a390_d0f0];
 
 pub(super) fn parse_heap_nonuniform(value: &str) -> Option<HeapNonuniform> {
     match value.trim() {
@@ -12517,9 +12551,22 @@ impl<'a> Lower<'a> {
                     let f = half(self, h)?.ok_or("a packed input half no element holds")?;
                     self.as_int(f)
                 } else if f16 {
-                    let f = half(self, h)?.ok_or("a packed input half no element holds")?;
+                    let mut f = half(self, h)?.ok_or("a packed input half no element holds")?;
+                    if let Fields::Valu(v) = &inst.fields {
+                        match v.omod {
+                            0 => {}
+                            k => {
+                                let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(k)];
+                                let k = self.s.m.f32(factor.to_bits());
+                                f = self.s.m.bin(c, Bin::Mul, f, k);
+                            }
+                        }
+                        if v.clamp {
+                            f = self.unary(7, f);
+                        }
+                    }
                     let lo = to_f16(self, f);
-                    self.low_half(inst, reg, lo)
+                    return self.write_half(inst, lo, None);
                 } else if matches!(eval, Eval::Mode(1)) {
                     // The whole dword of a flat input: both halves.
                     let h = 2 * attribute.channel;

@@ -100,6 +100,24 @@ impl Cursor<'_> {
     }
 
     fn bits(&mut self, n: u32) -> Option<u32> {
+        if n == 0 {
+            return Some(0);
+        }
+        let in_packet = self.pos % PACKET_BITS;
+        if in_packet > 0 && in_packet + n as usize <= PACKET_BITS {
+            let byte_idx = self.pos / 8;
+            let bit_off = self.pos & 7;
+            let need_bytes = (bit_off + n as usize).div_ceil(8);
+            let bytes = self.data.get(byte_idx..byte_idx + need_bytes)?;
+            let mut acc = 0u64;
+            for &b in bytes {
+                acc = (acc << 8) | u64::from(b);
+            }
+            let extra_bits = need_bytes * 8 - (bit_off + n as usize);
+            let mask = (1u64 << n) - 1;
+            self.pos += n as usize;
+            return Some(((acc >> extra_bits) & mask) as u32);
+        }
         (0..n).try_fold(0, |v, _| Some(v << 1 | self.bit()?))
     }
 
@@ -184,32 +202,40 @@ pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
 /// packet is padding.
 fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
     let index = start / PACKET_BITS;
+    let end_packet = end / PACKET_BITS;
+    let last_packet = (end - 1) / PACKET_BITS;
     let header = packet(data, index)?;
-    let mut at = index * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
-    let mut number = 0;
-    while at < start {
-        let mut cursor = Cursor { data, pos: at };
-        let bits = cursor.bits(LENGTH_BITS)? as usize;
-        // The same rule as `read_frame`: a length that does not cover its own
-        // field is not a frame. A zero length would never move `at`, so a
-        // damaged packet would loop here for good.
-        if bits <= LENGTH_BITS as usize {
-            return None;
+    let last = if end_packet != index || end.is_multiple_of(PACKET_BITS) {
+        false
+    } else if header.frames <= 1 {
+        true
+    } else {
+        let mut at = index * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
+        let mut number = 0;
+        while at < start {
+            let mut cursor = Cursor { data, pos: at };
+            let bits = cursor.bits(LENGTH_BITS)? as usize;
+            // The same rule as `read_frame`: a length that does not cover its own
+            // field is not a frame. A zero length would never move `at`, so a
+            // damaged packet would loop here for good.
+            if bits <= LENGTH_BITS as usize {
+                return None;
+            }
+            at += bits;
+            number += 1;
         }
-        at += bits;
-        number += 1;
-    }
-    let last = number + 1 >= header.frames;
+        number + 1 >= header.frames
+    };
     let mut end = end;
     // A frame that ends in a packet where no frame begins (the tail of a frame
     // that crossed packets, then padding) is the last one before the next
     // packet that has frames.
     let ends_in_packet_without_frames =
-        end / PACKET_BITS != index && !end.is_multiple_of(PACKET_BITS) && packet(data, end / PACKET_BITS)?.frames == 0;
-    if end.is_multiple_of(PACKET_BITS) || (last && end / PACKET_BITS == index) || ends_in_packet_without_frames {
+        end_packet != index && !end.is_multiple_of(PACKET_BITS) && packet(data, end_packet)?.frames == 0;
+    if end.is_multiple_of(PACKET_BITS) || (last && end_packet == index) || ends_in_packet_without_frames {
         // The next frame begins in the next packet of this stream that has one;
         // a packet with none (a frame spans all of it) holds no start.
-        let mut next = (end - 1) / PACKET_BITS + 1 + packet(data, (end - 1) / PACKET_BITS)?.skip as usize;
+        let mut next = last_packet + 1 + packet(data, last_packet)?.skip as usize;
         let mut header = packet(data, next)?;
         while header.frames == 0 {
             next += 1 + header.skip as usize;
@@ -442,6 +468,36 @@ fn log2(v: usize) -> u32 {
 /// The rotations come from [`Rotations`], built once per subframe size, so
 /// a subframe costs no sines or cosines and no allocation.
 fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
+    let m = input.len() / 2;
+    match m {
+        64 => {
+            let mut re = [0f64; 64];
+            let mut im = [0f64; 64];
+            imdct_half_inner(input, out, scale, &mut re, &mut im);
+        }
+        128 => {
+            let mut re = [0f64; 128];
+            let mut im = [0f64; 128];
+            imdct_half_inner(input, out, scale, &mut re, &mut im);
+        }
+        256 => {
+            let mut re = [0f64; 256];
+            let mut im = [0f64; 256];
+            imdct_half_inner(input, out, scale, &mut re, &mut im);
+        }
+        _ => imdct_half_heap(input, out, scale, m),
+    }
+}
+
+#[cold]
+fn imdct_half_heap(input: &[f32], out: &mut [f32], scale: f32, m: usize) {
+    let mut re = vec![0f64; m];
+    let mut im = vec![0f64; m];
+    imdct_half_inner(input, out, scale, &mut re, &mut im);
+}
+
+#[inline(always)]
+fn imdct_half_inner(input: &[f32], out: &mut [f32], scale: f32, re: &mut [f64], im: &mut [f64]) {
     let n = input.len();
     let m = n / 2;
     let built;
@@ -452,15 +508,6 @@ fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
             &built
         }
     };
-    let mut stack = [0f64; FRAME_SAMPLES];
-    let mut heap = Vec::new();
-    let (re, im) = if m <= stack.len() / 2 {
-        stack.split_at_mut(m)
-    } else {
-        heap.resize(2 * m, 0f64);
-        heap.split_at_mut(m)
-    };
-    let im = &mut im[..m];
     // Pre-rotation, each point stored at its bit-reversed place, which is
     // where the FFT's input permutation would move it.
     let pre = rotations
@@ -560,7 +607,32 @@ impl Rotations {
     /// (`exp(-2πi nk/N)`) on points already in bit-reversed order.
     fn butterflies(&self, re: &mut [f64], im: &mut [f64]) {
         let m = re.len().min(im.len());
-        let mut len = 2;
+        if m >= 2 {
+            for (r, i) in re[..m].chunks_exact_mut(2).zip(im[..m].chunks_exact_mut(2)) {
+                let (tr, ti) = (r[1], i[1]);
+                r[1] = r[0] - tr;
+                i[1] = i[0] - ti;
+                r[0] += tr;
+                i[0] += ti;
+            }
+        }
+        if m >= 4 {
+            let (w1r, w1i) = (self.twiddle_re[2], self.twiddle_im[2]);
+            for (r, i) in re[..m].chunks_exact_mut(4).zip(im[..m].chunks_exact_mut(4)) {
+                let (tr0, ti0) = (r[2], i[2]);
+                r[2] = r[0] - tr0;
+                i[2] = i[0] - ti0;
+                r[0] += tr0;
+                i[0] += ti0;
+
+                let (tr1, ti1) = (r[3] * w1r - i[3] * w1i, r[3] * w1i + i[3] * w1r);
+                r[3] = r[1] - tr1;
+                i[3] = i[1] - ti1;
+                r[1] += tr1;
+                i[1] += ti1;
+            }
+        }
+        let mut len = 8;
         while len <= m {
             let half = len / 2;
             let wr = &self.twiddle_re[half - 1..][..half];
@@ -796,9 +868,9 @@ impl Decoder {
         let len = b.read(LENGTH_BITS) as usize;
         let result = self.frame(&mut b, len);
         if result.is_err() {
-            // Whatever the frame held is lost; keep the stream's timing.
+            // Whatever the frame held is lost; keep prior overlap and keep timing intact.
             for c in 0..self.channels {
-                self.ch[c].out = [0.0; FRAME_SAMPLES + FRAME_SAMPLES / 2];
+                self.ch[c].out[FRAME_SAMPLES / 2..].fill(0.0);
             }
         }
         out.reserve(FRAME_SAMPLES * self.channels);
@@ -1354,12 +1426,17 @@ fn windows() -> &'static [Vec<f32>; 3] {
 /// the previous block's tail, the second half the current block's head.
 fn window_overlap(block: &mut [f32], window: &[f32]) {
     let len = block.len() / 2;
-    for k in 0..len {
-        let (i, j) = (k, 2 * len - 1 - k);
-        let (s0, s1) = (block[i], block[2 * len - 1 - k]);
-        let (wi, wj) = (window[i], window[j]);
-        block[i] = s0 * wj - s1 * wi;
-        block[j] = s0 * wi + s1 * wj;
+    let (left, right) = block.split_at_mut(len);
+    let (w_left, w_right) = window.split_at(len);
+    for (((a, b), &wi), &wj) in left
+        .iter_mut()
+        .zip(right.iter_mut().rev())
+        .zip(w_left.iter())
+        .zip(w_right.iter().rev())
+    {
+        let (s0, s1) = (*a, *b);
+        *a = s0 * wj - s1 * wi;
+        *b = s0 * wi + s1 * wj;
     }
 }
 

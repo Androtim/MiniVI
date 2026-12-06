@@ -763,7 +763,9 @@ impl Stream {
         }
         // SAFETY: the title's input in its connection memory.
         let bytes = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
-        let frames: Vec<f32> = match &mut self.decoder {
+        let unconverted_before = converter.input_frames();
+        let before_len = converter.input.len();
+        match &mut self.decoder {
             Some(decoder) => {
                 let mut pcm = vec![0f32; MAX_FRAMES * channels];
                 let Ok(decoded) = decoder.decode(bytes, MAX_FRAMES, &mut pcm) else {
@@ -772,22 +774,29 @@ impl Stream {
                 };
                 let first = (command.first_frame as usize).min(decoded);
                 let count = (decoded - first).min(command.frame_count as usize);
-                pcm[first * channels..(first + count) * channels].to_vec()
+                converter
+                    .input
+                    .extend_from_slice(&pcm[first * channels..(first + count) * channels]);
             }
             None => {
-                let samples: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
-                let count = samples.len() / channels;
+                let chunks = bytes.as_chunks::<4>().0;
+                let count = chunks.len() / channels;
                 if options & DEINTERLEAVED_INPUT != 0 && channels == 2 {
-                    (0..count).flat_map(|i| [samples[i], samples[count + i]]).collect()
+                    converter.input.reserve(count * 2);
+                    for i in 0..count {
+                        converter.input.push(f32::from_le_bytes(chunks[i]));
+                        converter.input.push(f32::from_le_bytes(chunks[count + i]));
+                    }
                 } else {
-                    samples[..count * channels].to_vec()
+                    converter
+                        .input
+                        .extend(chunks[..count * channels].iter().map(|b| f32::from_le_bytes(*b)));
                 }
             }
-        };
-        let unconverted_before = converter.input.len() / channels;
-        converter.input.extend_from_slice(&frames);
+        }
+        let added_frames = (converter.input.len() - before_len) / channels;
         let used = converter.run(command.target_pitch, command.pitch_ramp);
-        let used_here = used.min(unconverted_before + frames.len() / channels);
+        let used_here = used.min(unconverted_before + added_frames);
 
         let deinterleaved = options & DEINTERLEAVED_OUTPUT != 0 && channels == 2;
         let ready = converter.output.len() / channels;
@@ -796,19 +805,21 @@ impl Stream {
         // Room: a deinterleaved output has its second channel at `chunk`.
         let room = output_length as usize / 4;
         give = give.min(if deinterleaved { room.saturating_sub(chunk).min(chunk) } else { room / channels });
-        let out: Vec<f32> = converter.output.drain(..give * channels).collect();
         // SAFETY: inside the title's output buffer of `output_length` bytes
         // (checked against `room` above), written as bytes: it need not be
         // aligned.
         let write = |at: usize, v: f32| unsafe { output.add(at * 4).cast::<[u8; 4]>().write_unaligned(v.to_le_bytes()) };
-        for i in 0..give {
-            if deinterleaved {
-                write(i, out[2 * i]);
-                write(chunk + i, out[2 * i + 1]);
-            } else {
-                for c in 0..channels {
-                    write(i * channels + c, out[i * channels + c]);
-                }
+        if deinterleaved {
+            for i in 0..give {
+                let l = converter.output.pop_front().unwrap_or(0.0);
+                let r = converter.output.pop_front().unwrap_or(0.0);
+                write(i, l);
+                write(chunk + i, r);
+            }
+        } else {
+            for i in 0..give * channels {
+                let v = converter.output.pop_front().unwrap_or(0.0);
+                write(i, v);
             }
         }
         let left = converter.output.len() / channels;
@@ -823,7 +834,7 @@ impl Stream {
             | if left >= chunk { MORE_OUTPUT_AVAILABLE } else { NEED_MORE_INPUT };
         // As u16s: converted frames kept, input frames converted by this
         // command, an internal value, input frames kept unconverted.
-        let kept = (converter.input.len() / channels) as u64;
+        let kept = converter.input_frames() as u64;
         result.state_data = (left as u64).min(0xffff) | (used_here as u64).min(0xffff) << 16 | kept.min(0xffff) << 48;
     }
 }
@@ -843,9 +854,10 @@ struct Converter {
     channels: usize,
     start_pitch: f32,
     pitch: f32,
-    /// Input frames not used up yet (interleaved), and where in them the
-    /// next output frame is read.
+    /// Input samples (interleaved) with `input_head` tracking the read cursor
+    /// so we only compact when the consumed prefix exceeds half the buffer.
     input: Vec<f32>,
+    input_head: usize,
     pos: f64,
     /// Converted frames not given out yet (interleaved).
     output: VecDeque<f32>,
@@ -854,11 +866,42 @@ struct Converter {
 impl Converter {
     fn new(channels: usize, start_pitch: f32) -> Converter {
         let start_pitch = if start_pitch.is_finite() { start_pitch.clamp(*PITCHES.start(), *PITCHES.end()) } else { 1.0 };
-        Converter { channels, start_pitch, pitch: start_pitch, input: Vec::new(), pos: 0.0, output: VecDeque::new() }
+        Converter {
+            channels,
+            start_pitch,
+            pitch: start_pitch,
+            input: Vec::new(),
+            input_head: 0,
+            pos: 0.0,
+            output: VecDeque::new(),
+        }
     }
 
     fn reset(&mut self) {
-        *self = Converter::new(self.channels, self.start_pitch);
+        self.pitch = self.start_pitch;
+        self.input.clear();
+        self.input_head = 0;
+        self.pos = 0.0;
+        self.output.clear();
+    }
+
+    fn input_frames(&self) -> usize {
+        (self.input.len() - self.input_head) / self.channels
+    }
+
+    fn compact_input(&mut self) {
+        if self.input_head == 0 {
+            return;
+        }
+        if self.input_head == self.input.len() {
+            self.input.clear();
+            self.input_head = 0;
+        } else if self.input_head >= self.input.len() / 2 && self.input_head >= 1024 * self.channels {
+            self.input.copy_within(self.input_head.., 0);
+            let rem = self.input.len() - self.input_head;
+            self.input.truncate(rem);
+            self.input_head = 0;
+        }
     }
 
     /// Converts as far as the input reaches (an output frame needs the
@@ -866,14 +909,15 @@ impl Converter {
     // shortcut: linear interpolation, not the hardware's filter.
     fn run(&mut self, target: f32, ramp: f32) -> usize {
         let channels = self.channels;
-        let frames = self.input.len() / channels;
+        let frames = self.input_frames();
         let target = if target.is_finite() { target.clamp(*PITCHES.start(), *PITCHES.end()) } else { self.pitch };
         let ramp = ramp.abs();
+        let input = &self.input[self.input_head..];
         while (self.pos as usize) + 1 < frames {
             let i = self.pos as usize;
             let t = (self.pos - i as f64) as f32;
             for c in 0..channels {
-                let (a, b) = (self.input[i * channels + c], self.input[(i + 1) * channels + c]);
+                let (a, b) = (input[i * channels + c], input[(i + 1) * channels + c]);
                 self.output.push_back(a + (b - a) * t);
             }
             self.pos += f64::from(self.pitch);
@@ -887,7 +931,8 @@ impl Converter {
             };
         }
         let used = (self.pos as usize).min(frames);
-        self.input.drain(..used * channels);
+        self.input_head += used * channels;
+        self.compact_input();
         self.pos -= used as f64;
         used
     }

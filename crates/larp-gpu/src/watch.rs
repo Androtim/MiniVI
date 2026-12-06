@@ -26,6 +26,10 @@ pub(crate) const PAGE: usize = 64 << 10;
 /// The kernel's page, the unit of its answers.
 const KERNEL_PAGE: usize = 4096;
 
+const FOUND_RETAIN: usize = 16_384;
+const FOUND_MAX: usize = AHEAD_MAX * (PAGE / KERNEL_PAGE);
+const FOUND_STALE_ASKS: u32 = 256;
+
 struct Journal {
     /// Numbers the askings; 0 is "never".
     asked: u64,
@@ -33,6 +37,8 @@ struct Journal {
     written: BTreeMap<usize, u64>,
     /// Room for the kernel's answer.
     found: Vec<usize>,
+    /// Consecutive asks since `found` last grew above `FOUND_RETAIN`.
+    found_stale: u32,
     /// Page ranges asked ahead for a submission's refreshes ([`ask_ahead`])
     /// and the asking that did: `writes` answers for a range inside one
     /// from the journal, without another kernel call.
@@ -48,10 +54,35 @@ static JOURNAL: Mutex<Journal> = Mutex::new(Journal {
     asked: 0,
     written: BTreeMap::new(),
     found: Vec::new(),
+    found_stale: 0,
     ahead: Vec::new(),
     ahead_asked: 0,
     kept: false,
 });
+
+fn prepare_found(j: &mut Journal, count: usize) {
+    if j.found.len() < count {
+        j.found.resize(count, 0);
+        j.found_stale = 0;
+    }
+}
+
+fn trim_found(j: &mut Journal) {
+    if j.found.capacity() > FOUND_RETAIN {
+        j.found_stale += 1;
+        if j.found_stale >= FOUND_STALE_ASKS {
+            j.found.truncate(FOUND_RETAIN);
+            j.found.shrink_to(FOUND_RETAIN);
+            j.found_stale = 0;
+        }
+    } else {
+        j.found_stale = 0;
+    }
+    if j.found.len() > FOUND_MAX {
+        j.found.truncate(FOUND_RETAIN);
+        j.found.shrink_to(FOUND_RETAIN);
+    }
+}
 
 /// Ranges of one submission closer than this are asked about together:
 /// walking the pages between them costs less than another kernel call (a
@@ -253,7 +284,7 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
-    j.found.resize(count.max(j.found.len()), 0);
+    prepare_found(j, count);
     let mut granularity = 0;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
@@ -274,6 +305,7 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
     #[cfg(feature = "diagnostics")]
     calls::note(0, first, last, failed);
     if failed {
+        trim_found(j);
         return false;
     }
     #[cfg(feature = "diagnostics")]
@@ -288,6 +320,7 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
         let page = j.found[k] / PAGE;
         j.written.insert(page, now);
     }
+    trim_found(j);
     true
 }
 
@@ -328,7 +361,6 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
         ));
     }
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
-    j.found.resize(count.max(j.found.len()), 0);
     let mut granularity = 0;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
@@ -336,6 +368,8 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     let view = known_view(&guards(), first);
     if view {
         crate::vmcalls::spared();
+    } else {
+        prepare_found(j, count);
     }
     // SAFETY: the answer buffer holds `count` entries.
     let failed = view || crate::vmcalls::timed(
@@ -363,7 +397,13 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
         let written = guard(first * PAGE, last * PAGE);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::GuardUs, guarding.elapsed().as_micros() as u64);
-        written?
+        let Some(written) = written else {
+            if !view {
+                trim_found(j);
+            }
+            return None;
+        };
+        written
     } else {
         Vec::new()
     };
@@ -376,9 +416,19 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     }
     j.asked += 1;
     let now = j.asked;
-    let pages = j.found[..count].iter().map(|&at| at / PAGE).chain(guarded);
-    for page in pages.collect::<Vec<_>>() {
-        j.written.insert(page, now);
+    if !failed {
+        for k in 0..count {
+            let page = j.found[k] / PAGE;
+            j.written.insert(page, now);
+        }
+        trim_found(j);
+    } else {
+        for page in guarded {
+            j.written.insert(page, now);
+        }
+        if !view {
+            trim_found(j);
+        }
     }
     Some((
         now,
