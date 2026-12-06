@@ -329,6 +329,26 @@ fn aspect_viewport_for(buf: [u32; 2], win: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     })
 }
 
+/// Fits the title's 16:9 HUD plane inside a non-16:9 native output without
+/// stretching or cropping (pillarboxed on ultrawide, letterboxed on 16:10).
+fn fit_16_9_hud_viewport(mut vp: D3D12_VIEWPORT, size: [u32; 2]) -> D3D12_VIEWPORT {
+    if size[0] == 0 || size[1] == 0 {
+        return vp;
+    }
+    let lhs = u64::from(size[0]) * 9;
+    let rhs = u64::from(size[1]) * 16;
+    if lhs > rhs {
+        let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
+        vp.TopLeftX += (vp.Width - width) * 0.5;
+        vp.Width = width;
+    } else if lhs < rhs {
+        let height = vp.Height * (size[0] as f32 * 9.0 / 16.0) / size[1] as f32;
+        vp.TopLeftY += (vp.Height - height) * 0.5;
+        vp.Height = height;
+    }
+    vp
+}
+
 pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     static STRETCH: OnceLock<bool> = OnceLock::new();
     if *STRETCH.get_or_init(|| std::env::var("LARP_STRETCH").is_ok_and(|v| v.trim() == "1")) {
@@ -395,10 +415,7 @@ pub(crate) fn record(
         if blend && larp_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1])) {
             let source = plane.GetDesc();
             if source.Height > 0 && source.Width * 9 == u64::from(source.Height) * 16 {
-                // Darner centers legacy UI at its authored aspect inside the scene.
-                let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
-                vp.TopLeftX += (vp.Width - width) * 0.5;
-                vp.Width = width;
+                vp = fit_16_9_hud_viewport(vp, size);
             }
         }
         if !blend && window_viewport.is_some() {
@@ -430,5 +447,40 @@ mod tests {
         let uw = aspect_viewport_for([3840, 2160], [3440, 1440]).unwrap();
         assert_eq!(uw.TopLeftY, 0.0);
         assert!((uw.Width - 2857.67).abs() < 1.0);
+    }
+
+    #[test]
+    fn fit_16_9_hud_viewport_handles_ultrawide_16_10_and_16_9() {
+        let base = |w: u32, h: u32| D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: w as f32,
+            Height: h as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let uw = fit_16_9_hud_viewport(base(3440, 1440), [3440, 1440]);
+        assert_eq!(uw.TopLeftX, 440.0);
+        assert_eq!(uw.TopLeftY, 0.0);
+        assert_eq!(uw.Width, 2560.0);
+        assert_eq!(uw.Height, 1440.0);
+
+        let qhd_plus = fit_16_9_hud_viewport(base(2560, 1600), [2560, 1600]);
+        assert_eq!(qhd_plus.TopLeftX, 0.0);
+        assert_eq!(qhd_plus.TopLeftY, 80.0);
+        assert_eq!(qhd_plus.Width, 2560.0);
+        assert_eq!(qhd_plus.Height, 1440.0);
+
+        let wuxga = fit_16_9_hud_viewport(base(1920, 1200), [1920, 1200]);
+        assert_eq!(wuxga.TopLeftX, 0.0);
+        assert_eq!(wuxga.TopLeftY, 60.0);
+        assert_eq!(wuxga.Width, 1920.0);
+        assert_eq!(wuxga.Height, 1080.0);
+
+        let std_16_9 = fit_16_9_hud_viewport(base(2560, 1440), [2560, 1440]);
+        assert_eq!(std_16_9.TopLeftX, 0.0);
+        assert_eq!(std_16_9.TopLeftY, 0.0);
+        assert_eq!(std_16_9.Width, 2560.0);
+        assert_eq!(std_16_9.Height, 1440.0);
     }
 }

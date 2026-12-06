@@ -73,7 +73,7 @@ unsafe impl Sync for Pending {}
 
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
-        let key = key_of(shaders.iter().map(|s| (s.stage, s.hash.as_str())), graphics.as_deref());
+        let key = key_of_hashed(shaders.iter().map(|s| (s.stage, s.hash.as_str())), graphics.as_deref());
         Pending {
             shaders,
             graphics,
@@ -234,15 +234,28 @@ impl Pending {
 }
 
 /// What identifies a title pipeline across runs: its shaders, by stage and
-/// container hash, and all its graphics state holds.
-pub(crate) fn key_of<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, graphics: Option<&GraphicsState>) -> String {
+/// container hash, and all its graphics state holds (without allocating a
+/// description `String`).
+pub(crate) fn key_of_hashed<'a>(
+    shaders: impl Iterator<Item = (&'a str, &'a str)>,
+    graphics: Option<&GraphicsState>,
+) -> String {
     let mut key = blake3::Hasher::new();
     for (stage, hash) in shaders {
         key.update(stage.as_bytes());
         key.update(hash.as_bytes());
     }
-    key.update(graphics.map(|g| g.describe()).unwrap_or_default().as_bytes());
+    if let Some(g) = graphics {
+        g.hash_description(&mut key);
+    }
     key.finalize().to_hex()[..32].to_owned()
+}
+
+/// What identifies a title pipeline across runs: its shaders, by stage and
+/// container hash, and all its graphics state holds.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn key_of<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, graphics: Option<&GraphicsState>) -> String {
+    key_of_hashed(shaders, graphics)
 }
 
 /// The title's name of a shader (`PS_<name>_<hash>_Wrapped`), as its
@@ -874,6 +887,72 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// keys a previous draw requested. Many pipelines share render targets
 /// with fading draws but never use the mask. A first request for a new
 /// variant is handled by [`ready`], including its usual cache lookup.
+fn flush_listed_batch(
+    batch: &mut Vec<(Pending, bool)>,
+    has_workers: bool,
+    queued: &mut u64,
+    variants: &mut u64,
+) {
+    if batch.is_empty() {
+        return;
+    }
+    let resolved: Vec<Arc<Pending>> = {
+        let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        let map = shared.get_or_insert_with(HashMap::new);
+        let mut out = Vec::with_capacity(batch.len());
+        for (p_new, want_quad) in batch.drain(..) {
+            let p = map.entry(p_new.key.clone()).or_insert_with(|| Arc::new(p_new)).clone();
+            *queued += 1;
+            let quad = if want_quad {
+                let q_new = Pending::quad_of(&p);
+                let q = map.entry(q_new.key.clone()).or_insert_with(|| Arc::new(q_new)).clone();
+                *variants += 1;
+                Some(q)
+            } else {
+                None
+            };
+            out.push(p);
+            if let Some(q) = quad {
+                out.push(q);
+            }
+        }
+        out
+    };
+    let candidates: Vec<Arc<Pending>> = resolved
+        .into_iter()
+        .filter(|p| {
+            !p.warmed.load(Ordering::Relaxed)
+                && super::skipped_shader(&p.shaders).is_none()
+                && !p.shaders.is_empty()
+        })
+        .collect();
+    if !has_workers {
+        for p in candidates {
+            if SHUTDOWN.load(Ordering::Acquire) {
+                break;
+            }
+            start(&p, QUEUED);
+        }
+        return;
+    }
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if SHUTDOWN.load(Ordering::Acquire) {
+        return;
+    }
+    let mut added = 0u64;
+    for p in candidates {
+        if queue.push(&p, QUEUED) == Some(true) {
+            added += 1;
+        }
+    }
+    drop(queue);
+    if added > 0 {
+        let prev = WAITING.fetch_add(added, Ordering::Relaxed);
+        PEAK.fetch_max(prev + added, Ordering::Relaxed);
+        AVAILABLE.notify_all();
+    }
+}
+
 fn listed() {
     if SHUTDOWN.load(Ordering::Acquire) {
         LISTED_QUEUED.store(true, Ordering::Relaxed);
@@ -881,33 +960,60 @@ fn listed() {
     }
     HOLD.store(true, Ordering::Release);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
+        const LISTED_BATCH: usize = 1024;
         let began = Instant::now();
-        let list = super::created::list();
-        let bytes = super::created::container_bytes();
+        let (list, whole, bytes, with_variant) = super::created::load_startup_catalog_with_whole();
         let mut stored = super::created::ListedShaders::new(&bytes);
-        let with_variant = super::created::quads();
+        let has_workers = workers();
+        let mut disk_keys = std::collections::HashSet::with_capacity(list.len());
         let [mut queued, mut variants, mut without_shader] = [0u64; 3];
-        for listed in &list {
-            if SHUTDOWN.load(Ordering::Acquire) {
-                break;
-            }
-            let shaders: Option<Vec<Arc<Shader>>> = listed
-                .shaders
-                .iter()
-                .map(|(stage, hash)| stored.resolve(stage, hash))
-                .collect();
-            let Some(shaders) = shaders else {
-                without_shader += 1;
-                continue;
-            };
-            let p = shared(Pending::new(shaders, listed.graphics()));
-            queue(&p);
-            queued += 1;
-            if p.graphics.is_some() && with_variant.contains(p.key()) {
-                queue(&shared(Pending::quad_of(&p)));
-                variants += 1;
+
+        let mut compute_indices = Vec::new();
+        let mut graphics_indices = Vec::new();
+        for (idx, listed) in list.iter().enumerate() {
+            if matches!(listed.shaders.as_slice(), [("compute", _)]) {
+                compute_indices.push(idx);
+            } else {
+                graphics_indices.push(idx);
             }
         }
+
+        let mut batch = Vec::with_capacity(LISTED_BATCH);
+        'batches: for indices in [&compute_indices, &graphics_indices] {
+            for &idx in indices {
+                if SHUTDOWN.load(Ordering::Acquire) {
+                    break 'batches;
+                }
+                let listed = &list[idx];
+                let shaders: Option<Vec<Arc<Shader>>> = listed
+                    .shaders
+                    .iter()
+                    .map(|(stage, hash)| stored.resolve(stage, hash))
+                    .collect();
+                let Some(shaders) = shaders else {
+                    disk_keys.insert(listed.key());
+                    without_shader += 1;
+                    continue;
+                };
+                let p_new = Pending::new(shaders, listed.graphics());
+                disk_keys.insert(p_new.key.clone());
+                let want_quad = p_new.graphics.is_some() && with_variant.contains(&p_new.key);
+                batch.push((p_new, want_quad));
+                if batch.len() >= LISTED_BATCH {
+                    flush_listed_batch(&mut batch, has_workers, &mut queued, &mut variants);
+                }
+            }
+            flush_listed_batch(&mut batch, has_workers, &mut queued, &mut variants);
+        }
+
+        if super::blobs::dir().is_some() && !SHUTDOWN.load(Ordering::Acquire) {
+            let shader_hashes = stored.shader_hashes();
+            let shaders_whole = stored.whole();
+            drop(stored);
+            drop(bytes);
+            super::created::seed_disk(disk_keys, whole, shader_hashes, shaders_whole, with_variant);
+        }
+
         tracing::info!(
             listed = list.len(),
             queued,
@@ -966,7 +1072,7 @@ fn release_hold() {
 }
 
 fn preload_active() -> bool {
-    std::env::var_os("LARP_PRELOAD").is_some_and(|v| !v.is_empty() && v != "0")
+    preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref())
 }
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
@@ -1695,13 +1801,17 @@ fn leave_out() -> &'static [String] {
 }
 
 fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
-    static KEEP: OnceLock<bool> = OnceLock::new();
-    if *KEEP.get_or_init(|| std::env::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")) {
-        return false;
-    }
-    static IS_AMD: OnceLock<bool> = OnceLock::new();
-    let is_amd = *IS_AMD.get_or_init(|| crate::host::host().is_some_and(|h| h.is_amd()));
-    is_amd && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_AMD_GLASS_PREPASS").ok().as_deref() {
+        Some("1") => Some(false),
+        Some("0") => Some(true),
+        _ => None,
+    });
+    let skip_on_amd = asked.unwrap_or_else(|| {
+        static IS_WINDOWS_AMD: OnceLock<bool> = OnceLock::new();
+        *IS_WINDOWS_AMD.get_or_init(|| !crate::host::on_wine() && crate::host::host().is_some_and(|h| h.is_amd()))
+    });
+    skip_on_amd && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
 }
 
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
@@ -1730,9 +1840,7 @@ fn preload_done(made: u64) {
     {
         std::thread::sleep(Duration::from_millis(10));
     }
-    let flush = Duration::from_secs(
-        std::env::var("LARP_PRELOAD_FLUSH_S").ok().and_then(|s| s.parse().ok()).unwrap_or(10),
-    );
+    let flush = Duration::from_secs(flush_limit_s(std::env::var("LARP_PRELOAD_FLUSH_S").ok().as_deref()));
     super::blobs::flush_and_stop(flush);
     super::blobs::save_created();
     tracing::info!(made, "pipelines: preload done, leaving");
@@ -1751,9 +1859,45 @@ fn preload_done(made: u64) {
     std::process::exit(0);
 }
 
+const PRELOAD_FLUSH_S: u64 = 10;
+
+/// Whether `LARP_PRELOAD`'s value asks for a preload run, which leaves
+/// before any input: only `1` (or `on`, `true`, `yes`), case and
+/// surrounding whitespace ignored. Anything else, empty and `0 ` (cmd
+/// keeps the space in `set LARP_PRELOAD=0 && ...`) among them, is a
+/// normal run.
+fn preload_asked(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// `LARP_PRELOAD_FLUSH_S`'s value in seconds, [`PRELOAD_FLUSH_S`] when unset or not a number.
+fn flush_limit_s(value: Option<&str>) -> u64 {
+    value.and_then(|s| s.trim().parse().ok()).unwrap_or(PRELOAD_FLUSH_S)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preload_runs_only_when_asked_for() {
+        assert!(!preload_asked(None));
+        // `set LARP_PRELOAD=0 && larp ...` in cmd keeps the space before `&&`.
+        for off in ["0", "0 ", " 0", "", " ", "off", "OFF", "false", "no"] {
+            assert!(!preload_asked(Some(off)), "{off:?}");
+        }
+        for on in ["1", " 1 ", "on", "True", "yes"] {
+            assert!(preload_asked(Some(on)), "{on:?}");
+        }
+    }
+
+    #[test]
+    fn flush_limit_reads_a_padded_number() {
+        assert_eq!(flush_limit_s(None), PRELOAD_FLUSH_S);
+        assert_eq!(flush_limit_s(Some("30")), 30);
+        assert_eq!(flush_limit_s(Some("30 ")), 30);
+        assert_eq!(flush_limit_s(Some("soon")), PRELOAD_FLUSH_S);
+    }
 
     #[test]
     fn parse_wait_budget_handles_opt_in_values() {
@@ -2064,5 +2208,26 @@ mod tests {
             assert!(handle.join().unwrap().is_none());
         }
         assert!(hold.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn key_of_hashed_matches_describe_key() {
+        let legacy = |shaders: &[(&str, &str)], g: Option<&GraphicsState>| {
+            let mut h = blake3::Hasher::new();
+            for (stage, hash) in shaders {
+                h.update(stage.as_bytes());
+                h.update(hash.as_bytes());
+            }
+            h.update(g.map(|g| g.describe()).unwrap_or_default().as_bytes());
+            h.finalize().to_hex()[..32].to_owned()
+        };
+        let shaders = [("vertex", "0123456789abcdef"), ("pixel", "fedcba9876543210")];
+        assert_eq!(key_of_hashed(shaders.iter().copied(), None), legacy(&shaders, None));
+        let mut g = GraphicsState::default();
+        g.topology = windows::Win32::Graphics::Direct3D12::D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        assert_eq!(
+            key_of_hashed(shaders.iter().copied(), Some(&g)),
+            legacy(&shaders, Some(&g))
+        );
     }
 }

@@ -79,6 +79,8 @@
     "look.start.ds_triggers.label": "Adaptive Trigger des DualSense",
     "look.start.fixed": "Durch Umgebung oder Befehlszeile festgelegt: hier nicht geändert.",
     "look.start.fixed_by": "Durch {0} festgelegt: die Wahl im Menü wird nicht verwendet.",
+    "look.start.hdr.about": "Aktiviert die native HDR10-Ausgabe. Erfordert ein HDR-fähiges Display und aktiviertes HDR in Windows; wirksam nach einem Neustart des Spiels.",
+    "look.start.hdr.label": "HDR-Ausgabe",
     "look.start.invert_y.about": "Maus nach vorn bewegen blickt nach unten.",
     "look.start.invert_y.label": "Maus-Y-Achse umkehren",
     "look.start.mfg_unlocker.about": "Lädt den Multi-Frame-Generation-Unlocker aus dem Mods-Ordner, für Karten ohne DLSS-Multi-Frame-Generierung.",

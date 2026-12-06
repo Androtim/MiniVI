@@ -180,9 +180,15 @@ pub fn run(
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     if let Some(res) = larp_hle::settings::requested_resolution() {
+        const STOCK_MODES: [(u32, u32); 5] = [
+            (1280, 720),
+            (1664, 936),
+            (1920, 1080),
+            (2560, 1440),
+            (3840, 2160),
+        ];
         let series_s = matches!(console, Console::SeriesS);
-        // Any output wider than 16:9 takes the native ultrawide profile.
-        if u64::from(res.0) * 9 > u64::from(res.1) * 16 {
+        if !STOCK_MODES.contains(&res) {
             // SAFETY: the mapped image is live and no title thread has started.
             unsafe { crate::hooks::ultrawide_output(&hash, image.base(), series_s, res)? };
             let _ = larp_core::NATIVE_OUTPUT.set(res);
@@ -204,7 +210,9 @@ pub fn run(
     if std::env::var("LARP_HW_RT").as_deref() != Ok("0") {
         bvh_builder(&image, &hash)?;
     } else {
-        larp_core::logging::out_line("ray tracing    disabled (LARP_HW_RT=0)");
+        larp_core::logging::out_line(
+            "ray tracing    disabled (LARP_HW_RT=0; ambient fallback active, LARP_AMBIENT=0 disables)",
+        );
     }
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
@@ -608,13 +616,14 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 7] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 8] = [
         ("prompts", "LARP_PROMPTS", |v| match v {
             "xbox" => Some("xbox"),
             "playstation" => Some("playstation"),
             "keys" => Some("keys"),
             _ => None,
         }),
+        ("hdr", "LARP_HDR", |v| (v == "1").then_some("1")),
         ("ds_triggers", "LARP_DS_TRIGGERS", |v| (v == "1").then_some("1")),
         ("mfg_unlocker", "LARP_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
         ("perf_overlay", "LARP_PERF_OVERLAY", |v| (v == "1").then_some("1")),

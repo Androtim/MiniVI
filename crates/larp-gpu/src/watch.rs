@@ -18,7 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
 /// 4 KiB pages fold into it). Finer units made the checks of the world's
@@ -518,32 +518,72 @@ struct Guards {
     hot: BTreeMap<usize, std::time::Instant>,
 }
 
-/// How long a block the title writes again soon after it was guarded is
-/// left open (`LARP_GUARD_HOT=<ms>`; 20 under Wine unless set, off
-/// elsewhere; `0`: off). Ported from the Darner fork (`DARNER_GUARD_HOT`,
-/// commit de5c6f678): a write fault that opens a block within that time of
-/// its guarding makes it rest that long unguarded. Meanwhile every
-/// guarding of a range holding it reports it written (it is not clean), so
-/// its copy takes it at every refresh: no write is missed, with no fault and
-/// no change of protection. Under Wine both cost far more than on Windows
-/// (a fault is a signal, and each protection change waits for Wine's one
-/// lock over the address space); the prologue's streaming makes thousands a
-/// second. Measured there (RTX 5070 Ti, Proton): frames over 70 ms 331 ->
-/// 286 with 20 ms, the frame rate after it unchanged; 50 ms cut as many
-/// but cost 1.4 fps.
-fn hot() -> Option<std::time::Duration> {
-    static HOT: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
-    *HOT.get_or_init(|| {
+/// Smoothed frame interval in microseconds (`note_frame_us`), used for adaptive `LARP_GUARD_HOT`.
+static RECENT_FRAME_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(16_667);
+
+/// Updates the smoothed frame interval (microseconds) for adaptive Wine hot-block rests.
+pub(crate) fn note_frame_us(us: u64) {
+    let sample = us.clamp(1_000, 250_000);
+    let _ = RECENT_FRAME_US.fetch_update(
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+        |old| Some((old * 3 + sample) / 4),
+    );
+}
+
+fn adaptive_hot_ms(frame_ms: f64) -> f64 {
+    (frame_ms * 1.75).clamp(20.0, 200.0)
+}
+
+enum HotPolicy {
+    Off,
+    Fixed(std::time::Duration),
+    Adaptive,
+}
+
+fn hot_policy() -> &'static HotPolicy {
+    static POLICY: OnceLock<HotPolicy> = OnceLock::new();
+    POLICY.get_or_init(|| {
         let given = std::env::var("LARP_GUARD_HOT").ok().and_then(|v| v.trim().parse::<f64>().ok());
-        let ms = match given {
-            Some(ms) => ms,
-            None if crate::host::on_wine() => 20.0,
-            None => 0.0,
-        };
-        let keep = (ms > 0.0 && ms.is_finite()).then(|| std::time::Duration::from_secs_f64(ms.min(10_000.0) / 1000.0));
-        tracing::info!(ms = keep.map_or(0.0, |d| d.as_secs_f64() * 1000.0), "guards: hot blocks rest unguarded");
-        keep
+        match given {
+            Some(ms) if ms > 0.0 && ms.is_finite() => {
+                let keep = std::time::Duration::from_secs_f64(ms.min(10_000.0) / 1000.0);
+                tracing::info!(ms = keep.as_secs_f64() * 1000.0, "guards: hot blocks rest unguarded");
+                HotPolicy::Fixed(keep)
+            }
+            Some(_) => {
+                tracing::info!(ms = 0.0, "guards: hot blocks rest unguarded");
+                HotPolicy::Off
+            }
+            None if crate::host::on_wine() => {
+                tracing::info!(
+                    adaptive = true,
+                    min_ms = 20.0,
+                    max_ms = 200.0,
+                    "guards: hot blocks rest unguarded adaptively by frame time under Wine"
+                );
+                HotPolicy::Adaptive
+            }
+            None => {
+                tracing::info!(ms = 0.0, "guards: hot blocks rest unguarded");
+                HotPolicy::Off
+            }
+        }
     })
+}
+
+/// How long a block the title writes again soon after it was guarded is
+/// left open (`LARP_GUARD_HOT=<ms>`; adaptive `clamp(1.75 * frame_ms, 20, 200)`
+/// under Wine unless set, off elsewhere; `0`: off).
+fn hot() -> Option<std::time::Duration> {
+    match hot_policy() {
+        HotPolicy::Off => None,
+        HotPolicy::Fixed(d) => Some(*d),
+        HotPolicy::Adaptive => {
+            let frame_ms = RECENT_FRAME_US.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0;
+            Some(std::time::Duration::from_secs_f64(adaptive_hot_ms(frame_ms) / 1000.0))
+        }
+    }
 }
 
 static GUARDS: Mutex<Guards> = Mutex::new(Guards {
@@ -1905,5 +1945,17 @@ pub(crate) mod calls {
             total as f64 / frames,
             words.join("; "),
         );
+    }
+}
+
+#[cfg(test)]
+mod adaptive_hot_tests {
+    #[test]
+    fn adaptive_hot_window_scales_and_clamps_by_frame_time() {
+        assert!((super::adaptive_hot_ms(5.0) - 20.0).abs() < 1e-6);
+        assert!((super::adaptive_hot_ms(16.0) - 28.0).abs() < 1e-6);
+        assert!((super::adaptive_hot_ms(33.3) - 58.275).abs() < 1e-6);
+        assert!((super::adaptive_hot_ms(65.0) - 113.75).abs() < 1e-6);
+        assert!((super::adaptive_hot_ms(150.0) - 200.0).abs() < 1e-6);
     }
 }

@@ -178,6 +178,31 @@ Upstream Foundations & Attributions
    - Contribution: Per-run `LARP_SET_<KEY>` environment overrides for title
      field settings (`crates/larp-hle/src/settings.rs`).
 
+9. VIctory Community RT-Off Ambient Fallback Authors
+   - License: GPL-3.0-or-later
+   - Repositories / References: `beloooo` (`VIctory-Belobug-AMD`),
+     `lobomfz/VIctory-xmem` (PR #186), `ReTerryDavis/ReVIctory` (commit
+     `40b5f9c`), `HUAXIANs/VIctory-RTX`, `VIctory-7900XTX`
+   - Contribution: Clean-room compute indirect lighting, specular ray-miss,
+     stencil-aware resolve, volumetric air, and translucent volume (`alpha`)
+     fallback (`crates/larp-gpu/src/ambient.rs`) for `LARP_HW_RT=0` and
+     non-DXR GPUs, adapted to v2.0 enhanced barriers and descriptor tables.
+
+10. gamingwithhomie/larp (PR #755, #779, #1036, #1040, #1041, #1055, #1056, #1057)
+    - License: GPL-3.0-or-later
+    - Repository: https://github.com/gamingwithhomie/larp
+    - Contribution: Surgical runtime and startup optimizations re-applied
+      for v2.0 — scoped HW RT UAV barriers, adaptive Wine `LARP_GUARD_HOT`,
+      Wine/AMD prepass & sparse defaults (#755); `record_plane_pass` state
+      hoisting (#1041); truthy `LARP_PRELOAD` and trimmed `LARP_PRELOAD_FLUSH_S`
+      (#1036); `nv-profile` `-137` elevation hint (#1055); native `16:10`
+      modes and 16:9 HUD viewport letterboxing (#1057); `F1` / `F10` HDR
+      toggle (#1040); and zero-shader-cache startup fast paths (`Host::root_signatures`,
+      `Translated::plan`, `program_store_flags`, `GraphicsState::hash_description`,
+      `rect_gs_cache`, `ListedShaders` parallel hashing & `seed_disk`,
+      compute-first `flush_listed_batch`, `known_on_disk` O(1) PSO index,
+      and 4-shard lazy-dir PSO writer in `blobs.rs`) (#779, #1056).
+
 Third-Party Code Included in Source Tree
 ----------------------------------------
 

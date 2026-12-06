@@ -4126,6 +4126,9 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
+        if self.sky_miss_left_out(p) {
+            return;
+        }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
@@ -4167,6 +4170,474 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
+            && crate::ambient::on()
+            && self.ambient(list, p, role)
+        {
+            self.host_compute_lost();
+        }
+    }
+
+    /// Which surfaces a dispatch of the reflections miss program (`CS_RayMiss`)
+    /// targets: its first root constant (`MISS_OPAQUE`, `MISS_ALPHA`, then water),
+    /// or `u32::MAX` if unknown.
+    fn miss_layer(&self, p: &HostPipeline) -> u32 {
+        p.stages
+            .first()
+            .map(|s| s.translated())
+            .and_then(|t| t.used.iter().find(|u| u.root == RootType::Constants))
+            .and_then(|u| match self.roots_ref(true).get(usize::from(u.slot)) {
+                Some(Root::Constants(c)) => c.first().copied(),
+                _ => None,
+            })
+            .unwrap_or(u32::MAX)
+    }
+
+    /// Leaves out `CS_RayMiss` for opaque and transparent surfaces unless
+    /// `LARP_RAYMISS_SKIP=0`, hardware ray tracing is active, or
+    /// `LARP_AMBIENT_SPECULAR` handles reflection miss light: without built RT
+    /// structures almost every unresolved screen-space ray misses into `CS_RayMiss`
+    /// and receives bright sky light, producing frosted white/blue grain on indoor
+    /// floors at grazing angles. Water keeps `CS_RayMiss`.
+    fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
+        static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let skip_enabled = *SKIP.get_or_init(|| std::env::var_os("LARP_RAYMISS_SKIP").is_none_or(|v| v != "0"));
+        sky_miss_should_skip(
+            skip_enabled,
+            crate::rt::active(),
+            crate::ambient::specular_on(),
+            p.stages.first().and_then(|s| s.shader.ambient),
+            self.miss_layer(p),
+        )
+    }
+
+    /// Resolves a GPU descriptor handle in `host` for `(slot, offset)` in the
+    /// current compute root table (`table`): first reuses the built table list in
+    /// `table_slots` / `persistent` (`Built::words`), then tries a staged record
+    /// (`stage::take`), and finally allocates a per-list held slot reclaimed by
+    /// `HostHeap::release()`.
+    #[allow(clippy::too_many_arguments)]
+    fn ambient_table_handle(
+        &mut self,
+        heap_key: usize,
+        host: &crate::descriptor::host::HostHeap,
+        staged_here: bool,
+        slot: u8,
+        offset: u32,
+        table: u64,
+        view: &View,
+    ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+        if offset.is_multiple_of(8)
+            && let Some(built) = self.table_slots[1]
+                .get(usize::from(slot))
+                .filter(|s| s.table == table)
+                .and_then(|s| match s.described {
+                    Described::Transient(_) => Some(&*s.built),
+                    Described::Persistent(i) => self.persistent.get(&i).map(|b| &**b),
+                    Described::None => None,
+                })
+            && built.made
+        {
+            let k = (offset / 8) as usize;
+            if let Some(&word) = built.words.get(k)
+                && let Some(&at_i) = built.at.get(k)
+                && at_i > 0
+                && let Some(&meta) = built.entries.get(usize::from(at_i - 1))
+                && built.records.get(usize::from(at_i - 1)).is_some_and(Option::is_some)
+                && (meta & BYTES) == 0
+                && matches!(Own::of(meta), Own::None | Own::View)
+            {
+                let handle = host.gpu_handle(word);
+                if handle.ptr != 0 {
+                    return Some(handle);
+                }
+            }
+        }
+        let slot_handle = table + u64::from(offset) * 4;
+        if staged_here {
+            let _ = self.live.begin();
+            if let Some(rec) = crate::descriptor::staged_record(slot_handle)
+                && let crate::descriptor::stage::Got::Staged(taken) =
+                    crate::descriptor::stage::take(&rec, &self.live)
+            {
+                let handle = host.gpu_handle(taken.index());
+                if handle.ptr != 0 {
+                    return Some(handle);
+                }
+            }
+        }
+        let idx = self.single(heap_key, host)?;
+        if let Some(res) = host.make_held(idx, view) {
+            self.held.push(HeldResource(res));
+        }
+        let handle = host.gpu_handle(idx);
+        (handle.ptr != 0).then_some(handle)
+    }
+
+    /// The stand-in for the indirect light after a dispatch of `p`
+    /// (`crate::ambient`). Whether it recorded anything.
+    fn ambient(&mut self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
+        use crate::ambient::{AIR, ALPHA, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
+        let Some(t) = p.stages.first().map(|s| s.translated()) else {
+            return false;
+        };
+        // Which surfaces the miss program's rays are of (its first root
+        // constant): water's reflections are left as they are (the depth
+        // here is of what lies under it).
+        let layer = match role {
+            Role::Miss => self.miss_layer(p),
+            _ => 0,
+        };
+        // Alpha reflections are enabled unless `LARP_AMBIENT_SPECULAR_ALPHA=0`.
+        let alpha_too = !std::env::var("LARP_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "0");
+        if role == Role::Miss
+            && !(layer == crate::ambient::MISS_OPAQUE || (alpha_too && layer == crate::ambient::MISS_ALPHA))
+        {
+            crate::ambient::note_miss(MissNote::Water);
+            return false;
+        }
+        let Some(title_heap) = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This))
+        else {
+            return false;
+        };
+        let Some(host_heap) = title_heap.host() else {
+            return false;
+        };
+        let heap_key = std::ptr::from_ref(title_heap) as usize;
+        let staged_here = crate::descriptor::stage::region_in(&host_heap.heap);
+        let inspect_entry = |kind: ResourceType, (slot, offset): (u8, u32)| {
+            t.used.iter().find(|u| {
+                u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
+            })?;
+            let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                return None;
+            };
+            let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
+            let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+            let resource = match view {
+                View::Shader(r, _) | View::Unordered(r, ..) => r,
+                _ => return None,
+            };
+            let host_res = crate::resource::host_resource(resource as This)?;
+            // SAFETY: a live resource.
+            let desc = unsafe { host_res.GetDesc() };
+            Some((desc, slot, offset, table, resource, view))
+        };
+        let at = match role {
+            Role::Resolve => LIGHT,
+            Role::Radiance => RADIANCE,
+            Role::Air => AIR,
+            Role::Alpha => ALPHA,
+            Role::Miss => MISS_LIGHT,
+        };
+        // A depth-stencil texture's view of its stencil plane (formats
+        // X32_TYPELESS_G8X24_UINT, X24_TYPELESS_G8_UINT, or a 2D view of plane
+        // 1) is no depth: the estimate made of it puts every point far away
+        // with its normal to the camera.
+        fn stencil_view(view: Option<View>) -> bool {
+            let view = view.map(|v| crate::descriptor::host::placed_texture(&v).unwrap_or(v));
+            match view {
+                Some(View::Shader(_, Some(d))) => {
+                    matches!(crate::resource::pc_format(d[0]), 22 | 47) || (d[1] == 4 && d[6] == 1)
+                }
+                _ => false,
+            }
+        }
+        let stencil_at = |(slot, offset): (u8, u32)| {
+            let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                return false;
+            };
+            stencil_view(crate::descriptor::view(table + u64::from(offset) * 4))
+        };
+        let depth_like = |d: &D3D12_RESOURCE_DESC| {
+            use windows::Win32::Graphics::Dxgi::Common::{
+                DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+                DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS,
+            };
+            d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                && matches!(
+                    d.Format,
+                    DXGI_FORMAT_R32_TYPELESS
+                        | DXGI_FORMAT_D32_FLOAT
+                        | DXGI_FORMAT_R32G8X24_TYPELESS
+                        | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+                        | DXGI_FORMAT_R24G8_TYPELESS
+                        | DXGI_FORMAT_D24_UNORM_S8_UINT
+                )
+        };
+        let scan = |kind: ResourceType, fits: &dyn Fn(&D3D12_RESOURCE_DESC) -> bool| {
+            t.used
+                .iter()
+                .filter(|u| u.kind == kind && u.root == RootType::Table)
+                .filter(|u| kind != ResourceType::Srv || !stencil_at((u.slot, u.table_offset_dwords)))
+                .filter_map(|u| inspect_entry(kind, (u.slot, u.table_offset_dwords)))
+                .find(|(desc, ..)| fits(desc))
+        };
+        let image_cand = match role {
+            Role::Miss => inspect_entry(ResourceType::Uav, at).or_else(|| {
+                scan(ResourceType::Uav, &|d| {
+                    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == 26
+                })
+            }),
+            _ => inspect_entry(ResourceType::Uav, at),
+        };
+        let image_size = image_cand.as_ref().map(|(d, ..)| (d.Width, d.Height));
+        let usual_depth = |at: (u8, u32)| {
+            if stencil_at(at) {
+                static STENCIL: AtomicU64 = AtomicU64::new(0);
+                if STENCIL.fetch_add(1, Ordering::Relaxed) == 0 {
+                    tracing::info!(?role, ?at, "stand-in: the depth place names a stencil plane; another depth view of the tables is taken (counted once)");
+                }
+                None
+            } else {
+                inspect_entry(ResourceType::Srv, at)
+            }
+        };
+        let depth_cand = match role {
+            Role::Resolve => usual_depth(DEPTH).or_else(|| {
+                scan(ResourceType::Srv, &|d| depth_like(d) && image_size == Some((d.Width, d.Height)))
+            }),
+            Role::Miss => usual_depth(MISS_DEPTH)
+                .filter(|(d, ..)| {
+                    image_size.is_some_and(|(w, h)| {
+                        d.Width.abs_diff(w * 2) <= 1 && u64::from(d.Height).abs_diff(u64::from(h) * 2) <= 1
+                    })
+                })
+                .or_else(|| {
+                    scan(ResourceType::Srv, &|d| {
+                        use windows::Win32::Graphics::Dxgi::Common::{
+                            DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32_TYPELESS,
+                            DXGI_FORMAT_R32G8X24_TYPELESS,
+                        };
+                        depth_like(d)
+                            && matches!(
+                                d.Format,
+                                DXGI_FORMAT_R32_TYPELESS
+                                    | DXGI_FORMAT_D32_FLOAT
+                                    | DXGI_FORMAT_R32G8X24_TYPELESS
+                                    | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+                            )
+                            && image_size.is_some_and(|(w, h)| {
+                                d.Width.abs_diff(w * 2) <= 1 && u64::from(d.Height).abs_diff(u64::from(h) * 2) <= 1
+                            })
+                    })
+                })
+                .or_else(|| {
+                    // Cutscenes and some variants hold scene depth in table 0 outside the slots `t.used` names.
+                    use windows::Win32::Graphics::Dxgi::Common::{
+                        DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32_TYPELESS,
+                        DXGI_FORMAT_R32G8X24_TYPELESS,
+                    };
+                    let (w, h) = image_size?;
+                    let &Root::Table(table) = self.roots_ref(true).first()? else { return None };
+                    let mut plain = None;
+                    for offset in (0..1600u32).step_by(8) {
+                        let Some(raw_view) = crate::descriptor::view(table + u64::from(offset) * 4) else { continue };
+                        if stencil_view(Some(raw_view.clone())) {
+                            continue;
+                        }
+                        let view = crate::descriptor::host::placed_texture(&raw_view).unwrap_or(raw_view);
+                        let View::Shader(resource, _) = view else { continue };
+                        let Some(host_res) = crate::resource::host_resource(resource as This) else { continue };
+                        // SAFETY: a live resource.
+                        let d = unsafe { host_res.GetDesc() };
+                        let fits = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                            && d.Width.abs_diff(w * 2) <= 1
+                            && u64::from(d.Height).abs_diff(u64::from(h) * 2) <= 1;
+                        if !fits {
+                            continue;
+                        }
+                        let cand = (d, 0u8, offset, table, resource, view);
+                        match d.Format {
+                            DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT => {
+                                static WIDE: AtomicU64 = AtomicU64::new(0);
+                                if WIDE.fetch_add(1, Ordering::Relaxed) == 0 {
+                                    tracing::info!(offset, "reflections stand-in: the picture's depth taken from the frame's table, a place the miss program does not read (counted once)");
+                                }
+                                return Some(cand);
+                            }
+                            DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_D32_FLOAT if plain.is_none() => plain = Some(cand),
+                            _ => {}
+                        }
+                    }
+                    plain
+                }),
+            Role::Radiance | Role::Air | Role::Alpha => None,
+        };
+        let depth_res = depth_cand.as_ref().map(|(_, _, _, _, resource, _)| *resource);
+        let miss_held = if role == Role::Miss && (image_cand.is_none() || depth_cand.is_none()) {
+            // Once per program: what its tables hold, so one run names
+            // the place of the rays' image and of the depth.
+            static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if seen.len() < 16 && !seen.contains(&p.name) {
+                seen.push(p.name.clone());
+                let held: Vec<String> = t
+                    .used
+                    .iter()
+                    .filter(|u| u.root == RootType::Table && matches!(u.kind, ResourceType::Uav | ResourceType::Srv))
+                    .map(|u| {
+                        let at = (u.slot, u.table_offset_dwords);
+                        match inspect_entry(u.kind, at) {
+                            Some((d, ..)) => format!(
+                                "{:?}{:?} {}x{} f{} dim{}{}",
+                                u.kind,
+                                at,
+                                d.Width,
+                                d.Height,
+                                d.Format.0,
+                                d.Dimension.0,
+                                if stencil_at(at) { " stencil" } else { "" }
+                            ),
+                            None => format!("{:?}{:?} -", u.kind, at),
+                        }
+                    })
+                    .collect();
+                Some(held.join("; "))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        // Locate a matching scene stencil plane (`Texture2D<uint2>`) for
+        // stencil-aware `place_stencil`/`gather_stencil` passes (`Role::Resolve`),
+        // preferring the view whose underlying resource matches `depth_res`.
+        // Adapted from `ReTerryDavis/ReVIctory` (`cac3d3c`, GPL-3.0).
+        let stencil_cand = if role == Role::Resolve
+            && let Some((of, ..)) = &image_cand
+            && let Some((seen, ..)) = &depth_cand
+            && of.Format.0 == 42
+            && (seen.Width, seen.Height) == (of.Width, of.Height)
+            && of.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D
+        {
+            let resolve_stencil_at = |(slot, offset): (u8, u32)| {
+                let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                    return false;
+                };
+                is_resolve_stencil_view(crate::descriptor::view(table + u64::from(offset) * 4).as_ref())
+            };
+            let used_matching: Vec<_> = t
+                .used
+                .iter()
+                .filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table)
+                .filter(|u| resolve_stencil_at((u.slot, u.table_offset_dwords)))
+                .filter_map(|u| inspect_entry(ResourceType::Srv, (u.slot, u.table_offset_dwords)))
+                .filter(|(d, ..)| is_resolve_stencil_resource(d, seen.Width, seen.Height))
+                .collect();
+            used_matching
+                .iter()
+                .find(|(_, _, _, _, res, _)| Some(*res) == depth_res)
+                .or_else(|| used_matching.first())
+                .cloned()
+                .or_else(|| {
+                    let &Root::Table(table) = self.roots_ref(true).first()? else { return None };
+                    let mut fallback = None;
+                    for offset in (0..1600u32).step_by(8) {
+                        let slot_handle = table + u64::from(offset) * 4;
+                        let Some(raw_view) = crate::descriptor::view(slot_handle) else { continue };
+                        if !is_resolve_stencil_view(Some(&raw_view)) {
+                            continue;
+                        }
+                        let view = crate::descriptor::host::placed_texture(&raw_view).unwrap_or(raw_view);
+                        let View::Shader(resource, _) = view else { continue };
+                        let Some(host_res) = crate::resource::host_resource(resource as This) else { continue };
+                        // SAFETY: a live resource.
+                        let d = unsafe { host_res.GetDesc() };
+                        if !is_resolve_stencil_resource(&d, seen.Width, seen.Height) {
+                            continue;
+                        }
+                        let cand = (d, 0u8, offset, table, resource, view);
+                        if Some(resource) == depth_res {
+                            return Some(cand);
+                        }
+                        if fallback.is_none() {
+                            fallback = Some(cand);
+                        }
+                    }
+                    fallback
+                })
+        } else {
+            None
+        };
+        let image = image_cand.and_then(|(d, slot, offset, table, _, view)| {
+            let h = self.ambient_table_handle(heap_key, host_heap, staged_here, slot, offset, table, &view)?;
+            Some((d, h))
+        });
+        let depth = match role {
+            Role::Radiance | Role::Air | Role::Alpha => image,
+            Role::Resolve | Role::Miss => depth_cand.and_then(|(d, slot, offset, table, _, view)| {
+                let h = self.ambient_table_handle(heap_key, host_heap, staged_here, slot, offset, table, &view)?;
+                Some((d, h))
+            }),
+        };
+        let without_depth = |of: &D3D12_RESOURCE_DESC, image: D3D12_GPU_DESCRIPTOR_HANDLE| {
+            role == Role::Miss
+                && of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                && of.Format.0 == 26
+                && crate::ambient::without_depth(list, image, [of.Width as u32, of.Height])
+        };
+        let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
+            once!(?role, "no stand-in for the indirect light: other tables");
+            let bound = image.is_some_and(|(of, image)| without_depth(&of, image));
+            if role == Role::Miss {
+                crate::ambient::note_miss(if bound { MissNote::Bound } else { MissNote::NotReady });
+                if let Some(tables) = miss_held {
+                    tracing::info!(program = %p.name, tables = %tables, "reflections stand-in: a miss program whose rays' image or depth was not found");
+                }
+            }
+            return bound;
+        };
+        // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
+        let format = if role == Role::Resolve { 42 } else { 26 };
+        let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        // The miss program's image is of half the picture's size, its depth
+        // (32-bit) of the whole.
+        let sizes = match role {
+            Role::Miss => {
+                use windows::Win32::Graphics::Dxgi::Common::{
+                    DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32_FLOAT,
+                    DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS,
+                };
+                matches!(
+                    seen.Format,
+                    DXGI_FORMAT_R32_TYPELESS
+                        | DXGI_FORMAT_R32_FLOAT
+                        | DXGI_FORMAT_D32_FLOAT
+                        | DXGI_FORMAT_R32G8X24_TYPELESS
+                        | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+                ) && seen.Width >= of.Width
+                    && seen.Height >= of.Height
+                    && seen.Width <= of.Width * 4
+            }
+            _ => (seen.Width, seen.Height) == (of.Width, of.Height),
+        };
+        if of.Format.0 != format || !sizes || volume != matches!(role, Role::Air | Role::Alpha) {
+            once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
+            if without_depth(&of, image) {
+                crate::ambient::note_miss(MissNote::Bound);
+                return true;
+            }
+            if role == Role::Miss {
+                crate::ambient::note_miss(MissNote::NotReady);
+            }
+            return false;
+        }
+        let stencil = stencil_cand.and_then(|(_, slot, offset, table, _, view)| {
+            self.ambient_table_handle(heap_key, host_heap, staged_here, slot, offset, table, &view)
+        });
+        let ran = crate::ambient::after(list, role, &Views {
+            image,
+            depth,
+            stencil,
+            size: [of.Width as u32, of.Height],
+            slices: u32::from(of.DepthOrArraySize),
+            depth_size: [seen.Width as u32, seen.Height],
+        });
+        if ran && role == Role::Miss {
+            crate::ambient::note_miss(MissNote::Ran(layer));
+        }
+        ran
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -6686,6 +7157,10 @@ impl State {
             ));
             return false;
         }
+        if kind == DISPATCH && self.sky_miss_left_out(p) {
+            once!("reflections' miss program left out for opaque and transparent surfaces (LARP_RAYMISS_SKIP=0 disables)");
+            return false;
+        }
         if stride == 0 {
             why("zero command stride");
             return false;
@@ -6870,6 +7345,17 @@ impl State {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
+            && ambient_indirect_eligible(
+                kind == DISPATCH,
+                role,
+                crate::ambient::on(),
+                crate::ambient::alpha_on(),
+            )
+            && self.ambient(list, p, role)
+        {
+            self.host_compute_lost();
         }
         true
     }
@@ -7582,5 +8068,162 @@ mod heap_pick_cleanup_tests {
         prune_stale_whole(&mut whole, 25);
         assert_eq!(whole.len(), 1);
         assert_eq!(whole.get(&999), Some(&25));
+    }
+}
+
+fn ambient_indirect_eligible(
+    is_dispatch: bool,
+    role: crate::ambient::Role,
+    ambient_on: bool,
+    alpha_on: bool,
+) -> bool {
+    is_dispatch
+        && ambient_on
+        && match role {
+            crate::ambient::Role::Miss => true,
+            crate::ambient::Role::Alpha => alpha_on,
+            _ => false,
+        }
+}
+
+fn sky_miss_should_skip(
+    skip_enabled: bool,
+    rt_active: bool,
+    specular_on: bool,
+    role: Option<crate::ambient::Role>,
+    layer: u32,
+) -> bool {
+    skip_enabled
+        && !rt_active
+        && !specular_on
+        && role == Some(crate::ambient::Role::Miss)
+        && matches!(layer, crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+}
+
+/// Strict inclusion predicate for `Role::Resolve` scene stencil SRVs
+/// (`Texture2D<uint2>`): requires a 2D texture SRV (`ViewDimension == TEXTURE2D`)
+/// whose PC format is a stencil-plane format (`X32_TYPELESS_G8X24_UINT` = 22 or
+/// `X24_TYPELESS_G8_UINT` = 47).
+fn is_resolve_stencil_view(view: Option<&View>) -> bool {
+    let resolved = view.map(|v| crate::descriptor::host::placed_texture(v).unwrap_or_else(|| v.clone()));
+    match resolved {
+        Some(View::Shader(_, Some(d))) => {
+            d[1] == 4 && matches!(crate::resource::pc_format(d[0]), 22 | 47)
+        }
+        _ => false,
+    }
+}
+
+/// Strict host-resource predicate for `Role::Resolve` scene stencil targets:
+/// non-MSAA 2D depth-stencil texture matching the depth buffer's dimensions.
+fn is_resolve_stencil_resource(d: &D3D12_RESOURCE_DESC, width: u64, height: u32) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+        DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS,
+    };
+    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && d.SampleDesc.Count == 1
+        && d.Width == width
+        && d.Height == height
+        && matches!(
+            d.Format,
+            DXGI_FORMAT_R32G8X24_TYPELESS
+                | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+                | DXGI_FORMAT_R24G8_TYPELESS
+                | DXGI_FORMAT_D24_UNORM_S8_UINT
+        )
+}
+
+#[cfg(test)]
+mod ambient_draw_tests {
+    use super::*;
+
+    #[test]
+    fn sky_miss_skip_respects_rt_specular_and_kill_switch() {
+        use crate::ambient::{MISS_ALPHA, MISS_OPAQUE, Role};
+        let water = 2u32;
+        assert!(sky_miss_should_skip(true, false, false, Some(Role::Miss), MISS_OPAQUE));
+        assert!(sky_miss_should_skip(true, false, false, Some(Role::Miss), MISS_ALPHA));
+        assert!(!sky_miss_should_skip(true, false, false, Some(Role::Miss), water));
+        assert!(!sky_miss_should_skip(true, true, false, Some(Role::Miss), MISS_OPAQUE));
+        assert!(!sky_miss_should_skip(true, false, true, Some(Role::Miss), MISS_OPAQUE));
+        assert!(!sky_miss_should_skip(false, false, false, Some(Role::Miss), MISS_OPAQUE));
+        assert!(!sky_miss_should_skip(true, false, false, Some(Role::Resolve), MISS_OPAQUE));
+    }
+
+    #[test]
+    fn ambient_indirect_eligibility_covers_miss_and_alpha() {
+        use crate::ambient::Role;
+        assert!(ambient_indirect_eligible(true, Role::Miss, true, false));
+        assert!(ambient_indirect_eligible(true, Role::Alpha, true, true));
+        assert!(!ambient_indirect_eligible(true, Role::Alpha, true, false));
+        assert!(!ambient_indirect_eligible(false, Role::Alpha, true, true));
+        assert!(!ambient_indirect_eligible(true, Role::Alpha, false, true));
+        assert!(!ambient_indirect_eligible(true, Role::Resolve, true, true));
+    }
+
+    #[test]
+    fn resolve_stencil_view_and_resource_predicates_are_strict() {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+            DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS,
+            DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
+
+        for fmt in [22u32, 47, 120] {
+            let mut d = [0u32; 10];
+            d[0] = fmt;
+            d[1] = 4; // D3D12_SRV_DIMENSION_TEXTURE2D
+            assert!(is_resolve_stencil_view(Some(&View::Shader(0x1000, Some(d)))));
+        }
+
+        let mut plane1_non_stencil = [0u32; 10];
+        plane1_non_stencil[0] = 28; // R8G8B8A8_UNORM
+        plane1_non_stencil[1] = 4; // TEXTURE2D
+        plane1_non_stencil[6] = 1; // PlaneSlice = 1
+        assert!(!is_resolve_stencil_view(Some(&View::Shader(0x1000, Some(plane1_non_stencil)))));
+
+        for dim in [1u32, 2, 3, 5, 6, 8] {
+            let mut d = [0u32; 10];
+            d[0] = 22;
+            d[1] = dim;
+            assert!(!is_resolve_stencil_view(Some(&View::Shader(0x1000, Some(d)))));
+        }
+
+        assert!(!is_resolve_stencil_view(Some(&View::Shader(0x1000, None))));
+        assert!(!is_resolve_stencil_view(Some(&View::Unordered(0x1000, 0, None))));
+        assert!(!is_resolve_stencil_view(None));
+
+        let make_desc = |dim, width, height, samples, format| D3D12_RESOURCE_DESC {
+            Dimension: dim,
+            Width: width,
+            Height: height,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: samples, Quality: 0 },
+            Format: format,
+            ..Default::default()
+        };
+        for fmt in [
+            DXGI_FORMAT_R32G8X24_TYPELESS,
+            DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+            DXGI_FORMAT_R24G8_TYPELESS,
+            DXGI_FORMAT_D24_UNORM_S8_UINT,
+        ] {
+            let ok = make_desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1920, 1080, 1, fmt);
+            assert!(is_resolve_stencil_resource(&ok, 1920, 1080));
+        }
+
+        let msaa = make_desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1920, 1080, 4, DXGI_FORMAT_R32G8X24_TYPELESS);
+        assert!(!is_resolve_stencil_resource(&msaa, 1920, 1080));
+
+        let wrong_size = make_desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 960, 540, 1, DXGI_FORMAT_R32G8X24_TYPELESS);
+        assert!(!is_resolve_stencil_resource(&wrong_size, 1920, 1080));
+
+        let tex3d = make_desc(D3D12_RESOURCE_DIMENSION_TEXTURE3D, 1920, 1080, 1, DXGI_FORMAT_R32G8X24_TYPELESS);
+        assert!(!is_resolve_stencil_resource(&tex3d, 1920, 1080));
+
+        for bad_fmt in [DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM] {
+            let bad = make_desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1920, 1080, 1, bad_fmt);
+            assert!(!is_resolve_stencil_resource(&bad, 1920, 1080));
+        }
     }
 }
