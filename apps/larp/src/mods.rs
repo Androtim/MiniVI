@@ -10,12 +10,17 @@
 //!   log and the run summary say which `winmm.dll` was loaded and from where).
 //! - `LARP_HOST_NAME=<file name>` (`host_name`): the main module goes by that name while all of
 //!   the above load, for mods that only start in a host program they know.
+//! - Hosted start: once the title is mapped and before its code runs, every loaded mod and every
+//!   DLL in `LARP_LOAD_DLLS` / `VICTORY_LOAD_DLLS` (`;`-separated) that exports
+//!   `victory_on_title_mapped` gets the mapped image (unless `LARP_NO_MODS=1`).
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static MFG_LOADED: AtomicBool = AtomicBool::new(false);
+static LOADED_MODS: Mutex<Vec<(PathBuf, usize)>> = Mutex::new(Vec::new());
 
 #[allow(dead_code)]
 pub fn mfg_loaded() -> bool {
@@ -23,7 +28,7 @@ pub fn mfg_loaded() -> bool {
 }
 
 #[cfg(windows)]
-fn load_library(path: &Path) -> Result<(), u32> {
+fn load_library(path: &Path) -> Result<usize, u32> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
@@ -34,12 +39,12 @@ fn load_library(path: &Path) -> Result<(), u32> {
     if handle.is_null() {
         Err(unsafe { GetLastError() })
     } else {
-        Ok(())
+        Ok(handle as usize)
     }
 }
 
 #[cfg(not(windows))]
-fn load_library(_path: &Path) -> Result<(), u32> {
+fn load_library(_path: &Path) -> Result<usize, u32> {
     Err(0)
 }
 
@@ -88,7 +93,7 @@ pub fn load_mfg() {
         return;
     };
     match load_library(&dll) {
-        Ok(()) => {
+        Ok(_) => {
             MFG_LOADED.store(true, Ordering::Relaxed);
             tracing::info!(path = %dll.display(), "MFG Unlocker loaded (Backspace opens its menu)");
             eprintln!("MFG Unlocker loaded ({}). Backspace opens its menu.", dll.display());
@@ -151,9 +156,10 @@ pub fn load_mods() {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         match load_library(&dll) {
-            Ok(()) => {
+            Ok(module) => {
                 tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded");
                 eprintln!("Mod {name} loaded ({}).", dll.display());
+                LOADED_MODS.lock().unwrap_or_else(|e| e.into_inner()).push((dll, module));
             }
             Err(code) => {
                 tracing::warn!(mod_name = %name, path = %dll.display(), error = code, "mod failed to load");
@@ -226,3 +232,82 @@ fn load_winmm(host_name: Option<&str>) {
 
 #[cfg(not(windows))]
 fn load_winmm(_host_name: Option<&str>) {}
+
+/// The title image as handed to `victory_on_title_mapped` (host extension ABI, version 1).
+#[repr(C)]
+struct TitleInfo {
+    struct_size: u32,
+    version: u32,
+    image_base: *mut core::ffi::c_void,
+    image_size: u64,
+    exe_path: *const u16,
+}
+
+type TitleMapped = unsafe extern "C" fn(*const TitleInfo) -> i32;
+
+#[cfg(windows)]
+fn extra_host_dlls() -> Vec<PathBuf> {
+    ["LARP_LOAD_DLLS", "VICTORY_LOAD_DLLS"]
+        .into_iter()
+        .filter_map(|var| std::env::var(var).ok())
+        .flat_map(|list| {
+            list.split(';')
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from)
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// Gives the mapped title image to every mod or host DLL that exports `victory_on_title_mapped`,
+/// unless `LARP_NO_MODS=1` disables mod loading.
+#[cfg(windows)]
+pub fn title_mapped(image_base: usize, image_size: u64, exe: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+
+    if std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1") {
+        return;
+    }
+
+    let mut modules: Vec<(PathBuf, usize)> = LOADED_MODS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for path in extra_host_dlls() {
+        match load_library(&path) {
+            Ok(module) => modules.push((path, module)),
+            Err(code) => {
+                tracing::warn!(path = %path.display(), error = code, "host dll failed to load");
+                eprintln!("Host DLL {} did not load (Windows error {code}).", path.display());
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    modules.retain(|(_, module)| seen.insert(*module));
+    if modules.is_empty() {
+        return;
+    }
+
+    // The DLL may keep the pointer for the whole run.
+    let exe_w: &'static [u16] = Vec::leak(exe.as_os_str().encode_wide().chain(Some(0)).collect());
+    let info = TitleInfo {
+        struct_size: size_of::<TitleInfo>() as u32,
+        version: 1,
+        image_base: image_base as *mut _,
+        image_size,
+        exe_path: exe_w.as_ptr(),
+    };
+    for (path, module) in modules {
+        // SAFETY: a loaded module and a NUL-terminated name.
+        let Some(entry) = (unsafe { GetProcAddress(module as _, c"victory_on_title_mapped".as_ptr().cast()) }) else {
+            continue;
+        };
+        // SAFETY: the export's ABI is `int(const TitleInfo*)`; `info` outlives the call.
+        let entry: TitleMapped = unsafe { std::mem::transmute(entry) };
+        let rc = unsafe { entry(&info) };
+        tracing::info!(path = %path.display(), rc, "victory_on_title_mapped");
+        eprintln!("Host DLL {}: victory_on_title_mapped returned {rc}.", path.display());
+    }
+}
+
+#[cfg(not(windows))]
+pub fn title_mapped(_image_base: usize, _image_size: u64, _exe: &Path) {}

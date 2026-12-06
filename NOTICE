@@ -7,9 +7,13 @@ MiniVI is distributed under the GNU General Public License, version 3 or later
 Upstream Foundations & Attributions
 -----------------------------------
 
-1. gamingwithhomie/larp (commit f782a04; PR #247 / commit 12eddd4; PR #276;
-   PR #452, #518, #519, #525, #526, #531 [build.rs / subrender.rs], #590,
-   #595, #600)
+1. gamingwithhomie/larp (commit f782a04; commits c048b3a, 7d96eac, eca5641,
+   4494143, d2a79dd, eb7ea1f, a3eef66, 7f6b7a3, 4fc21bd, d522834, 4a13f4b,
+   a4be7f8, 24699cf, 6d5fe54, c3f96fc, 95910ec, d46c566, 59bffbb, eaf0d1c;
+   PR #139, #140, #153, #246, #247 / commit 12eddd4, #259, #263, #271, #274,
+   #275, #276, #277, #290, #301, #306, #309, #335, #452, #518, #519, #525,
+   #526, #531 [build.rs / subrender.rs], #590, #593, #594, #595, #600, #654,
+   #655)
    - License: GPL-3.0-or-later
    - Repository: https://github.com/gamingwithhomie/larp
    - Contribution: Core v2 runtime workspace (`apps/larp`, `crates/larp-*`,
@@ -40,7 +44,31 @@ Upstream Foundations & Attributions
      late-read `0x887A0005` device removals, adapted with dynamic headroom
      scaling, 256 MiB hysteresis, gradual eviction, and tight-budget spare
      protection), and PR #600 (16-bit interpolation `omod`, `clamp`, and
-     `write_half` lowering fix).
+     `write_half` lowering fix), PR #139 (auto-matching `D3D12Core.dll` version,
+   `LARP_AGILITY=0`, `/DELAYLOAD:d3d12.dll`), PR #140 (`unwind_copy` crash-safe
+   thread stack copying, `LARP_STACKS_AT_KILL`, `LARP_TITLE_WATCHDOG=0`), PR #153
+   (1.5 s smart vehicle camera auto-center, `F8` cycle, Alt+mouse 360-degree
+   right-stick mode, 50 ms cached map/wheel hints), PR #246 (`F6` mouse capture
+   toggle, `F5` on-foot/driving toggle, Space handbrake, RMB wheel strobe fix),
+   commit `d2a79dd6` (`Mouse1`/`Mouse2` remapping & melee alias), PR #259
+   (32-bit `Wait32BitValueX` guest mask), PR #263 (CJK IME window detach via
+   `LARP_IME_DETACH`), PR #271 (`e4a9f58e3acfcf7b.compute.hlsl` decal quad lane
+   fix), PR #274 (app constrained suspend notification), PR #275 (atomic
+   recoverable save-slot validation), PR #277 (keeping rebound stride buffers
+   alive until command list completion), PR #290 (shared `Arc<Shader>` and
+   streaming `shader_index`), PR #301 (disjoint GPU write ranges & readback
+   live guard), PR #306 (sort-and-cluster `copy_runs` fast path, lock-free
+   `pieces::take`, `RwLock` watch journal & 64 KiB page dedup), PR #309
+   (`LARP_SKIP_INTRO` / `LARP_SKIP_BINK` Bink no-op wrapper), PR #335
+   (`BAKE_PIXEL_SHADERS` expansion & `Pending::dropped_once` retry), PR #593
+   (Jean-François Morin / `jfmmm`: native ultrawide output for any > 16:9
+   aspect ratio and ultrawide presets), PR #594 (Mike / `dot-mike`:
+   `victory_on_title_mapped` C ABI extension callback & `LARP_LOAD_DLLS`),
+   PR #654 (`beamdotdev`: Windows MMCSS `"Pro Audio"` audio threads via
+   `LARP_SOUND_THREADS`, adapted with dynamic `avrt.dll` loading, 1–2 ms wait
+   pacing, and above-normal fallback), and PR #655 (DanteP / `RussianSanta12`:
+   high-performance multi-GPU adapter selection with dynamic `dxcore.dll`,
+   Streamline adapter movement detection, and enhanced barriers fallback).
 
 2. CNF / initial `larp` (`1c2a608`) and Darner contributors
    - License: GPL-3.0-or-later
@@ -56,14 +84,15 @@ Upstream Foundations & Attributions
      (`1193611`) bounded APU/DSP audio offload workers, and MiniVI-Launcher /
      GTAVI-Bench integration.
 
-4. iceboerg00/larp-amd (`19bb0d2`, `05e4140`, `f6954fc`, `96aa344`, `0f0ccbb`)
+4. iceboerg00/larp-amd (`19bb0d2`, `05e4140`, `f6954fc`, `96aa344`, `0f0ccbb`, `3655982`)
    - License: GPL-3.0-or-later
    - Repository: https://github.com/iceboerg00/larp-amd
    - Contribution: AMD Radeon GPU workarounds — BVH structure builder atomic
      UAV memory fences (`LARP_BVH_FENCES`), 4 GiB element SRV null-view guard on
      devices lacking byte-offset views, uniform heap-index `WaveReadLaneFirst`
      reads across AMD GPUs (`LARP_HEAP_FIRST_LANE`), RDNA 2 `LARP_QUAD_LIVE`
-     restoration, and FidelityFX provider override (`LARP_FSR_VERSION`).
+     restoration, FidelityFX provider override (`LARP_FSR_VERSION`), and 5 s log
+     flush delay before abort in `mips::unreached`.
 
 5. wizard369op/wizardslop (`6401c09`, `6218545`, `038d9de`, `182ee94`, `e32cea6`, `8a3eed0`)
    - License: GPL-3.0-or-later

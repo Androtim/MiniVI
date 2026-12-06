@@ -19,11 +19,13 @@
 //! title's entity / component state, and the auto-center bypass.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::time::Instant;
 
 use larp_loader::callhook::{self, Regs};
 
-use crate::modules::gameinput::mouse;
+use crate::modules::gameinput::mouse::{self, AutoCenterMode};
 
 /// The first 16 hex digits of the supported build's BLAKE3 hash.
 const KNOWN_BUILD: &str = "b99f876b74d4a77f";
@@ -38,6 +40,21 @@ const LOCAL_PLAYER: usize = 0x0ab5_6e38;
 /// (`0x1407c5ee1: call 0x140b69900`).
 const AUTO_CENTER_CALL_SITE: usize = 0x007c_5ee1;
 const AUTO_CENTER_UPDATE: usize = 0x00b6_9900;
+/// `camInterface` camera director globals (`0x145715680`, `0x144e747b0`, `0x1450ea1c0`):
+/// - `CAM_GAMEPLAY_DIRECTOR` (`0x099f_ece8`): `camGameplayDirector` (`0x3e9ed27f`)
+/// - `CAM_CINEMATIC_DIRECTOR` (`0x098c_1470`): `camCinematicDirector` (`0xd9b9a56e`)
+/// - `CAM_CINEMATIC_ALT_DIRECTOR` (`0x098c_1478`): secondary cinematic director (`0xfe7349f3`)
+/// - `CAM_DOMINANT_DIRECTOR` (`0x098c_14e8`): `camInterface::ms_DominantRenderedDirector`
+const CAM_GAMEPLAY_DIRECTOR: usize = 0x099f_ece8;
+const CAM_CINEMATIC_DIRECTOR: usize = 0x098c_1470;
+const CAM_CINEMATIC_ALT_DIRECTOR: usize = 0x098c_1478;
+const CAM_DOMINANT_DIRECTOR: usize = 0x098c_14e8;
+/// `camBaseDirector::m_RenderState` (`0=rendering, 1=in, 2=out, 3=not rendering`; `0x1401a1f1c`, `0x1420096c3`).
+const CAM_DIR_RENDER_STATE_OFF: u64 = 0x258;
+const CAM_DIR_PAUSED_OFF: u64 = 0x25e;
+/// In `auto` mode, hold the vehicle camera free for 1.5 s after mouse motion,
+/// then let the title smoothly auto-center behind the vehicle.
+const AUTO_CENTER_IDLE_DELAY_US: u64 = 1_500_000;
 
 const ENTITY_TYPE_VEHICLE: u8 = 2;
 const ENTITY_TYPE_PED: u8 = 3;
@@ -66,7 +83,75 @@ const VEH_SEAT_COMP_SLOT_OFF: usize = 0x77;
 /// The image, once it is known to be the supported build and a feature is on (0: off).
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static AC_AFTER: AtomicUsize = AtomicUsize::new(0);
+static AC_HOOKED: AtomicBool = AtomicBool::new(false);
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
+static AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as u8);
+static LAST_MOUSE_MOVE_US: AtomicU64 = AtomicU64::new(0);
+static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+fn now_us() -> u64 {
+    START.elapsed().as_micros() as u64 + 1
+}
+
+/// Records live mouse motion for `vehicle_auto_center = auto` (1.5 s hold).
+pub fn note_mouse_motion() {
+    if AC_HOOKED.load(Ordering::Relaxed)
+        && AUTO_CENTER_MODE.load(Ordering::Relaxed) == AutoCenterMode::Auto as u8
+    {
+        LAST_MOUSE_MOVE_US.store(now_us(), Ordering::Relaxed);
+    }
+}
+
+/// Whether the vehicle camera auto-center call hook is installed (`F8` cycling available).
+pub fn auto_center_hook_active() -> bool {
+    AC_HOOKED.load(Ordering::Relaxed)
+}
+
+fn should_bypass_auto_center_at(mode: AutoCenterMode, last_move_us: u64, now: u64) -> bool {
+    match mode {
+        AutoCenterMode::Off => true,
+        AutoCenterMode::On => false,
+        AutoCenterMode::Auto => {
+            last_move_us != 0 && now.saturating_sub(last_move_us) < AUTO_CENTER_IDLE_DELAY_US
+        }
+    }
+}
+
+fn should_bypass_auto_center() -> bool {
+    let mode = AutoCenterMode::from_u8(AUTO_CENTER_MODE.load(Ordering::Relaxed));
+    should_bypass_auto_center_at(mode, LAST_MOUSE_MOVE_US.load(Ordering::Relaxed), now_us())
+}
+
+/// Updates the live vehicle camera auto-center mode (used by `F1/F10 -> Controls`).
+pub fn set_auto_center_mode(mode: AutoCenterMode) {
+    AUTO_CENTER_MODE.store(mode as u8, Ordering::Release);
+}
+
+/// Cycles vehicle camera auto-center mode live (`F8`: `auto -> off -> on -> auto`).
+pub fn cycle_auto_center() -> AutoCenterMode {
+    let mut cur = AUTO_CENTER_MODE.load(Ordering::Acquire);
+    let next = loop {
+        let next_mode = match AutoCenterMode::from_u8(cur) {
+            AutoCenterMode::Auto => AutoCenterMode::Off,
+            AutoCenterMode::Off => AutoCenterMode::On,
+            AutoCenterMode::On => AutoCenterMode::Auto,
+        };
+        match AUTO_CENTER_MODE.compare_exchange_weak(
+            cur,
+            next_mode as u8,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break next_mode,
+            Err(observed) => cur = observed,
+        }
+    };
+    tracing::info!(
+        mode = next.as_str(),
+        "vehicle controls: camera auto-center cycled (F8)"
+    );
+    next
+}
 
 thread_local! {
     /// Auto-center updates under way on this thread, bypassed:
@@ -104,8 +189,9 @@ pub fn keyboard_driving() -> bool {
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(blake3_hex: &str, base: usize) {
     let driving = mouse::keyboard_driving_wanted();
-    let no_auto_center = !mouse::vehicle_auto_center();
-    if !driving && !no_auto_center {
+    let ac_mode = mouse::vehicle_auto_center_mode();
+    let hook_auto_center = ac_mode != AutoCenterMode::On || crate::mousehook::active();
+    if !driving && !hook_auto_center {
         return;
     }
     if !blake3_hex.to_ascii_lowercase().starts_with(KNOWN_BUILD) {
@@ -115,21 +201,22 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
         return;
     }
     BASE.store(base, Ordering::Release);
+    AUTO_CENTER_MODE.store(ac_mode as u8, Ordering::Release);
     if driving {
         KEYBOARD_DRIVING.store(true, Ordering::Relaxed);
         tracing::info!(
             "vehicle controls: keyboard driving on (W / S are gas / brake at the wheel)"
         );
     }
-    if no_auto_center {
+    if hook_auto_center {
         // SAFETY: the caller's promise.
-        unsafe { install_auto_center(base) };
+        unsafe { install_auto_center(base, ac_mode) };
     }
 }
 
 /// # Safety
 /// As [`install`].
-unsafe fn install_auto_center(base: usize) {
+unsafe fn install_auto_center(base: usize, mode: AutoCenterMode) {
     let stub = match callhook::after_stub(ac_returned) {
         Ok(stub) => stub,
         Err(e) => {
@@ -147,9 +234,13 @@ unsafe fn install_auto_center(base: usize) {
             ac_entered,
         )
     } {
-        Ok(()) => tracing::info!(
-            "vehicle controls: vehicle camera auto-center off (vehicle_auto_center = 0)"
-        ),
+        Ok(()) => {
+            AC_HOOKED.store(true, Ordering::Release);
+            tracing::info!(
+                mode = mode.as_str(),
+                "vehicle controls: camera auto-center hook installed (F8 cycles auto/off/on)"
+            );
+        }
         Err(e) => {
             tracing::warn!(error = %e, "vehicle controls: auto-center call not hooked, the title's auto-center stays")
         }
@@ -185,7 +276,7 @@ unsafe extern "C" fn ac_returned(_rax: u64, slot: *mut u64) {
 /// The heading / pitch the auto-center at `ac` follows, when its update is
 /// to be bypassed (flag 0, the player in a vehicle).
 fn auto_center_state(ac: u64, flag: u64) -> Option<(f32, f32)> {
-    if (flag & 0xff) != 0 || !ptr_ok(ac) || seat() == Seat::None {
+    if !should_bypass_auto_center() || (flag & 0xff) != 0 || !ptr_ok(ac) || seat() == Seat::None {
         return None;
     }
     // SAFETY: `ac + 0xd8` / `ac + 0xe0` hold pointers to the current heading
@@ -290,6 +381,59 @@ pub fn seat() -> Seat {
         tracing::debug!(?seat, "vehicle controls: seat changed");
     }
     seat
+}
+
+unsafe fn director_rendering(dir: u64, dominant: u64) -> bool {
+    if !ptr_ok(dir) {
+        return false;
+    }
+    if dir == dominant {
+        return true;
+    }
+    // SAFETY: `dir` is a pointer-checked `camBaseDirector*` from `.data`; `+0x258` is
+    // `m_RenderState` (`< 3` = rendering / blending) and `+0x25e` is `m_Paused` (`0x1420096c3`).
+    unsafe {
+        let render_state = ((dir + CAM_DIR_RENDER_STATE_OFF) as *const u32).read_unaligned();
+        let paused = ((dir + CAM_DIR_PAUSED_OFF) as *const u8).read();
+        paused == 0 && render_state < 3
+    }
+}
+
+unsafe fn cinematic_camera_active_in(base: usize) -> (bool, &'static str) {
+    // SAFETY: caller guarantees `base` points to the validated supported build image
+    // (or a test arena covering all director pointer slots).
+    unsafe {
+        let dominant = ((base + CAM_DOMINANT_DIRECTOR) as *const u64).read_unaligned();
+        let gameplay = ((base + CAM_GAMEPLAY_DIRECTOR) as *const u64).read_unaligned();
+        let cin_a = ((base + CAM_CINEMATIC_DIRECTOR) as *const u64).read_unaligned();
+        let cin_b = ((base + CAM_CINEMATIC_ALT_DIRECTOR) as *const u64).read_unaligned();
+        if director_rendering(cin_a, dominant) {
+            (true, "cinematic_1470")
+        } else if director_rendering(cin_b, dominant) {
+            (true, "cinematic_1478")
+        } else if ptr_ok(dominant) && ptr_ok(gameplay) && dominant != gameplay {
+            (true, "non_gameplay")
+        } else {
+            (false, "gameplay")
+        }
+    }
+}
+
+/// Returns `true` when the title's Cinematic Camera (or another non-gameplay camera
+/// director) is rendering (`0x144e747b0`, `0x1420096c3`, `0x14123ede3`).
+pub fn is_cinematic_camera_active() -> bool {
+    static LAST: AtomicBool = AtomicBool::new(false);
+    let base = BASE.load(Ordering::Acquire);
+    let (active, director) = if base == 0 || !in_play(base) {
+        (false, "inactive")
+    } else {
+        // SAFETY: `BASE` is set only for the supported build; all director globals lie in `.data`.
+        unsafe { cinematic_camera_active_in(base) }
+    };
+    if LAST.swap(active, Ordering::Relaxed) != active {
+        tracing::debug!(cinematic = active, director, "vehicle controls: cinematic camera changed");
+    }
+    active
 }
 
 /// # Safety
@@ -472,5 +616,88 @@ unsafe fn is_aircraft(veh: u64) -> bool {
         }
         let veh_type = ((model_info + VEH_MODEL_TYPE_OFF) as *const u32).read_unaligned();
         veh_type <= 6 && (VEH_TYPE_AIRCRAFT_MASK >> veh_type) & 1 != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_u64(buf: &mut [u8], off: usize, val: u64) {
+        buf[off..off + 8].copy_from_slice(&val.to_ne_bytes());
+    }
+
+    fn write_u32(buf: &mut [u8], off: usize, val: u32) {
+        buf[off..off + 4].copy_from_slice(&val.to_ne_bytes());
+    }
+
+    #[test]
+    fn auto_center_mode_delays_for_1_5s_and_cycles() {
+        assert!(!should_bypass_auto_center_at(AutoCenterMode::On, 100, 200));
+        assert!(should_bypass_auto_center_at(AutoCenterMode::Off, 0, 10_000_000));
+        // Auto mode: no mouse motion yet -> allow centering.
+        assert!(!should_bypass_auto_center_at(AutoCenterMode::Auto, 0, 500_000));
+        // Within 1.5 s of mouse motion -> hold camera free.
+        assert!(should_bypass_auto_center_at(
+            AutoCenterMode::Auto,
+            1_000_000,
+            2_499_999
+        ));
+        // At/after 1.5 s idle -> smoothly auto-center.
+        assert!(!should_bypass_auto_center_at(
+            AutoCenterMode::Auto,
+            1_000_000,
+            2_500_000
+        ));
+        AUTO_CENTER_MODE.store(AutoCenterMode::On as u8, Ordering::SeqCst);
+        assert_eq!(cycle_auto_center(), AutoCenterMode::Auto);
+        assert_eq!(cycle_auto_center(), AutoCenterMode::Off);
+        assert_eq!(cycle_auto_center(), AutoCenterMode::On);
+    }
+
+    #[test]
+    fn cinematic_camera_active_matches_dominant_director_pointer() {
+        let mut arena = vec![0u8; CAM_GAMEPLAY_DIRECTOR + 16];
+        let base = arena.as_ptr() as usize;
+        let mut cin_a = vec![0u64; 0x60];
+        let mut cin_b = vec![0u64; 0x60];
+        let gameplay = vec![0u64; 0x60];
+        let other = vec![0u64; 0x60];
+        let set_rs = |dir: &mut Vec<u64>, val: u32| {
+            // SAFETY: `dir` holds 0x60 u64s (0x300 bytes), covering `+0x258`.
+            let bytes = unsafe {
+                std::slice::from_raw_parts_mut(dir.as_mut_ptr().cast::<u8>(), dir.len() * 8)
+            };
+            write_u32(bytes, CAM_DIR_RENDER_STATE_OFF as usize, val);
+        };
+        set_rs(&mut cin_a, 3);
+        set_rs(&mut cin_b, 3);
+        let cin_a_ptr = cin_a.as_ptr() as u64;
+        let cin_b_ptr = cin_b.as_ptr() as u64;
+        let game_ptr = gameplay.as_ptr() as u64;
+        let other_ptr = other.as_ptr() as u64;
+        unsafe {
+            assert!(!cinematic_camera_active_in(base).0);
+            write_u64(&mut arena, CAM_GAMEPLAY_DIRECTOR, game_ptr);
+            write_u64(&mut arena, CAM_CINEMATIC_DIRECTOR, cin_a_ptr);
+            write_u64(&mut arena, CAM_CINEMATIC_ALT_DIRECTOR, cin_b_ptr);
+            write_u64(&mut arena, CAM_DOMINANT_DIRECTOR, game_ptr);
+            assert!(!cinematic_camera_active_in(base).0);
+            write_u64(&mut arena, CAM_DOMINANT_DIRECTOR, cin_a_ptr);
+            assert_eq!(cinematic_camera_active_in(base), (true, "cinematic_1470"));
+            write_u64(&mut arena, CAM_DOMINANT_DIRECTOR, cin_b_ptr);
+            assert_eq!(cinematic_camera_active_in(base), (true, "cinematic_1478"));
+            write_u64(&mut arena, CAM_DOMINANT_DIRECTOR, game_ptr);
+            set_rs(&mut cin_b, 1);
+            assert_eq!(cinematic_camera_active_in(base), (true, "cinematic_1478"));
+            set_rs(&mut cin_b, 3);
+            write_u64(&mut arena, CAM_DOMINANT_DIRECTOR, other_ptr);
+            assert_eq!(cinematic_camera_active_in(base), (true, "non_gameplay"));
+            write_u64(&mut arena, CAM_GAMEPLAY_DIRECTOR, 0);
+            write_u64(&mut arena, CAM_CINEMATIC_DIRECTOR, 0x100);
+            write_u64(&mut arena, CAM_CINEMATIC_ALT_DIRECTOR, 0x100);
+            write_u64(&mut arena, CAM_DOMINANT_DIRECTOR, 0x100);
+            assert!(!cinematic_camera_active_in(base).0);
+        }
     }
 }

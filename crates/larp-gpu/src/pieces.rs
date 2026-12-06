@@ -110,8 +110,8 @@
 //! Diagnostics builds count it in the frame lines ([`report`]), with the
 //! title's premises the design rests on.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -270,6 +270,16 @@ struct Upload {
     used: u64,
 }
 
+/// Objects removed from `State` during [`State::settle`] to be dropped
+/// after releasing `STATE` (and offloaded to `larp-reaper` on the submit path).
+#[allow(dead_code)]
+enum SettledDrop {
+    Span(crate::sparse::Span),
+    Buffer(Buffer),
+}
+// SAFETY: `ID3D12Resource`, `Sparse`, and `Span` are free-threaded / Send.
+unsafe impl Send for SettledDrop {}
+
 #[derive(Default)]
 struct State {
     /// By first slot.
@@ -280,9 +290,9 @@ struct State {
     pieces: BTreeMap<u64, Piece>,
     /// By each [`REACH`] bytes of the arena its system copy meets (pieces'
     /// system ranges may meet each other's).
-    by_system: HashMap<usize, Vec<u64>>,
+    by_system: crate::host::FastMap<usize, Vec<u64>>,
     /// A buffer object's piece.
-    by_object: HashMap<usize, u64>,
+    by_object: crate::host::FastMap<usize, u64>,
     resting: VecDeque<(u64, Rest)>,
     /// Copies waiting for the next submission, and their bytes.
     copies: Vec<crate::host::CopyUp>,
@@ -297,6 +307,10 @@ struct State {
 unsafe impl Send for State {}
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+/// Lock-free mirrors of `State::copies` non-empty and the earliest
+/// `State::resting` submission number so [`take`] skips `STATE` when idle.
+static HAS_COPIES: AtomicBool = AtomicBool::new(false);
+static NEXT_REST: AtomicU64 = AtomicU64::new(u64::MAX);
 /// Signalled when a submission took what waited.
 static DRAINED: Condvar = Condvar::new();
 
@@ -335,8 +349,10 @@ impl State {
     }
 
     /// What waited for submissions that have now finished is free again.
-    fn settle(&mut self) {
+    /// Returns detached buffers/spans so the caller drops them outside `STATE`.
+    fn settle(&mut self) -> Vec<SettledDrop> {
         let finished = crate::host::submissions().1;
+        let mut dropped = Vec::new();
         while self.resting.front().is_some_and(|r| r.0 <= finished) {
             let Some((_, rest)) = self.resting.pop_front() else { break };
             add(SETTLED, 1);
@@ -345,7 +361,9 @@ impl State {
                     if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
                         give(free, first, n);
                     }
-                    drop(span);
+                    if let Some(span) = span {
+                        dropped.push(SettledDrop::Span(span));
+                    }
                 }
                 Rest::Own(slot) => {
                     if let Some(b) = self.buffers.remove(&slot) {
@@ -360,12 +378,14 @@ impl State {
                         let start = slot_address(slot);
                         crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
                         // Lists not yet run that still hold the host copy
-                        // keep the buffer.
-                        drop(b);
+                        // keep the buffer; drop outside `STATE`.
+                        dropped.push(SettledDrop::Buffer(b));
                     }
                 }
             }
         }
+        NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
+        dropped
     }
 
     /// The first run of `n` free slots.
@@ -513,6 +533,7 @@ impl State {
         let own = self.buffers.get(&p.slot).is_some_and(|b| b.free.is_none());
         let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
         self.resting.push_back((started, rest));
+        NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
     }
 
     /// `len` bytes of upload memory, cut from the current upload buffer, or
@@ -664,10 +685,11 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     let began = std::time::Instant::now();
     let kind = kind_of(vtable);
     let plen = (len as u64).max(1).next_multiple_of(UNIT);
+    let settled_drop;
     let (address, id) = {
         let mut g = state();
         let s = g.get_or_insert_with(State::default);
-        s.settle();
+        settled_drop = s.settle();
         // The same object made again with no end between: its piece is
         // not the title's any more.
         if let Some(&old) = s.by_object.get(&object) {
@@ -723,6 +745,9 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         s.by_object.insert(object, address);
         (address, id)
     };
+    if !settled_drop.is_empty() {
+        crate::host::reap_now(0, settled_drop);
+    }
     add(MADE + kind as usize, 1);
     #[cfg(feature = "diagnostics")]
     made_bind(bind, kind, vtable);
@@ -798,6 +823,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         at: offset_in + at,
         len: len as u64,
     });
+    HAS_COPIES.store(true, Ordering::Release);
 }
 
 /// Waits, if upload bytes over the bound wait for a submission, until one
@@ -829,13 +855,22 @@ fn release_room(len: u64) {
 /// The copies waiting for the submission about to start (`Host::pieces_send`,
 /// ahead of its lists).
 pub(crate) fn take() -> Vec<crate::host::CopyUp> {
+    if !HAS_COPIES.load(Ordering::Acquire)
+        && NEXT_REST.load(Ordering::Acquire) > crate::host::submissions().1
+    {
+        return Vec::new();
+    }
     let mut g = state();
     let Some(s) = g.as_mut() else { return Vec::new() };
-    s.settle();
+    let settled_drop = s.settle();
     let copies = std::mem::take(&mut s.copies);
+    HAS_COPIES.store(false, Ordering::Release);
     let had = s.bytes;
     s.bytes = 0;
     drop(g);
+    if !settled_drop.is_empty() {
+        crate::host::reap_now(0, settled_drop);
+    }
     if had != 0 {
         DRAINED.notify_all();
     }

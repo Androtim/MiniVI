@@ -30,8 +30,8 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_MOUSE_SENS` | float (e.g. `1.0`, `1.5`) | `1.0` | Mouse look sensitivity multiplier (can also be set in `controls.ini`). |
 | `LARP_MOUSE_INVERT_Y` | `0`, `1` | `0` | Inverts vertical mouse look when `1`. |
 | `LARP_WHEEL_SCROLL_INVERT` | `0`, `1` | `0` | Inverts scroll-wheel weapon/radio cycling direction. |
-| `LARP_VEHICLE_AUTO_CENTER` | `0`, `1` | `1` | Set `0` to keep the vehicle camera where you left it (no auto-center; supported build). Also `vehicle_auto_center` in `controls.ini`. |
-| `LARP_KEYBOARD_DRIVING` | `0`, `1` | `0` | Set `1` for keyboard driving: at the wheel W / S are gas / brake, Shift / Ctrl lean, right / left mouse buttons are LB / RB (supported build). Also `keyboard_driving` in `controls.ini`. |
+| `LARP_VEHICLE_AUTO_CENTER` | `auto`, `0`, `1` | `auto` | Vehicle camera auto-center mode (`auto` re-centers after 1.5 s of idle mouse/stick, `0` keeps the camera where you left it, `1` always centers; cycles live with `F8` and in `F10 -> Controls`, `controls.ini`). |
+| `LARP_KEYBOARD_DRIVING` | `0`, `1` | `0` | Set `1` for keyboard driving: at the wheel W / S are gas / brake, Shift / Ctrl lean, Space is handbrake, right / left mouse buttons are LB / RB (toggle live with `F5`, or remap `Mouse1`/`Mouse2` in `controls.ini`). |
 | `LARP_PROMPTS` | `auto`, `playstation`, `keys`, `xbox` | `auto` | In-game button icon style, chosen once at start. `auto` = key caps with `LARP_CONTROLS=mnk` or when no controller is connected, PlayStation symbols if a DualSense/DS4 is connected, otherwise Xbox; `keys` = PC keyboard key caps. |
 | `LARP_DS_TRIGGERS` | `0`, `1` | `0` (`1` in `launch.ps1`) | Enables DualSense adaptive triggers over USB & Bluetooth. |
 | `LARP_DS_TRIGGER_RUMBLE` | `0`, `1` | `0` | Mirrors controller rumble onto DualSense triggers. |
@@ -40,7 +40,8 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 ### Display, HDR, Upscaling & Frame Generation
 | Variable | Values | Default | Description |
 |---|---|---|---|
-| `LARP_RESOLUTION` | `<WxH>` | title default | Selects the output at startup. On the supported console build, `3440x1440` enables native ultrawide output. `LARP_NATIVE_OUTPUT` and `LARP_NATIVE_SIZE` take precedence, in that order. |
+| `LARP_RESOLUTION` | `<WxH>` | title default | Selects the output at startup. On the supported console build, any size wider than 16:9 (`2560x1080`, `3440x1440`, `3840x1600`, `5120x1440`, `5120x2160`, `7680x2160`) enables native ultrawide output. `LARP_NATIVE_OUTPUT` and `LARP_NATIVE_SIZE` take precedence, in that order. |
+| `LARP_ADAPTER` | unset (`auto`), `discrete` (`dedicated`), `<index>`, `<vendor>`, `<substring>` | `auto` | Chooses the host DXGI adapter at startup. By default on multi-GPU systems, prefers the high-performance discrete GPU via DXGI / DXCore and falls back automatically if enhanced barriers are unsupported. |
 | `LARP_DISPLAY_MODE` | `windowed`, `borderless`, `fullscreen` | `windowed` | Automatically enters Borderless or Exclusive Fullscreen at startup. |
 | `LARP_DISPLAY_REFRESH` | `<Hz>` (`24..500`) | desktop | Target refresh rate when `LARP_DISPLAY_MODE=fullscreen`. |
 | `LARP_DARK_TITLE` | `auto`, `1`, `0` | `auto` | Applies Windows 10/11 dark title bar (`auto` follows system theme). |
@@ -59,7 +60,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_STREAMLINE_LOG` | `<folder>` | unset | Streamline's own verbose log in that folder (`LARP_FG_BACKEND=streamline` only). |
 | `LARP_SL_BUFFERS` | `2..8` | `4` | Back buffers of the swap chain while Streamline owns it (`LARP_FG_BACKEND=streamline` only). |
 | `LARP_DITTOSR_PATH` | `<folder>` | `dittosr\` beside `larp.exe` | Folder holding DittoSR's `amd_fidelityfx_dx12.dll` (and its `dittosr.ini`): the upscaler `dittosr` and the frame generator `ditto` in the `F1` / `F10` menu. DittoSR's frame generation is given the frame without the interface and the interface is put back over its frames unmoved (off with `LARP_FG_HUDLESS=0`). |
-| `LARP_MOUSE_CAMERA` | `direct`, `1`, `native` | unset (right stick) | Opt-in direct 1:1 mouse camera (no stick deadzone/smoothing) ported from Darner; `LARP_MOUSE_CAMERA_SENS` sets radians per mouse count (default `0.0015`). |
+| `LARP_MOUSE_CAMERA` | `stick`, `direct` (`1`, `native` also accepted) | `stick` | Start-time camera mode (`LARP_MOUSE_CAMERA=direct` enables the 1:1 mouse camera hook without stick deadzone/smoothing; also configurable in `F10 -> Controls` / `controls.ini` for the next run). `LARP_MOUSE_CAMERA_SENS` sets radians per mouse count (default `0.0015`). |
 | `LARP_MAP_MOUSE` | `0` to disable | on (mouse & keyboard) | Mouse on the world map: click = waypoint, drag = pan, wheel = zoom, right click = back. |
 | `LARP_FIRST_PERSON` | `0`, `1` | `0` | The title's own first-person view (also the `F1` / `F10` `first_person` row and `F7` in game). Supported console build only. |
 | `LARP_KEEP_GAME_TAA` | `1` / `true` / `on` / `yes` | off | Keeps the title's built-in TAA pass enabled when an external upscaler (DLSS, FSR, or DittoSR) is genuinely active instead of bypassing it (`taa=0`) to avoid double temporal filtering. |
@@ -67,7 +68,15 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 ### Mods, AMD Workarounds, Performance & Diagnostics
 | Variable | Values | Default | Description |
 |---|---|---|---|
-| `LARP_NO_MODS` | `0`, `1` | `0` | Skips loading `.dll`/`.asi` files from `mods\` when `1`. |
+| `LARP_NO_MODS` | `0`, `1` | `0` | Skips loading `.dll`/`.asi` files from `mods\` and skips `victory_on_title_mapped` host extension callbacks when `1`. |
+| `LARP_LOAD_DLLS` | `<path>;<path>` | unset | Additional native GDK host extension DLLs to load, by full path. When `LARP_NO_MODS` is not `1`, each DLL loaded here or from `mods\` that exports the C ABI callback `victory_on_title_mapped` receives the mapped title image header (`TitleInfo` v1) before title code runs. `VICTORY_LOAD_DLLS` is read too. |
+| `LARP_AGILITY` | `0` (`off`, `system`) | unset (Agility SDK 1.620 from `D3D12\`) | Runs on Windows' own system D3D12 runtime instead of the bundled Agility SDK (buffer views then fall back to by-element). Without a `D3D12\D3D12Core.dll` beside `larp.exe`, or with another version there, larp automatically selects that version. Useful for bisecting `0x887A0005`. |
+| `LARP_SKIP_INTRO` | `0`, `1` | `0` | Skips startup Bink movies until the title presents its first frame (no-ops Bink calls during intro without altering disk files). |
+| `LARP_SKIP_BINK` | `0`, `1` | `0` | Turns Bink movie playback calls into immediate no-ops for the entire run. |
+| `LARP_TITLE_WATCHDOG` | `0` | unset (active) | Set `0` to tell the title's 30-second frame-loop watchdog thread on the known build to exit so long stalls do not abort at `+0x23cf683`. |
+| `LARP_STACKS_AT_KILL` | `0`, `1` | `0` | Dumps every thread's unwound stack to stderr on the first intentional zero-address write crash to help diagnose stalled threads. |
+| `LARP_IME_DETACH` | `0`, `1` | `1` | Detaches Windows IME context association on the title window so CJK/IME key presses do not stall input (`0` disables). |
+| `LARP_SOUND_THREADS` | `0`, `1` | `1` | Registers audio playback/decoder threads in Windows MMCSS `"Pro Audio"` via dynamically loaded `avrt.dll` (with `THREAD_PRIORITY_ABOVE_NORMAL` fallback) and paces 1–2 ms waits (`0` disables). |
 | `LARP_HOST_NAME` | `<file name>` (e.g. `host.exe`) | unset | From the start of `run --execute` until the mods are loaded (a `winmm.dll` proxy beside `larp.exe`, MFG Unlocker, `mods\`; a library loaded early, such as NVIDIA's, can pull the proxy in on its own), the process' main module goes by this file name, in the same folder, for mods that only start in a host program they know (`GetModuleFileNameW(NULL)` in their `DllMain`). Put back right after, so larp's own path is unchanged. `winmm.dll` is delay-loaded, so a proxy beside `larp.exe` is loaded by full path at that point instead of at process start; the log and the run summary name the `winmm.dll` in use. |
 | `LARP_TRAINER` | `0`, `1` | `0` | Maps Z-ROX shared controller-hold page at `0x5A52_4F58_0000`. |
 | `LARP_AMD_GLASS_PREPASS` | `0`, `1` | `0` | Keeps breakable-glass shader `cad3ecfdcdcf2a7d` on AMD GPUs when `1` (skipped by default on AMD to prevent `amdxc64` crash). |

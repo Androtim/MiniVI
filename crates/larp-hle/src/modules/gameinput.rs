@@ -671,7 +671,7 @@ unsafe impl Sync for Hub {}
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 /// Microseconds, the clock of every timestamp we hand out.
-fn now() -> u64 {
+pub(super) fn now() -> u64 {
     START.elapsed().as_micros() as u64
 }
 

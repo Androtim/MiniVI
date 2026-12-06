@@ -37,7 +37,18 @@ const ON_OFF: &[(&str, &str)] = &[("1", "menu.choice.on"), ("0", "menu.choice.of
 
 /// Every start option, by its key in `LAYOUT` (`+key`).
 pub(super) const STARTS: &[Start] = &[
-    Start { key: "vehicle_auto_center", store: Store::Controls, values: ON_OFF, first: Some("LARP_VEHICLE_AUTO_CENTER") },
+    Start {
+        key: "vehicle_auto_center",
+        store: Store::Controls,
+        values: &[("1", "menu.choice.on"), ("auto", "menu.choice.auto"), ("0", "menu.choice.off")],
+        first: Some("LARP_VEHICLE_AUTO_CENTER"),
+    },
+    Start {
+        key: "mouse_camera",
+        store: Store::Controls,
+        values: &[("stick", "look.mouse_camera.stick"), ("direct", "look.mouse_camera.direct")],
+        first: Some("LARP_MOUSE_CAMERA"),
+    },
     Start {
         key: "sensitivity",
         store: Store::Controls,
@@ -159,7 +170,21 @@ pub(super) fn current(s: &State, i: usize) -> usize {
     let o = &STARTS[i];
     let kept = match o.store {
         Store::Menu => menu::value(s, o.key),
-        Store::Controls => controls_value(o.key),
+        Store::Controls => controls_value(o.key).map(|v| {
+            let low = v.trim().to_ascii_lowercase();
+            match o.key {
+                "mouse_camera" => match low.as_str() {
+                    "direct" | "1" | "native" => "direct".to_owned(),
+                    _ => "stick".to_owned(),
+                },
+                "vehicle_auto_center" => match low.as_str() {
+                    "auto" | "delay" | "pc" => "auto".to_owned(),
+                    "0" | "off" | "false" | "no" => "0".to_owned(),
+                    _ => "1".to_owned(),
+                },
+                _ => v,
+            }
+        }),
     };
     kept.and_then(|k| o.values.iter().position(|(v, _)| *v == k)).unwrap_or(0)
 }
