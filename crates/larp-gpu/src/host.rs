@@ -2737,16 +2737,38 @@ impl<T> Spare<T> {
         None
     }
 
-    /// Evicts oldest kept chunks until total retained bytes fits within `max_bytes`.
-    fn trim_to(&mut self, max_bytes: u64) -> Vec<T> {
+    /// Evicts oldest kept chunks until total retained bytes fits within `max_bytes`,
+    /// returning each evicted chunk with its byte size.
+    fn trim_to(&mut self, max_bytes: u64) -> Vec<(T, u64)> {
         let mut evicted = Vec::new();
         while self.bytes > max_bytes && !self.kept.is_empty() {
             let (thing, size) = self.kept.remove(0);
             self.bytes = self.bytes.saturating_sub(size);
-            evicted.push(thing);
+            evicted.push((thing, size));
         }
         evicted
     }
+}
+
+/// Evicts excess spare chunks from `spare` down to `max_bytes` and decrements
+/// live and spare scratch counters (`alive[1..=4]`) while returning the evicted
+/// chunks to drop outside the mutex lock.
+fn trim_spare_from<T>(
+    spare: &Mutex<Spare<T>>,
+    max_bytes: u64,
+    alive: &[std::sync::atomic::AtomicU64; 8],
+) -> Vec<(T, u64)> {
+    let mut guard = spare.lock().unwrap_or_else(|e| e.into_inner());
+    let evicted = guard.trim_to(max_bytes);
+    if !evicted.is_empty() {
+        let count = evicted.len() as u64;
+        let bytes: u64 = evicted.iter().map(|&(_, size)| size).sum();
+        alive[1].fetch_sub(count, Ordering::Relaxed);
+        alive[2].fetch_sub(bytes, Ordering::Relaxed);
+        alive[3].fetch_sub(count, Ordering::Relaxed);
+        alive[4].fetch_sub(bytes, Ordering::Relaxed);
+    }
+    evicted
 }
 
 /// Trims pooled scratch buffers in [`SPARE`] when physical RAM gets tight.
@@ -2756,7 +2778,7 @@ fn trim_spare() {
         Some(avail) if avail < (4 << 30) => 32 << 20,
         _ => SPARE_MOST,
     };
-    let evicted = SPARE.lock().unwrap_or_else(|e| e.into_inner()).trim_to(max_bytes);
+    let evicted = trim_spare_from(&SPARE, max_bytes, &ALIVE);
     drop(evicted);
 }
 
@@ -14298,7 +14320,10 @@ fn pump() {
 
 #[cfg(test)]
 mod ram_leak_and_telemetry_tests {
-    use super::{KEEP_BYTES, Reuse, Spare, format_ram_commit, sweep_aux_pool};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::{KEEP_BYTES, Reuse, Spare, format_ram_commit, sweep_aux_pool, trim_spare_from};
 
     #[test]
     fn spare_trim_to_evicts_oldest_until_budget() {
@@ -14307,10 +14332,38 @@ mod ram_leak_and_telemetry_tests {
         assert!(spare.give(2u32, 4 << 20, 128 << 20).is_none());
         assert!(spare.give(3u32, 4 << 20, 128 << 20).is_none());
         let evicted = spare.trim_to(4 << 20);
-        assert_eq!(evicted, vec![1, 2]);
+        assert_eq!(evicted, vec![(1, 4 << 20), (2, 4 << 20)]);
         assert_eq!(spare.bytes, 4 << 20);
         assert_eq!(spare.take(4 << 20), Some(3));
         assert_eq!(spare.bytes, 0);
+    }
+
+    #[test]
+    fn trim_spare_from_decrements_alive_and_spare_counters() {
+        let spare = Mutex::new(Spare::new());
+        {
+            let mut guard = spare.lock().unwrap();
+            assert!(guard.give(1u32, 4 << 20, 128 << 20).is_none());
+            assert!(guard.give(2u32, 8 << 20, 128 << 20).is_none());
+            assert!(guard.give(3u32, 4 << 20, 128 << 20).is_none());
+        }
+        // 3 spare chunks (16 MiB) + 1 active non-spare chunk (4 MiB) = 4 live chunks (20 MiB).
+        let alive: [AtomicU64; 8] = [
+            AtomicU64::new(0),
+            AtomicU64::new(4),
+            AtomicU64::new(20 << 20),
+            AtomicU64::new(3),
+            AtomicU64::new(16 << 20),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+        ];
+        let evicted = trim_spare_from(&spare, 4 << 20, &alive);
+        assert_eq!(evicted, vec![(1, 4 << 20), (2, 8 << 20)]);
+        assert_eq!(alive[1].load(Ordering::Relaxed), 2);
+        assert_eq!(alive[2].load(Ordering::Relaxed), 8 << 20);
+        assert_eq!(alive[3].load(Ordering::Relaxed), 1);
+        assert_eq!(alive[4].load(Ordering::Relaxed), 4 << 20);
     }
 
     #[test]

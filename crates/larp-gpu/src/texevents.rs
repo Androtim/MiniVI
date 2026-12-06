@@ -1172,8 +1172,8 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
         // Release multi-megabyte spike allocations back to the heap allocator
         // after large 4K/8K texture runs instead of pinning them on every worker thread.
         const THREAD_READ_KEEP: usize = 4 << 20;
-        read.clear();
         if read.capacity() > THREAD_READ_KEEP {
+            read.clear();
             read.shrink_to(THREAD_READ_KEEP);
         }
         out
@@ -2936,7 +2936,6 @@ pub(crate) fn object_released(resource: crate::object::This) {
         let key = resource as usize;
         o.fed.remove(&key);
         o.open.remove(&key);
-        o.last_set.remove(&key);
         #[cfg(feature = "diagnostics")]
         o.seen.remove(&key);
     });
@@ -4921,5 +4920,42 @@ pub mod mips {
                  levels; last events (+n load to n levels, -n drop, =n no change, ?n asked, @frame) {history}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{READ, Reader, with_runs};
+
+    #[test]
+    fn with_runs_keeps_steady_state_len_without_per_read_clear_and_shrinks_spikes() {
+        READ.with(|r| *r.borrow_mut() = Vec::new());
+
+        let (len1, missing1) = with_runs(0, 1 << 20, &[], Reader::Thread, |bytes| bytes.len());
+        assert_eq!(len1, 1 << 20);
+        assert_eq!(missing1, 0);
+        READ.with(|r| {
+            let b = r.borrow();
+            assert!(b.len() >= (1 << 20), "steady-state read should not clear len to 0");
+            assert!(b.capacity() <= (4 << 20));
+        });
+
+        let (len2, missing2) = with_runs(0, 512 << 10, &[], Reader::Thread, |bytes| bytes.len());
+        assert_eq!(len2, 512 << 10);
+        assert_eq!(missing2, 0);
+        READ.with(|r| {
+            assert!(r.borrow().len() >= (1 << 20));
+        });
+
+        let (len3, missing3) = with_runs(0, 8 << 20, &[], Reader::Thread, |bytes| bytes.len());
+        assert_eq!(len3, 8 << 20);
+        assert_eq!(missing3, 0);
+        READ.with(|r| {
+            let b = r.borrow();
+            assert_eq!(b.len(), 0);
+            assert!(b.capacity() <= (4 << 20));
+        });
+
+        READ.with(|r| *r.borrow_mut() = Vec::new());
     }
 }

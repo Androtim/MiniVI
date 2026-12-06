@@ -1498,28 +1498,35 @@ pub(crate) fn window_use() -> [u64; 7] {
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
+    let_go_idle_with(crate::host::now_ms(), crate::host::available_physical_ram());
+}
+
+/// Inner implementation of [`let_go_idle`] accepting explicit clock and
+/// available-RAM inputs for deterministic unit testing.
+fn let_go_idle_with(now_ms: u64, avail: Option<u64>) {
     const IDLE_FRAMES: u64 = 4;
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
         let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
         if map.is_empty() {
-            return;
+            Vec::new()
+        } else {
+            let idle_ms = crate::host::ram_idle_ms(avail);
+            let idle: Vec<(u64, u64)> = map
+                .iter()
+                .filter(|(_, s)| {
+                    // A window of memory the GPU owns holds its bytes alone:
+                    // kept.
+                    !s.owned
+                        && Arc::strong_count(s) == 1
+                        && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+                        && crate::host::references(&s.buffer) == 1
+                })
+                .map(|(key, _)| *key)
+                .collect();
+            idle.into_iter().filter_map(|key| map.remove(&key)).collect()
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-        let idle: Vec<(u64, u64)> = map
-            .iter()
-            .filter(|(_, s)| {
-                // A window of memory the GPU owns holds its bytes alone:
-                // kept.
-                !s.owned
-                    && Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
-            })
-            .map(|(key, _)| *key)
-            .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
@@ -1547,7 +1554,6 @@ pub(crate) fn let_go_idle() {
     }
 
     // Reclaim excess 16 MiB upload arenas from OWNED_SENDS outside its lock.
-    let avail = crate::host::available_physical_ram();
     let keep_idle_arenas = if avail.is_some_and(|a| a < (2 << 30)) { 0 } else { 2 };
     let reclaimed_arenas = {
         let finished = crate::host::finished();
@@ -1560,7 +1566,7 @@ pub(crate) fn let_go_idle() {
     drop(reclaimed_arenas);
 
     // Trim idle or memory-pressured snapshot Vec<u8> buffers outside POOL's lock.
-    let idle_ms = crate::host::now_ms().saturating_sub(POOL_USED_AT.load(Ordering::Relaxed));
+    let idle_ms = now_ms.saturating_sub(POOL_USED_AT.load(Ordering::Relaxed));
     let pool_cap = if avail.is_some_and(|a| a < (2 << 30)) || idle_ms >= 30_000 {
         Some(0usize)
     } else if avail.is_some_and(|a| a < (4 << 30)) || idle_ms >= 15_000 {
@@ -4762,5 +4768,46 @@ mod leak_bound_tests {
         let evicted_all = trim_snapshot_pool(&mut pool, 0, false);
         assert!(pool.is_empty());
         assert!(!evicted_all.is_empty());
+    }
+
+    #[test]
+    fn let_go_idle_reclaims_carded_and_pool_when_loose_is_empty() {
+        assert!(super::LOOSE.lock().unwrap().is_empty());
+        {
+            let mut carded = super::CARDED.lock().unwrap();
+            carded.extend((0..512).map(|_| std::sync::Weak::new()));
+            assert!(carded.capacity() >= 512);
+        }
+
+        // Verify the public entry point itself does not return early when LOOSE is empty.
+        super::let_go_idle();
+        {
+            let carded = super::CARDED.lock().unwrap();
+            assert!(carded.is_empty(), "CARDED dead Weaks should be pruned even with empty LOOSE");
+            assert!(carded.capacity() < 512, "CARDED backing capacity should shrink after pruning");
+        }
+
+        // Also verify POOL trimming runs past empty LOOSE once the idle window has elapsed.
+        {
+            let mut carded = super::CARDED.lock().unwrap();
+            carded.extend((0..512).map(|_| std::sync::Weak::new()));
+            let mut pool = super::POOL.lock().unwrap();
+            pool.push(Vec::with_capacity(1 << 20));
+        }
+        let idle_now = super::POOL_USED_AT
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .saturating_add(30_000);
+        super::let_go_idle_with(idle_now, Some(8 << 30));
+        {
+            let mut carded = super::CARDED.lock().unwrap();
+            assert!(carded.is_empty());
+            assert!(carded.capacity() < 512);
+            *carded = Vec::new();
+        }
+        {
+            let mut pool = super::POOL.lock().unwrap();
+            assert!(pool.is_empty(), "idle POOL buffers should be trimmed even with empty LOOSE");
+            *pool = Vec::new();
+        }
     }
 }
