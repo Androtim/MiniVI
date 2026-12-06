@@ -320,16 +320,28 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
     }
 }
 
-/// The performance panel's key, F9 (`larp_gpu::overlay::perf`): each
+/// Virtual key for the performance panel (`VK_F3` / `0x72`, freeing `F9` for PresentMon).
+const PERF_TOGGLE_VK: u8 = 0x72;
+
+/// Pure edge detector and filter for [`perf_key`]: returns `(toggled, filtered_keys)`.
+fn step_perf_key(
+    held_state: &std::sync::atomic::AtomicBool,
+    mut keys: Vec<KeyState>,
+) -> (bool, Vec<KeyState>) {
+    let held = keys.iter().any(|k| k.virtual_key == PERF_TOGGLE_VK);
+    let toggled = held_state.swap(held, Ordering::Relaxed) != held && held;
+    keys.retain(|k| k.virtual_key != PERF_TOGGLE_VK);
+    (toggled, keys)
+}
+
+/// The performance panel's key, F3 (`larp_gpu::overlay::perf`): each
 /// press shows or hides the panel. The title is not given the key.
-fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
-    const F9: u8 = 0x78;
+fn perf_key(keys: Vec<KeyState>) -> Vec<KeyState> {
     static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let held = keys.iter().any(|k| k.virtual_key == F9);
-    if HELD.swap(held, Ordering::Relaxed) != held && held {
+    let (toggled, keys) = step_perf_key(&HELD, keys);
+    if toggled {
         larp_gpu::overlay::perf::toggle();
     }
-    keys.retain(|k| k.virtual_key != F9);
     keys
 }
 
@@ -359,15 +371,14 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
-/// The settings menu's share of a poll (`crate::settings`): the actions
-/// held on the host's pads and keyboard. While the menu takes the input
-/// the title gets pads at rest and no keys.
-fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
+/// Maps held keyboard virtual keys to settings-menu actions.
+fn menu_keys_held(keys: &[KeyState]) -> u32 {
     use crate::settings as menu;
-    // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down,
+    // Virtual keys: F1 / F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down,
     // Q and E (the tabs of the new look), Space and F (back to the default:
     // the row, the tab).
-    const KEYS: [(u8, u32); 15] = [
+    const KEYS: [(u8, u32); 16] = [
+        (0x70, menu::TOGGLE),
         (0x79, menu::TOGGLE),
         (0x76, menu::FIRST_PERSON),
         (0x26, menu::UP),
@@ -384,6 +395,16 @@ fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
         (0x20, menu::RESET),
         (0x46, menu::RESET_ALL),
     ];
+    KEYS.iter()
+        .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
+        .fold(0, |all, (_, action)| all | action)
+}
+
+/// The settings menu's share of a poll (`crate::settings`): the actions
+/// held on the host's pads and keyboard. While the menu takes the input
+/// the title gets pads at rest and no keys.
+fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
+    use crate::settings as menu;
     const BUTTONS: [(u32, u32); 10] = [
         (UP, menu::UP),
         (DOWN, menu::DOWN),
@@ -396,12 +417,9 @@ fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
         (X, menu::RESET),
         (Y, menu::RESET_ALL),
     ];
-    let mut held = KEYS
-        .iter()
-        .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
-        .fold(0, |all, (_, action)| all | action);
+    let mut held = menu_keys_held(keys);
     for pad in pads.iter().flatten() {
-        // Controller toggle for the F10 settings menu (Issue #32):
+        // Controller toggle for the F1 / F10 settings menu (Issue #32):
         // View + Menu (Back+Start / Create+Options) or LB + RB + View.
         const CHORD_VIEW_MENU: u32 = VIEW | MENU;
         const CHORD_BUMPERS_VIEW: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | VIEW;
@@ -694,21 +712,39 @@ impl Hub {
         larp_gpu::on_every_report(stats::report);
         larp_gpu::queue::on_present(stats::presented);
         hub.poll();
-        std::thread::spawn(move || {
-            larp_tracy::thread_name("gameinput: poll");
-            super::placement::title_thread();
-            loop {
-                std::thread::sleep(POLL);
-                hub.poll();
+        if !larp_loader::is_exiting() && !larp_gpu::pipeline::exiting() {
+            if let Err(e) = std::thread::Builder::new()
+                .name("gameinput: poll".into())
+                .spawn(move || {
+                    larp_tracy::thread_name("gameinput: poll");
+                    super::placement::title_thread();
+                    loop {
+                        std::thread::sleep(POLL);
+                        if larp_loader::is_exiting() || larp_gpu::pipeline::exiting() {
+                            break;
+                        }
+                        hub.poll();
+                    }
+                })
+            {
+                tracing::warn!(error = %e, "gameinput: poll thread not started");
             }
-        });
-        std::thread::spawn(move || {
-            larp_tracy::thread_name("gameinput: rumble");
-            loop {
-                std::thread::sleep(POLL);
-                hub.rumble();
+            if let Err(e) = std::thread::Builder::new()
+                .name("gameinput: rumble".into())
+                .spawn(move || {
+                    larp_tracy::thread_name("gameinput: rumble");
+                    loop {
+                        std::thread::sleep(POLL);
+                        if larp_loader::is_exiting() || larp_gpu::pipeline::exiting() {
+                            break;
+                        }
+                        hub.rumble();
+                    }
+                })
+            {
+                tracing::warn!(error = %e, "gameinput: rumble thread not started");
             }
-        });
+        }
         hub
     }
 
@@ -1583,13 +1619,20 @@ mod host {
             static EMPTY: std::sync::Once = std::sync::Once::new();
             EMPTY.call_once(|| {
                 empty_slots();
-                std::thread::spawn(|| {
-                    larp_tracy::thread_name("gameinput: empty slots");
-                    loop {
-                        std::thread::sleep(EMPTY_SLOT_RECHECK);
-                        empty_slots();
-                    }
-                });
+                if !larp_loader::is_exiting() && !larp_gpu::pipeline::exiting() {
+                    let _ = std::thread::Builder::new()
+                        .name("gameinput: empty slots".into())
+                        .spawn(|| {
+                            larp_tracy::thread_name("gameinput: empty slots");
+                            loop {
+                                std::thread::sleep(EMPTY_SLOT_RECHECK);
+                                if larp_loader::is_exiting() || larp_gpu::pipeline::exiting() {
+                                    break;
+                                }
+                                empty_slots();
+                            }
+                        });
+                }
             });
             if slot == 0 {
                 self.ps_cache = if super::playstation::mode() == super::playstation::Mode::Off {
@@ -1759,5 +1802,54 @@ mod menu_share {
             return 0;
         }
         MENU_BUTTONS
+    }
+}
+
+#[cfg(test)]
+mod hotkey_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    fn key(vk: u8) -> KeyState {
+        KeyState {
+            virtual_key: vk,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn perf_hotkey_uses_f3_and_leaves_f9_untouched() {
+        let held = AtomicBool::new(false);
+
+        // Pressing F9 (0x78) never toggles perf overlay and passes through to caller.
+        let (toggled, out) = step_perf_key(&held, vec![key(0x78), key(b'W')]);
+        assert!(!toggled);
+        assert_eq!(out, vec![key(0x78), key(b'W')]);
+
+        // Pressing F3 (0x72) toggles once on rising edge and strips F3 from keys.
+        let (toggled, out) = step_perf_key(&held, vec![key(0x72), key(b'W')]);
+        assert!(toggled);
+        assert_eq!(out, vec![key(b'W')]);
+
+        // Holding F3 across polls does not re-toggle, and still strips F3.
+        let (toggled, out) = step_perf_key(&held, vec![key(0x72)]);
+        assert!(!toggled);
+        assert!(out.is_empty());
+
+        // Releasing and pressing F3 again toggles again.
+        let (toggled, _) = step_perf_key(&held, Vec::new());
+        assert!(!toggled);
+        let (toggled, out) = step_perf_key(&held, vec![key(0x72)]);
+        assert!(toggled);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn settings_menu_hotkey_accepts_both_f1_and_f10_not_f3_or_f9() {
+        use crate::settings as menu;
+        assert_eq!(menu_keys_held(&[key(0x70)]) & menu::TOGGLE, menu::TOGGLE);
+        assert_eq!(menu_keys_held(&[key(0x79)]) & menu::TOGGLE, menu::TOGGLE);
+        assert_eq!(menu_keys_held(&[key(0x72)]) & menu::TOGGLE, 0);
+        assert_eq!(menu_keys_held(&[key(0x78)]) & menu::TOGGLE, 0);
     }
 }

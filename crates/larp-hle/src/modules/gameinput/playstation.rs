@@ -951,12 +951,17 @@ mod host {
     /// the first call starts looking for them.
     pub(in super::super) fn pads() -> Vec<(u64, PadState)> {
         static STARTED: LazyLock<()> = LazyLock::new(|| {
-            std::thread::spawn(|| {
-                loop {
-                    scan();
-                    std::thread::sleep(SCAN);
-                }
-            });
+            if !larp_loader::is_exiting() && !larp_gpu::pipeline::exiting() {
+                let _ = std::thread::Builder::new()
+                    .name("playstation: scan".into())
+                    .spawn(|| loop {
+                        if larp_loader::is_exiting() || larp_gpu::pipeline::exiting() {
+                            break;
+                        }
+                        scan();
+                        std::thread::sleep(SCAN);
+                    });
+            }
         });
         LazyLock::force(&STARTED);
         lock()

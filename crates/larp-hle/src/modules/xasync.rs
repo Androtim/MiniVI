@@ -92,6 +92,10 @@ struct Port {
     ready: Condvar,
 }
 
+fn shutting_down() -> bool {
+    larp_loader::is_exiting() || larp_gpu::pipeline::exiting()
+}
+
 impl Port {
     fn new(mode: Mode) -> Arc<Port> {
         let port = Arc::new(Port {
@@ -99,21 +103,26 @@ impl Port {
             tasks: Mutex::default(),
             ready: Condvar::new(),
         });
-        if mode == Mode::Serialized {
+        if mode == Mode::Serialized && !shutting_down() {
             // The worker ends once it holds the last reference (every queue
             // using the port is closed) and nothing is left to run.
             let worker = port.clone();
-            std::thread::spawn(move || {
-                larp_tracy::thread_name("xasync: serialized port");
-                super::placement::title_thread();
-                loop {
-                    match worker.take(1000, || false) {
-                        Some(task) => task.run(false),
-                        None if Arc::strong_count(&worker) == 1 => break,
-                        None => {}
+            if let Err(e) = std::thread::Builder::new()
+                .name("xasync: serialized port".into())
+                .spawn(move || {
+                    larp_tracy::thread_name("xasync: serialized port");
+                    super::placement::title_thread();
+                    loop {
+                        match worker.take(1000, || false) {
+                            Some(task) => task.run(false),
+                            None if Arc::strong_count(&worker) == 1 => break,
+                            None => {}
+                        }
                     }
-                }
-            });
+                })
+            {
+                tracing::warn!(error = %e, "xasync: serialized port thread not started");
+            }
         }
         port
     }
@@ -165,14 +174,22 @@ static POOL: Pool = Pool {
 
 impl Pool {
     fn submit(&'static self, task: Task) {
+        if shutting_down() {
+            return;
+        }
         let mut state = lock(&self.state);
         state.0.push_back(task);
         if state.0.len() > state.1 {
-            std::thread::spawn(move || {
-                larp_tracy::thread_name("xasync: worker");
-                super::placement::title_thread();
-                self.work()
-            });
+            if let Err(e) = std::thread::Builder::new()
+                .name("xasync: worker".into())
+                .spawn(move || {
+                    larp_tracy::thread_name("xasync: worker");
+                    super::placement::title_thread();
+                    self.work()
+                })
+            {
+                tracing::warn!(error = %e, "xasync: worker thread not started");
+            }
         } else {
             self.ready.notify_one();
         }
@@ -222,14 +239,22 @@ impl Queue {
         }
         if delay_ms == 0 {
             self.deliver(port, task);
-        } else {
+        } else if !shutting_down() {
             let queue = self.clone();
-            std::thread::spawn(move || {
-                // (It delivers: the title's monitor callbacks, and an immediate port's task.)
-                super::placement::title_thread();
-                std::thread::sleep(Duration::from_millis(delay_ms.into()));
-                queue.deliver(port, task);
-            });
+            if let Err(e) = std::thread::Builder::new()
+                .name("xasync: delayed".into())
+                .spawn(move || {
+                    // (It delivers: the title's monitor callbacks, and an immediate port's task.)
+                    super::placement::title_thread();
+                    std::thread::sleep(Duration::from_millis(delay_ms.into()));
+                    queue.deliver(port, task);
+                })
+            {
+                tracing::warn!(error = %e, "xasync: delayed task thread not started");
+                return E_ABORT;
+            }
+        } else {
+            return E_ABORT;
         }
         S_OK
     }
@@ -778,25 +803,34 @@ pub fn pending_with(
             // SAFETY: boxed in `pending_with`; nothing runs after cleanup.
             OP_CLEANUP => drop(unsafe { Box::from_raw(state) }),
             OP_BEGIN => {
+                if shutting_down() {
+                    return E_ABORT;
+                }
                 // SAFETY: as above; cleanup waits for completion.
                 let work = unsafe { &*state }.lock().unwrap_or_else(|e| e.into_inner()).0.take();
                 let (block, state) = (data.block as usize, state as usize);
-                std::thread::spawn(move || {
-                    larp_tracy::thread_name("xasync: asynchronous work");
-                    // (Its completion can run the title's callback on this thread.)
-                    super::placement::title_thread();
-                    let result = work.map_or(Err(E_ABORT), |work| work());
-                    let (hr, len) = match &result {
-                        Ok(bytes) => (S_OK, bytes.len()),
-                        Err(hr) => (*hr, 0),
-                    };
-                    if let Ok(bytes) = result {
-                        // SAFETY: the call is pending, so its state lives.
-                        let state = unsafe { &*(state as *const Data) };
-                        state.lock().unwrap_or_else(|e| e.into_inner()).1 = bytes;
-                    }
-                    XAsyncComplete(block as *mut AsyncBlock, hr, len);
-                });
+                if let Err(e) = std::thread::Builder::new()
+                    .name("xasync: asynchronous work".into())
+                    .spawn(move || {
+                        larp_tracy::thread_name("xasync: asynchronous work");
+                        // (Its completion can run the title's callback on this thread.)
+                        super::placement::title_thread();
+                        let result = work.map_or(Err(E_ABORT), |work| work());
+                        let (hr, len) = match &result {
+                            Ok(bytes) => (S_OK, bytes.len()),
+                            Err(hr) => (*hr, 0),
+                        };
+                        if let Ok(bytes) = result {
+                            // SAFETY: the call is pending, so its state lives.
+                            let state = unsafe { &*(state as *const Data) };
+                            state.lock().unwrap_or_else(|e| e.into_inner()).1 = bytes;
+                        }
+                        XAsyncComplete(block as *mut AsyncBlock, hr, len);
+                    })
+                {
+                    tracing::warn!(error = %e, "xasync: async work thread not started");
+                    return E_ABORT;
+                }
             }
             // SAFETY: as above; the runtime checked the buffer's size.
             OP_GET_RESULT => unsafe {

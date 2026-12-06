@@ -43,7 +43,7 @@ Use this guide to diagnose startup errors, exit codes, and device removals using
 Inspect `<data_dir>\<TitleId>\crashes.log` (`#0` at the end of the file):
 
 - **Settings / Resolution assertion after changing `resolution`:** Keep output resolution at the console preset default (`1080p` on `--series-s`, `4K` on Series X) unless running an explicitly supported mode like `3440x1440`, and adjust internal quality with `--dlss` (`quality` / `balanced` / `performance`). Removing the custom `resolution` line in `<data_dir>\<TitleId>\settings.ini` restores defaults.
-- **Native DLAA on Series S (`1920x1080` at scale `1.0`):** Switch `upscaler_scale` in `settings.ini` (or `F10`) to `quality` (`0.67`) or `performance` (`0.5`), or use Series X mode.
+- **Native DLAA on Series S (`1920x1080` at scale `1.0`):** Switch `upscaler_scale` in `settings.ini` (or `F1` / `F10`) to `quality` (`0.67`) or `performance` (`0.5`), or use Series X mode.
 - **Audio device initialization failure:** Ensure a working default Windows audio playback endpoint is available before launch.
 - **Missing / corrupted title files in `<title_dir>`:** Verify the integrity of the local title directory passed to `MiniVI.exe play`.
 - **30-second stall watchdog:** Usually triggered during heavy first-run compilation or slow disk I/O; cached pipeline blobs persist across runs so a relaunch continues from where it stopped.

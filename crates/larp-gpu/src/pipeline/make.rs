@@ -585,21 +585,22 @@ fn tell_episode() {
 /// waits for one, or all the time ([`feeds_always`]) (its heartbeat changes,
 /// as when the title advances: the watchdog ends the title after 30 seconds
 /// without a change), and ends the wait episodes ([`end_episode`]).
-///
-/// While the queue is not empty, and not only while a title thread waits
-/// in here: at its start the title maps its memory pool for some hundred
-/// frames' worth of time without ending a frame, in no call of ours, and
-/// that stretch grows with what the workers compile beside it (2.3 s with
-/// every pipeline loaded from its blob in one run; with the blobs refused
-/// and compiled anew, 88 s in another, and three more were ended by
-/// the watchdog 30 s into it with no wait of ours under way).
 fn feeder() {
+    if SHUTDOWN.load(Ordering::Acquire) {
+        return;
+    }
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
+        if SHUTDOWN.load(Ordering::Acquire) {
+            return;
+        }
         let spawned = std::thread::Builder::new().name("larp-watchdog-feed".into()).spawn(|| {
             let mut fed = false;
             loop {
                 std::thread::sleep(Duration::from_millis(500));
+                if SHUTDOWN.load(Ordering::Acquire) {
+                    break;
+                }
                 let at = HEARTBEAT.load(Ordering::Relaxed);
                 if at != 0
                     && (WAITING.load(Ordering::Relaxed) != 0
@@ -841,6 +842,9 @@ fn queue(p: &Arc<Pending>) {
 /// At the title's creation of a pipeline: the one with its key, queued for
 /// the workers. The first creation starts the listed ones ([`listed`]).
 pub(crate) fn created(p: Pending) -> Arc<Pending> {
+    if SHUTDOWN.load(Ordering::Acquire) {
+        return shared(p);
+    }
     static LISTED: std::sync::Once = std::sync::Once::new();
     LISTED.call_once(listed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
@@ -861,6 +865,10 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// with fading draws but never use the mask. A first request for a new
 /// variant is handled by [`ready`], including its usual cache lookup.
 fn listed() {
+    if SHUTDOWN.load(Ordering::Acquire) {
+        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        return;
+    }
     HOLD.store(true, Ordering::Release);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
@@ -870,6 +878,9 @@ fn listed() {
         let with_variant = super::created::quads();
         let [mut queued, mut variants, mut without_shader] = [0u64; 3];
         for listed in &list {
+            if SHUTDOWN.load(Ordering::Acquire) {
+                break;
+            }
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
                 .iter()
@@ -909,6 +920,19 @@ static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
 
 /// Whether the title is kept at its menu ([`holding_input`]).
 static HOLD: AtomicBool = AtomicBool::new(false);
+/// Set once `--preload` / teardown begins so background workers stop and no new
+/// threads are spawned.
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn shutting_down() -> bool {
+    SHUTDOWN.load(Ordering::Acquire)
+}
+
+fn begin_shutdown() {
+    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    SHUTDOWN.store(true, Ordering::Release);
+    AVAILABLE.notify_all();
+}
 
 /// Whether the title gets no input yet: from its first creation of a
 /// pipeline until the workers' queue has been empty for [`HOLD_EMPTY`]
@@ -1157,6 +1181,9 @@ impl ProgressState {
 /// the batch since the queue was last empty (while the title is held, and
 /// later for a batch of [`SHOWN_FROM`] or more), and that ends the hold.
 fn progress() {
+    if SHUTDOWN.load(Ordering::Acquire) {
+        return;
+    }
     let spawned = std::thread::Builder::new().name("larp-pipelines-progress".into()).spawn(|| {
         let mut state = ProgressState::new(
             FINISHED.load(Ordering::Relaxed),
@@ -1166,6 +1193,9 @@ fn progress() {
         );
         loop {
             std::thread::sleep(Duration::from_millis(250));
+            if SHUTDOWN.load(Ordering::Acquire) {
+                break;
+            }
             let now = Instant::now();
             let waiting = WAITING.load(Ordering::Relaxed);
             let finished_total = FINISHED.load(Ordering::Relaxed);
@@ -1187,6 +1217,20 @@ fn progress() {
                     hide,
                 } => {
                     if release {
+                        if preload_active() {
+                            tracing::info!(
+                                made,
+                                loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
+                                skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
+                                created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
+                                "pipelines: every queued one is made, finishing preload"
+                            );
+                            if hide {
+                                crate::overlay::hide_top();
+                            }
+                            preload_done(made);
+                            break;
+                        }
                         release_hold();
                         tracing::info!(
                             made,
@@ -1195,9 +1239,6 @@ fn progress() {
                             created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
                             "pipelines: every queued one is made, the title gets its input"
                         );
-                        if preload_active() {
-                            preload_done(made);
-                        }
                     }
                     if hide {
                         crate::overlay::hide_top();
@@ -1210,6 +1251,20 @@ fn progress() {
                     hide,
                 } => {
                     if release {
+                        if preload_active() {
+                            tracing::warn!(
+                                made,
+                                waiting,
+                                busy = BUSY.load(Ordering::Relaxed),
+                                seconds = STUCK_AFTER.as_secs(),
+                                "pipelines: menu compile stalled; finishing preload after timeout"
+                            );
+                            if hide {
+                                crate::overlay::hide_top();
+                            }
+                            preload_done(made);
+                            break;
+                        }
                         release_hold();
                         tracing::warn!(
                             made,
@@ -1229,9 +1284,6 @@ fn progress() {
                     }
                     if hide {
                         crate::overlay::hide_top();
-                    }
-                    if release && preload_active() {
-                        preload_done(made);
                     }
                 }
             }
@@ -1401,18 +1453,24 @@ static AVAILABLE: Condvar = Condvar::new();
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
 /// changes and worker claims happen under the same lock.
 fn start(p: &Arc<Pending>, priority: u8) {
+    if SHUTDOWN.load(Ordering::Acquire) {
+        return;
+    }
     // An ask looks under the lock ([`Queue::push`]): a worker may be about
     // to release the pipeline it is making ([`Pending::make`]).
     if priority != REQUESTED && p.queue_state.load(Ordering::Relaxed) >= priority {
         return;
     }
     if !workers() {
-        if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
+        if !SHUTDOWN.load(Ordering::Acquire) && p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
             p.make();
         }
         return;
     }
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if SHUTDOWN.load(Ordering::Acquire) {
+        return;
+    }
     if let Some(new) = queue.push(p, priority) {
         if new {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
@@ -1421,17 +1479,27 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-fn next_for(temporary: bool) -> Option<Arc<Pending>> {
-    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+fn next_for_with(
+    queue: &Mutex<Queue>,
+    available: &Condvar,
+    shutdown: &AtomicBool,
+    hold: &AtomicBool,
+    temporary: bool,
+) -> Option<Arc<Pending>> {
+    let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop() {
-            return Some(p);
-        }
-        if temporary && !HOLD.load(Ordering::Acquire) {
+        if shutdown.load(Ordering::Acquire) || (temporary && !hold.load(Ordering::Acquire)) {
             return None;
         }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = guard.pop() {
+            return Some(p);
+        }
+        guard = available.wait(guard).unwrap_or_else(|e| e.into_inner());
     }
+}
+
+fn next_for(temporary: bool) -> Option<Arc<Pending>> {
+    next_for_with(&QUEUE, &AVAILABLE, &SHUTDOWN, &HOLD, temporary)
 }
 
 /// Computes `(in_play_workers, extra_menu_workers)`: reserves up to 2 logical CPUs
@@ -1505,27 +1573,37 @@ fn worker_loop(temporary: bool) {
         let Some(p) = next_for(temporary) else {
             break;
         };
+        if SHUTDOWN.load(Ordering::Acquire) {
+            break;
+        }
         let began = Instant::now();
-        BUSY.fetch_add(1, Ordering::Relaxed);
+        BUSY.fetch_add(1, Ordering::AcqRel);
         p.make();
-        BUSY.fetch_sub(1, Ordering::Relaxed);
+        BUSY.fetch_sub(1, Ordering::AcqRel);
         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
         WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
         finished();
     }
-    if temporary {
-        WORKERS.fetch_sub(1, Ordering::Relaxed);
-    }
+    WORKERS.fetch_sub(1, Ordering::AcqRel);
 }
 
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
+    if SHUTDOWN.load(Ordering::Acquire) {
+        return false;
+    }
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
+        if SHUTDOWN.load(Ordering::Acquire) {
+            return false;
+        }
         let mut running = false;
         let (in_play, menu_extra) = worker_count();
         for i in 0..(in_play + menu_extra) {
+            if SHUTDOWN.load(Ordering::Acquire) {
+                break;
+            }
             let temporary = i >= in_play;
             let name = if temporary {
                 format!("larp-pipelines-menu-{}", i - in_play)
@@ -1540,7 +1618,7 @@ fn workers() -> bool {
             if let Err(e) = spawned {
                 tracing::warn!(error = %e, "host pipeline workers: one not started");
             } else {
-                WORKERS.fetch_add(1, Ordering::Relaxed);
+                WORKERS.fetch_add(1, Ordering::AcqRel);
                 running = true;
             }
         }
@@ -1632,12 +1710,34 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
 /// hold at the menu is short. `LARP_PRELOAD_FLUSH_S` (default 10): how long
 /// it waits for the blob writer before leaving.
 fn preload_done(made: u64) {
-    super::blobs::save_created();
-    // The blobs are written by their own thread: give it time to drain.
-    std::thread::sleep(Duration::from_secs(
+    use std::io::Write as _;
+
+    begin_shutdown();
+    // Give idle workers a short window to leave cleanly before tearing down.
+    let wait_workers = Instant::now();
+    while WORKERS.load(Ordering::Acquire) > BUSY.load(Ordering::Acquire)
+        && wait_workers.elapsed() < Duration::from_millis(500)
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let flush = Duration::from_secs(
         std::env::var("LARP_PRELOAD_FLUSH_S").ok().and_then(|s| s.parse().ok()).unwrap_or(10),
-    ));
+    );
+    super::blobs::flush_and_stop(flush);
+    super::blobs::save_created();
     tracing::info!(made, "pipelines: preload done, leaving");
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    // End directly with status 0 (matching `lifecycle::end`) so `atexit` /
+    // `DLL_PROCESS_DETACH` on mapped title/driver DLLs cannot exit with code 1
+    // after active threads stop.
+    // SAFETY: ends this process cleanly after caches and logs are flushed.
+    unsafe {
+        windows_sys::Win32::System::Threading::TerminateProcess(
+            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+            0,
+        );
+    }
     std::process::exit(0);
 }
 
@@ -1922,5 +2022,37 @@ mod tests {
         let count_w = larp_core::i18n::display_width(&spans[1].text) as u16;
         assert!(spans[0].column + title_w + 2 <= spans[1].column);
         assert_eq!(spans[1].column + count_w, wide.columns);
+    }
+
+    #[test]
+    fn shutdown_wakes_permanent_and_temporary_workers_without_releasing_hold() {
+        let queue = Arc::new(Mutex::new(Queue::new()));
+        let cv = Arc::new(Condvar::new());
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let hold = Arc::new(AtomicBool::new(true));
+
+        let mut handles = Vec::new();
+        for temporary in [false, true] {
+            let q = Arc::clone(&queue);
+            let c = Arc::clone(&cv);
+            let s = Arc::clone(&shutdown);
+            let h = Arc::clone(&hold);
+            handles.push(std::thread::spawn(move || {
+                next_for_with(&q, &c, &s, &h, temporary)
+            }));
+        }
+
+        // Give workers a moment to enter Condvar::wait, then signal shutdown while hold remains true.
+        std::thread::sleep(Duration::from_millis(20));
+        {
+            let _g = queue.lock().unwrap_or_else(|e| e.into_inner());
+            shutdown.store(true, Ordering::Release);
+            cv.notify_all();
+        }
+
+        for handle in handles {
+            assert!(handle.join().unwrap().is_none());
+        }
+        assert!(hold.load(Ordering::Acquire));
     }
 }

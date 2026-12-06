@@ -268,8 +268,12 @@ impl WorkerPool {
         let mut senders = Vec::with_capacity(count);
         let mut handles = Vec::with_capacity(count);
         for i in 0..count {
+            if larp_loader::is_exiting() || larp_gpu::pipeline::exiting() {
+                senders.push(Mutex::new(None));
+                continue;
+            }
             let (tx, rx) = sync_channel::<Job>(queue_capacity);
-            let handle = std::thread::Builder::new()
+            match std::thread::Builder::new()
                 .name(format!("larp-apu-{i}"))
                 .spawn(move || {
                     raise_priority();
@@ -277,9 +281,16 @@ impl WorkerPool {
                         run_job(job);
                     }
                 })
-                .expect("audio decoder thread");
-            senders.push(Mutex::new(Some(tx)));
-            handles.push(handle);
+            {
+                Ok(handle) => {
+                    senders.push(Mutex::new(Some(tx)));
+                    handles.push(handle);
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, worker = i, "audio decoder: worker thread not started");
+                    senders.push(Mutex::new(None));
+                }
+            }
         }
         Self {
             senders,

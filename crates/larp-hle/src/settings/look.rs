@@ -1633,7 +1633,7 @@ mod tests {
         };
         View {
             chinese: false,
-            title: "LARP SETTINGS".into(),
+            title: "MINIVI v2.0 SETTINGS".into(),
             tabs: (0..7).map(|i| format!("TAB NUMBER {i}")).collect(),
             tab: 5,
             lines: vec![Line::Heading("H".into()), row("one", Control::Choice), row("two", Control::Switch(true))],

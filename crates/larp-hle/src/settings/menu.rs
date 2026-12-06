@@ -1,4 +1,4 @@
-//! The settings menu over the game: toggled with F10, driven by a pad's
+//! The settings menu over the game: toggled with F1 or F10, driven by a pad's
 //! d-pad or left stick, A and B and the shoulders, or by the keyboard's
 //! arrows, Enter, Escape, Tab and the page keys (`crate::modules::gameinput`
 //! gives the buttons held at each of its polls). While it is open, and
@@ -59,7 +59,7 @@ const TAB_PICTURE: usize = 0;
 const TAB_CONTROLS: usize = 1;
 const TAB_UNTESTED: usize = 2;
 
-/// Look sensitivity multiplier presets offered in `F10 -> Controls`.
+/// Look sensitivity multiplier presets offered in `F1/F10 -> Controls`.
 const SENS_STEPS: &[f32] = &[
     0.20, 0.35, 0.50, 0.75, 1.00, 1.25, 1.50, 2.00, 2.50, 3.00, 4.00, 5.00,
 ];
@@ -253,6 +253,20 @@ pub fn input(held: u32, anything: bool) -> bool {
     input_with_keys(held, anything, &[])
 }
 
+/// Picks the key or mouse button for live rebinding while skipping menu toggle hotkeys (`F1` / `F10`).
+fn pick_rebind_vk(mouse_vk: Option<u8>, raw_vks: &[u8]) -> Option<u8> {
+    let is_modifier = |vk: u8| matches!(vk, 0x10..=0x12 | 0xA0..=0xA5);
+    let is_menu_toggle = |vk: u8| matches!(vk, 0x70 | 0x79);
+    mouse_vk
+        .or_else(|| {
+            raw_vks
+                .iter()
+                .copied()
+                .find(|&vk| !is_menu_toggle(vk) && !is_modifier(vk))
+        })
+        .or_else(|| raw_vks.iter().copied().find(|&vk| !is_menu_toggle(vk)))
+}
+
 /// The menu's share of a poll of the input: `held` actions, `anything` pressed,
 /// and `raw_vks` (currently held keyboard virtual keys for live key rebinding).
 /// Returns true if the title is to get no input from this poll.
@@ -277,15 +291,7 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         // Prefer a side/middle mouse button click or non-modifier keyboard key
         // if multiple keys are held at once, while still allowing standalone
         // Shift / Ctrl / Alt bindings.
-        let is_modifier = |vk: u8| matches!(vk, 0x10..=0x12 | 0xA0..=0xA5);
-        let key_vk = mouse::take_rebind_mouse_vk()
-            .or_else(|| {
-                raw_vks
-                    .iter()
-                    .copied()
-                    .find(|&vk| vk != 0x79 && !is_modifier(vk))
-            })
-            .or_else(|| raw_vks.iter().copied().find(|&vk| vk != 0x79));
+        let key_vk = pick_rebind_vk(mouse::take_rebind_mouse_vk(), raw_vks);
         if let Some(vk) = key_vk {
             s.menu.rebind = None;
             mouse::set_capturing_rebind(false);
@@ -987,7 +993,7 @@ fn show_controls(s: &State) {
     } else if s.menu.edit.is_some() {
         "Left/Right choose   A/Enter set   B/Esc cancel"
     } else {
-        "Up/Down move  Left/Right tab  Enter edit/rebind  Esc close  F10 hide"
+        "Up/Down move  Left/Right tab  Enter edit/rebind  Esc close  F1/F10 hide"
     };
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
     overlay::show(Panel {
@@ -1152,4 +1158,19 @@ fn show_classic(s: &State) {
         columns: COLUMNS,
         rows,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rebind_skips_f1_and_f10_menu_toggle_keys() {
+        assert_eq!(pick_rebind_vk(None, &[0x70]), None);
+        assert_eq!(pick_rebind_vk(None, &[0x79]), None);
+        assert_eq!(pick_rebind_vk(None, &[0x70, b'E']), Some(b'E'));
+        assert_eq!(pick_rebind_vk(None, &[0x10, 0x79, b'R']), Some(b'R'));
+        assert_eq!(pick_rebind_vk(None, &[0x10]), Some(0x10));
+        assert_eq!(pick_rebind_vk(Some(0x05), &[0x70]), Some(0x05));
+    }
 }

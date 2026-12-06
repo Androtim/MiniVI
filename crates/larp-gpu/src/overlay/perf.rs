@@ -8,7 +8,7 @@
 //! process's and the card's memory (the card's as use / the limit of the
 //! kept textures / budget), what of the card's memory each of the layer's
 //! pools holds (`crate::hostmem`), and the host pipelines made and being
-//! made. Toggled with F9 (`larp_hle`'s
+//! made. Toggled with F3 (`larp_hle`'s
 //! gameinput), shown from the start with `LARP_PERF_OVERLAY=1`. The
 //! settings menu, in the middle, shows beside it.
 //!
@@ -24,7 +24,7 @@ use std::sync::OnceLock;
 /// Optional build version stamp shown in the performance overlay (`MiniVI v2.0 (<sha>)`).
 static BUILD_LABEL: OnceLock<String> = OnceLock::new();
 
-/// Sets the build stamp displayed inside the F9 performance overlay. Later calls are ignored.
+/// Sets the build stamp displayed inside the F3 performance overlay. Later calls are ignored.
 pub fn set_build_label(label: impl Into<String>) {
     let _ = BUILD_LABEL.set(label.into());
 }

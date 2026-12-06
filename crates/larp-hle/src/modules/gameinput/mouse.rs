@@ -6,7 +6,7 @@
 //! - Scroll wheel (`WM_MOUSEWHEEL`) for weapon/radio cycling (`LARP_WHEEL_SENS`, `LARP_WHEEL_SCROLL_INVERT`)
 //! - Natural PC GTA keybinds + customizable `controls.ini` beside `larp`
 //! - Auto cursor capture on window click (when in `mnk` mode or no controller used),
-//!   auto release on focus loss, `F10` menu open, or `Alt+Tab`
+//!   auto release on focus loss, `F1`/`F10` menu open, or `Alt+Tab`
 //! - On the world map the mouse is let go and drives the map (`crate::mapmouse`:
 //!   click = waypoint, drag = pan, wheel = zoom); it is taken back when the map closes
 
@@ -86,7 +86,7 @@ pub(crate) struct ControlMeta {
     pub(crate) default_text: &'static str,
 }
 
-/// Ordered list of controls editable live in `F10 -> Controls`.
+/// Ordered list of controls editable live in `F1`/`F10 -> Controls`.
 pub(crate) const CONTROLS: &[ControlMeta] = &[
     ControlMeta {
         key: "move_up",
@@ -577,7 +577,7 @@ fn upsert_ini_key(text: &str, key: &str, aliases: &[&str], value: &str) -> Strin
     }
     if !replaced {
         if out_lines.is_empty() {
-            out_lines.push("# Mouse & Keyboard controls for larp (editable live via F10 -> Controls)".to_owned());
+            out_lines.push("# Mouse & Keyboard controls for MiniVI (editable live via F1/F10 -> Controls)".to_owned());
         }
         out_lines.push(format!("{key} = {value}"));
     }
@@ -924,7 +924,7 @@ pub(crate) fn clear_control(control_key: &str) -> Result<PathBuf, String> {
 
 fn default_controls_ini_text() -> String {
     let mut lines = vec![
-        "# Mouse & Keyboard controls for larp (editable live via F10 -> Controls)".to_owned(),
+        "# Mouse & Keyboard controls for MiniVI (editable live via F1/F10 -> Controls)".to_owned(),
         "enabled = 1".to_owned(),
         "sensitivity = 1.00".to_owned(),
         "invert_y = 0".to_owned(),
@@ -1145,6 +1145,13 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) {
 }
 
 #[cfg(windows)]
+fn is_settings_hotkey_message(message: u32, wparam: usize) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    matches!(message, wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN)
+        && matches!(wparam, 0x70 /* VK_F1 */ | 0x79 /* VK_F10 */)
+}
+
+#[cfg(windows)]
 pub fn handle_window_message(
     hwnd: windows_sys::Win32::Foundation::HWND,
     message: u32,
@@ -1164,6 +1171,10 @@ pub fn handle_window_message(
     }
     if !REGISTERED.load(Ordering::Relaxed) {
         register_raw_mouse(hwnd);
+    }
+
+    if crate::settings::is_open() && CAPTURED.load(Ordering::Relaxed) {
+        set_capture(hwnd, false);
     }
 
     // The world map (`crate::mapmouse`, supported build): while it is open the
@@ -1287,11 +1298,13 @@ pub fn handle_window_message(
             }
             false
         }
-        wm::WM_KEYDOWN => {
-            // F10 releases mouse capture cleanly; '[' / ']' adjust look sensitivity live while captured.
-            if wparam == 0x79 /* VK_F10 */ {
+        wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN => {
+            // F1 / F10 opens the settings menu and releases mouse capture cleanly;
+            // '[' / ']' adjust look sensitivity live while captured.
+            if is_settings_hotkey_message(message, wparam) {
                 set_capture(hwnd, false);
-            } else if (lparam & (1 << 30)) == 0
+            } else if message == wm::WM_KEYDOWN
+                && (lparam & (1 << 30)) == 0
                 && CAPTURED.load(Ordering::Relaxed)
                 && !crate::settings::is_open()
             {
@@ -1699,5 +1712,17 @@ mod tests {
         assert_eq!(parse_vk("Mouse5"), Some(0x06));
         assert_eq!(vk_name(0x05), "Mouse4");
         assert_eq!(vk_name(0x06), "Mouse5");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn f1_and_f10_release_capture_hotkeys_not_f3_or_f9() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        assert!(is_settings_hotkey_message(wm::WM_KEYDOWN, 0x70));
+        assert!(is_settings_hotkey_message(wm::WM_SYSKEYDOWN, 0x70));
+        assert!(is_settings_hotkey_message(wm::WM_KEYDOWN, 0x79));
+        assert!(is_settings_hotkey_message(wm::WM_SYSKEYDOWN, 0x79));
+        assert!(!is_settings_hotkey_message(wm::WM_KEYDOWN, 0x72));
+        assert!(!is_settings_hotkey_message(wm::WM_KEYDOWN, 0x78));
     }
 }

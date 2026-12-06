@@ -260,10 +260,15 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
     // to tell, and stops SDL.
     let (ready, started) = std::sync::mpsc::sync_channel(0);
     let theirs = shared.clone();
-    std::thread::spawn(move || {
-        larp_tracy::thread_name("gameinput: sdl");
-        run(ready, &theirs);
-    });
+    if let Err(e) = std::thread::Builder::new()
+        .name("gameinput: sdl".into())
+        .spawn(move || {
+            larp_tracy::thread_name("gameinput: sdl");
+            run(ready, &theirs);
+        })
+    {
+        return Err(format!("could not start SDL thread: {e}"));
+    }
     match started.recv_timeout(START_WAIT) {
         Ok(Ok(what)) => {
             tracing::info!("host pads: from {what}");

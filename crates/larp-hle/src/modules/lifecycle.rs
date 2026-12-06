@@ -228,20 +228,33 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         end();
     };
     let late = finish.clone();
+    let suspend_finish = finish.clone();
     // Not on the calling thread: titles hand the suspend to their window
     // thread and wait for it inside the routine.
-    std::thread::spawn(move || {
-        larp_tracy::thread_name("larp: title suspend routines");
-        super::placement::title_thread();
-        for (_, routine, context) in suspend {
-            routine(1, context as *mut c_void);
-        }
-        finish("suspended");
-    });
-    std::thread::spawn(move || {
-        std::thread::sleep(SUSPEND_DEADLINE);
-        late("did not finish suspending in time");
-    });
+    if let Err(e) = std::thread::Builder::new()
+        .name("larp-title-suspend".into())
+        .spawn(move || {
+            larp_tracy::thread_name("larp: title suspend routines");
+            super::placement::title_thread();
+            for (_, routine, context) in suspend {
+                routine(1, context as *mut c_void);
+            }
+            suspend_finish("suspended");
+        })
+    {
+        tracing::warn!(error = %e, "title: suspend thread not started, ending directly");
+        finish("suspend thread not started");
+        return;
+    }
+    if let Err(e) = std::thread::Builder::new()
+        .name("larp-suspend-deadline".into())
+        .spawn(move || {
+            std::thread::sleep(SUSPEND_DEADLINE);
+            late("did not finish suspending in time");
+        })
+    {
+        tracing::warn!(error = %e, "title: suspend deadline thread not started");
+    }
 }
 
 /// Set in the environment of a relaunched `larp`: an inherited handle
