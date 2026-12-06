@@ -145,9 +145,16 @@ struct Look {
     at: Option<Instant>,
     figures: Option<Figures>,
     heaps: u64,
+    spares: usize,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
+static LOOK: Mutex<Look> = Mutex::new(Look {
+    frame: 0,
+    at: None,
+    figures: None,
+    heaps: 0,
+    spares: SPARES_TIGHT,
+});
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
@@ -171,7 +178,52 @@ fn look() -> (Option<Figures>, u64) {
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
-    (l.figures, l.heaps)
+    let next_spares = spare_blocks_with_hysteresis(l.figures, l.spares);
+    l.spares = next_spares;
+    let (figures, heaps) = (l.figures, l.heaps);
+    drop(l);
+    crate::texheap::keep_spares(next_spares);
+    (figures, heaps)
+}
+
+/// Maximum empty heaps kept per streamed-texture pool (`<= 768 MiB` at
+/// `64 MiB` per block), scaled down dynamically as target headroom shrinks.
+pub(crate) const SPARES_ROOM: usize = 12;
+/// Minimum empty heaps kept per pool when use exceeds target, headroom is
+/// tight, or the system reports no figures.
+pub(crate) const SPARES_TIGHT: usize = 2;
+/// Hysteresis band required before lowering an already-raised spare count.
+const SPARE_HYSTERESIS_BYTES: u64 = 256 << 20;
+
+/// Computes the unbuffered target spare count for `figures` by scaling
+/// linearly with half of available target headroom (`<= 768 MiB` per pool).
+pub(crate) fn spare_blocks(figures: Option<Figures>) -> usize {
+    match figures {
+        Some(f) if f.used <= f.target() => {
+            let headroom = f.target().saturating_sub(f.used);
+            ((headroom / 2 / crate::texheap::BLOCK) as usize).clamp(SPARES_TIGHT, SPARES_ROOM)
+        }
+        _ => SPARES_TIGHT,
+    }
+}
+
+/// Updates the spare block target with a `256 MiB` hysteresis band before
+/// lowering from `current`, while raising immediately when headroom grows.
+pub(crate) fn spare_blocks_with_hysteresis(figures: Option<Figures>, current: usize) -> usize {
+    let raw = spare_blocks(figures);
+    if raw >= current {
+        return raw;
+    }
+    let Some(f) = figures else {
+        return SPARES_TIGHT;
+    };
+    if f.used > f.target() {
+        return SPARES_TIGHT;
+    }
+    let headroom = f.target().saturating_sub(f.used);
+    let padded = (((headroom + SPARE_HYSTERESIS_BYTES) / 2 / crate::texheap::BLOCK) as usize)
+        .clamp(SPARES_TIGHT, SPARES_ROOM);
+    if padded < current { padded } else { current }
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -265,15 +317,19 @@ pub(crate) fn share_pool() -> bool {
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
         Some(&share) => share,
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
+        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| should_share_for_budget(f.budget))),
     })
 }
 
+fn should_share_for_budget(budget: u64) -> bool {
+    budget < SHARE_UNDER
+}
+
 /// The budget under which the alias pool's host copies share memory
-/// ([`share_pool`]): as a Series S, with a host copy each, the layer held
-/// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
-/// size: a card of 10 GB has about 9.)
-const SHARE_UNDER: u64 = 10 << 30;
+/// ([`share_pool`]): 10-12 GB cards (~10.5 GiB DXGI budget) share host
+/// copies to reclaim ~600-1,170 MiB of duplicate VRAM while 16 GB+ cards
+/// keep separate copies.
+const SHARE_UNDER: u64 = 12 << 30;
 
 /// The bytes [`may_place`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
@@ -324,9 +380,9 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let named: u64 = by.iter().sum();
     by[Class::Required as usize] += f.used.saturating_sub(named);
     let classes = CLASSES.iter().map(|&(class, name)| format!("{name} {}", mb(by[class as usize]))).collect::<Vec<_>>().join(", ");
-    let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
+    let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all, spare]| {
         format!(
-            "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
+            "; the streamed textures' heaps: {blocks} of {} MB, {spare} of them empty and kept, {} MB in heaps of one texture",
             mb(crate::texheap::BLOCK),
             mb(all.saturating_sub(pooled))
         )
@@ -351,4 +407,73 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Figures, SHARE_UNDER, SPARES_ROOM, SPARES_TIGHT, should_share_for_budget, spare_blocks,
+        spare_blocks_with_hysteresis,
+    };
+
+    const GB: u64 = 1 << 30;
+    const MB: u64 = 1 << 20;
+
+    fn figures(budget: u64, used: u64) -> Option<Figures> {
+        Some(Figures { budget, system: budget, used })
+    }
+
+    #[test]
+    fn spare_count_scales_dynamically_with_headroom_and_caps_at_12() {
+        // Large headroom caps at SPARES_ROOM (12 blocks = 768 MiB per pool, never 4 GiB).
+        assert_eq!(SPARES_ROOM, 12);
+        let f_room = figures(16 * GB, 8 * GB);
+        assert_eq!(spare_blocks(f_room), SPARES_ROOM);
+
+        // Partial headroom scales proportionally (half headroom / 64 MiB).
+        let target = figures(8 * GB, 0).unwrap().target();
+        assert_eq!(spare_blocks(figures(8 * GB, target - 1024 * MB)), 8);
+        assert_eq!(spare_blocks(figures(8 * GB, target - 512 * MB)), 4);
+        assert_eq!(spare_blocks(figures(8 * GB, target - 256 * MB)), SPARES_TIGHT);
+    }
+
+    #[test]
+    fn few_heaps_are_kept_once_the_use_passes_the_target_or_without_figures() {
+        let target = figures(16 * GB, 0).unwrap().target();
+        assert_eq!(spare_blocks(figures(16 * GB, target)), SPARES_TIGHT);
+        assert_eq!(spare_blocks(figures(16 * GB, target + 1)), SPARES_TIGHT);
+        assert_eq!(spare_blocks(figures(16 * GB, 16 * GB)), SPARES_TIGHT);
+        assert_eq!(spare_blocks(None), SPARES_TIGHT);
+    }
+
+    #[test]
+    fn hysteresis_holds_spares_within_256mib_band_and_lowers_past_it() {
+        let target = figures(16 * GB, 0).unwrap().target();
+        // Start with 12 spares at ample headroom.
+        let mut cur = spare_blocks_with_hysteresis(figures(16 * GB, target - 2048 * MB), SPARES_TIGHT);
+        assert_eq!(cur, SPARES_ROOM);
+
+        // Dropping headroom from 1536 MiB to 1400 MiB (< 256 MiB past threshold) holds 12.
+        cur = spare_blocks_with_hysteresis(figures(16 * GB, target - 1400 * MB), cur);
+        assert_eq!(cur, SPARES_ROOM);
+
+        // Dropping >= 256 MiB below threshold lowers smoothly without bouncing back up.
+        cur = spare_blocks_with_hysteresis(figures(16 * GB, target - 1270 * MB), cur);
+        assert_eq!(cur, 11);
+        cur = spare_blocks_with_hysteresis(figures(16 * GB, target - 1350 * MB), cur);
+        assert_eq!(cur, 11);
+
+        // Crossing over target immediately drops to SPARES_TIGHT.
+        cur = spare_blocks_with_hysteresis(figures(16 * GB, target + 1), cur);
+        assert_eq!(cur, SPARES_TIGHT);
+    }
+
+    #[test]
+    fn alias_share_threshold_covers_12gb_cards_only() {
+        assert_eq!(SHARE_UNDER, 12 * GB);
+        assert!(should_share_for_budget(10 * GB + 512 * MB));
+        assert!(should_share_for_budget(12 * GB - 1));
+        assert!(!should_share_for_budget(12 * GB));
+        assert!(!should_share_for_budget(16 * GB));
+    }
 }

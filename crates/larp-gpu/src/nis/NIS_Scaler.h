@@ -256,7 +256,7 @@ NVF getY(NVF3 rgba)
 #if NIS_HDR_MODE == NIS_HDR_MODE_PQ
     return NVF(0.262f) * rgba.x + NVF(0.678f) * rgba.y + NVF(0.0593f) * rgba.z;
 #elif NIS_HDR_MODE == NIS_HDR_MODE_LINEAR
-    return sqrt(NVF(0.2126f) * rgba.x + NVF(0.7152f) * rgba.y + NVF(0.0722f) * rgba.z) * kHDRCompressionFactor;
+    return sqrt(max(NVF(0.2126f) * rgba.x + NVF(0.7152f) * rgba.y + NVF(0.0722f) * rgba.z, NVF(0.0f))) * kHDRCompressionFactor;
 #else
     return NVF(0.2126f) * rgba.x + NVF(0.7152f) * rgba.y + NVF(0.0722f) * rgba.z;
 #endif

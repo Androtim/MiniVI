@@ -66,18 +66,24 @@ pub struct PlayArgs {
 pub const VRAM_TIER_6GB_MAX_BYTES: u64 = (6 * 1024 + 512) << 20;
 /// 8.5 GiB threshold covering 8 GB VRAM GPUs.
 pub const VRAM_TIER_8GB_MAX_BYTES: u64 = (8 * 1024 + 512) << 20;
+/// 12.5 GiB threshold covering 10-12 GB VRAM GPUs.
+pub const VRAM_TIER_12GB_MAX_BYTES: u64 = (12 * 1024 + 512) << 20;
 const STREAM_BUDGET_6GB_MB: u64 = 1500;
 const STREAM_BUDGET_8GB_MB: u64 = 2500;
+const STREAM_BUDGET_12GB_MB: u64 = 3500;
 
 /// Selects the automatic stream-budget cap (in MiB) from dedicated adapter VRAM:
 /// - `<= 6.5 GiB`: `Some(1500)`
 /// - `<= 8.5 GiB`: `Some(2500)`
-/// - `> 8.5 GiB`: `None` (uncapped)
+/// - `<= 12.5 GiB`: `Some(3500)`
+/// - `> 12.5 GiB`: `None` (uncapped)
 pub fn auto_stream_budget_for_vram(dedicated_vram_bytes: u64) -> Option<u64> {
     if dedicated_vram_bytes <= VRAM_TIER_6GB_MAX_BYTES {
         Some(STREAM_BUDGET_6GB_MB)
     } else if dedicated_vram_bytes <= VRAM_TIER_8GB_MAX_BYTES {
         Some(STREAM_BUDGET_8GB_MB)
+    } else if dedicated_vram_bytes <= VRAM_TIER_12GB_MAX_BYTES {
+        Some(STREAM_BUDGET_12GB_MB)
     } else {
         None
     }
@@ -1291,7 +1297,7 @@ mod tests {
     }
 
     #[test]
-    fn vram_tier_auto_presets_cover_6gb_8gb_and_uncapped_above_8_5_gib() {
+    fn vram_tier_auto_presets_cover_6gb_8gb_12gb_and_uncapped_above_12_5_gib() {
         let base = BTreeMap::new();
         let args = base_args();
 
@@ -1328,7 +1334,40 @@ mod tests {
                 .is_some_and(|n| n.contains("--stream-budget 2500"))
         );
 
-        // > 8.5 GiB card (e.g. 16 GB): uncapped (None)
+        // 10 GB card (<= 12.5 GiB): default 3500 MiB
+        let plan_10gb = build_play_plan_with_vram(&args, &base, |_| {
+            Some(("RTX 3080 10GB".to_owned(), 10u64 << 30))
+        })
+        .expect("10GB plan");
+        assert_eq!(plan_10gb.stream_budget, Some(3500));
+
+        // 12 GB card (<= 12.5 GiB): default 3500 MiB
+        let plan_12gb = build_play_plan_with_vram(&args, &base, |_| {
+            Some(("RTX 3080 Ti 12GB".to_owned(), 12u64 << 30))
+        })
+        .expect("12GB plan");
+        assert_eq!(plan_12gb.stream_budget, Some(3500));
+        assert!(
+            plan_12gb
+                .vram_preset_note
+                .as_deref()
+                .is_some_and(|n| n.contains("--stream-budget 3500"))
+        );
+
+        // Exactly 12.5 GiB boundary: still 3500 MiB
+        let plan_12_5 = build_play_plan_with_vram(&args, &base, |_| {
+            Some(("Boundary 12.5 GiB".to_owned(), VRAM_TIER_12GB_MAX_BYTES))
+        })
+        .expect("12.5GiB plan");
+        assert_eq!(plan_12_5.stream_budget, Some(3500));
+
+        // Just above 12.5 GiB and 16 GB card: uncapped (None)
+        let plan_over = build_play_plan_with_vram(&args, &base, |_| {
+            Some(("Over 12.5 GiB".to_owned(), VRAM_TIER_12GB_MAX_BYTES + 1))
+        })
+        .expect("over 12.5GiB plan");
+        assert_eq!(plan_over.stream_budget, None);
+
         let plan_16gb = build_play_plan_with_vram(&args, &base, |_| {
             Some(("RTX 5080 16GB".to_owned(), 16u64 << 30))
         })

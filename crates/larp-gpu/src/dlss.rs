@@ -264,6 +264,40 @@ pub(crate) fn on() -> bool {
     upscaler() != OWN
 }
 
+/// Evaluates whether an external PC upscaler is genuinely active and has not
+/// fallen back to [`OWN`].
+fn external_active_with(
+    wanted: bool,
+    not_used: bool,
+    taken: u64,
+    live: bool,
+    asked: u32,
+    is_ready: impl FnOnce(u32) -> bool,
+) -> bool {
+    if !wanted || not_used {
+        return false;
+    }
+    let target = if taken == NOT_TAKEN || live {
+        asked
+    } else {
+        upscaler_of(taken)
+    };
+    target != OWN && is_ready(target)
+}
+
+/// Whether an external PC upscaler (DLSS, FSR, or DittoSR) is enabled,
+/// its runtime DLL loaded, and it did not fall back to [`OWN`].
+pub fn external_active() -> bool {
+    external_active_with(
+        wanted(),
+        NOT_USED.get().is_some(),
+        TAKEN.load(Relaxed),
+        live(),
+        asked_upscaler(),
+        ready,
+    )
+}
+
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
@@ -1490,4 +1524,26 @@ pub(crate) fn report(frames: f64) {
         RELEASED.load(Relaxed),
         FORCED.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DLSS, FSR, NOT_TAKEN, OWN, external_active, external_active_with};
+
+    #[test]
+    fn external_active_requires_loaded_non_own_upscaler() {
+        // Without any prepared upscaler DLL in unit-test context, external_active() is false.
+        assert!(!external_active());
+        // Disabled via LARP_UPSCALER=off or NOT_USED keeps TAA active.
+        assert!(!external_active_with(false, false, NOT_TAKEN, false, DLSS, |_| true));
+        assert!(!external_active_with(true, true, NOT_TAKEN, false, DLSS, |_| true));
+        // Fallback to OWN or unready DLL keeps TAA active.
+        assert!(!external_active_with(true, false, NOT_TAKEN, false, OWN, |_| true));
+        assert!(!external_active_with(true, false, NOT_TAKEN, false, DLSS, |_| false));
+        // Non-live build keeps TAKEN decision rather than unapplied ASKED.
+        assert!(!external_active_with(true, false, u64::from(OWN) << 32, false, DLSS, |_| true));
+        // Live build or ready external upscaler enables automatic TAA bypass.
+        assert!(external_active_with(true, false, NOT_TAKEN, false, DLSS, |u| u == DLSS));
+        assert!(external_active_with(true, false, u64::from(OWN) << 32, true, FSR, |u| u == FSR));
+    }
 }

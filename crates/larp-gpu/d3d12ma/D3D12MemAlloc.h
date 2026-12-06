@@ -1036,6 +1036,14 @@ public:
     */
     LPCWSTR GetName() const;
 
+    /** \brief larp: sets how many completely empty blocks the pool keeps instead of releasing
+    them, and releases up to MaxRelease oldest empty blocks past that. Returns whether empty
+    blocks past Count remain. The default is one, as upstream. */
+    bool SetSpareBlocks(size_t Count, size_t MaxRelease = SIZE_MAX, size_t* pReleased = NULL);
+
+    /** \brief larp: the completely empty blocks the pool holds now. */
+    size_t GetEmptyBlockCount();
+
     /** \brief Begins defragmentation process of the current pool.
 
     \param pDesc Structure filled with parameters of defragmentation.

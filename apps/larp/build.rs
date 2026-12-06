@@ -9,6 +9,8 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
 fn main() {
@@ -154,6 +156,15 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), Stri
     std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
 }
 
+fn parallel_jobs() -> usize {
+    if let Ok(val) = std::env::var("LARP_DXC_JOBS")
+        && let Ok(n) = val.trim().parse::<usize>()
+    {
+        return n.clamp(1, 16);
+    }
+    std::thread::available_parallelism().map_or(2, |n| n.get().min(4))
+}
+
 fn copy_if_newer(from: &Path, to: &Path) -> Result<(), String> {
     if modified(to) >= modified(from) && to.is_file() {
         return Ok(());
@@ -173,6 +184,7 @@ fn replacements() {
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", out.display());
     println!("cargo:rerun-if-env-changed=DXC");
+    println!("cargo:rerun-if-env-changed=LARP_DXC_JOBS");
     std::fs::create_dir_all(&embedded_dir)
         .unwrap_or_else(|e| panic!("{}: {e}", embedded_dir.display()));
 
@@ -183,8 +195,9 @@ fn replacements() {
         std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
         let mut include = None;
         newest_include(&shaders, &mut include);
-        let mut compiler: Option<PathBuf> = None;
         let mut failed: Vec<String> = Vec::new();
+        let mut jobs: Vec<(&Path, PathBuf, &'static str)> = Vec::new();
+        let mut embed_dxil: Vec<(PathBuf, String)> = Vec::new();
         for path in &files {
             let (Some(name), Some(kind)) = (
                 path.file_stem().and_then(|s| s.to_str()),
@@ -223,12 +236,54 @@ fn replacements() {
             let to = out.join(&file_name);
             let up_to_date =
                 modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include);
-            if !up_to_date
-                && let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile)
-            {
-                failed.push(e);
-                continue;
+            if !up_to_date {
+                jobs.push((path.as_path(), to.clone(), profile));
             }
+            embed_dxil.push((to, file_name));
+        }
+        if !jobs.is_empty() {
+            let compiler = dxc();
+            // Keep large compute shaders (>150 KiB such as 191ecaed66eea3b1)
+            // serialized so peak compiler RAM never stacks across parallel workers (#249).
+            const HEAVY_SHADER_BYTES: u64 = 150 * 1024;
+            let (serial_jobs, parallel_jobs_list): (Vec<_>, Vec<_>) = jobs
+                .into_iter()
+                .partition(|(from, _, _)| std::fs::metadata(from).is_ok_and(|m| m.len() > HEAVY_SHADER_BYTES));
+            for (from, to, profile) in serial_jobs {
+                if let Err(e) = compile(&compiler, from, &to, profile) {
+                    failed.push(e);
+                }
+            }
+            if !parallel_jobs_list.is_empty() {
+                let workers = parallel_jobs().min(parallel_jobs_list.len());
+                let next = AtomicUsize::new(0);
+                let compile_failed = Mutex::new(Vec::new());
+                std::thread::scope(|scope| {
+                    for _ in 0..workers {
+                        scope.spawn(|| {
+                            loop {
+                                let index = next.fetch_add(1, Ordering::Relaxed);
+                                let Some(&(from, ref to, profile)) = parallel_jobs_list.get(index) else {
+                                    break;
+                                };
+                                if let Err(e) = compile(&compiler, from, to, profile) {
+                                    compile_failed.lock().unwrap().push((index, e));
+                                }
+                            }
+                        });
+                    }
+                });
+                let mut compile_failed = compile_failed.into_inner().unwrap();
+                compile_failed.sort_by_key(|(index, _)| *index);
+                failed.extend(compile_failed.into_iter().map(|(_, e)| e));
+            }
+        }
+        assert!(
+            failed.is_empty(),
+            "replacement shaders:\n{}",
+            failed.join("\n")
+        );
+        for (to, file_name) in embed_dxil {
             if let Err(e) = copy_if_newer(&to, &embedded_dir.join(&file_name)) {
                 failed.push(e);
             } else {

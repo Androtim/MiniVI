@@ -62,6 +62,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_MOUSE_CAMERA` | `direct`, `1`, `native` | unset (right stick) | Opt-in direct 1:1 mouse camera (no stick deadzone/smoothing) ported from Darner; `LARP_MOUSE_CAMERA_SENS` sets radians per mouse count (default `0.0015`). |
 | `LARP_MAP_MOUSE` | `0` to disable | on (mouse & keyboard) | Mouse on the world map: click = waypoint, drag = pan, wheel = zoom, right click = back. |
 | `LARP_FIRST_PERSON` | `0`, `1` | `0` | The title's own first-person view (also the `F1` / `F10` `first_person` row and `F7` in game). Supported console build only. |
+| `LARP_KEEP_GAME_TAA` | `1` / `true` / `on` / `yes` | off | Keeps the title's built-in TAA pass enabled when an external upscaler (DLSS, FSR, or DittoSR) is genuinely active instead of bypassing it (`taa=0`) to avoid double temporal filtering. |
 
 ### Mods, AMD Workarounds, Performance & Diagnostics
 | Variable | Values | Default | Description |
@@ -110,3 +111,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_DSP_THREADS` | `1..8` | `2` | Worker thread count for asynchronous DSP convolution (`VICTORY_DSP_THREADS` maps here). |
 | `LARP_DSP_CONVOLVE` | `0`/`off`/`false`/`no` to silence, `1` | `1` | Enables or mutes mono audio DSP convolutions (`VICTORY_DSP_CONVOLVE` maps here). |
 | `LARP_DSP_GAIN` | `0.0..4.0` | `1.0` | Linear gain multiplier applied to computed mono DSP convolutions on top of the `1 / FFT_SIZE` IFFT scale (`VICTORY_DSP_GAIN` maps here). |
+| `LARP_LOW_MEMORY` | `keep`, `leave` | auto (keeps when host allocations land < 4 GiB outside Wine) | Reserves free low-4 GiB ranges as placeholders at startup so 32-bit title reservations succeed when Windows bottom-up ASLR is disabled. |
+| `LARP_NVIDIA_SHADOW_REPLACE` | `0`, `1` | auto (skipped on Windows NVIDIA `616.00..621.00`) | Overrides skipping replacement shader `191ecaed66eea3b1` on affected NVIDIA drivers (`1` forces replacement, `0` forces translated fallback). |
+| `LARP_ALIAS_SHARE` | `0`, `1` | auto (`1` if budget < 12 GiB) | Forces alias pool host copies to share memory (`1`) or remain separate (`0`), overriding the automatic 12 GiB budget threshold. |
+| `LARP_DXC_JOBS` | `1..16` | `min(cores, 4)` | Build-time worker cap for parallel `dxc` replacement shader compilation (`> 150 KiB` heavy shaders remain serialized). |

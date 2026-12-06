@@ -10,18 +10,18 @@
 use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
+    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_FREE,
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
     MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
-    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
-    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
+    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_RESERVE,
+    UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQuery, VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -133,10 +133,19 @@ pub extern "system" fn XMemVirtualAlloc(
         if kind & MEM_RESERVE_PLACEHOLDER == 0 {
             kind |= MEM_WRITE_WATCH;
         }
+    } else {
+        // At an address of the title's own: none of it stays kept.
+        give_back(base as usize, size);
     }
+    // 32-bit memory from the low 4 GiB kept for it, where it is kept.
+    let kept = if constrained && highest < LOW_END {
+        from_kept(size, requirements.Alignment, kind, protect)
+    } else {
+        None
+    };
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
-    let at = unsafe {
+    let at = kept.unwrap_or_else(|| unsafe {
         VirtualAlloc2(
             GetCurrentProcess(),
             base,
@@ -150,7 +159,10 @@ pub extern "system" fn XMemVirtualAlloc(
             },
             constrained.into(),
         )
-    };
+    });
+    if at.is_null() {
+        failed(base, size, kind, flags, protect, constrained && highest < LOW_END);
+    }
     if base.is_null() {
         tracing::debug!(
             size,
@@ -172,6 +184,310 @@ pub extern "system" fn XMemVirtualAlloc(
         physical().reservations.insert(at as usize, size);
     }
     at
+}
+
+/// A reservation of the title the host refused: said, with the state of the
+/// low 4 GiB for a 32-bit one (the title stops itself when it is refused
+/// one at its graphics setup). The first eight, then each power of two.
+fn failed(base: *mut c_void, size: usize, kind: u32, flags: u64, protect: u32, low: bool) {
+    let error = std::io::Error::last_os_error();
+    static FAILED: AtomicU32 = AtomicU32::new(0);
+    let n = FAILED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 8 && !n.is_power_of_two() {
+        return;
+    }
+    let state = if low { low_memory_state() } else { String::new() };
+    tracing::warn!(
+        n,
+        size,
+        at = format_args!("{base:p}"),
+        kind = format_args!("{kind:#x}"),
+        flags = format_args!("{flags:#x}"),
+        protect = format_args!("{protect:#x}"),
+        %error,
+        low = %state,
+        "XMemVirtualAlloc: the host refused it"
+    );
+}
+
+// ---- The low 4 GiB, kept for the title's 32-bit memory ----
+//
+// The title's 32-bit memory (`ADDRESS_32BIT`) is small: chiefly its
+// descriptor memory, a placeholder of 185 MiB it asks for in its graphics
+// setup. With the host's bottom-up address randomization on (Windows'
+// default for a program with high-entropy addresses, as larp is), the host's
+// own memory lies far above 4 GiB: at the end of the title's graphics setup
+// 3910 MiB of the low 4 GiB are free (one run's map). With it off (Windows
+// Security, Exploit protection: "Randomize memory allocations (Bottom-up
+// ASLR)" or "High-entropy ASLR"), the host's heaps, thread stacks, mapped
+// files and the driver's memory fill the low 4 GiB from the bottom before the
+// title asks: the same map leaves 6 MiB free, the title's 185 MiB just
+// fitting. On a host that has loaded a little more by then (a full pipeline
+// or shader cache of the driver's), the placeholder finds no room
+// (`STATUS_NO_MEMORY`) and the title stops itself in its graphics setup
+// (wizardslop #4, an RX 6900 XT: every start once its caches were full, a
+// first start with empty ones getting by).
+//
+// So when the host's memory lands there ([`keep_low_memory`]), every free
+// range of the low 4 GiB is reserved at the start as a placeholder of ours,
+// and the title's 32-bit reservations are served from those ([`from_kept`]):
+// the host's memory goes above 4 GiB, as with the randomization on.
+
+/// The end of the low 4 GiB.
+const LOW_END: usize = 1 << 32;
+
+/// The ranges of the low 4 GiB reserved for the title as placeholders of
+/// ours, by start: their length.
+static KEPT: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+/// Whether the low 4 GiB is kept ([`keep_low_memory`]); [`KEPT`] is not
+/// looked at otherwise.
+static KEEPING: AtomicBool = AtomicBool::new(false);
+
+fn kept() -> MutexGuard<'static, BTreeMap<usize, usize>> {
+    KEPT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Keeps the free part of the low 4 GiB for the title's 32-bit memory when
+/// the host's own memory lands there: a reservation of the host's choice,
+/// made and let go, below 4 GiB (see above). Not under Wine, whose own
+/// placement of memory nothing here has looked at. `LARP_LOW_MEMORY=keep`
+/// keeps it whatever the reservation's place, `leave` never. Call first
+/// thing in a run, before the host's big allocations (the title's file and
+/// its patched copy are read next).
+pub fn keep_low_memory() {
+    let asked = std::env::var("LARP_LOW_MEMORY").ok();
+    let asked = asked.as_deref().map(str::trim);
+    // SAFETY: a plain reservation of the host's choice, let go at once.
+    let probe = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+    if probe != 0 {
+        // SAFETY: the reservation just made, whole.
+        unsafe { VirtualFree(probe as *mut c_void, 0, MEM_RELEASE) };
+    }
+    let low = probe != 0 && probe < LOW_END;
+    let keep = match asked {
+        Some("keep") => true,
+        Some("leave") => false,
+        _ => low && !on_wine(),
+    };
+    if !keep {
+        tracing::debug!(
+            probe = format_args!("{probe:#x}"),
+            "low memory: left to the system (the host's memory lands above 4 GiB, or LARP_LOW_MEMORY=leave)"
+        );
+        return;
+    }
+    let (bytes, ranges) = keep_free(&mut kept());
+    KEEPING.store(true, Ordering::Release);
+    tracing::info!(
+        probe = format_args!("{probe:#x}"),
+        asked = asked.unwrap_or(""),
+        kept_mb = bytes >> 20,
+        ranges,
+        "low memory: the host's own memory lands in the low 4 GiB (Windows' bottom-up address randomization \
+         is off for this program); its free part is kept for the title's 32-bit memory"
+    );
+}
+
+/// Whether we run under Wine (ntdll exports `wine_get_version`).
+fn on_wine() -> bool {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    // SAFETY: plain lookups in ntdll, always loaded.
+    unsafe {
+        let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+        !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+    }
+}
+
+/// Reserves every free range of the low 4 GiB (its whole 64 KiB blocks) as
+/// a placeholder into `kept`: the bytes and ranges it kept.
+fn keep_free(kept: &mut BTreeMap<usize, usize>) -> (usize, usize) {
+    let (mut bytes, mut ranges) = (0, 0);
+    // (the first 64 KiB are never given out)
+    let mut at = PAGE;
+    while at < LOW_END {
+        // SAFETY: MEMORY_BASIC_INFORMATION is plain data.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: queries the process's own address space into `info`.
+        if unsafe { VirtualQuery(at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            break;
+        }
+        let start = info.BaseAddress as usize;
+        let past = start.saturating_add(info.RegionSize);
+        if past <= at {
+            break;
+        }
+        if info.State == MEM_FREE {
+            let (from, to) = (start.next_multiple_of(PAGE), past.min(LOW_END) / PAGE * PAGE);
+            if to > from {
+                // SAFETY: a placeholder over free addresses; a range taken
+                // in the meantime fails and is left.
+                let got = unsafe {
+                    VirtualAlloc2(
+                        GetCurrentProcess(),
+                        from as *const c_void,
+                        to - from,
+                        MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                        PAGE_NOACCESS,
+                        std::ptr::null_mut(),
+                        0,
+                    )
+                };
+                if got as usize == from {
+                    kept.insert(from, to - from);
+                    bytes += to - from;
+                    ranges += 1;
+                }
+            }
+        }
+        at = past;
+    }
+    (bytes, ranges)
+}
+
+/// A 32-bit reservation of the title (`size` bytes at a multiple of
+/// `align`, of `kind` and `protect` as given to the host) from the kept
+/// ranges: the smallest that holds it is split. A placeholder asked for is
+/// the piece itself; anything else takes the piece's place (the piece let
+/// go, then reserved at its address: a host allocation landing there in
+/// between makes it try the next). When nothing kept holds it, what has
+/// come free in the low 4 GiB since (the title's own releases) is kept
+/// first, once. None: not kept, or no room; the host is asked as before.
+fn from_kept(size: usize, align: usize, kind: u32, protect: u32) -> Option<*mut c_void> {
+    if size == 0 || !KEEPING.load(Ordering::Acquire) {
+        return None;
+    }
+    let len = size.checked_next_multiple_of(PAGE)?;
+    if len > LOW_END {
+        return None;
+    }
+    let align = align.max(PAGE);
+    let mut kept = kept();
+    let mut topped = false;
+    for _ in 0..8 {
+        let Some(at) = carve(&mut kept, len, align) else {
+            if topped {
+                return None;
+            }
+            topped = true;
+            keep_free(&mut kept);
+            continue;
+        };
+        if kind & MEM_RESERVE_PLACEHOLDER != 0 && len == size {
+            return Some(at as *mut c_void);
+        }
+        // SAFETY: a placeholder of ours, whole.
+        unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) };
+        // SAFETY: the title's arguments at an address just let go.
+        let got = unsafe {
+            VirtualAlloc2(GetCurrentProcess(), at as *const c_void, size, kind, protect, std::ptr::null_mut(), 0)
+        };
+        if !got.is_null() {
+            return Some(got);
+        }
+        tracing::debug!(at = format_args!("{at:#x}"), size, "low memory: a kept range was taken as it was let go; the next");
+    }
+    None
+}
+
+/// Splits a placeholder of exactly `len` bytes at a multiple of `align` out
+/// of the smallest kept range that holds one, and takes it from `kept`. A
+/// range that will not split is let go to the system.
+fn carve(kept: &mut BTreeMap<usize, usize>, len: usize, align: usize) -> Option<usize> {
+    loop {
+        let (start, size, at) = kept
+            .iter()
+            .filter_map(|(&start, &size)| {
+                let at = start.checked_next_multiple_of(align)?;
+                (at.checked_add(len).is_some_and(|end| end <= start + size)).then_some((start, size, at))
+            })
+            .min_by_key(|&(_, size, _)| size)?;
+        kept.remove(&start);
+        let past = start + size;
+        // SAFETY: a range inside a placeholder of ours.
+        if (at, len) != (start, size) && unsafe { VirtualFree(at as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) } == 0 {
+            let error = std::io::Error::last_os_error();
+            tracing::debug!(start = format_args!("{start:#x}"), size, %error, "low memory: a kept range would not split; let go");
+            // SAFETY: a placeholder of ours, whole.
+            unsafe { VirtualFree(start as *mut c_void, 0, MEM_RELEASE) };
+            continue;
+        }
+        if at > start {
+            kept.insert(start, at - start);
+        }
+        if past > at + len {
+            kept.insert(at + len, past - (at + len));
+        }
+        return Some(at);
+    }
+}
+
+/// Before the title reserves at an address of its own: what is kept of
+/// `[base, base + size)` (in whole 64 KiB blocks) is let go to the system.
+fn give_back(base: usize, size: usize) {
+    if !KEEPING.load(Ordering::Acquire) || base >= LOW_END {
+        return;
+    }
+    let end = base.saturating_add(size.max(1));
+    let mut kept = kept();
+    let meeting: Vec<(usize, usize)> = kept
+        .range(..end)
+        .filter(|&(&start, &len)| start + len > base)
+        .map(|(&start, &len)| (start, len))
+        .collect();
+    for (start, len) in meeting {
+        kept.remove(&start);
+        let past = start + len;
+        let from = (base / PAGE * PAGE).max(start);
+        let to = end.saturating_add(PAGE - 1) / PAGE * PAGE;
+        let to = to.min(past);
+        // SAFETY: a range inside a placeholder of ours.
+        if (from, to) != (start, past) && unsafe { VirtualFree(from as *mut c_void, to - from, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) } == 0 {
+            // SAFETY: a placeholder of ours, whole.
+            unsafe { VirtualFree(start as *mut c_void, 0, MEM_RELEASE) };
+            continue;
+        }
+        // SAFETY: the placeholder just split out, whole.
+        unsafe { VirtualFree(from as *mut c_void, 0, MEM_RELEASE) };
+        if from > start {
+            kept.insert(start, from - start);
+        }
+        if past > to {
+            kept.insert(to, past - to);
+        }
+    }
+}
+
+/// The low 4 GiB as the host has it: free, in how many ranges, the
+/// largest; and what of it is kept.
+fn low_memory_state() -> String {
+    let (mut free, mut ranges, mut largest) = (0usize, 0usize, 0usize);
+    let mut at = 0usize;
+    while at < LOW_END {
+        // SAFETY: MEMORY_BASIC_INFORMATION is plain data.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: queries the process's own address space into `info`.
+        if unsafe { VirtualQuery(at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            break;
+        }
+        let past = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        if past <= at {
+            break;
+        }
+        if info.State == MEM_FREE {
+            let len = past.min(LOW_END) - info.BaseAddress as usize;
+            free += len;
+            ranges += 1;
+            largest = largest.max(len);
+        }
+        at = past;
+    }
+    let kept: usize = if KEEPING.load(Ordering::Acquire) { kept().values().sum() } else { 0 };
+    format!(
+        "the low 4 GiB: {} MiB free in {ranges} ranges, the largest {} MiB; {} MiB kept for the title",
+        free >> 20,
+        largest >> 20,
+        kept >> 20
+    )
 }
 
 /// `MEMORY_BASIC_INFORMATION` (the console's first 0x30 bytes are the
@@ -397,10 +713,9 @@ pub fn alias_pool_pages(count: usize) {
         //   view of physical pages (a reserved page of a mapped view made
         //   by another library in the process is committed as well, and
         //   warned of below as the pool's: the address it names tells);
-        // - a section committed whole has no reserved page;
-        // - a section made reserved because it could not be committed whole
-        //   has every page of a view committed (`commit`) before the change
-        //   that maps it ends, or the view is taken away again;
+        // - a non-alias section has every page of a view committed (`commit`)
+        //   before the change that maps it ends, or the view is taken away
+        //   again;
         // - during a change, a fault inside it is waited out by
         //   `larp_gpu::title_memory_remapping`'s handler, which is registered
         //   after this one (at the first change; this one before the title
@@ -408,7 +723,7 @@ pub fn alias_pool_pages(count: usize) {
         // The state test also keeps a committed page, whatever protection
         // another part of the layer set on it, from being committed again
         // read-write: its fault is not this handler's.
-        use windows_sys::Win32::System::Memory::{MEM_MAPPED, VirtualQuery};
+        use windows_sys::Win32::System::Memory::MEM_MAPPED;
         let page = at & !0xFFF;
         // SAFETY: MEMORY_BASIC_INFORMATION is plain data.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
@@ -446,24 +761,29 @@ pub fn alias_pool_pages(count: usize) {
 
 
 /// Which places of a section (64 KiB each, in order) hold a page, a bit
-/// each, and where the search for a free one starts.
+/// each, how many views map each place, and where the search for a free
+/// one starts.
 #[derive(Default)]
 struct Places {
     taken: Vec<u64>,
+    mapped: Vec<u32>,
     next: usize,
 }
 
 impl Section {
     /// Takes a place for a page: `wanted` if it is in the section and
-    /// free, else the first free one. There is one for every page of the
-    /// allocation, and none is given back.
+    /// free, else the first free one. Freed places are returned by
+    /// [`Self::give`] once no view maps them.
     fn take(&self, wanted: Option<usize>) -> usize {
         let n = self.2 / PAGE;
         let mut places = self.3.lock().unwrap_or_else(|e| e.into_inner());
         if places.taken.is_empty() {
             places.taken = vec![0; n.div_ceil(64)];
         }
-        let free = |places: &Places, i: usize| places.taken[i / 64] >> (i % 64) & 1 == 0;
+        let free = |places: &Places, i: usize| {
+            places.taken[i / 64] >> (i % 64) & 1 == 0
+                && places.mapped.get(i).copied().unwrap_or(0) == 0
+        };
         let at = match wanted.filter(|&i| i < n && free(&places, i)) {
             Some(i) => i,
             None => {
@@ -475,6 +795,45 @@ impl Section {
         };
         places.taken[at / 64] |= 1 << (at % 64);
         at
+    }
+
+    /// Returns a freed page's place bit in [`Places::taken`] for reuse.
+    /// If a view still maps it, [`Self::view_removed`] rewinds `next` when
+    /// the last view is unmapped.
+    fn give(&self, at: usize) {
+        let mut places = self.3.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(word) = places.taken.get_mut(at / 64) {
+            *word &= !(1 << (at % 64));
+            if places.mapped.get(at).copied().unwrap_or(0) == 0 {
+                places.next = places.next.min(at);
+            }
+        }
+    }
+
+    /// Notes that a view now maps `count` slices starting at `start`.
+    fn view_added(&self, start: usize, count: usize) {
+        let n = self.2 / PAGE;
+        let mut places = self.3.lock().unwrap_or_else(|e| e.into_inner());
+        if places.mapped.is_empty() {
+            places.mapped = vec![0; n];
+        }
+        for i in start..start.saturating_add(count).min(n) {
+            places.mapped[i] += 1;
+        }
+    }
+
+    /// Notes that a view over `count` slices starting at `start` was removed,
+    /// rewinding `next` for any already-freed slice whose last view went away.
+    fn view_removed(&self, start: usize, count: usize) {
+        let mut places = self.3.lock().unwrap_or_else(|e| e.into_inner());
+        for i in start..start.saturating_add(count).min(places.mapped.len()) {
+            places.mapped[i] = places.mapped[i].saturating_sub(1);
+            if places.mapped[i] == 0
+                && places.taken.get(i / 64).is_some_and(|w| w >> (i % 64) & 1 == 0)
+            {
+                places.next = places.next.min(i);
+            }
+        }
     }
 }
 
@@ -642,37 +1001,21 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    // A pagefile-backed section of `size` bytes, committed whole. Under
-    // Wine it is a sparse file, free until touched; on Windows it is
-    // charged to the commit limit at once, and the title asks for 6.1 GiB
-    // at a time, which a busy host may not have (errors 1450, 1455): then a
-    // reserved section, its pages committed when first mapped or written
-    // (`commit`).
-    let make = |kind| {
-        // SAFETY: plain section creation.
-        unsafe {
-            CreateFileMappingW(
-                INVALID_HANDLE_VALUE,
-                std::ptr::null(),
-                PAGE_READWRITE | kind,
-                (size as u64 >> 32) as u32,
-                size as u32,
-                std::ptr::null(),
-            )
-        }
+    // A pagefile-backed section of `size` bytes, reserved upfront and
+    // committed as views are mapped (`commit`), or on first touch for the
+    // alias pool (`alias_pool_pages`), avoiding charging multi-GiB
+    // allocations against the host commit limit upfront.
+    // SAFETY: plain section creation.
+    let handle = unsafe {
+        CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            std::ptr::null(),
+            PAGE_READWRITE | SEC_RESERVE,
+            (size as u64 >> 32) as u32,
+            size as u32,
+            std::ptr::null(),
+        )
     };
-    let pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
-    let mut handle = if pool { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
-    let whole = !pool && !handle.is_null();
-    if !whole && !pool {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(
-            n,
-            %error,
-            "physical pages: a section could not be committed whole, made reserved with its pages committed as they are mapped"
-        );
-        handle = make(SEC_RESERVE);
-    }
     if handle.is_null() {
         let error = std::io::Error::last_os_error();
         tracing::warn!(n, %error, "XMemAllocatePhysicalPages: failed");
@@ -685,8 +1028,10 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         flags = format_args!("{flags:#x}"),
         "XMemAllocatePhysicalPages: allocated"
     );
-    // Every page of a section committed whole is committed.
-    let committed = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 })).collect();
+    let pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
+    let committed = (0..n.div_ceil(64))
+        .map(|_| std::sync::atomic::AtomicU64::new(0))
+        .collect();
     let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool));
     let mut physical = physical();
     let first = physical.next_page;
@@ -713,7 +1058,11 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     let mut physical = physical();
     for i in 0..n {
         // SAFETY: the title passes `n` page numbers.
-        physical.pages.remove(&unsafe { *pages.add(i) });
+        if let Some(page) = physical.pages.remove(&unsafe { *pages.add(i) })
+            && let Some(place) = page.place
+        {
+            page.section.give(place);
+        }
     }
     1
 }
@@ -728,42 +1077,66 @@ pub extern "system" fn XMemMapPhysicalPages(
     let base = address as usize;
     #[cfg(feature = "diagnostics")]
     count_change(n, !pages.is_null());
-    let mut physical = physical();
     // Pages already shown where the title maps them are left as they are.
     // Each change of mapping takes whole views away and maps them again,
     // and under Wine each of those holds the lock over the process's memory
     // map across wineserver requests, which every write-watch asking and
     // protection change of ours waits for. Pages that stay where they are
     // show the same bytes: nothing is told to the GPU side either.
-    if !pages.is_null() && n > 0 {
-        // SAFETY: the title passes `n` page numbers.
-        let wanted = unsafe { std::slice::from_raw_parts(pages, n) };
-        if shown_already(&physical, base, wanted) {
-            larp_gpu::mapping_note(3, n as u64);
-            return address;
-        }
-    }
+    //
     // Until the pages are mapped again: `unmap` takes whole views away and
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
     // into that gap (`larp_gpu::title_memory_remapping`); reads of other
     // bytes go on.
     //
-    // The table is held across that wait, so a change that waits for a
-    // reader in place stops every other mapping call (and `mapped_pages`
-    // gives nothing) until the read ends. What that costs is the log's
-    // "ms of them waiting for reads in place" on the line of changes of
-    // title memory's mapping. No exception handler needs the table
-    // (`alias_pool_pages`), so a fault never waits on it. When
-    // that figure is no longer zero, the steps that lift it: under the table,
-    // compute the range and whether it is shown already; let the table go;
-    // wait for the readers holding nothing; take the table again and compute
-    // the range again; go on if it lies inside the range waited for, else
-    // wait again over the union of the two. The lock order is then the
-    // spans' wait before the table, never the table and then the wait.
-    let (from, to) = reach(&physical, base, n * PAGE);
-    let (from, to) = if pages.is_null() { (from, to) } else { joins(&physical, from, to) };
-    let _changing = larp_gpu::title_memory_remapping(from, to - from);
+    // The table is released across that wait so other mapping calls and
+    // `mapped_pages` do not stall behind a reader in place: compute the
+    // range and whether it is shown already under the table, drop it, wait
+    // for readers holding nothing, re-acquire the table and recompute the
+    // range, and proceed once it lies inside the range waited for (else
+    // retry over the union). The lock order is always the spans' wait
+    // before the table, never the table and then the wait.
+    let range = |physical: &Physical| {
+        let (from, to) = reach(physical, base, n * PAGE);
+        if pages.is_null() { (from, to) } else { joins(physical, from, to) }
+    };
+    let _changing;
+    let mut physical = {
+        let lock = physical();
+        if !pages.is_null() && n > 0 {
+            // SAFETY: the title passes `n` page numbers.
+            let wanted = unsafe { std::slice::from_raw_parts(pages, n) };
+            if shown_already(&lock, base, wanted) {
+                larp_gpu::mapping_note(3, n as u64);
+                return address;
+            }
+        }
+        let (mut from, mut to) = range(&lock);
+        drop(lock);
+        loop {
+            let changing = larp_gpu::title_memory_remapping(from, to - from);
+            let lock = physical();
+            if !pages.is_null() && n > 0 {
+                // SAFETY: the title passes `n` page numbers.
+                let wanted = unsafe { std::slice::from_raw_parts(pages, n) };
+                if shown_already(&lock, base, wanted) {
+                    drop(lock);
+                    drop(changing);
+                    larp_gpu::mapping_note(3, n as u64);
+                    return address;
+                }
+            }
+            let (new_from, new_to) = range(&lock);
+            if new_from >= from && new_to <= to {
+                _changing = changing;
+                break lock;
+            }
+            (from, to) = (from.min(new_from), to.max(new_to));
+            drop(lock);
+            drop(changing);
+        }
+    };
     unmap(&mut physical, base, n * PAGE);
     if pages.is_null() {
         return address;
@@ -1047,9 +1420,10 @@ fn joins(physical: &Physical, from: usize, to: usize) -> (usize, usize) {
 /// told so (`larp_gpu::title_memory_view_again`: as for what stays of a
 /// view `unmap` cuts).
 fn lift(physical: &mut Physical, at: usize) {
-    let Some((size, _)) = physical.views.remove(&at) else {
+    let Some((size, slice)) = physical.views.remove(&at) else {
         return;
     };
+    slice.section.view_removed(slice.index, size / PAGE);
     larp_gpu::title_memory_view_again(at, size);
     // SAFETY: a view we mapped; it becomes a placeholder again.
     let unmapped = larp_gpu::mapping_call(true, || unsafe {
@@ -1189,7 +1563,10 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
     // What the range shows now: what the GPU side reads in place, and the
     // addresses that show the same bytes (`larp_gpu` `titleviews`).
     larp_gpu::title_memory_view(base, len, slice.section.0 as usize, (slice.index * PAGE) as u64);
-    physical.views.insert(base, (len, slice));
+    slice.section.view_added(slice.index, len / PAGE);
+    if let Some((old_len, old_slice)) = physical.views.insert(base, (len, slice)) {
+        old_slice.section.view_removed(old_slice.index, old_len / PAGE);
+    }
     larp_gpu::title_memory_view_call(true, len / PAGE, physical.views.len());
     true
 }
@@ -1302,6 +1679,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         let Some((size, slice)) = physical.views.remove(&at) else {
             continue;
         };
+        slice.section.view_removed(slice.index, size / PAGE);
         // The part that goes shows nothing from here on; the rest is mapped
         // again below at the same addresses and shows what it showed: the
         // GPU side gives up its guards there (the new views are read-write)

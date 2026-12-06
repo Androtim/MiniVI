@@ -718,8 +718,22 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
 
     // 3. The setters.
     larp_loader::replay_bytes(tls, s.flag_at, s.index_at);
-    let dirty = LIVE.get().map_or(0, |live| live.homes[s.dirty_words]);
-    larp_loader::replay_dirty(std::array::from_fn(|row| dirty + s.tables[s.dirty_words].rows[row]));
+    let dirty_table = s
+        .tables
+        .get(s.dirty_words)
+        .ok_or_else(|| format!("dirty words table {} out of range", s.dirty_words))?;
+    if dirty_table.rows.len() < 3 {
+        return Err(format!(
+            "dirty words table {} has {} rows (expected 3)",
+            s.dirty_words,
+            dirty_table.rows.len()
+        ));
+    }
+    let dirty = LIVE
+        .get()
+        .and_then(|live| live.homes.get(s.dirty_words).copied())
+        .unwrap_or(0);
+    larp_loader::replay_dirty(std::array::from_fn(|row| dirty + dirty_table.rows[row]));
     let starts: Vec<usize> = s.replay.iter().map(|&(start, _)| start).collect();
     let functions: Vec<(usize, usize, u32)> = ends(&starts)?.iter().zip(s.replay).map(|(&(start, end), &(_, dirty))| (start, end, dirty)).collect();
     let failed = unsafe { larp_loader::replay_install(&functions) };
