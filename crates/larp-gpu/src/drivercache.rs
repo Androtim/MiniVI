@@ -15,7 +15,8 @@
 //!   default [`DEFAULT_LOW_MB`] = 3072).
 
 use std::ffi::c_void;
-use std::sync::Once;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex, Once};
 use std::time::Duration;
 
 const DEFAULT_EVERY: u64 = 60;
@@ -54,6 +55,31 @@ fn is_driver_cache(path: &str) -> bool {
     lower.contains("\\nvidia\\dxcache\\") || lower.contains("\\nvidia\\perdriverversion\\dxcache\\")
 }
 
+/// Generation counter + condvar waking the trimmer thread immediately on [`trim_now`].
+static WAKE: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
+static STARTED_TRIM: AtomicBool = AtomicBool::new(false);
+
+fn wait_for_cycle(seen: &mut u64, timeout: Duration) {
+    let guard = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+    let (guard, _) = WAKE
+        .1
+        .wait_timeout_while(guard, timeout, |g| *g == *seen)
+        .unwrap_or_else(|e| e.into_inner());
+    *seen = *guard;
+}
+
+/// Wakes the driver cache trimmer thread so it scans and trims dead DXCache
+/// working-set pages immediately (e.g. when menu pipeline warmup finishes)
+/// instead of waiting for the next periodic scan. Never blocks the caller.
+pub(crate) fn trim_now() {
+    if !STARTED_TRIM.load(Ordering::Acquire) {
+        return;
+    }
+    let mut epoch = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+    *epoch = epoch.wrapping_add(1);
+    WAKE.1.notify_all();
+}
+
 /// Starts the background trim thread once when `LARP_DRIVER_CACHE_TRIM != 0`.
 pub(crate) fn second() {
     static STARTED: Once = Once::new();
@@ -63,6 +89,7 @@ pub(crate) fn second() {
             tracing::info!("driver shader cache: left in the working set (LARP_DRIVER_CACHE_TRIM=0)");
             return;
         }
+        STARTED_TRIM.store(true, Ordering::Release);
         let _ = std::thread::Builder::new()
             .name("larp driver cache trim".into())
             .spawn(move || run(every));
@@ -73,8 +100,9 @@ fn run(every: u64) {
     let low_mb = low_mb();
     let mut done: Vec<usize> = Vec::new();
     let mut looks = 0u32;
+    let mut seen = *WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        std::thread::sleep(Duration::from_secs(every));
+        wait_for_cycle(&mut seen, Duration::from_secs(every));
         looks = looks.saturating_add(1);
         let found = find();
         let views = fresh(found.clone(), &done);
@@ -248,5 +276,15 @@ mod tests {
         ));
         assert!(!is_driver_cache(r"\Device\HarddiskVolume3\Windows\System32\d3d12.dll"));
         assert!(!is_driver_cache(r"\Device\HarddiskVolume3\Users\player\AppData\Local\NVIDIA\GLCache\foo.bin"));
+    }
+
+    #[test]
+    fn trim_now_wakes_wait_cycle_without_waiting_full_interval() {
+        STARTED_TRIM.store(true, Ordering::Release);
+        let mut seen = *WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+        trim_now();
+        let began = std::time::Instant::now();
+        wait_for_cycle(&mut seen, Duration::from_secs(10));
+        assert!(began.elapsed() < Duration::from_secs(2), "trim_now did not wake waiter immediately");
     }
 }

@@ -1021,7 +1021,15 @@ static SHARED: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::new(None);
 /// The one pipeline with `p`'s key.
 pub(crate) fn shared(p: Pending) -> Arc<Pending> {
     let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    shared.get_or_insert_with(HashMap::new).entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
+    let arc = shared
+        .get_or_insert_with(HashMap::new)
+        .entry(p.key.clone())
+        .or_insert_with(|| Arc::new(p))
+        .clone();
+    if super::created::is_seeded_used(&arc.key) {
+        arc.used.store(true, Ordering::Relaxed);
+    }
+    arc
 }
 
 /// Hands `p` to the workers unless it is queued or made, or one of its
@@ -1083,7 +1091,7 @@ fn flush_listed_batch(
             *queued += 1;
             let quad = if want_quad {
                 let q_new = Pending::quad_of(&p);
-                let q_used = used_keys.contains(&q_new.key);
+                let q_used = used_keys.contains(&q_new.key) || super::created::is_seeded_used(&q_new.key);
                 let q = map.entry(q_new.key.clone()).or_insert_with(|| Arc::new(q_new)).clone();
                 if q_used {
                     q.used.store(true, Ordering::Relaxed);
@@ -1190,7 +1198,7 @@ fn listed() {
             let p_new = Pending::new(shaders, listed.graphics());
             disk_keys.insert(p_new.key.clone());
             let want_quad = p_new.graphics.is_some() && catalog.quads.contains(&p_new.key);
-            let is_used = catalog.used.contains(&p_new.key);
+            let is_used = catalog.used.contains(&p_new.key) || super::created::is_seeded_used(&p_new.key);
             Some((p_new, is_used, want_quad))
         };
 
@@ -1298,12 +1306,16 @@ pub fn holding_input() -> bool {
     HOLD.load(Ordering::Acquire)
 }
 
-/// Releases the menu input hold and wakes all workers under [`QUEUE`]
-/// so temporary menu workers never miss the transition before waiting.
+/// Releases the menu input hold, wakes all workers under [`QUEUE`], and
+/// wakes the DXCache trimmer outside [`QUEUE`] so dead warmup working-set
+/// pages release immediately instead of waiting up to 60 s.
 fn release_hold() {
-    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    HOLD.store(false, Ordering::Release);
-    AVAILABLE.notify_all();
+    {
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        HOLD.store(false, Ordering::Release);
+        AVAILABLE.notify_all();
+    }
+    crate::drivercache::trim_now();
 }
 
 fn preload_active() -> bool {

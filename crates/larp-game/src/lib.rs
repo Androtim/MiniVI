@@ -36,3 +36,50 @@ pub fn identify(blake3_hex: &str) -> Option<&'static KnownBuild> {
         .iter()
         .find(|b| b.blake3.eq_ignore_ascii_case(blake3_hex))
 }
+
+const EARLY_PIPELINES_B99F: &str = include_str!("early_pipelines/b99f876b74d4a77f.txt");
+
+/// Returns built-in early / frequently used pipeline keys for the matching
+/// executable build (`blake3_hex`), or `""` for unknown builds.
+pub fn early_pipelines(blake3_hex: &str) -> &'static str {
+    if blake3_hex
+        .get(..16)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("b99f876b74d4a77f"))
+    {
+        EARLY_PIPELINES_B99F
+    } else {
+        ""
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn early_pipelines_list_is_clean_sorted_and_deduplicated() {
+        let raw = early_pipelines(KNOWN_BUILDS[0].blake3);
+        assert!(!raw.is_empty());
+        let mut seen = HashSet::new();
+        let mut prev: Option<&str> = None;
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            assert_eq!(trimmed.len(), 32, "expected 32 hex chars: {trimmed}");
+            assert!(
+                trimmed.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                "non-lowercase-hex pipeline key: {trimmed}"
+            );
+            assert!(seen.insert(trimmed), "duplicate pipeline key: {trimmed}");
+            if let Some(p) = prev {
+                assert!(p < trimmed, "pipeline keys not strictly sorted: {p} >= {trimmed}");
+            }
+            prev = Some(trimmed);
+        }
+        assert!(seen.len() >= 3500, "unexpectedly few early pipeline keys: {}", seen.len());
+        assert_eq!(early_pipelines("0000000000000000"), "");
+    }
+}

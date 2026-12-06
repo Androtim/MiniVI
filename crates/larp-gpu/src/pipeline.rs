@@ -1017,6 +1017,17 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     blobs::use_pipeline_cache(dir);
 }
 
+/// Seeds built-in early / frequently used pipeline keys so a cold first launch
+/// keeps matching graphics PSOs resident during menu warmup before a local
+/// `used-pipelines.txt` exists.
+pub fn seed_used_pipelines<I>(keys: I)
+where
+    I: IntoIterator,
+    I::Item: Into<String>,
+{
+    created::seed_used(keys);
+}
+
 /// The title's watchdog heartbeat is at `at` (`larp_loader::watchdog_heartbeat`):
 /// while the title's threads wait for pipelines it is fed ([`make`]).
 pub fn feed_watchdog_at(at: usize) {

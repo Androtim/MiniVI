@@ -42,7 +42,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -293,8 +293,8 @@ pub(crate) fn save_created() {
 }
 
 /// Periodic catalog flush (`flush()` only) run off the blob writer shards.
-fn save_created_periodic() {
-    log_created(super::created::save_periodic());
+fn save_created_periodic(flush_catalog: bool, flush_used: bool) {
+    log_created(super::created::save_periodic_parts(flush_catalog, flush_used));
 }
 
 fn log_created(res: Option<std::io::Result<(usize, usize)>>) {
@@ -839,6 +839,9 @@ struct CatalogWriter {
 }
 
 static CATALOG_WRITER: OnceLock<Option<CatalogWriter>> = OnceLock::new();
+const SAVE_CATALOG_BIT: u8 = 1 << 0;
+const SAVE_USED_BIT: u8 = 1 << 1;
+static PENDING_FLUSH: AtomicU8 = AtomicU8::new(0);
 
 fn catalog_writer() -> Option<&'static CatalogWriter> {
     if super::make::shutting_down() {
@@ -860,7 +863,10 @@ fn catalog_writer() -> Option<&'static CatalogWriter> {
                     if super::make::shutting_down() {
                         break;
                     }
-                    save_created_periodic();
+                    let mask = PENDING_FLUSH.swap(0, std::sync::atomic::Ordering::AcqRel);
+                    let flush_catalog = (mask & SAVE_CATALOG_BIT) != 0 || mask == 0;
+                    let flush_used = (mask & SAVE_USED_BIT) != 0;
+                    save_created_periodic(flush_catalog, flush_used);
                     say("a save of the list");
                 }
             });
@@ -997,23 +1003,36 @@ fn write_with_index(
     }
 }
 
-/// Called once a second by the host's sweep: at most
-/// every 20 s, when the title created pipelines the list lacks or
-/// entries were written since the last time, the writer appends to the
-/// list and says the counts.
+/// Called once a second by the host's sweep (never blocks or locks catalog state):
+/// - every 20 s when catalog creations / blobs changed,
+/// - every 60 s when new `used-pipelines.txt` keys were recorded.
 pub(crate) fn save_soon() {
-    static LAST: AtomicU64 = AtomicU64::new(0);
+    static LAST_CATALOG: AtomicU64 = AtomicU64::new(0);
+    static LAST_USED: AtomicU64 = AtomicU64::new(0);
     static WRITTEN: AtomicU64 = AtomicU64::new(0);
     let now = crate::host::now_ms();
-    if now < LAST.load(Relaxed) + 20_000 {
+    let mut flush_bits = 0u8;
+
+    let last_cat = LAST_CATALOG.load(Relaxed);
+    if now >= last_cat.saturating_add(20_000) {
+        let written = COUNTS.written.load(Relaxed);
+        let written_changed = WRITTEN.swap(written, Relaxed) != written;
+        LAST_CATALOG.store(now, Relaxed);
+        if super::created::catalog_waiting() || written_changed {
+            flush_bits |= SAVE_CATALOG_BIT;
+        }
+    }
+
+    let last_used = LAST_USED.load(Relaxed);
+    if now >= last_used.saturating_add(60_000) && super::created::used_waiting() {
+        LAST_USED.store(now, Relaxed);
+        flush_bits |= SAVE_USED_BIT;
+    }
+
+    if flush_bits == 0 {
         return;
     }
-    let written = COUNTS.written.load(Relaxed);
-    if !super::created::waiting() && WRITTEN.load(Relaxed) == written {
-        return;
-    }
-    LAST.store(now, Relaxed);
-    WRITTEN.store(written, Relaxed);
+    PENDING_FLUSH.fetch_or(flush_bits, std::sync::atomic::Ordering::Release);
     if let Some(cw) = catalog_writer()
         && let Some(sender) = cw.sender.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
     {

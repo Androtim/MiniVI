@@ -88,7 +88,7 @@
 //! loudly ([`breach`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 /// The pager's page and a small page's slot.
@@ -129,6 +129,9 @@ static TITLE: OnceLock<Title> = OnceLock::new();
 /// The pool budget the launch asked for, in bytes; 0 for the title's own
 /// ([`install`], [`lower_budget`]).
 static ASKED: AtomicU64 = AtomicU64::new(0);
+/// Whether the launch explicitly asked for an uncapped pool (`budget == Some(0)`),
+/// suppressing auto-lowering on adapters under 10 GiB.
+static EXPLICIT_UNCAPPED: AtomicBool = AtomicBool::new(false);
 /// Whether a storage read the layer serves, not finished, writes `[at, at +
 /// len)` (`larp_hle` dstorage `destination_in_flight`).
 static IN_FLIGHT: OnceLock<fn(usize, usize) -> bool> = OnceLock::new();
@@ -162,12 +165,51 @@ pub(crate) fn in_arena(at: usize, len: usize) -> bool {
 pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option<u64>) {
     let _ = TITLE.set(title);
     let _ = IN_FLIGHT.set(in_flight);
+    EXPLICIT_UNCAPPED.store(budget == Some(0), Relaxed);
     ASKED.store(budget.unwrap_or(0), Relaxed);
+}
+
+fn is_explicit_uncap_str(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "0" | "off" | "none" | "unlimited" | "uncapped"
+    )
+}
+
+fn explicit_uncapped_env() -> bool {
+    std::env::var("LARP_STREAM_BUDGET")
+        .ok()
+        .is_some_and(|raw| is_explicit_uncap_str(&raw))
+}
+
+/// The pool budget to lower the title's to: the launch's own where it asked
+/// for one, else — on a card whose dedicated memory is under 10 GiB — a
+/// third of the smaller of that and the process's current card budget,
+/// else none (the title's stands). The classification is by the adapter's
+/// physical memory, not the process budget (which moves with other
+/// processes and `--card-budget`): a large card under pressure is not a
+/// small card. The title's budgets are sized for a console's memory and
+/// it asks the system nothing, so on an 8 GB card the unasked-for budget
+/// streams past what the card can hold beside the title's other memory
+/// and the layer's own heaps; a third leaves that memory its room while
+/// staying near the 2500 MB the setup guide recommends there.
+/// [`lower_budget`] still only ever lowers.
+fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
+    if asked != 0 {
+        return asked;
+    }
+    if physical == 0 || physical >= (10 << 30) {
+        return 0;
+    }
+    (process_budget.min(physical) / 3) & !0xFFFF
 }
 
 /// The budget the launch asked for (`larp run --stream-budget`) takes
 /// the place of the title's, with the category budgets lowered in its
-/// ratio.
+/// ratio. Where the launch asked for none and the adapter's dedicated
+/// memory is under 10 GiB, a third of the smaller of that and the
+/// process's card budget is asked for instead ([`auto_stream_budget`]).
+/// Explicit `0`/`off`/`none`/`unlimited`/`uncapped` suppresses auto-lowering.
 ///
 /// The title's budgets are constants its graphics init sets by the console
 /// it sees (`xmem_set_stream_budgets`: the pool's and one for each
@@ -188,6 +230,13 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// the title's leaves the title's.
 fn lower_budget() {
     let asked = ASKED.load(Relaxed) & !0xFFFF;
+    if asked == 0 && (EXPLICIT_UNCAPPED.load(Relaxed) || explicit_uncapped_env()) {
+        return;
+    }
+    let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
+    let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
+    let process = crate::cardmem::figures().map_or(0, |f| f.budget);
+    let asked = auto_stream_budget(asked, process, physical);
     if asked == 0 {
         return;
     }
@@ -198,7 +247,8 @@ fn lower_budget() {
         tracing::warn!(
             asked_mb = asked >> 20,
             title_mb = own >> 20,
-            "streamed memory: the budget asked for (--stream-budget) is not below the title's, which stays"
+            "streamed memory: the budget asked for ({}) is not below the title's, which stays",
+            source
         );
         return;
     }
@@ -218,9 +268,10 @@ fn lower_budget() {
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
-        "streamed memory: the title's pool budget lowered from {} MB to {} MB (--stream-budget), its category budgets from {} MB to {} MB",
+        "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
         own >> 20,
         asked >> 20,
+        source,
         mb(0),
         mb(1)
     );
@@ -1041,4 +1092,40 @@ pub(crate) fn line(frames: f64) {
         mb(crate::mips::given_up_bytes()),
         BREACHES.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {
+        const MIB: u64 = 1 << 20;
+        // An asked-for budget always stands, whatever the card.
+        assert_eq!(auto_stream_budget(2000 * MIB, 8 << 30, 8 << 30), 2000 * MIB);
+        assert_eq!(auto_stream_budget(2000 * MIB, 16 << 30, 16 << 30), 2000 * MIB);
+        // No ask: a third of the smaller of process budget and the adapter's
+        // physical memory, gated on the physical size being under 10 GiB.
+        assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), ((8 << 30) / 3) & !0xFFFF);
+        assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), 2 << 30);
+        // A larger adapter whose process budget currently sits below the
+        // gate (pressure, or a low --card-budget) is not a small card.
+        assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), 0);
+        assert_eq!(auto_stream_budget(0, 4 << 30, 16 << 30), 0);
+        // At and above the physical gate, and with either figure unknown,
+        // nothing is asked for.
+        assert_eq!(auto_stream_budget(0, 10 << 30, 10 << 30), 0);
+        assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
+        assert_eq!(auto_stream_budget(0, 0, 0), 0);
+        assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
+    }
+
+    #[test]
+    fn explicit_uncap_strings_match_cli_and_env() {
+        for s in ["0", "off", "OFF", "none", "unlimited", "uncapped", " off "] {
+            assert!(is_explicit_uncap_str(s), "expected '{s}' to be uncapped");
+        }
+        assert!(!is_explicit_uncap_str("2500"));
+        assert!(!is_explicit_uncap_str(""));
+    }
 }
