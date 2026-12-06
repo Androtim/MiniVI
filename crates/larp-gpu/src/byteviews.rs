@@ -135,6 +135,23 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
         .as_ref()
 }
 
+/// Builds a safe null-resource buffer SRV descriptor preserving `Format`,
+/// `StructureByteStride`, and `Flags` while resetting `FirstElement = 0` and `NumElements = 1`.
+fn safe_null_buffer_desc(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    // SAFETY: the caller's view is a buffer's.
+    let view = unsafe { desc.Anonymous.Buffer };
+    let mut safe_desc = *desc;
+    safe_desc.Anonymous = D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+        Buffer: D3D12_BUFFER_SRV {
+            FirstElement: 0,
+            NumElements: 1,
+            StructureByteStride: view.StructureByteStride,
+            Flags: view.Flags,
+        },
+    };
+    safe_desc
+}
+
 /// The buffer view `desc` (dimension BUFFER) of `buffer` into the slot `at`:
 /// by byte offset where the device has it, else by element. `element` is the
 /// bytes of one of its elements (4 for a raw view, the stride of a
@@ -150,7 +167,7 @@ pub(crate) fn srv(
     let Some(by_offset) = by_offset(device).filter(|_| element > 0) else {
         // Without byte offset views (e.g. AMD RDNA 2), views ending past the buffer's
         // first 4 GiB are rejected by the runtime and fault/remove the device. Emit a null SRV
-        // instead (`iceboerg00/larp-amd` `05e4140`, GPL-3.0).
+        // instead (`iceboerg00/larp-amd` `05e4140`, GPL-3.0-or-later).
         // SAFETY: the caller's view is a buffer's.
         let view = unsafe { desc.Anonymous.Buffer };
         if let Some(end) = element_view_end(view.FirstElement, view.NumElements, element) {
@@ -164,8 +181,9 @@ pub(crate) fn srv(
                     "buffer view by element ending past 4 GiB (no byte offset views on this device): made null (said once)"
                 );
             });
+            let safe_desc = safe_null_buffer_desc(desc);
             // SAFETY: a null view of the same kind into a slot of a heap of ours.
-            unsafe { device.CreateShaderResourceView(None, Some(desc), at) };
+            unsafe { device.CreateShaderResourceView(None, Some(&safe_desc), at) };
             crate::shows::wrote(at, None, "as a null buffer view");
             return;
         }
@@ -217,5 +235,32 @@ mod tests {
         assert_eq!(element_view_end(0, 0x3FFF_FFF1, 4), Some(0xFFFF_FFC4));
         assert_eq!(element_view_end(0x1_0000_0000, 1, 4), Some(0x4_0000_0004));
         assert_eq!(element_view_end(u64::MAX, 10, 16), Some(u64::MAX));
+    }
+
+    #[test]
+    fn safe_null_buffer_desc_resets_range_and_preserves_kind() {
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT(41), // DXGI_FORMAT_R32_TYPELESS
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: 0x1_0000_0000,
+                    NumElements: 4096,
+                    StructureByteStride: 16,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        };
+        let safe = safe_null_buffer_desc(&desc);
+        assert_eq!(safe.Format, desc.Format);
+        assert_eq!(safe.ViewDimension, desc.ViewDimension);
+        assert_eq!(safe.Shader4ComponentMapping, desc.Shader4ComponentMapping);
+        // SAFETY: buffer SRV union variant was initialized above.
+        let buf = unsafe { safe.Anonymous.Buffer };
+        assert_eq!(buf.FirstElement, 0);
+        assert_eq!(buf.NumElements, 1);
+        assert_eq!(buf.StructureByteStride, 16);
+        assert_eq!(buf.Flags, D3D12_BUFFER_SRV_FLAG_RAW);
     }
 }

@@ -2119,7 +2119,7 @@ impl HeapNonuniform {
 }
 
 /// Programs an RX 6000 host marks non-uniform by default ([`heap_nonuniform`]): compute
-/// `3e28ebd6128bd351` (ported from `wizard369op/wizardslop` `182ee94`, GPL-3.0).
+/// `3e28ebd6128bd351` (ported from `wizard369op/wizardslop` `182ee94`, GPL-3.0-or-later).
 pub(super) const RDNA2_NONUNIFORM: &[u64] = &[0x3e28_ebd6_128b_d351];
 
 pub(super) fn parse_heap_nonuniform(value: &str) -> Option<HeapNonuniform> {
@@ -2396,7 +2396,7 @@ pub fn host_uses_wave32() -> bool {
 
 /// Whether the host runs waves of 64 (AMD RDNA), where a program refused in that form may
 /// translate in the form for waves of 32 ([`with_wave32`]).
-pub(super) fn host_wave64() -> bool {
+pub fn host_wave64() -> bool {
     host_max_wave() == 64
 }
 
@@ -14523,7 +14523,7 @@ impl<'a> Lower<'a> {
     /// through `other` at the limit, as a branch straight back to a header does: the loop keeps
     /// its one exit, where the latch's own count would add a second one, a return from the
     /// program ([`Self::abort_block`]). Ported from `gamingwithhomie/larp` PR #247
-    /// (cool_fox `6becc5fc2`, GPL-3.0).
+    /// (cool_fox `6becc5fc2`, GPL-3.0-or-later).
     fn folded_latch(&self, from: usize, latch: usize, other: usize) -> Option<usize> {
         if !super::loop_exit() || latch == from || self.rpo[other] <= self.rpo[from] {
             return None;

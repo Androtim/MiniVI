@@ -861,7 +861,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// with fading draws but never use the mask. A first request for a new
 /// variant is handled by [`ready`], including its usual cache lookup.
 fn listed() {
-    HOLD.store(true, Ordering::Relaxed);
+    HOLD.store(true, Ordering::Release);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
         let list = super::created::list();
@@ -920,7 +920,19 @@ static HOLD: AtomicBool = AtomicBool::new(false);
 /// later (the second batch of a first run, with no list; tens in play)
 /// are made beside the title.
 pub fn holding_input() -> bool {
-    HOLD.load(Ordering::Relaxed)
+    HOLD.load(Ordering::Acquire)
+}
+
+/// Releases the menu input hold and wakes all workers under [`QUEUE`]
+/// so temporary menu workers never miss the transition before waiting.
+fn release_hold() {
+    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    HOLD.store(false, Ordering::Release);
+    AVAILABLE.notify_all();
+}
+
+fn preload_active() -> bool {
+    std::env::var_os("LARP_PRELOAD").is_some_and(|v| !v.is_empty() && v != "0")
 }
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
@@ -1008,79 +1020,182 @@ fn finished() {
     }
 }
 
+/// A batch smaller than this after the hold is not shown: a handful
+/// made in play would flash the bar.
+const SHOWN_FROM: u64 = 10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProgressStep {
+    None,
+    Show { made: u64, of: u64 },
+    Hide,
+    Drained { release_hold: bool, made: u64, hide: bool },
+    StuckTimeout { release_hold: bool, made: u64, waiting: u64, hide: bool },
+}
+
+/// Pure state machine driving [`progress`], keeping stalled tails suppressed after timeout
+/// until non-stalled work arrives and finishes.
+struct ProgressState {
+    batch_from: u64,
+    stuck_waiting: u64,
+    empty_since: Option<Instant>,
+    shown: Option<(u64, u64)>,
+    stuck: StuckTracker,
+}
+
+impl ProgressState {
+    fn new(finished_total: u64, now: Instant) -> Self {
+        Self {
+            batch_from: finished_total,
+            stuck_waiting: 0,
+            empty_since: None,
+            shown: None,
+            stuck: StuckTracker::new(finished_total, now),
+        }
+    }
+
+    fn step(
+        &mut self,
+        waiting: u64,
+        finished_total: u64,
+        hold: bool,
+        listed_queued: bool,
+        now: Instant,
+    ) -> ProgressStep {
+        let made = finished_total.saturating_sub(self.batch_from);
+        let effective_waiting = waiting.saturating_sub(self.stuck_waiting);
+        let of = made + effective_waiting;
+        if ((hold && listed_queued) || (!hold && self.shown.is_some()))
+            && self.stuck.observe(finished_total, effective_waiting, now)
+        {
+            self.stuck_waiting = waiting;
+            self.batch_from = finished_total;
+            self.stuck = StuckTracker::new(finished_total, now);
+            self.empty_since = None;
+            let hide = self.shown.take().is_some();
+            return ProgressStep::StuckTimeout {
+                release_hold: hold,
+                made,
+                waiting,
+                hide,
+            };
+        }
+        if waiting == 0 {
+            self.stuck_waiting = 0;
+            let since = *self.empty_since.get_or_insert(now);
+            let release_hold = hold && listed_queued && now.saturating_duration_since(since) >= HOLD_EMPTY;
+            if !hold || release_hold {
+                self.batch_from = finished_total;
+                self.stuck = StuckTracker::new(finished_total, now);
+                let hide = self.shown.take().is_some();
+                return ProgressStep::Drained {
+                    release_hold,
+                    made,
+                    hide,
+                };
+            }
+        } else {
+            self.empty_since = None;
+            if !hold && effective_waiting == 0 {
+                self.stuck_waiting = waiting;
+                self.batch_from = finished_total;
+                self.stuck = StuckTracker::new(finished_total, now);
+                let hide = self.shown.take().is_some();
+                return if hide { ProgressStep::Hide } else { ProgressStep::None };
+            }
+        }
+        if (hold || of >= SHOWN_FROM) && self.shown != Some((made, of)) {
+            self.shown = Some((made, of));
+            return ProgressStep::Show { made, of };
+        }
+        if !hold && self.shown.is_none() {
+            self.stuck = StuckTracker::new(finished_total, now);
+        }
+        ProgressStep::None
+    }
+}
+
 /// Starts the thread that shows the queue's progress across the top of
 /// the picture while pipelines are being made, a bar and "made / of" for
 /// the batch since the queue was last empty (while the title is held, and
 /// later for a batch of [`SHOWN_FROM`] or more), and that ends the hold.
 fn progress() {
-    /// A batch smaller than this after the hold is not shown: a handful
-    /// made in play would flash the bar.
-    const SHOWN_FROM: u64 = 10;
     let spawned = std::thread::Builder::new().name("larp-pipelines-progress".into()).spawn(|| {
-        // What was finished when the batch began, and since when the queue is empty.
-        let mut batch_from = FINISHED.load(Ordering::Relaxed);
-        let mut empty_since: Option<Instant> = None;
-        let mut shown: Option<(u64, u64)> = None;
-        let mut stuck = StuckTracker::new(batch_from, Instant::now());
+        let mut state = ProgressState::new(FINISHED.load(Ordering::Relaxed), Instant::now());
         loop {
             std::thread::sleep(Duration::from_millis(250));
             let now = Instant::now();
             let waiting = WAITING.load(Ordering::Relaxed);
             let finished_total = FINISHED.load(Ordering::Relaxed);
-            let made = finished_total.saturating_sub(batch_from);
-            let of = made + waiting;
-            let hold = HOLD.load(Ordering::Relaxed);
-            if hold && LISTED_QUEUED.load(Ordering::Relaxed) && stuck.observe(finished_total, waiting, now) {
-                HOLD.store(false, Ordering::Relaxed);
-                AVAILABLE.notify_all();
-                tracing::warn!(
-                    made,
-                    waiting,
-                    busy = BUSY.load(Ordering::Relaxed),
-                    seconds = STUCK_AFTER.as_secs(),
-                    "pipelines: menu compile stalled; releasing title input after timeout"
-                );
-                if shown.take().is_some() {
+            let hold = HOLD.load(Ordering::Acquire);
+            let listed_queued = LISTED_QUEUED.load(Ordering::Relaxed);
+            match state.step(waiting, finished_total, hold, listed_queued, now) {
+                ProgressStep::None => {}
+                ProgressStep::Show { made, of } => {
+                    crate::overlay::show_at_top(progress_panel(made, of));
+                }
+                ProgressStep::Hide => {
                     crate::overlay::hide_top();
                 }
-                batch_from = finished_total;
-                continue;
-            }
-            if waiting == 0 {
-                let since = *empty_since.get_or_insert_with(Instant::now);
-                if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
-                    HOLD.store(false, Ordering::Relaxed);
-                    AVAILABLE.notify_all();
-                    tracing::info!(
-                        made,
-                        loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
-                        skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
-                        created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
-                        "pipelines: every queued one is made, the title gets its input"
-                    );
-                    if std::env::var_os("LARP_PRELOAD").is_some_and(|v| v != "0") {
+                ProgressStep::Drained {
+                    release_hold: release,
+                    made,
+                    hide,
+                } => {
+                    if release {
+                        release_hold();
+                        tracing::info!(
+                            made,
+                            loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
+                            skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
+                            created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
+                            "pipelines: every queued one is made, the title gets its input"
+                        );
+                        if preload_active() {
+                            preload_done(made);
+                        }
+                    }
+                    if hide {
+                        crate::overlay::hide_top();
+                    }
+                }
+                ProgressStep::StuckTimeout {
+                    release_hold: release,
+                    made,
+                    waiting,
+                    hide,
+                } => {
+                    if release {
+                        release_hold();
+                        tracing::warn!(
+                            made,
+                            waiting,
+                            busy = BUSY.load(Ordering::Relaxed),
+                            seconds = STUCK_AFTER.as_secs(),
+                            "pipelines: menu compile stalled; releasing title input after timeout"
+                        );
+                    } else {
+                        tracing::warn!(
+                            made,
+                            waiting,
+                            busy = BUSY.load(Ordering::Relaxed),
+                            seconds = STUCK_AFTER.as_secs(),
+                            "pipelines: compile stalled; hiding progress bar after timeout"
+                        );
+                    }
+                    if hide {
+                        crate::overlay::hide_top();
+                    }
+                    if release && preload_active() {
                         preload_done(made);
                     }
                 }
-                if !HOLD.load(Ordering::Relaxed) {
-                    batch_from = FINISHED.load(Ordering::Relaxed);
-                    if shown.take().is_some() {
-                        crate::overlay::hide_top();
-                    }
-                    continue;
-                }
-            } else {
-                empty_since = None;
-            }
-            if (hold || of >= SHOWN_FROM) && shown != Some((made, of)) {
-                shown = Some((made, of));
-                crate::overlay::show_at_top(progress_panel(made, of));
             }
         }
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
-        HOLD.store(false, Ordering::Relaxed);
+        release_hold();
     }
 }
 
@@ -1262,18 +1377,19 @@ fn next_for(temporary: bool) -> Option<Arc<Pending>> {
         if let Some(p) = queue.pop() {
             return Some(p);
         }
-        if temporary && !HOLD.load(Ordering::Relaxed) {
+        if temporary && !HOLD.load(Ordering::Acquire) {
             return None;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
 }
 
-/// Computes `(in_play_workers, extra_menu_workers)`: uses all logical CPUs (up to 32)
-/// while held at the menu when `explicit` is unset, then leaves the permanent baseline pool.
-fn worker_counts(logical: usize, explicit: Option<&str>) -> (usize, usize) {
-    if let Some(s) = explicit {
-        let count = match s.trim().to_ascii_lowercase().as_str() {
+/// Computes `(in_play_workers, extra_menu_workers)`: reserves up to 2 logical CPUs
+/// for DWM/title threads and caps total concurrency by physical RAM (`<= 16` above 16 GiB,
+/// `<= 8` at or below 16 GiB) when `explicit` is unset, then leaves the permanent baseline pool.
+fn worker_counts(logical: usize, total_phys_bytes: Option<u64>, explicit: Option<&str>) -> (usize, usize) {
+    if let Some(s) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        let count = match s.to_ascii_lowercase().as_str() {
             "low" => (logical / 4).max(1),
             "medium" | "med" => (logical / 2).max(2),
             "high" => (logical * 3 / 4).clamp(2, 24),
@@ -1286,18 +1402,25 @@ fn worker_counts(logical: usize, explicit: Option<&str>) -> (usize, usize) {
         };
         return (count, 0);
     }
-    let in_play = (logical * 3 / 4).clamp(2, 24);
-    let menu_total = logical.clamp(in_play, 32);
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let ram_cap = match total_phys_bytes {
+        Some(bytes) if bytes > 16 * GIB => 16,
+        _ => 8,
+    };
+    let in_play = (logical * 3 / 4).clamp(2, ram_cap);
+    let menu_total = logical.saturating_sub(2).min(ram_cap).max(in_play);
     (in_play, menu_total - in_play)
 }
 
 fn worker_count() -> (usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let env_val = std::env::var("LARP_PRELOAD_THREADS")
-        .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
-        .ok();
-    let (in_play, extra) = worker_counts(logical, env_val.as_deref());
-    let menu_extra = if HOLD.load(Ordering::Relaxed) { extra } else { 0 };
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("LARP_PRELOAD_CPU").ok().filter(|s| !s.trim().is_empty()));
+    let total_phys = crate::host::total_physical_ram();
+    let (in_play, extra) = worker_counts(logical, total_phys, env_val.as_deref());
+    let menu_extra = if HOLD.load(Ordering::Acquire) { extra } else { 0 };
     tracing::info!(workers = in_play, menu_extra, "host pipeline workers: started");
     (in_play, menu_extra)
 }
@@ -1320,16 +1443,18 @@ fn worker_stack() -> Option<usize> {
 }
 
 fn worker_loop(temporary: bool) {
-    if !temporary {
-        // Below the title's own threads during gameplay (loading, recording).
-        // SAFETY: a plain call on our own thread.
-        unsafe {
-            use windows::Win32::System::Threading::*;
-            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-        }
+    // Keep both permanent and temporary menu workers below the title's own threads
+    // (DWM, audio, main/render recording).
+    // SAFETY: a plain call on our own thread.
+    unsafe {
+        use windows::Win32::System::Threading::*;
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     }
-    while let Some(p) = next_for(temporary) {
+    loop {
         let asked = Instant::now();
+        let Some(p) = next_for(temporary) else {
+            break;
+        };
         let began = Instant::now();
         BUSY.fetch_add(1, Ordering::Relaxed);
         p.make();
@@ -1483,16 +1608,30 @@ mod tests {
     }
 
     #[test]
-    fn worker_counts_use_all_cores_during_menu_when_unset() {
-        assert_eq!(worker_counts(16, None), (12, 4));
-        assert_eq!(worker_counts(32, None), (24, 8));
-        assert_eq!(worker_counts(64, None), (24, 8));
-        assert_eq!(worker_counts(4, None), (3, 1));
-        assert_eq!(worker_counts(2, None), (2, 0));
+    fn worker_counts_reserve_cpus_and_cap_by_ram() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let ram_32g = Some(32 * GIB);
+        let ram_16g = Some(16 * GIB);
 
-        assert_eq!(worker_counts(16, Some("8")), (8, 0));
-        assert_eq!(worker_counts(16, Some("low")), (4, 0));
-        assert_eq!(worker_counts(16, Some("max")), (16, 0));
+        // > 16 GiB RAM: reserves at least 2 logical CPUs and caps at 16.
+        assert_eq!(worker_counts(16, ram_32g, None), (12, 2));
+        assert_eq!(worker_counts(20, ram_32g, None), (15, 1));
+        assert_eq!(worker_counts(32, ram_32g, None), (16, 0));
+        assert_eq!(worker_counts(64, ram_32g, None), (16, 0));
+        assert_eq!(worker_counts(4, ram_32g, None), (3, 0));
+        assert_eq!(worker_counts(2, ram_32g, None), (2, 0));
+
+        // <= 16 GiB RAM (and unknown RAM): caps at 8 to avoid DXIL compiler OOM.
+        assert_eq!(worker_counts(16, ram_16g, None), (8, 0));
+        assert_eq!(worker_counts(32, ram_16g, None), (8, 0));
+        assert_eq!(worker_counts(8, ram_16g, None), (6, 0));
+        assert_eq!(worker_counts(16, None, None), (8, 0));
+
+        // Explicit overrides bypass automatic RAM capping and empty strings fall back.
+        assert_eq!(worker_counts(16, ram_16g, Some("8")), (8, 0));
+        assert_eq!(worker_counts(16, ram_16g, Some("low")), (4, 0));
+        assert_eq!(worker_counts(16, ram_16g, Some("max")), (16, 0));
+        assert_eq!(worker_counts(16, ram_32g, Some("")), (12, 2));
     }
 
     #[test]
@@ -1516,5 +1655,105 @@ mod tests {
 
         // Drained queue resets cleanly.
         assert!(!tracker.observe(104, 0, t2 + Duration::from_secs(120)));
+    }
+
+    #[test]
+    fn progress_bar_does_not_reappear_on_next_tick_after_90s_timeout() {
+        let t0 = Instant::now();
+        let mut state = ProgressState::new(0, t0);
+
+        // Initial menu batch displays progress bar; 12 pipelines (>= SHOWN_FROM) remain stuck.
+        assert_eq!(
+            state.step(12, 1000, true, true, t0),
+            ProgressStep::Show { made: 1000, of: 1012 }
+        );
+        assert_eq!(
+            state.step(12, 1000, true, true, t0 + Duration::from_secs(89)),
+            ProgressStep::None
+        );
+
+        // At 90s, timeout fires, releases hold, and hides the overlay.
+        let t_timeout = t0 + Duration::from_secs(90);
+        assert_eq!(
+            state.step(12, 1000, true, true, t_timeout),
+            ProgressStep::StuckTimeout {
+                release_hold: true,
+                made: 1000,
+                waiting: 12,
+                hide: true,
+            }
+        );
+
+        // On the very next 250ms tick (and later), even though waiting == 12 >= SHOWN_FROM,
+        // the bar must NOT reappear for the stalled tail.
+        assert_eq!(
+            state.step(12, 1000, false, true, t_timeout + Duration::from_millis(250)),
+            ProgressStep::None
+        );
+        assert_eq!(
+            state.step(12, 1000, false, true, t_timeout + Duration::from_secs(10)),
+            ProgressStep::None
+        );
+
+        // A small (< SHOWN_FROM) in-play addition on top of the stalled tail stays suppressed.
+        assert_eq!(
+            state.step(17, 1000, false, true, t_timeout + Duration::from_secs(11)),
+            ProgressStep::None
+        );
+
+        // When a larger batch (>= SHOWN_FROM) arrives, only the new non-stalled work is shown
+        // and the bar hides cleanly once those finish.
+        assert_eq!(
+            state.step(32, 1000, false, true, t_timeout + Duration::from_secs(12)),
+            ProgressStep::Show { made: 0, of: 20 }
+        );
+        assert_eq!(
+            state.step(22, 1010, false, true, t_timeout + Duration::from_secs(13)),
+            ProgressStep::Show { made: 10, of: 20 }
+        );
+        assert_eq!(
+            state.step(12, 1020, false, true, t_timeout + Duration::from_secs(14)),
+            ProgressStep::Hide
+        );
+        assert_eq!(
+            state.step(12, 1020, false, true, t_timeout + Duration::from_millis(14_250)),
+            ProgressStep::None
+        );
+    }
+
+    #[test]
+    fn progress_bar_times_out_and_stays_hidden_if_later_batch_stalls() {
+        let t0 = Instant::now();
+        let mut state = ProgressState::new(100, t0);
+
+        // A later gameplay batch (hold = false) shows the progress bar and stalls at 12 left.
+        assert_eq!(
+            state.step(30, 100, false, true, t0),
+            ProgressStep::Show { made: 0, of: 30 }
+        );
+        assert_eq!(
+            state.step(12, 118, false, true, t0 + Duration::from_secs(1)),
+            ProgressStep::Show { made: 18, of: 30 }
+        );
+        assert_eq!(
+            state.step(12, 118, false, true, t0 + Duration::from_secs(90)),
+            ProgressStep::None
+        );
+        let t_timeout = t0 + Duration::from_secs(91);
+        assert_eq!(
+            state.step(12, 118, false, true, t_timeout),
+            ProgressStep::StuckTimeout {
+                release_hold: false,
+                made: 18,
+                waiting: 12,
+                hide: true,
+            }
+        );
+
+        // Next tick must remain hidden.
+        assert_eq!(
+            state.step(12, 118, false, true, t_timeout + Duration::from_millis(250)),
+            ProgressStep::None
+        );
     }
 }

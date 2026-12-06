@@ -16,7 +16,7 @@
 //! executes synchronously when queued.
 //!
 //! Async offload architecture ported from MiniVI Wave 8B (`1193611`) /
-//! `ReTerryDavis/ReVIctory` PR `#37` (`073fc17`, `GPL-3.0`).
+//! `ReTerryDavis/ReVIctory` PR `#37` (`073fc17`, `GPL-3.0-or-later`).
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 

@@ -548,7 +548,7 @@ impl Module {
     /// before already reaches the target (its two sides would be one block with two values), nor
     /// for the entry. Exact: no instruction moves. A block left out keeps no way in, so
     /// [`Self::write`] (blocks reached from the entry) leaves it out.
-    /// Ported from `gamingwithhomie/larp` PR #247 (cool_fox `1e316adbe`, GPL-3.0).
+    /// Ported from `gamingwithhomie/larp` PR #247 (cool_fox `1e316adbe`, GPL-3.0-or-later).
     pub fn skip_empty_edges(&mut self) {
         let n = self.blocks.len();
         let reached = {

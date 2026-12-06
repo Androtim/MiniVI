@@ -12,7 +12,7 @@
 //! default 2, range 1..=8; `LARP_AUDIO_OFFLOAD=0` disables both APU and DSP
 //! offload), while unsupported/disabled streams complete synchronously as
 //! silence. Async offload architecture ported from MiniVI Wave 8B (`1193611`) /
-//! `ReTerryDavis/ReVIctory` PR `#37` (`073fc17`, `GPL-3.0`); `audio_gain = 1`
+//! `ReTerryDavis/ReVIctory` PR `#37` (`073fc17`, `GPL-3.0-or-later`); `audio_gain = 1`
 //! clipping fix (`IFFT_SCALE = 1.0 / FFT_SIZE`, `LARP_DSP_GAIN`,
 //! `LARP_DSP_CONVOLVE`) eliminates 2x (+6 dB) convolution overdrive clipping.
 //!

@@ -123,8 +123,8 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use lower::{
-    HeapNonuniform, bvh_fences_enabled, heap_first_lane, heap_nonuniform, host_uses_wave32, quad_live_on,
-    set_host_amd, set_host_max_wave, set_host_rdna, set_host_rdna2, set_host_rdna4,
+    HeapNonuniform, bvh_fences_enabled, heap_first_lane, heap_nonuniform, host_uses_wave32, host_wave64,
+    quad_live_on, set_host_amd, set_host_max_wave, set_host_rdna, set_host_rdna2, set_host_rdna4,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -295,7 +295,7 @@ pub fn shader_opt() -> u32 {
 /// On an AMD RDNA host ([`set_host_rdna`]): which console float instructions are emitted as
 /// single RDNA-native host operations (`LARP_RDNA_FLOAT`, bitmask of [`rdna`]; all on by
 /// default on RDNA hosts, `0` on non-RDNA hosts). Ported from `wizard369op/wizardslop`
-/// `6218545` (GPL-3.0).
+/// `6218545` (GPL-3.0-or-later).
 pub fn rdna_float() -> u32 {
     static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *BITS.get_or_init(|| {

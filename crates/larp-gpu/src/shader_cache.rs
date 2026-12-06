@@ -75,6 +75,7 @@ fn build() -> &'static [u8; 32] {
         // (NVIDIA leaves every AMD workaround off).
         hash.update(&[
             u8::from(larp_shader::emit::host_uses_wave32()),
+            u8::from(larp_shader::emit::host_wave64()),
             u8::from(larp_shader::emit::bvh_fences_enabled()),
             u8::from(larp_shader::emit::heap_first_lane()),
             u8::from(larp_shader::emit::quad_live_on()),

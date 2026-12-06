@@ -1,12 +1,12 @@
 //! Tests of the AMD Radeon workarounds and shader translation switches:
-//! - RDNA float fast paths (`LARP_RDNA_FLOAT`), ported from `wizard369op/wizardslop` (`6218545`, GPL-3.0).
+//! - RDNA float fast paths (`LARP_RDNA_FLOAT`), ported from `wizard369op/wizardslop` (`6218545`, GPL-3.0-or-later).
 //! - Loop-limit pixel exit (`LARP_LOOP_LIMIT_KEEP`) and early-depth switch (`LARP_EARLY_DEPTH`), from `6218545`.
 //! - AMD vendor / RDNA generation gating (NVIDIA baseline untouched) for BVH fences (`LARP_BVH_FENCES`),
 //!   uniform heap-index wave reads (`LARP_HEAP_FIRST_LANE`, `iceboerg00/larp-amd` `96aa344` / `f6954fc`),
 //!   non-uniform hash allowlist (`LARP_HEAP_NONUNIFORM`, `wizard369op/wizardslop` `182ee94`), and
 //!   quad-live default (`LARP_QUAD_LIVE`, `iceboerg00/larp-amd` `0f0ccbb`).
 //! - Loop exit folding (`LARP_LOOP_EXIT`) and empty edge block elimination (`LARP_JOIN_EDGES`),
-//!   ported from `gamingwithhomie/larp` PR #247 (GPL-3.0) and gated on AMD Windows hosts.
+//!   ported from `gamingwithhomie/larp` PR #247 (GPL-3.0-or-later) and gated on AMD Windows hosts.
 //!
 //! CPU only: shaders are assembled from console machine words or bitcode builders, translated, and
 //! their DXIL compared without creating a D3D12 device. Where `dxil.dll` and `dxc.exe` are found,
