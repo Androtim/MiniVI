@@ -4,7 +4,7 @@
 //! `--framegen-ready`, `--fg-type`, `--fps`, `--preload`, `--stream-budget`,
 //! repeatable `--set KEY=VAL`) and `VICTORY_*` environment variables into native
 //! `LARP_*` settings when explicit `LARP_*` overrides are unset, opens a
-//! `minivi-play-YYYYMMDD-HHMMSS.log` session log, and stamps `MiniXS v2.0.2 (<sha>)`.
+//! `minivi-play-YYYYMMDD-HHMMSS.log` session log, and stamps `MiniXS v2.0.3 (<sha>)`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -177,6 +177,7 @@ pub(crate) fn query_adapter_dedicated_vram(_adapter_spec: Option<&str>) -> Optio
 pub struct PlayPlan {
     pub console: Option<Console>,
     pub stream_budget: Option<u64>,
+    pub auto_stream_budget: bool,
     pub card_budget: Option<u64>,
     pub vram_preset_note: Option<String>,
     pub updates: BTreeMap<String, String>,
@@ -190,9 +191,9 @@ static LIVE_FILE_PATH: OnceLock<PathBuf> = OnceLock::new();
 /// Active play session summary written into `LARP_LIVE_FILE` heartbeats.
 static LIVE_HEADER: OnceLock<String> = OnceLock::new();
 
-/// Returns `"MiniXS v2.0.2 (<short-sha>)"` compiled into this binary.
+/// Returns `"MiniXS v2.0.3 (<short-sha>)"` compiled into this binary.
 pub fn build_stamp() -> String {
-    format!("MiniXS v2.0.2 ({})", env!("MINIXS_GIT_SHA"))
+    format!("MiniXS v2.0.3 ({})", env!("MINIXS_GIT_SHA"))
 }
 
 /// Applies `VICTORY_*` -> `LARP_*` translations for non-`play` invocations too.
@@ -280,6 +281,7 @@ pub fn prepare_before_logging(args: &PlayArgs) -> Result<PlayPlan> {
         // SAFETY: invoked synchronously before tracing/runtime threads start.
         unsafe { std::env::set_var(k, v) };
     }
+    larp_hle::pager::mark_budget_auto(plan.auto_stream_budget);
     apply_runtime_sdk_discovery();
 
     let log_dir = resolve_log_dir(&plan.updates, &base);
@@ -508,23 +510,23 @@ where
         .map(|s| s.trim())
         .filter(|s| !s.is_empty());
 
-    let (stream_budget, vram_preset_note) = if let Some(mb) = args.stream_budget {
+    let (stream_budget, auto_stream_budget, vram_preset_note) = if let Some(mb) = args.stream_budget {
         let resolved = (mb > 0).then_some(mb);
         if resolved.is_none() {
             updates.insert("LARP_STREAM_BUDGET".to_owned(), "0".to_owned());
         } else {
             updates.insert("LARP_STREAM_BUDGET".to_owned(), mb.to_string());
         }
-        (resolved, None)
+        (resolved, false, None)
     } else if let Some(raw) = explicit_env_budget {
         match parse_explicit_stream_budget(raw, "LARP_STREAM_BUDGET")? {
             ExplicitStreamBudget::Mb(mb) => {
                 updates.insert("LARP_STREAM_BUDGET".to_owned(), mb.to_string());
-                (Some(mb), None)
+                (Some(mb), false, None)
             }
             ExplicitStreamBudget::Uncapped => {
                 updates.insert("LARP_STREAM_BUDGET".to_owned(), "0".to_owned());
-                (None, None)
+                (None, false, None)
             }
         }
     } else {
@@ -544,9 +546,9 @@ where
                         "play: leaving stream budget uncapped for '{adapter_name}' ({vram_gib:.2} GiB VRAM)"
                     )),
                 };
-                (tier, note)
+                (tier, tier.is_some(), note)
             }
-            None => (None, None),
+            None => (None, false, None),
         }
     };
 
@@ -580,6 +582,7 @@ where
     Ok(PlayPlan {
         console,
         stream_budget,
+        auto_stream_budget,
         card_budget: args.card_budget,
         vram_preset_note,
         updates,
@@ -1332,6 +1335,7 @@ mod tests {
         })
         .expect("6GB plan");
         assert_eq!(plan_6gb.stream_budget, Some(1500));
+        assert!(plan_6gb.auto_stream_budget);
         assert!(
             plan_6gb
                 .vram_preset_note
@@ -1352,6 +1356,7 @@ mod tests {
         })
         .expect("8GB plan");
         assert_eq!(plan_8gb.stream_budget, Some(2500));
+        assert!(plan_8gb.auto_stream_budget);
         assert!(
             plan_8gb
                 .vram_preset_note
@@ -1372,6 +1377,7 @@ mod tests {
         })
         .expect("12GB plan");
         assert_eq!(plan_12gb.stream_budget, Some(3500));
+        assert!(plan_12gb.auto_stream_budget);
         assert!(
             plan_12gb
                 .vram_preset_note
@@ -1398,6 +1404,7 @@ mod tests {
         })
         .expect("16GB plan");
         assert_eq!(plan_16gb.stream_budget, None);
+        assert!(!plan_16gb.auto_stream_budget);
     }
 
     #[test]
@@ -1410,6 +1417,7 @@ mod tests {
         })
         .expect("cli override plan");
         assert_eq!(plan_cli.stream_budget, Some(3200));
+        assert!(!plan_cli.auto_stream_budget);
         assert!(plan_cli.vram_preset_note.is_none());
 
         // Explicit `LARP_STREAM_BUDGET` wins over auto-preset.
@@ -1420,6 +1428,7 @@ mod tests {
         })
         .expect("env override plan");
         assert_eq!(plan_env.stream_budget, Some(2200));
+        assert!(!plan_env.auto_stream_budget);
 
         // Explicit `LARP_STREAM_BUDGET=0` / `off` uncamps even on a 6 GB GPU.
         env.insert("LARP_STREAM_BUDGET".to_owned(), "off".to_owned());

@@ -267,7 +267,7 @@ Upstream Foundations & Attributions
       (`water_shading:CS_TransmissionVolumetrics_GenerateTiles`), eliminating
       32-lane wave mosaic dark water tiles around local lights.
 
-15. gamingwithhomie/larp (PR #939, #1135, #1329, #1436, #1475, #1492, #1549, #1560, #1576, #1585, #1586, #1629, #1640, #1662, #1679, #1751)
+15. gamingwithhomie/larp (PR #939, #1135, #1329, #1436, #1475, #1492, #1549, #1560, #1576, #1585, #1586, #1629, #1640, #1662, #1679, #1751, #1858)
     - License: GPL-3.0-or-later
     - Repository: https://github.com/gamingwithhomie/larp
     - Contributions:
@@ -307,6 +307,9 @@ Upstream Foundations & Attributions
       * PR #1751: Apply `LARP_HOST_NAME` before `run::menu_choices` queries
         the NVIDIA API so early `winmm.dll` proxies observe the configured host
         executable name.
+      * PR #1858 (`3a4c0c7`): Prime the title's 25 static samplers in a fixed
+        creation order on native Windows NVIDIA (`samplers.rs`) and include
+        their places in cached pipeline blob keys.
 
 Third-Party Code Included in Source Tree
 ----------------------------------------

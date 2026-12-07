@@ -88,7 +88,7 @@
 //! loudly ([`breach`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Mutex, OnceLock};
 
 /// The pager's page and a small page's slot.
@@ -132,6 +132,33 @@ static ASKED: AtomicU64 = AtomicU64::new(0);
 /// Whether the launch explicitly asked for an uncapped pool (`budget == Some(0)`),
 /// suppressing auto-lowering on adapters under 10 GiB.
 static EXPLICIT_UNCAPPED: AtomicBool = AtomicBool::new(false);
+/// Effective stream budget source tags (`0 = title/uncapped`, `1 = explicit`, `2 = auto`).
+pub(crate) const BUDGET_TITLE: u8 = 0;
+pub(crate) const BUDGET_EXPLICIT: u8 = 1;
+pub(crate) const BUDGET_AUTO: u8 = 2;
+/// Effective stream pool budget (in bytes) recorded by [`lower_budget`]; 0 before [`open`].
+static EFFECTIVE_BUDGET: AtomicU64 = AtomicU64::new(0);
+/// Source of [`EFFECTIVE_BUDGET`] (`0 = title/uncapped`, `1 = explicit`, `2 = auto`).
+static BUDGET_SOURCE: AtomicU8 = AtomicU8::new(BUDGET_TITLE);
+/// Set by the front end when an auto VRAM tier (`1500`/`2500`/`3500 MB`) was selected.
+static BUDGET_AUTO_MARKED: AtomicBool = AtomicBool::new(false);
+
+/// Marks whether the launch stream budget was chosen automatically from GPU VRAM.
+pub fn mark_budget_auto(auto: bool) {
+    BUDGET_AUTO_MARKED.store(auto, Relaxed);
+}
+
+/// Returns the effective stream pool budget in bytes and its source
+/// (`0 = title/uncapped`, `1 = explicit`, `2 = auto`), or `None` before [`open`].
+pub(crate) fn effective_budget() -> Option<(u64, u8)> {
+    let bytes = EFFECTIVE_BUDGET.load(Acquire);
+    (bytes != 0).then(|| (bytes, BUDGET_SOURCE.load(Relaxed)))
+}
+
+fn record_effective_budget(bytes: u64, source: u8) {
+    BUDGET_SOURCE.store(source, Relaxed);
+    EFFECTIVE_BUDGET.store(bytes, Release);
+}
 /// Whether a storage read the layer serves, not finished, writes `[at, at +
 /// len)` (`larp_hle` dstorage `destination_in_flight`).
 static IN_FLIGHT: OnceLock<fn(usize, usize) -> bool> = OnceLock::new();
@@ -234,30 +261,60 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
 /// multiple of 64 KiB, as the title counts its use (a small page is
 /// refused where the use equals the budget). Only lower: one at or above
 /// the title's leaves the title's.
+fn resolve_effective_budget(
+    own: u64,
+    asked_raw: u64,
+    explicit_uncapped: bool,
+    auto_marked: bool,
+    process: u64,
+    physical: u64,
+) -> (u64, u8, bool) {
+    if asked_raw == 0 && explicit_uncapped {
+        return (own, BUDGET_TITLE, false);
+    }
+    let asked = auto_stream_budget(asked_raw, process, physical);
+    if asked == 0 || own == 0 || asked >= own {
+        return (own, BUDGET_TITLE, false);
+    }
+    let source = if asked_raw == 0 || auto_marked {
+        BUDGET_AUTO
+    } else {
+        BUDGET_EXPLICIT
+    };
+    (asked, source, true)
+}
+
 fn lower_budget() {
-    let asked = ASKED.load(Relaxed) & !0xFFFF;
-    if asked == 0 && (EXPLICIT_UNCAPPED.load(Relaxed) || explicit_uncapped_env()) {
-        return;
-    }
-    let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
-    let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
-    let process = crate::cardmem::figures().map_or(0, |f| f.budget);
-    let asked = auto_stream_budget(asked, process, physical);
-    if asked == 0 {
-        return;
-    }
     let t = title();
     // SAFETY: the title's pool budget, eight bytes in its mapped image.
     let own = unsafe { (t.budget as *const u64).read_volatile() };
-    if own == 0 || asked >= own {
-        tracing::warn!(
-            asked_mb = asked >> 20,
-            title_mb = own >> 20,
-            "streamed memory: the budget asked for ({}) is not below the title's, which stays",
-            source
-        );
+    let asked_raw = ASKED.load(Relaxed) & !0xFFFF;
+    let explicit_uncapped = EXPLICIT_UNCAPPED.load(Relaxed) || explicit_uncapped_env();
+    let auto_marked = BUDGET_AUTO_MARKED.load(Relaxed);
+    if asked_raw == 0 && explicit_uncapped {
+        record_effective_budget(own, BUDGET_TITLE);
         return;
     }
+    let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
+    let process = crate::cardmem::figures().map_or(0, |f| f.budget);
+    let (effective, source_tag, should_lower) =
+        resolve_effective_budget(own, asked_raw, explicit_uncapped, auto_marked, process, physical);
+    let is_auto = asked_raw == 0 || auto_marked;
+    let source = if is_auto { "auto for this card's memory" } else { "--stream-budget" };
+    if !should_lower {
+        let asked = auto_stream_budget(asked_raw, process, physical);
+        if asked != 0 && (own == 0 || asked >= own) {
+            tracing::warn!(
+                asked_mb = asked >> 20,
+                title_mb = own >> 20,
+                "streamed memory: the budget asked for ({}) is not below the title's, which stays",
+                source
+            );
+        }
+        record_effective_budget(own, BUDGET_TITLE);
+        return;
+    }
+    let asked = effective;
     let mut categories = [[0u64; 2]; CATEGORIES];
     for (i, c) in categories.iter_mut().enumerate() {
         let at = (t.categories + i * 8) as *mut u64;
@@ -272,6 +329,7 @@ fn lower_budget() {
     }
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
+    record_effective_budget(asked, source_tag);
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
         "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
@@ -1137,5 +1195,43 @@ mod tests {
         }
         assert!(!is_explicit_uncap_str("2500"));
         assert!(!is_explicit_uncap_str(""));
+    }
+
+    #[test]
+    fn effective_budget_records_title_explicit_and_auto_sources() {
+        const MIB: u64 = 1 << 20;
+        let own = 4800 * MIB;
+
+        // Explicit uncapped keeps title budget.
+        assert_eq!(
+            resolve_effective_budget(own, 0, true, false, 8 << 30, 8 << 30),
+            (own, BUDGET_TITLE, false)
+        );
+        // Large card (> 10 GiB) with no ask keeps title budget.
+        assert_eq!(
+            resolve_effective_budget(own, 0, false, false, 16 << 30, 16 << 30),
+            (own, BUDGET_TITLE, false)
+        );
+        // Explicit ask below title budget records explicit source.
+        assert_eq!(
+            resolve_effective_budget(own, 2500 * MIB, false, false, 16 << 30, 16 << 30),
+            (2500 * MIB, BUDGET_EXPLICIT, true)
+        );
+        // Auto VRAM tier passed via launcher/CLI (`auto_marked = true`) records auto source.
+        assert_eq!(
+            resolve_effective_budget(own, 1500 * MIB, false, true, 6 << 30, 6 << 30),
+            (1500 * MIB, BUDGET_AUTO, true)
+        );
+        // Pager fallback auto cap when `asked_raw == 0` on < 10 GiB card also records auto source.
+        let expected_8g = ((8 << 30) / 3) & !0xFFFF;
+        assert_eq!(
+            resolve_effective_budget(own, 0, false, false, 8 << 30, 8 << 30),
+            (expected_8g, BUDGET_AUTO, true)
+        );
+        // Ask at or above title budget leaves title budget in place.
+        assert_eq!(
+            resolve_effective_budget(own, 6000 * MIB, false, false, 16 << 30, 16 << 30),
+            (own, BUDGET_TITLE, false)
+        );
     }
 }

@@ -21,7 +21,7 @@
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::OnceLock;
 
-/// Optional build version stamp shown in the performance overlay (`MiniXS v2.0.2 (<sha>)`).
+/// Optional build version stamp shown in the performance overlay (`MiniXS v2.0.3 (<sha>)`).
 static BUILD_LABEL: OnceLock<String> = OnceLock::new();
 
 /// Sets the build stamp displayed inside the F3 performance overlay. Later calls are ignored.
@@ -218,6 +218,23 @@ mod sampler {
         if bytes >= 1 << 30 { format!("{:.1} GB", gb(bytes)) } else { format!("{} MB", bytes >> 20) }
     }
 
+    /// Formats the effective stream pool budget (`bytes`, `source` from
+    /// [`crate::pager::effective_budget`]) for the `"Stream"` row within `COLUMNS`.
+    fn stream_budget_text(bytes: u64, source: u8) -> String {
+        match source {
+            crate::pager::BUDGET_AUTO => format!("{} MB (auto)", bytes >> 20),
+            crate::pager::BUDGET_EXPLICIT => format!("{} MB", bytes >> 20),
+            _ if bytes >= 1 << 30 => format!("{:.1} GB (title)", gb(bytes)),
+            _ => format!("{} MB (title)", bytes >> 20),
+        }
+    }
+
+    fn append_stream_row(rows: &mut Vec<Row>, budget: Option<(u64, u8)>) {
+        if let Some((bytes, source)) = budget {
+            rows.push(line("Stream", stream_budget_text(bytes, source), Tone::Value));
+        }
+    }
+
     /// A pool's colour, distinct from the others' on the panel's dark
     /// ground.
     fn colour(pool: Pool) -> [u8; 3] {
@@ -405,6 +422,7 @@ mod sampler {
                     ));
                 }
             }
+            append_stream_row(&mut rows, crate::pager::effective_budget());
             // Host pipelines made and loaded so far; and, while any is being
             // made, those being made now and those queued behind them (the
             // queue's count holds both).
@@ -425,6 +443,40 @@ mod sampler {
                 });
             }
             Panel { columns: COLUMNS, rows }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::pager::{BUDGET_AUTO, BUDGET_EXPLICIT, BUDGET_TITLE};
+
+        #[test]
+        fn stream_budget_row_formats_sources_and_fits_panel_columns() {
+            assert_eq!(stream_budget_text(1500 << 20, BUDGET_AUTO), "1500 MB (auto)");
+            assert_eq!(stream_budget_text(2500 << 20, BUDGET_EXPLICIT), "2500 MB");
+            assert_eq!(stream_budget_text(5 << 30, BUDGET_TITLE), "5.0 GB (title)");
+            assert_eq!(stream_budget_text(800 << 20, BUDGET_TITLE), "800 MB (title)");
+
+            let mut rows = Vec::new();
+            append_stream_row(&mut rows, None);
+            assert!(rows.is_empty());
+
+            for sample in [
+                (1500 << 20, BUDGET_AUTO),
+                (2500 << 20, BUDGET_EXPLICIT),
+                (12 << 30, BUDGET_TITLE),
+            ] {
+                rows.clear();
+                append_stream_row(&mut rows, Some(sample));
+                assert_eq!(rows.len(), 1);
+                let spans = &rows[0].spans;
+                assert_eq!(spans.len(), 2);
+                assert_eq!(spans[0].column, 0);
+                assert_eq!(spans[0].text, "Stream");
+                assert!(spans[1].column > spans[0].text.len() as u16);
+                assert_eq!(spans[1].column as usize + spans[1].text.len(), COLUMNS as usize);
+            }
         }
     }
 }
