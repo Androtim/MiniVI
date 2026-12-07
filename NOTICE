@@ -583,6 +583,49 @@ Upstream Foundations & Attributions
         (`crates/larp-gpu/src/planes.rs`, `crates/larp-hle/src/mapmouse.rs`,
         `crates/larp-hle/src/modules/gameinput/mouse.rs`).
 
+28. larpcity/larp (`2d5e37d` / PR #2502, `d165fd6` / PR #1825, `0aa3fc8` / PR #2772, PR #1416, PR #2038) & hawttawtyprincess/CNF-KittyGasm (`e21679f`)
+    - License: GPL-3.0-or-later
+    - Repositories:
+      * https://github.com/larpcity/larp
+      * https://github.com/hawttawtyprincess/CNF-KittyGasm
+    - Contributions (`v2.1.0-test.12` zero-cache security, GPU ABI, input,
+      upscaler sanitizer, live button prompts & RDNA 4 cold-compile batch):
+      * `larpcity/larp@2d5e37d` (PR #2502): Automated anti-malware
+        issue/comment dropper guard workflow, adapted with SHA-pinned
+        `actions/github-script` for `Androtim/MiniXS`
+        (`.github/workflows/anti-malware-comments.yml`).
+      * `larpcity/larp@d165fd6` (PR #1825): Fix 64-byte `ResourceDesc1`
+        (`D3D12_RESOURCE_DESC1`) ABI layout, unaligned reads, padding-safe
+        `desc1_words`, `allocation_info2` 64-byte stride, and
+        `DXGI_FORMAT_SAMPLER_FEEDBACK_*` rejection (`crates/larp-gpu/src/resource.rs`).
+      * `larpcity/larp@0aa3fc8` (PR #2772): Route presenter window messages
+        (`WindowMessageHandler`, `on_presenter_message`,
+        `dispatch_presenter_message`, `SC_KEYMENU` suppression) and retarget
+        Raw Input / per-HWND cursor ownership on capture
+        (`crates/larp-gpu/src/{host.rs,lib.rs}`,
+        `crates/larp-hle/src/modules/{lifecycle.rs,gameinput/mouse.rs}`,
+        `crates/larp-hle/src/settings.rs`).
+      * `larpcity/larp` PR #1416 (`ZerefDragnee1l`): Sanitize non-finite
+        scalars (`sanitize_jitter`, `sanitize_mv_scale`, `sanitize_scalars`) in
+        DLSS and bitwise IEEE-754 finite checks, negative linear RGB retention,
+        and unclamped HDR gain in NIS
+        (`crates/larp-gpu/src/{dlss.rs,sharpen.rs,nis/NIS_Scaler.h}`).
+      * `larpcity/larp` PR #2038: Live real-time Scaleform button prompt
+        switching across KB+M, Xbox, and PlayStation (`Mode::Dynamic` /
+        `Mode::Fixed`, `ShapeMeshProvider` live shape swap,
+        `InputPromptTracker`, and SDL3 `classify_sdl_pad`), adapted to preserve
+        `input_icons.gfx` + `gamepad_icons.gfx` allowlist, colon-free `darner_`
+        tags, and self-re-entry guard
+        (`apps/larp/src/run.rs`,
+        `crates/larp-game/src/{prompts.rs,prompts/hook.rs,prompts/hook/live.rs}`,
+        `crates/larp-hle/src/modules/{gameinput.rs,gameinput/mouse.rs,gameinput/sdl.rs}`).
+      * `hawttawtyprincess/CNF-KittyGasm@e21679f`: Scope `WIN_AMD_BUSY_CAP = 4`
+        strictly to AMD RDNA 4 GPUs (`0x1002:0x75xx` / RX 9000 / Radeon AI PRO
+        R9000 via `Host::is_amd_rdna4` / `is_amd_rdna4_adapter`) so RDNA 2/3
+        AMD GPUs compile pipelines across all available CPU cores
+        (`crates/larp-gpu/src/{host.rs,pipeline/make.rs}`,
+        `docs/environment-variables.md`).
+
 Third-Party Code Included in Source Tree
 ----------------------------------------
 

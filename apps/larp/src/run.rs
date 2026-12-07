@@ -148,39 +148,38 @@ pub fn run(
     }
     // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
     // and PC Keyboard key-cap prompts:
-    //   LARP_PROMPTS=auto (default), chosen once at start:
-    //     LARP_CONTROLS=mnk                      -> keyboard key caps
-    //     a DualSense/DS4 pad is connected       -> PlayStation prompts
-    //     LARP_CONTROLS=pad, or an XInput pad    -> stock Xbox prompts
-    //     no controller at all                   -> keyboard key caps
+    //   LARP_PROMPTS=auto (default): live-switches between KB+M, Xbox, and PlayStation by last input
     //   LARP_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
     //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
     //   LARP_PROMPTS=xbox: keep stock Xbox prompts
     {
+        use larp_game::prompts::{Style, hook::Mode};
         let prompts_env = std::env::var("LARP_PROMPTS").ok();
         let env_lc = prompts_env.as_deref().map(|s| s.trim().to_ascii_lowercase());
-        let style = match env_lc.as_deref() {
+        let mode = match env_lc.as_deref() {
             Some("xbox") => None,
-            Some("playstation" | "ps" | "dualsense") => Some(larp_game::prompts::Style::PlayStation),
-            Some("keys" | "keycaps" | "keyboard" | "kb") => Some(larp_game::prompts::Style::KeyCaps),
-            _ => auto_prompt_style(),
+            Some("playstation" | "ps" | "dualsense") => Some(Mode::Fixed(Style::PlayStation)),
+            Some("keys" | "keycaps" | "keyboard" | "kb") => Some(Mode::Fixed(Style::KeyCaps)),
+            _ => Some(Mode::Dynamic(auto_prompt_style().unwrap_or(Style::Xbox))),
         };
-        if let Some(style) = style {
-            let label = match style {
-                larp_game::prompts::Style::PlayStation => "PlayStation symbols",
-                larp_game::prompts::Style::KeyCaps => "Keyboard key caps",
+        if let Some(mode) = mode {
+            let label = match mode {
+                Mode::Dynamic(_) => "auto (live)",
+                Mode::Fixed(Style::PlayStation) => "PlayStation symbols",
+                Mode::Fixed(Style::KeyCaps) => "Keyboard key caps",
+                Mode::Fixed(Style::Xbox) => "Xbox",
             };
-            
-            if style == larp_game::prompts::Style::KeyCaps
+
+            if matches!(mode, Mode::Dynamic(_) | Mode::Fixed(Style::KeyCaps))
                 && larp_hle::modules::gameinput::mouse::mnk_enabled()
             {
                 larp_game::prompts::use_bound_keys(
                     larp_hle::modules::gameinput::mouse::bound_keys(),
                 );
             }
-            
+
             if let Some(b) = build {
-                match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, style) } {
+                match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, mode) } {
                     Ok(()) => larp_core::logging::out_line(&format!("prompts        {label}: hook placed")),
                     Err(refused) => larp_core::logging::out_line(&format!("prompts        {label}: {refused}")),
                 }
@@ -594,7 +593,7 @@ fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
         style = match style {
             Some(larp_game::prompts::Style::KeyCaps) => "key caps",
             Some(larp_game::prompts::Style::PlayStation) => "PlayStation",
-            None => "Xbox",
+            Some(larp_game::prompts::Style::Xbox) | None => "Xbox",
         },
         "prompts: LARP_PROMPTS=auto picked the button style"
     );

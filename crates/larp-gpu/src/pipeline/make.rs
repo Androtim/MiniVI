@@ -2356,8 +2356,10 @@ fn next_for(worker_index: usize, in_world_cap: usize) -> Option<Arc<Pending>> {
     )
 }
 
-/// Maximum default warmup workers on native Windows AMD (`0x1002`), avoiding
-/// `amdxc64.dll` compiler lock contention and commit spikes unless overridden.
+/// Maximum default warmup workers on native Windows AMD RDNA 4 (`0x1002:0x75xx` /
+/// RX 9000 / Radeon AI PRO R9000), avoiding `amdxc64.dll` parallel compiler
+/// hangs and crashes unless overridden (`LARP_PRELOAD_THREADS`). RDNA 2/3 AMD
+/// GPUs compile pipelines across all available CPU cores cleanly.
 const WIN_AMD_BUSY_CAP: usize = 4;
 
 fn is_windows_amd() -> bool {
@@ -2365,12 +2367,19 @@ fn is_windows_amd() -> bool {
     *IS_WINDOWS_AMD.get_or_init(|| !crate::host::on_wine() && crate::host::host().is_some_and(|h| h.is_amd()))
 }
 
-/// Computes `(in_play_workers, extra_menu_workers)` with explicit Windows AMD awareness.
+fn is_windows_amd_rdna4() -> bool {
+    static IS_WINDOWS_AMD_RDNA4: OnceLock<bool> = OnceLock::new();
+    *IS_WINDOWS_AMD_RDNA4.get_or_init(|| {
+        !crate::host::on_wine() && crate::host::host().is_some_and(|h| h.is_amd_rdna4())
+    })
+}
+
+/// Computes `(in_play_workers, extra_menu_workers)` with explicit Windows AMD RDNA 4 awareness.
 fn worker_counts_for(
     logical: usize,
     total_phys_bytes: Option<u64>,
     explicit: Option<&str>,
-    windows_amd: bool,
+    windows_amd_rdna4: bool,
 ) -> (usize, usize) {
     if let Some(s) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         let count = match s.to_ascii_lowercase().as_str() {
@@ -2391,7 +2400,7 @@ fn worker_counts_for(
         Some(bytes) if bytes > 16 * GIB => 16,
         _ => 8,
     };
-    let ram_cap = if windows_amd { ram_cap.min(WIN_AMD_BUSY_CAP) } else { ram_cap };
+    let ram_cap = if windows_amd_rdna4 { ram_cap.min(WIN_AMD_BUSY_CAP) } else { ram_cap };
     let in_play = (logical * 3 / 4).clamp(2, ram_cap);
     let menu_total = logical.saturating_sub(2).min(ram_cap).max(in_play);
     (in_play, menu_total - in_play)
@@ -2418,14 +2427,14 @@ fn worker_count() -> (usize, usize, usize) {
         .filter(|s| !s.trim().is_empty())
         .or_else(|| std::env::var("LARP_PRELOAD_CPU").ok().filter(|s| !s.trim().is_empty()));
     let total_phys = crate::host::total_physical_ram();
-    let windows_amd = is_windows_amd();
-    let (in_play, extra) = worker_counts_for(logical, total_phys, env_val.as_deref(), windows_amd);
+    let windows_amd_rdna4 = is_windows_amd_rdna4();
+    let (in_play, extra) = worker_counts_for(logical, total_phys, env_val.as_deref(), windows_amd_rdna4);
     let in_world_cap = if env_val.is_some() { in_play } else { in_world_worker_cap(logical) };
     tracing::info!(
         workers = in_play,
         menu_extra = extra,
         in_world_cap,
-        windows_amd,
+        windows_amd_rdna4,
         "host pipeline workers: started"
     );
     (in_play, extra, in_world_cap)
@@ -3050,19 +3059,19 @@ mod tests {
     }
 
     #[test]
-    fn windows_amd_caps_default_warmup_workers_at_four_unless_overridden() {
+    fn windows_amd_rdna4_caps_default_warmup_workers_at_four_unless_overridden() {
         const GIB: u64 = 1024 * 1024 * 1024;
         let ram_32g = Some(32 * GIB);
         let ram_16g = Some(16 * GIB);
 
-        // Native Windows AMD without overrides caps at WIN_AMD_BUSY_CAP (4).
+        // Native Windows AMD RDNA 4 without overrides caps at WIN_AMD_BUSY_CAP (4).
         assert_eq!(worker_counts_for(16, ram_32g, None, true), (WIN_AMD_BUSY_CAP, 0));
         assert_eq!(worker_counts_for(32, ram_32g, None, true), (WIN_AMD_BUSY_CAP, 0));
         assert_eq!(worker_counts_for(16, ram_16g, None, true), (WIN_AMD_BUSY_CAP, 0));
         assert_eq!(worker_counts_for(4, ram_32g, None, true), (3, 0));
         assert_eq!(worker_counts_for(2, ram_32g, None, true), (2, 0));
 
-        // Explicit env overrides and non-Windows-AMD (NVIDIA/Intel/Wine) stay unchanged.
+        // Explicit env overrides and RDNA 2/3 / NVIDIA / Intel / Wine use full core/RAM counts.
         assert_eq!(worker_counts_for(16, ram_32g, Some("8"), true), (8, 0));
         assert_eq!(worker_counts_for(16, ram_32g, Some("high"), true), (12, 0));
         assert_eq!(worker_counts_for(16, ram_32g, None, false), (12, 2));

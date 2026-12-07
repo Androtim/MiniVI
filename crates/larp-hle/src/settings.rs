@@ -573,6 +573,12 @@ pub fn load(path: PathBuf) {
         live: false,
         applied: false,
     });
+    #[cfg(windows)]
+    {
+        larp_gpu::on_presenter_message(Some(
+            crate::modules::gameinput::mouse::handle_window_message,
+        ));
+    }
 }
 
 /// The title's settings manager is hooked: its apply always, its update's
