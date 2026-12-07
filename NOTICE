@@ -263,13 +263,10 @@ Upstream Foundations & Attributions
       (`water_shading:CS_TransmissionVolumetrics_GenerateTiles`), eliminating
       32-lane wave mosaic dark water tiles around local lights.
 
-15. gamingwithhomie/larp (PR #403, #939, #1329, #1475, #1492, #1576, #1586, #1662)
+15. gamingwithhomie/larp (PR #939, #1329, #1475, #1492, #1576, #1586, #1662)
     - License: GPL-3.0-or-later
     - Repository: https://github.com/gamingwithhomie/larp
     - Contributions:
-      * PR #403: Keep the last complete mipmap view visible when a mip
-        upgrade fails or is incomplete and track creation slots across
-        descriptor remakes.
       * PR #939: Re-record placed view descriptors via `host.remake` on
         explicit writes so stale key matches cannot drop live slots.
       * PR #1329: Recreate the swapchain via `IsWindow` when the title
