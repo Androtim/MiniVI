@@ -190,9 +190,10 @@ fn interleave(frames: &[[f32; 2]], gain: f32, channels: usize, out: &mut [f32]) 
     if channels < 4 {
         return;
     }
+    let clamp_sample = |s: f32| if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
     for (frame, o) in frames.iter().zip(out.chunks_exact_mut(channels)) {
-        o[2] = (frame[0] * gain).clamp(-1.0, 1.0);
-        o[3] = (frame[1] * gain).clamp(-1.0, 1.0);
+        o[2] = clamp_sample(frame[0] * gain);
+        o[3] = clamp_sample(frame[1] * gain);
     }
 }
 
@@ -388,6 +389,7 @@ pub(super) fn set_live_mode(mode: &str) -> bool {
             LIVE_DISABLED.store(false, Ordering::Release);
             if PLAYER_STARTED.load(Ordering::Acquire) {
                 ACTIVE.store(true, Ordering::Release);
+                wake_player();
             } else {
                 start_player();
             }
@@ -397,6 +399,7 @@ pub(super) fn set_live_mode(mode: &str) -> bool {
             if super::playstation::present() {
                 if PLAYER_STARTED.load(Ordering::Acquire) {
                     ACTIVE.store(true, Ordering::Release);
+                    wake_player();
                 } else {
                     start_player();
                 }
@@ -546,11 +549,46 @@ mod player {
     };
     use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
     use windows::Win32::System::Com::{
-        CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+        CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
         STGM_READ,
     };
     use windows::Win32::System::Variant::VT_LPWSTR;
     use windows::core::GUID;
+
+    pub(super) type CoTaskMemFreeFn = unsafe extern "system" fn(*const std::ffi::c_void);
+
+    /// Resolves `CoTaskMemFree` from `ole32.dll` instead of
+    /// `windows::Win32::System::Com::CoTaskMemFree` or `#[link(name = "ole32")]`:
+    /// `windows`/`windows-core` 0.62 embed `combase.dll` raw-dylib import thunks
+    /// in `-Wl,-Bstatic` ahead of `-lole32`, which would pull `combase.dll`
+    /// into the release PE import table.
+    pub(super) fn co_task_mem_free_fn() -> Option<CoTaskMemFreeFn> {
+        static FN: std::sync::OnceLock<Option<CoTaskMemFreeFn>> = std::sync::OnceLock::new();
+        *FN.get_or_init(|| {
+            use windows_sys::Win32::System::LibraryLoader::{
+                GetModuleHandleA, GetProcAddress, LoadLibraryA,
+            };
+            // SAFETY: `ole32.dll` stays loaded for the process lifetime and
+            // exports `CoTaskMemFree` with signature `unsafe extern "system" fn(*const c_void)`.
+            unsafe {
+                let mut module = GetModuleHandleA(c"ole32.dll".as_ptr().cast());
+                if module.is_null() {
+                    module = LoadLibraryA(c"ole32.dll".as_ptr().cast());
+                }
+                let proc = (!module.is_null())
+                    .then(|| GetProcAddress(module, c"CoTaskMemFree".as_ptr().cast()))
+                    .flatten()?;
+                Some(std::mem::transmute::<_, CoTaskMemFreeFn>(proc))
+            }
+        })
+    }
+
+    unsafe fn co_task_mem_free(pv: *const std::ffi::c_void) {
+        if let Some(free) = co_task_mem_free_fn() {
+            // SAFETY: `free` is `ole32!CoTaskMemFree` and `pv` came from `GetMixFormat`.
+            unsafe { free(pv) };
+        }
+    }
 
     /// `PKEY_Device_FriendlyName`.
     const FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
@@ -572,6 +610,15 @@ mod player {
             tracing::warn!(error = %e, "haptics: no COM; not played");
             return;
         }
+        struct ComGuard;
+        impl Drop for ComGuard {
+            fn drop(&mut self) {
+                // SAFETY: paired with the successful `CoInitializeEx` above, and
+                // bound before any COM objects in `run()` so it drops last.
+                unsafe { CoUninitialize() };
+            }
+        }
+        let _com = ComGuard;
         let mut announced = false;
         while !STOPPING.load(Ordering::Acquire) {
             let before_probe = super::wake_seq();
@@ -672,7 +719,7 @@ mod player {
                     return Ok(0);
                 }
                 let channels = (*format).nChannels;
-                CoTaskMemFree(Some(format as *const _));
+                co_task_mem_free(format.cast());
                 Ok::<u16, windows::core::Error>(channels)
             }))
         }
@@ -703,7 +750,7 @@ mod player {
             let bits = f.wBitsPerSample;
             let result =
                 client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, BUFFER_HNS, 0, format, None);
-            CoTaskMemFree(Some(format as *const _));
+            co_task_mem_free(format.cast());
             result?;
             if !(float && bits == 32 || !float && bits == 16) {
                 tracing::warn!(
@@ -850,6 +897,15 @@ mod tests {
         let mut out = [9.0f32; 4];
         interleave(&[[0.1, 0.2], [0.3, 0.4]], 1.0, 2, &mut out);
         assert_eq!(out, [0.0; 4]);
+        // Non-finite samples are silenced rather than propagated to WASAPI.
+        let mut out = [9.0f32; 8];
+        interleave(
+            &[[f32::NAN, f32::INFINITY], [f32::NEG_INFINITY, 0.25]],
+            1.0,
+            4,
+            &mut out,
+        );
+        assert_eq!(out, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.25]);
     }
 
     #[cfg(windows)]
@@ -925,6 +981,14 @@ mod tests {
         assert_eq!(parse_haptics_setting(Some("1")), HapticsSetting::ForceOn);
         assert_eq!(parse_haptics_setting(Some("1 ")), HapticsSetting::ForceOn);
         assert_eq!(parse_haptics_setting(Some(" true ")), HapticsSetting::ForceOn);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolves_co_task_mem_free_from_ole32() {
+        let free = player::co_task_mem_free_fn().expect("ole32.dll must export CoTaskMemFree");
+        // SAFETY: `CoTaskMemFree(NULL)` is a documented no-op on Windows and Wine.
+        unsafe { free(std::ptr::null()) };
     }
 
     #[test]

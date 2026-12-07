@@ -1720,6 +1720,10 @@ mod host {
                     release_report(kind, bluetooth, reports.output, sent_lightbar.is_some());
                 let _ = write(handle, wrote, &report);
             }
+        } else {
+            // Release adaptive triggers before closing the HID handle so resistance
+            // does not stick until the pad is power-cycled (#1285).
+            release_adaptive_triggers(handle, wrote, kind, bluetooth, reports.output);
         }
         tracing::info!(
             why,
@@ -1727,9 +1731,6 @@ mod host {
             bluetooth,
             "PlayStation pad disconnected"
         );
-        // Release adaptive triggers before closing the HID handle so resistance
-        // does not stick until the pad is power-cycled (#1285).
-        release_adaptive_triggers(handle, wrote, kind, bluetooth, reports.output);
         on_pad_disconnected(id);
         // SAFETY: ours, and nothing uses them any more.
         unsafe {
