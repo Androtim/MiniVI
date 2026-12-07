@@ -2952,7 +2952,14 @@ fn create() -> windows::core::Result<Host> {
         }
         let rdna4 = card.is_some_and(|(vendor, id)| vendor == 0x1002 && id & 0xff00 == 0x7500);
         larp_shader::emit::set_host_rdna4(rdna4);
-        let rdna2 = is_amd && !rdna4 && !crate::byteviews::offered(&device);
+        // RX 6000 by PCI id, or by the byte-offset buffer views (`D3D12_OPTIONS22`) the Windows
+        // drivers do not offer on RDNA 2. vkd3d-proton offers them on RDNA 2 too, so under
+        // Proton only the id tells (an RX 6600 logged `rdna2=false`, leaving
+        // `RDNA2_NONUNIFORM` off).
+        let rdna2 = is_amd
+            && !rdna4
+            && (card.is_some_and(|(vendor, id)| is_amd_rdna2_adapter(vendor, id))
+                || !crate::byteviews::offered(&device));
         larp_shader::emit::set_host_rdna2(rdna2);
         if is_amd {
             tracing::info!(
@@ -16510,6 +16517,12 @@ pub(crate) fn is_pre_ada_nvidia_adapter(vendor_id: u32, device_id: u32, descript
             .any(|(i, m)| upper.as_bytes().get(i + m.len()).is_some_and(u8::is_ascii_digit))
 }
 
+/// Whether `(vendor_id, device_id)` identifies an AMD RDNA 2 GPU by PCI id (RX 6000:
+/// Navi 21/22/23 `0x1002:0x73a0..=0x73ff`, Navi 24 `0x1002:0x7420..=0x743f`).
+pub(crate) fn is_amd_rdna2_adapter(vendor_id: u32, device_id: u32) -> bool {
+    vendor_id == 0x1002 && matches!(device_id, 0x73a0..=0x73ff | 0x7420..=0x743f)
+}
+
 /// Whether `(vendor_id, device_id, description)` identifies an AMD RDNA 4 GPU
 /// (RX 9000 / Radeon AI PRO R9000, PCI `0x1002:0x75xx` or adapter name).
 pub(crate) fn is_amd_rdna4_adapter(vendor_id: u32, device_id: u32, description: &str) -> bool {
@@ -16556,5 +16569,26 @@ mod rdna4_detect_tests {
         assert!(!is_amd_rdna4_adapter(0x1002, 0x164e, "AMD Radeon(TM) Graphics"));
         // Non-AMD vendors never match.
         assert!(!is_amd_rdna4_adapter(0x10de, 0x7550, "NVIDIA GeForce RTX 4090"));
+    }
+}
+
+#[cfg(test)]
+mod rdna2_detect_tests {
+    use super::is_amd_rdna2_adapter;
+
+    #[test]
+    fn detects_rdna2_by_pci_id() {
+        // Navi 21 / 22 / 23 / 24 (RX 6900 XT, RX 6700 XT, RX 6600, RX 6500 XT).
+        assert!(is_amd_rdna2_adapter(0x1002, 0x73bf));
+        assert!(is_amd_rdna2_adapter(0x1002, 0x73df));
+        assert!(is_amd_rdna2_adapter(0x1002, 0x73ff));
+        assert!(is_amd_rdna2_adapter(0x1002, 0x743f));
+        // RDNA 1, RDNA 3, RDNA 4 and older AMD GPUs do not match.
+        assert!(!is_amd_rdna2_adapter(0x1002, 0x731f)); // RX 5700 XT
+        assert!(!is_amd_rdna2_adapter(0x1002, 0x744c)); // RX 7900 XTX
+        assert!(!is_amd_rdna2_adapter(0x1002, 0x7550)); // RX 9070 XT
+        assert!(!is_amd_rdna2_adapter(0x1002, 0x67df)); // RX 580
+        // Non-AMD vendors never match.
+        assert!(!is_amd_rdna2_adapter(0x10de, 0x73ff));
     }
 }
