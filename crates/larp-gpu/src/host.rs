@@ -2956,6 +2956,14 @@ pub(crate) struct HostList {
     /// True when `away` may be non-empty, so `own_back` skips locking `away`
     /// on lists that never moved an owned texture.
     has_away: std::sync::atomic::AtomicBool,
+    /// True after a buffer/global barrier was recorded on the list, so
+    /// [`HostList::skippable_after_steps`] does not skip submitting a list that
+    /// carries barriers.
+    has_barrier: std::sync::atomic::AtomicBool,
+    /// True for title-owned command lists created by `crate::list`; false for
+    /// internal layer lists (`present`, `rt`, `capture`, `passrec`), which
+    /// record commands directly onto the host list without touching `deferred`.
+    title: bool,
     /// True after the list has been opened for recording and not yet cleared
     /// by `clear()`, so `reset()` skips a redundant second `clear()` on lists
     /// already cleared in `release()`.
@@ -4558,6 +4566,18 @@ impl Deferred {
         ALIVE[7].fetch_add(size, Ordering::Relaxed);
         self.upload_bytes += size;
         self.uploads.push(buffer);
+    }
+
+    fn has_queued_work(&self) -> bool {
+        !(self.copies.is_empty()
+            && self.uploads.is_empty()
+            && self.kept.is_empty()
+            && self.copies_held.is_empty()
+            && self.held.is_empty()
+            && self.textures.is_empty()
+            && self.writes.is_empty()
+            && self.backs.is_empty()
+            && self.at_close.is_empty())
     }
 }
 
@@ -7487,6 +7507,8 @@ impl Host {
                 entries: Mutex::default(),
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
+                has_barrier: std::sync::atomic::AtomicBool::new(false),
+                title: false,
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
@@ -10336,10 +10358,10 @@ impl Host {
         self.object_send(number);
         let from = submitted[crate::queues::GRAPHICS];
         let mut touch = Touch { from, ..Touch::default() };
+        for key in textures {
+            touch.textures.insert(key, TexUse { write: false, bracket: true });
+        }
         if self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire) > 0 {
-            for key in textures {
-                touch.textures.insert(key, TexUse { write: false, bracket: true });
-            }
             self.graphics_lists(&touch, 0);
         }
         let fence = crate::submitzones::host(|| {
@@ -10659,7 +10681,7 @@ impl Host {
                     }
                 }
             }
-            list.run_deferred(&mut batch);
+            let had_deferred = list.run_deferred(&mut batch);
             crate::submitzones::to(crate::submitzones::Place::Preludes);
             firsts.push(lists.len());
             let repeat = list.repeat();
@@ -10678,11 +10700,22 @@ impl Host {
             // allocator may have been reset since.
             if list.released() {
                 crate::allocators::skipped();
-            } else {
+            } else if crate::perf_flags::opt_skip_untouched_lists()
+                && !crate::pix::capturing()
+                && !own
+                && list.is_title()
+                && !had_deferred
+                && list.skippable_after_steps()
+            {
+                // Only skip empty title-owned command lists (never internal layer
+                // lists such as present(), rt, capture, or passrec, which record
+                // directly onto the host list without touching `deferred`). Kept
+                // in `runs` for normal allocator reset.
                 #[cfg(feature = "diagnostics")]
-                if list.untouched() {
-                    crate::allocators::sent_untouched();
-                }
+                crate::allocators::skipped_untouched();
+                crate::cardzones::discard(list);
+                crate::hudless::submitted(list.take_hudless());
+            } else {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
@@ -11558,6 +11591,7 @@ impl HostList {
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.away.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.has_away.store(false, Ordering::Relaxed);
+        self.has_barrier.store(false, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.pass_state.store(false, Ordering::Relaxed);
@@ -12025,27 +12059,44 @@ impl HostList {
         self.hudless.swap(0, Ordering::Relaxed)
     }
 
+    /// Marks this host list as title-owned so `Host::submit` may skip it when untouched.
+    pub(crate) fn mark_title(&mut self) {
+        self.title = true;
+    }
+
+    /// Whether this host list is owned by a title command list (`crate::list`).
+    pub(crate) fn is_title(&self) -> bool {
+        self.title
+    }
+
+    /// Notes that a buffer or global barrier was recorded on this list.
+    pub(crate) fn noted_barrier(&self) {
+        self.has_barrier.store(true, Ordering::Relaxed);
+    }
+
     /// Whether nothing recorded since the list was opened does any work:
     /// no draw or dispatch (the first keeps its pipeline), no copy, clear,
     /// upload or resolve (they defer a step or name a texture), no barrier
     /// of a texture, no bottom-of-pipe write. State set on the list does not count.
     pub(crate) fn untouched(&self) -> bool {
-        {
-            let deferred = self.deferred();
-            if !(deferred.copies.is_empty()
-                && deferred.uploads.is_empty()
-                && deferred.kept.is_empty()
-                && deferred.copies_held.is_empty()
-                && deferred.held.is_empty()
-                && deferred.textures.is_empty()
-                && deferred.writes.is_empty()
-                && deferred.backs.is_empty()
-                && deferred.at_close.is_empty())
-            {
-                return false;
-            }
+        if self.deferred().has_queued_work() {
+            return false;
         }
         self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// Whether nothing recorded since the list was opened does any work
+    /// (see [`HostList::untouched`]), and no buffer or global barrier or
+    /// occlusion query was recorded either: the list may be left out of its
+    /// submission. Checked in [`Host::submit`] alongside `had_deferred` from
+    /// [`HostList::run_deferred`] to avoid re-locking `self.deferred` after
+    /// `at_close.run(false)`.
+    fn skippable_after_steps(&self) -> bool {
+        skippable_after_steps_parts(
+            &self.has_barrier,
+            &self.queries,
+            self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+        )
     }
 
     /// Notes a pipeline the list binds.
@@ -12805,17 +12856,20 @@ impl HostList {
             .push(Step::HostRead(src as usize, len, Box::new(work)));
     }
 
-    /// Runs the list's submission-time steps; refreshes go into `batch`
-    /// (the title's big buffers, a 174 MB one among them, are read by most
-    /// lists of a submission, through many ranges).
-    fn run_deferred(&self, batch: &mut Batch) {
+    /// Runs deferred host steps on this list and returns whether `deferred`
+    /// contained any queued work (checked before `at_close.run(false)` clears
+    /// close-time fills). Refreshes go into `batch` (the title's big buffers,
+    /// a 174 MB one among them, are read by most lists of a submission,
+    /// through many ranges).
+    fn run_deferred(&self, batch: &mut Batch) -> bool {
         #[cfg(feature = "diagnostics")]
         use crate::copystat::{C, add};
         let _zone = larp_tracy::zone!("steps of a list");
         #[cfg(feature = "diagnostics")]
         crate::texlevels::submitted(std::ptr::from_ref(self) as usize, started());
-        {
+        let had_deferred = {
             let mut deferred = self.deferred();
+            let had_work = deferred.has_queued_work();
             // Fills held for a close that did not come; with the check,
             // those done at the close against their sources now.
             deferred.at_close.run(false);
@@ -12830,13 +12884,17 @@ impl HostList {
             // copies are sent.
             #[cfg(feature = "diagnostics")]
             deferred.fed_reads.check();
-        }
+            had_work
+        };
         // Diagnostics: the pass recorder's executions on the list get their
         // submission (`crate::passrec`).
         #[cfg(feature = "diagnostics")]
         crate::passrec::submitted(self);
         self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if !had_deferred {
+            return false;
+        }
         for step in &self.deferred().copies {
             // The profiler's zone of the step, by kind (fine zones).
             let _zone = if larp_tracy::fine() {
@@ -13031,7 +13089,16 @@ impl HostList {
             PREPARING[0].fetch_add(since(), Ordering::Relaxed);
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
         }
+        had_deferred
     }
+}
+
+fn skippable_after_steps_parts(
+    has_barrier: &std::sync::atomic::AtomicBool,
+    queries: &crate::query::OnList,
+    named_empty: bool,
+) -> bool {
+    !has_barrier.load(Ordering::Relaxed) && !queries.has_work() && named_empty
 }
 
 /// A submission's refreshes of host copies run on several threads, a copy
@@ -17061,198 +17128,45 @@ fn pump() {
 }
 
 #[cfg(test)]
-mod ram_leak_and_telemetry_tests {
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicU64, Ordering};
+mod ram_leak_and_telemetry_tests;
 
-    use super::{Reuse, Spare, format_ram_commit, kb_to_bytes, keep_bytes, sweep_aux_pool, trim_spare_from};
-
+#[cfg(test)]
+mod skip_untouched_tests {
     #[test]
-    fn spare_trim_to_evicts_oldest_until_budget() {
-        let mut spare = Spare::new();
-        assert!(spare.give(1u32, 4 << 20, 128 << 20).is_none());
-        assert!(spare.give(2u32, 4 << 20, 128 << 20).is_none());
-        assert!(spare.give(3u32, 4 << 20, 128 << 20).is_none());
-        let evicted = spare.trim_to(4 << 20);
-        assert_eq!(evicted, vec![(1, 4 << 20), (2, 4 << 20)]);
-        assert_eq!(spare.bytes, 4 << 20);
-        assert_eq!(spare.take(4 << 20), Some(3));
-        assert_eq!(spare.bytes, 0);
+    fn skippable_after_steps_guards_barriers_queries_and_named_textures() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let has_barrier = AtomicBool::new(false);
+        let queries = crate::query::OnList::default();
+        assert!(super::skippable_after_steps_parts(&has_barrier, &queries, true));
+
+        // Named texture prevents skipping.
+        assert!(!super::skippable_after_steps_parts(&has_barrier, &queries, false));
+
+        // Buffer/global barrier guards `skippable_after_steps` and clears on reset.
+        has_barrier.store(true, Ordering::Relaxed);
+        assert!(!super::skippable_after_steps_parts(&has_barrier, &queries, true));
+        has_barrier.store(false, Ordering::Relaxed);
+        assert!(super::skippable_after_steps_parts(&has_barrier, &queries, true));
+
+        // Occlusion query activity guards `skippable_after_steps` and clears on query reset.
+        queries.mark_touched_for_test();
+        assert!(!super::skippable_after_steps_parts(&has_barrier, &queries, true));
+        queries.reset_for_test();
+        assert!(super::skippable_after_steps_parts(&has_barrier, &queries, true));
     }
 
     #[test]
-    fn trim_spare_from_decrements_alive_and_spare_counters() {
-        let spare = Mutex::new(Spare::new());
-        {
-            let mut guard = spare.lock().unwrap();
-            assert!(guard.give(1u32, 4 << 20, 128 << 20).is_none());
-            assert!(guard.give(2u32, 8 << 20, 128 << 20).is_none());
-            assert!(guard.give(3u32, 4 << 20, 128 << 20).is_none());
+    fn skip_untouched_lists_flag_defaults_on_and_honors_zero_override() {
+        use std::ffi::OsStr;
+
+        if std::env::var_os("LARP_OPT_SKIP_UNTOUCHED_LISTS").is_none() {
+            assert!(crate::perf_flags::opt_skip_untouched_lists());
         }
-        // 3 spare chunks (16 MiB) + 1 active non-spare chunk (4 MiB) = 4 live chunks (20 MiB).
-        let alive: [AtomicU64; 8] = [
-            AtomicU64::new(0),
-            AtomicU64::new(4),
-            AtomicU64::new(20 << 20),
-            AtomicU64::new(3),
-            AtomicU64::new(16 << 20),
-            AtomicU64::new(0),
-            AtomicU64::new(0),
-            AtomicU64::new(0),
-        ];
-        let evicted = trim_spare_from(&spare, 4 << 20, &alive);
-        assert_eq!(evicted, vec![(1, 4 << 20), (2, 8 << 20)]);
-        assert_eq!(alive[1].load(Ordering::Relaxed), 2);
-        assert_eq!(alive[2].load(Ordering::Relaxed), 8 << 20);
-        assert_eq!(alive[3].load(Ordering::Relaxed), 1);
-        assert_eq!(alive[4].load(Ordering::Relaxed), 4 << 20);
-    }
-
-    #[test]
-    fn sweep_aux_pool_releases_held_and_caps_finished_entries() {
-        let mut pool = vec![
-            (5u64, Some("lease-5"), "list-5", vec![1u32, 2]),
-            (8u64, Some("lease-8"), "list-8", vec![3u32]),
-            (12u64, Some("lease-12"), "list-12", vec![4u32]), // in-flight (12 > 10)
-            (9u64, Some("lease-9"), "list-9", vec![5u32]),
-        ];
-        let mut released_held = Vec::new();
-        let mut dropped_lists = Vec::new();
-        let taken = sweep_aux_pool(
-            &mut pool,
-            10,
-            1,
-            true,
-            |e| e.0,
-            |e| {
-                e.1 = None;
-                released_held.extend(std::mem::take(&mut e.3));
-            },
-            |e| e.2,
-            &mut dropped_lists,
-        );
-        assert_eq!(taken, Some("list-5"));
-        released_held.sort_unstable();
-        assert_eq!(released_held, vec![1, 2, 3, 5]);
-        assert_eq!(dropped_lists.len(), 1);
-        // Only 1 finished entry remains kept (with lease=None and held cleared) + 1 in-flight entry.
-        assert_eq!(pool.len(), 2);
-        assert!(pool.iter().any(|e| e.0 == 12 && !e.3.is_empty()));
-        assert!(pool.iter().any(|e| e.0 < 10 && e.1.is_none() && e.3.is_empty()));
-    }
-
-    #[test]
-    fn reuse_drops_oversized_spike_capacity() {
-        assert_eq!(kb_to_bytes(64), 64 << 10);
-        let bound = keep_bytes();
-        let mut spike: Vec<u64> = Vec::with_capacity((bound / 8) + 1024);
-        spike.push(42);
-        spike.reuse();
-        assert!(spike.is_empty());
-        assert_eq!(spike.capacity(), 0);
-    }
-
-    #[test]
-    fn device_removed_data_follows_switch_and_mark() {
-        use super::dred_wanted;
-        assert!(dred_wanted(Some("1"), false));
-        assert!(!dred_wanted(Some("0"), true));
-        assert!(!dred_wanted(Some("off"), true));
-        assert!(dred_wanted(Some(""), true));
-        assert!(dred_wanted(None, true));
-        assert!(!dred_wanted(None, false));
-    }
-
-    #[test]
-    fn format_ram_commit_includes_mb_and_gib() {
-        let line = format_ram_commit(4096u64 << 20, 5120u64 << 20);
-        assert_eq!(line, "RAM 4096 MB (4.00 GiB), commit 5120 MB (5.00 GiB)");
-    }
-
-    #[test]
-    fn borderless_height_keeps_full_height_unless_composed_opt_in() {
-        assert_eq!(super::borderless_height(1440, false), 1440);
-        assert_eq!(super::borderless_height(1080, false), 1080);
-        assert_eq!(super::borderless_height(1440, true), 1439);
-        assert_eq!(super::borderless_height(0, true), 0);
-    }
-
-    #[test]
-    fn present_flags_respect_tearing_and_oversized() {
-        use windows::Win32::Graphics::Dxgi::{DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING};
-        assert_eq!(super::present_flags_for(true, false), DXGI_PRESENT_ALLOW_TEARING);
-        assert_eq!(super::present_flags_for(true, true), DXGI_PRESENT(0));
-        assert_eq!(super::present_flags_for(false, false), DXGI_PRESENT(0));
-        assert_eq!(super::present_flags_for(false, true), DXGI_PRESENT(0));
-    }
-
-    #[test]
-    fn parse_present_wait_accepts_opt_in_modes_and_defaults_off() {
-        use super::{PresentWait, parse_present_wait};
-        assert_eq!(parse_present_wait(None), PresentWait::Off);
-        assert_eq!(parse_present_wait(Some("")), PresentWait::Off);
-        assert_eq!(parse_present_wait(Some("0")), PresentWait::Off);
-        assert_eq!(parse_present_wait(Some(" 0 ")), PresentWait::Off);
-        assert_eq!(parse_present_wait(Some("1")), PresentWait::AtPresent);
-        assert_eq!(parse_present_wait(Some(" 1 ")), PresentWait::AtPresent);
-        assert_eq!(parse_present_wait(Some("3")), PresentWait::BeforeNextSubmit);
-        assert_eq!(parse_present_wait(Some(" 3 ")), PresentWait::BeforeNextSubmit);
-        assert_eq!(parse_present_wait(Some("2")), PresentWait::Off);
-        assert_eq!(parse_present_wait(Some("on")), PresentWait::Off);
-    }
-
-    #[test]
-    fn boost_mmcss_games_runs_cleanly_and_drops_guard_on_worker_thread() {
-        let joined = std::thread::spawn(|| {
-            let guard = super::boost_mmcss_games();
-            if !super::on_wine() {
-                // On desktop Windows, avrt.dll exports resolve dynamically without static PE imports.
-                assert!(super::avrt_fns().is_some());
-            }
-            drop(guard);
-        })
-        .join();
-        assert!(joined.is_ok());
-    }
-
-    #[test]
-    fn is_pre_ada_nvidia_adapter_identifies_turing_and_ampere_only() {
-        use super::is_pre_ada_nvidia_adapter;
-        for (device_id, name) in [
-            (0x1e04, "NVIDIA GeForce RTX 2080 Ti"),
-            (0x1f08, "NVIDIA GeForce RTX 2060"),
-            (0x20b0, "NVIDIA A100-SXM4-40GB"),
-            (0x20b5, "NVIDIA A100 80GB PCIe"),
-            (0x2182, "NVIDIA GeForce GTX 1660 Ti"),
-            (0x2208, "NVIDIA GeForce RTX 3080 Ti"),
-            (0x2230, "NVIDIA RTX A6000"),
-            (0x2420, "NVIDIA GeForce RTX 3080 Ti Laptop GPU"),
-            (0x2484, "NVIDIA GeForce RTX 3070"),
-            (0x2503, "NVIDIA GeForce RTX 3060"),
-        ] {
-            assert!(is_pre_ada_nvidia_adapter(0x10de, device_id, name), "{device_id:#x} {name}");
-        }
-
-        for (device_id, name) in [
-            (0x2684, "NVIDIA GeForce RTX 4090"),
-            (0x2704, "NVIDIA GeForce RTX 4080"),
-            (0x2782, "NVIDIA GeForce RTX 4070 Ti"),
-            (0x2882, "NVIDIA GeForce RTX 4060"),
-            (0x2b85, "NVIDIA GeForce RTX 5090"),
-            (0x2c05, "NVIDIA GeForce RTX 5070 Ti"),
-        ] {
-            assert!(!is_pre_ada_nvidia_adapter(0x10de, device_id, name), "{device_id:#x} {name}");
-        }
-
-        assert!(!is_pre_ada_nvidia_adapter(0x1002, 0x744c, "AMD Radeon RX 7900 XTX"));
-        assert!(!is_pre_ada_nvidia_adapter(0x8086, 0xe20b, "Intel(R) Arc(TM) B580 Graphics"));
-
-        assert!(is_pre_ada_nvidia_adapter(0x10de, 0, "NVIDIA GeForce RTX 3080"));
-        assert!(is_pre_ada_nvidia_adapter(0x10de, 0, "NVIDIA GeForce RTX 2070 SUPER"));
-        assert!(is_pre_ada_nvidia_adapter(0x10de, 0, "NVIDIA RTX A5000"));
-        assert!(!is_pre_ada_nvidia_adapter(0x10de, 0, "NVIDIA GeForce RTX 4080"));
-        assert!(!is_pre_ada_nvidia_adapter(0x10de, 0, "NVIDIA GeForce RTX 5080"));
-        assert!(!is_pre_ada_nvidia_adapter(0x10de, 0, "NVIDIA RTX 4000 Ada Generation"));
+        assert!(crate::perf_flags::parse_default_on_flag(None));
+        assert!(!crate::perf_flags::parse_default_on_flag(Some(OsStr::new("0"))));
+        assert!(!crate::perf_flags::parse_default_on_flag(Some(OsStr::new("off"))));
+        assert!(!crate::perf_flags::parse_default_on_flag(Some(OsStr::new("false"))));
     }
 }
 

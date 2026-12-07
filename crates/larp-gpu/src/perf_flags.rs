@@ -15,6 +15,9 @@
 //!   empty `own_back()`, and batch `SPARE_STATES`/`IDLE` locks.
 //! - `LARP_OPT_RELEASE_HELD`: non-blocking `try_lock` + `RECHECK` handoff in
 //!   `queue::release_held` and bounded `larp-reaper` COM drop thread.
+//! - `LARP_OPT_SKIP_UNTOUCHED_LISTS`: defaults **ON** (`0`/`off`/`false` to
+//!   disable); skip submitting untouched empty title command lists to
+//!   `ExecuteCommandLists`.
 
 use std::sync::OnceLock;
 
@@ -30,9 +33,29 @@ fn parse_opt_in_flag(value: Option<&std::ffi::OsStr>) -> bool {
 }
 
 #[inline]
+pub(crate) fn parse_default_on_flag(value: Option<&std::ffi::OsStr>) -> bool {
+    let Some(raw) = value.and_then(|v| v.to_str()) else {
+        return true;
+    };
+    !matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "0" | "off" | "false" | "no"
+    )
+}
+
+#[inline]
 pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     *cell.get_or_init(|| {
         let on = parse_opt_in_flag(std::env::var_os(var).as_deref());
+        tracing::info!(on, "perf: {label} ({var})");
+        on
+    })
+}
+
+#[inline]
+fn env_bool_default_on(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
+    *cell.get_or_init(|| {
+        let on = parse_default_on_flag(std::env::var_os(var).as_deref());
         tracing::info!(on, "perf: {label} ({var})");
         on
     })
@@ -82,9 +105,22 @@ pub(crate) fn opt_release_held() -> bool {
     )
 }
 
+/// Default ON (`LARP_OPT_SKIP_UNTOUCHED_LISTS=0|off|false` to disable):
+/// skip submitting untouched empty title command lists to
+/// `ExecuteCommandLists`. Default: ON.
+#[inline]
+pub(crate) fn opt_skip_untouched_lists() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(
+        &ON,
+        "LARP_OPT_SKIP_UNTOUCHED_LISTS",
+        "skip submitting untouched title command lists",
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_opt_in_flag;
+    use super::{parse_default_on_flag, parse_opt_in_flag};
     use std::ffi::OsStr;
 
     #[test]
@@ -98,5 +134,21 @@ mod tests {
         assert!(parse_opt_in_flag(Some(OsStr::new("on"))));
         assert!(parse_opt_in_flag(Some(OsStr::new("TRUE"))));
         assert!(parse_opt_in_flag(Some(OsStr::new(" yes "))));
+    }
+
+    #[test]
+    fn skip_untouched_lists_defaults_on_unless_explicitly_disabled() {
+        assert!(parse_default_on_flag(None));
+        assert!(parse_default_on_flag(Some(OsStr::new(""))));
+        assert!(parse_default_on_flag(Some(OsStr::new("1"))));
+        assert!(parse_default_on_flag(Some(OsStr::new("on"))));
+        assert!(parse_default_on_flag(Some(OsStr::new("true"))));
+        assert!(!parse_default_on_flag(Some(OsStr::new("0"))));
+        assert!(!parse_default_on_flag(Some(OsStr::new(" 0 "))));
+        assert!(!parse_default_on_flag(Some(OsStr::new("off"))));
+        assert!(!parse_default_on_flag(Some(OsStr::new("OFF"))));
+        assert!(!parse_default_on_flag(Some(OsStr::new("false"))));
+        assert!(!parse_default_on_flag(Some(OsStr::new("False"))));
+        assert!(!parse_default_on_flag(Some(OsStr::new("no"))));
     }
 }
