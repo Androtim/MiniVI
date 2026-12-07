@@ -382,7 +382,7 @@ pub fn interface_area(client: [u32; 2], output: (u32, u32), stage: (u32, u32)) -
 
 fn interface_area_for(client: [u32; 2], output: (u32, u32), stage: (u32, u32), stretch: bool) -> [f32; 4] {
     let mut area = picture_area_for(client, output, stretch);
-    if output.1 == 0 || u64::from(stage.0) * 9 != u64::from(stage.1) * 16 {
+    if output.0 == 0 || output.1 == 0 || u64::from(stage.0) * 9 != u64::from(stage.1) * 16 {
         return area;
     }
     // The 16:9 interface's width over the output's: under 1 on ultrawide
