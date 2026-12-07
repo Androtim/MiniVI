@@ -285,6 +285,31 @@ where
     (budget, note)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ShaderHeapLog {
+    WarnUnset(String),
+    InfoSet(String),
+}
+
+fn classify_shader_heap_startup(own: &str, heap: Option<Option<u32>>) -> Option<ShaderHeapLog> {
+    match heap? {
+        None => Some(ShaderHeapLog::WarnUnset(format!(
+            "NVIDIA shader heap is not set for {own} (using driver default 512 MiB, which can cause 0x887A0005 device-removed crashes); run {own} nv-profile --mb 2048 in an Administrator terminal to raise it"
+        ))),
+        Some(mb) => Some(ShaderHeapLog::InfoSet(format!(
+            "NVIDIA shader heap for {own}: {mb} MiB"
+        ))),
+    }
+}
+
+fn log_shader_heap_startup(own: &str, heap: Option<Option<u32>>) {
+    match classify_shader_heap_startup(own, heap) {
+        Some(ShaderHeapLog::WarnUnset(msg)) => tracing::warn!("{msg}"),
+        Some(ShaderHeapLog::InfoSet(msg)) => tracing::info!("{msg}"),
+        None => {}
+    }
+}
+
 fn execute_run(opts: RunOptions<'_>) -> Result<()> {
     // Capture the real profile name, then apply the mod alias before querying
     // the driver. Loading `nvapi64.dll` can pull in a `winmm.dll` proxy beside
@@ -301,6 +326,7 @@ fn execute_run(opts: RunOptions<'_>) -> Result<()> {
     #[cfg(not(windows))]
     let heap = None;
     larp_hle::settings::shader_heap_is(heap);
+    log_shader_heap_startup(&own, heap);
     // The start options chosen in the settings menu, where the
     // environment and the command line leave them.
     let cli_or_explicit_stream = if opts.play_auto_stream_budget {
@@ -673,5 +699,22 @@ mod tests {
         let parsed = Cli::try_parse_from(["MiniXS", "run", "title.exe", "--stream-budget", "title"])
             .expect("parse --stream-budget title");
         assert!(matches!(parsed.command, Command::Run { stream_budget: Some(0), .. }));
+    }
+
+    #[test]
+    fn shader_heap_startup_classification_distinguishes_non_nvidia_unset_and_set() {
+        assert_eq!(classify_shader_heap_startup("MiniXS.exe", None), None);
+        assert_eq!(
+            classify_shader_heap_startup("MiniXS.exe", Some(None)),
+            Some(ShaderHeapLog::WarnUnset(
+                "NVIDIA shader heap is not set for MiniXS.exe (using driver default 512 MiB, which can cause 0x887A0005 device-removed crashes); run MiniXS.exe nv-profile --mb 2048 in an Administrator terminal to raise it".to_owned()
+            ))
+        );
+        assert_eq!(
+            classify_shader_heap_startup("MiniXS.exe", Some(Some(2048))),
+            Some(ShaderHeapLog::InfoSet(
+                "NVIDIA shader heap for MiniXS.exe: 2048 MiB".to_owned()
+            ))
+        );
     }
 }
