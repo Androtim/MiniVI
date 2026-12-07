@@ -239,13 +239,24 @@ impl<'a> InMemory<'a> {
 }
 
 /// Returns `true` only when `name`'s basename (after the last `/` or `\`)
-/// is `gamepad_icons.gfx` or `gamepad_icons_<suffix>.gfx` (case-insensitive).
+/// is `input_icons.gfx`, `input_icons_<suffix>.gfx`, `gamepad_icons.gfx`,
+/// or `gamepad_icons_<suffix>.gfx` (case-insensitive).
 fn is_icon_movie_name(name: &str) -> bool {
+    const STEMS: [&[u8]; 2] = [b"input_icons", b"gamepad_icons"];
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name).as_bytes();
-    base.eq_ignore_ascii_case(b"gamepad_icons.gfx")
-        || (base.len() > 18
-            && base[..14].eq_ignore_ascii_case(b"gamepad_icons_")
-            && base[base.len() - 4..].eq_ignore_ascii_case(b".gfx"))
+    let Some(stem_end) = base.len().checked_sub(4) else {
+        return false;
+    };
+    let (stem, ext) = base.split_at(stem_end);
+    if !ext.eq_ignore_ascii_case(b".gfx") {
+        return false;
+    }
+    STEMS.iter().any(|&prefix| {
+        stem.eq_ignore_ascii_case(prefix)
+            || (stem.len() > prefix.len() + 1
+                && stem[..prefix.len()].eq_ignore_ascii_case(prefix)
+                && stem[prefix.len()] == b'_')
+    })
 }
 
 /// The address text for one of our movies, tagged with a colon-free prefix
@@ -761,8 +772,14 @@ mod tests {
     }
 
     #[test]
-    fn icon_movie_allowlist_matches_only_gamepad_icons_basenames() {
+    fn icon_movie_allowlist_matches_only_icon_movie_basenames() {
         for accepted in [
+            "input_icons.gfx",
+            "INPUT_ICONS.GFX",
+            "path/to/input_icons.gfx",
+            "path\\to\\input_icons.gfx",
+            "input_icons_xbox.gfx",
+            "ui/sub\\Input_Icons_PS5.Gfx",
             "gamepad_icons.gfx",
             "GAMEPAD_ICONS.GFX",
             "path/to/gamepad_icons.gfx",
@@ -774,7 +791,13 @@ mod tests {
         }
         for rejected in [
             "minigame_hud.gfx",
+            "tv_game.gfx",
             "some/dir/other.gfx",
+            "input_icons_.gfx",
+            "input_icons.swf",
+            "input_icons_xbox.swf",
+            "other_input_icons.gfx",
+            "input_icons.gfx/",
             "gamepad_icons_.gfx",
             "gamepad_icons.swf",
             "gamepad_icons_xbox.swf",
@@ -794,15 +817,24 @@ mod tests {
         init_test_title();
         let icons = icon_movie(&known_icons());
         let stored = in_memory(&icons, "allowlist-test-tag");
-        let icon_name = block(b"gamepad_icons.gfx");
+        let icon_name = block(b"input_icons.gfx");
         assert_eq!(ask(0, &icon_name, &stored), [""; 0]);
 
-        for non_icon in ["minigame_hud.gfx", "some/dir/other.gfx", "gamepad_icons_.gfx"] {
+        for non_icon in [
+            "minigame_hud.gfx",
+            "tv_game.gfx",
+            "some/dir/other.gfx",
+            "input_icons_.gfx",
+            "gamepad_icons_.gfx",
+        ] {
             let req = block(non_icon.as_bytes());
             assert_eq!(ask(3, &req, &stored), [""; 0], "should not rewrite {non_icon}");
         }
 
         for accepted in [
+            "input_icons.gfx",
+            "path/to/input_icons.gfx",
+            "input_icons_xbox.gfx",
             "gamepad_icons.gfx",
             "path/to/gamepad_icons.gfx",
             "gamepad_icons_xboxseriesx.gfx",
