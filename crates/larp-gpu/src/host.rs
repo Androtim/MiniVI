@@ -6164,8 +6164,84 @@ static LAND_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomi
 /// back twice. No one waits for the list to drain: the count of lists in
 /// the air ([`LATE_MOST`]) leaves landed lists out. It never ends; the
 /// process ends it.
+type AvSetMmThreadCharacteristicsWFn =
+    unsafe extern "system" fn(*const u16, *mut u32) -> *mut std::ffi::c_void;
+type AvRevertMmThreadCharacteristicsFn =
+    unsafe extern "system" fn(*mut std::ffi::c_void) -> i32;
+
+struct AvrtFns {
+    set: AvSetMmThreadCharacteristicsWFn,
+    revert: AvRevertMmThreadCharacteristicsFn,
+}
+
+/// Dynamically resolves `avrt.dll` MMCSS entry points (`LoadLibraryW` +
+/// `GetProcAddress`) so `avrt.dll` never becomes a static PE import.
+fn avrt_fns() -> Option<&'static AvrtFns> {
+    static FNS: OnceLock<Option<AvrtFns>> = OnceLock::new();
+    FNS.get_or_init(|| {
+        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        use windows::core::s;
+        // SAFETY: `avrt.dll` stays loaded for process lifetime; both symbol
+        // signatures match Win32 MMCSS (`AvSetMmThreadCharacteristicsW` /
+        // `AvRevertMmThreadCharacteristics`).
+        unsafe {
+            let module = LoadLibraryW(w!("avrt.dll")).ok()?;
+            let set_sym = GetProcAddress(module, s!("AvSetMmThreadCharacteristicsW"))?;
+            let revert_sym = GetProcAddress(module, s!("AvRevertMmThreadCharacteristics"))?;
+            Some(AvrtFns {
+                set: std::mem::transmute::<_, AvSetMmThreadCharacteristicsWFn>(set_sym),
+                revert: std::mem::transmute::<_, AvRevertMmThreadCharacteristicsFn>(revert_sym),
+            })
+        }
+    })
+    .as_ref()
+}
+
+/// RAII guard reverting dynamic `"Games"` MMCSS thread registration on drop.
+#[must_use]
+struct MmcssGuard {
+    task_handle: Option<*mut std::ffi::c_void>,
+}
+
+impl Drop for MmcssGuard {
+    fn drop(&mut self) {
+        if let (Some(handle), Some(fns)) = (self.task_handle.take(), avrt_fns()) {
+            // SAFETY: `handle` came from `AvSetMmThreadCharacteristicsW` on this thread.
+            unsafe {
+                let _ = (fns.revert)(handle);
+            }
+        }
+    }
+}
+
+/// Elevates the current worker thread via dynamic `avrt.dll` MMCSS `"Games"`
+/// when natively available, falling back to `THREAD_PRIORITY_ABOVE_NORMAL`.
+fn boost_mmcss_games() -> MmcssGuard {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    };
+    if !on_wine()
+        && let Some(fns) = avrt_fns()
+    {
+        let mut task_index = 0u32;
+        // SAFETY: `w!("Games")` is null-terminated UTF-16 and `task_index` is valid.
+        let handle = unsafe { (fns.set)(w!("Games").as_ptr(), &mut task_index) };
+        if !handle.is_null() {
+            return MmcssGuard {
+                task_handle: Some(handle),
+            };
+        }
+    }
+    // SAFETY: valid pseudo-handle to the current thread.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+    MmcssGuard { task_handle: None }
+}
+
 fn lander() {
     frame_thread();
+    let _mmcss = boost_mmcss_games();
     loop {
         let landed = {
             let mut line = line();
@@ -6276,6 +6352,7 @@ struct RelayFetch {
 /// [`late_helper`].
 fn relay_worker() {
     frame_thread();
+    let _mmcss = boost_mmcss_games();
     let Some(host) = host() else {
         return;
     };
@@ -6525,6 +6602,8 @@ fn late_line(frames: f64) {
             lw[3] / frames,
         );
         let p = crate::shadow::wide_stats().map(|v| v as f64);
+        #[cfg(feature = "diagnostics")]
+        crate::shadow::cold_skip_log(frames);
         let notes = crate::stall::notes();
         tracing::debug!(
             "  the threads kept for work spread over threads, per frame: calls from the submitting side {:.1}, {:.1} ms \
@@ -15500,5 +15579,19 @@ mod ram_leak_and_telemetry_tests {
         assert_eq!(parse_present_wait(Some(" 3 ")), PresentWait::BeforeNextSubmit);
         assert_eq!(parse_present_wait(Some("2")), PresentWait::Off);
         assert_eq!(parse_present_wait(Some("on")), PresentWait::Off);
+    }
+
+    #[test]
+    fn boost_mmcss_games_runs_cleanly_and_drops_guard_on_worker_thread() {
+        let joined = std::thread::spawn(|| {
+            let guard = super::boost_mmcss_games();
+            if !super::on_wine() {
+                // On desktop Windows, avrt.dll exports resolve dynamically without static PE imports.
+                assert!(super::avrt_fns().is_some());
+            }
+            drop(guard);
+        })
+        .join();
+        assert!(joined.is_ok());
     }
 }
