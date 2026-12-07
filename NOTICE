@@ -267,23 +267,37 @@ Upstream Foundations & Attributions
       (`water_shading:CS_TransmissionVolumetrics_GenerateTiles`), eliminating
       32-lane wave mosaic dark water tiles around local lights.
 
-15. gamingwithhomie/larp (PR #939, #1329, #1475, #1492, #1576, #1586, #1640, #1662, #1679, #1751)
+15. gamingwithhomie/larp (PR #939, #1135, #1329, #1436, #1475, #1492, #1549, #1560, #1576, #1585, #1586, #1629, #1640, #1662, #1679, #1751)
     - License: GPL-3.0-or-later
     - Repository: https://github.com/gamingwithhomie/larp
     - Contributions:
       * PR #939: Re-record placed view descriptors via `host.remake` on
         explicit writes so stale key matches cannot drop live slots.
+      * PR #1135: Label upscaler, DLSS-FG input copy, HUD-less copy, and
+        post-upscaler work in `LARP_CARD_TIMES` GPU frame zones.
       * PR #1329: Recreate the swapchain via `IsWindow` when the title
         destroys or replaces its window handle.
+      * PR #1436: Cache block size `log2` in texture `Layout` and speed up
+        3D thick mip-chain tiling/detiling with thread-local scratch reuse.
       * PR #1475: Opt-out (`LARP_CHILD_GUARD`) null-vtable guard on child
         entity traversal.
       * PR #1492: Command queue suspend/resume methods (`0xb8`/`0xc0`) with
         timeline settle.
+      * PR #1549: Bound DirectStorage head-of-line queue bypass for fairness
+        (`MAX_HOL_BYPASS`) and cap default DirectStorage workers by installed
+        host RAM.
+      * PR #1560: Track in-play pipeline creation splits (blob-backed vs.
+        compiled) and total blocked wait duration.
       * PR #1576: Eliminate O(N^2) stamped-prefix rescans and double-locking
         in `slotfree::defer`.
+      * PR #1585: Reuse scratch buffers and optimize hot loops across
+        `bcpack`, `xma`, `apu`, `audio`, `dsp`, and `files`.
       * PR #1586: Catch panics in pipeline translation and make workers and
         wake waiters cleanly (runtime worker recovery only; zero shader
         translation changes).
+      * PR #1629: Add opt-in `LARP_WAIT_SPIN_US` polling before blocking on
+        non-alertable single-object title waits (off by default, capped at
+        200 us).
       * PR #1640: Keep quad mask pipeline variants resident while commit
         headroom holds and avoid blocking frames on non-lasting quad mask
         variants (`LARP_QUAD_VARIANT_WAIT`).

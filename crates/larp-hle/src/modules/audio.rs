@@ -19,6 +19,7 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
@@ -598,8 +599,9 @@ const SLOT_DRAINED: u8 = 2;
 struct Voice {
     decoder: Option<xma::Decoder>,
     pcm: VecDeque<i16>,
-    /// Reusable per-frame decode output buffer.
+    /// Reusable per-frame decode output and bit-gathering scratch buffers.
     scratch: Vec<i16>,
+    frame_buf: Vec<u8>,
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
@@ -910,6 +912,7 @@ impl Xma {
             decoder,
             pcm: VecDeque::with_capacity(xma::FRAME_SAMPLES * channels * 2),
             scratch: Vec::with_capacity(xma::FRAME_SAMPLES * channels),
+            frame_buf: Vec::with_capacity(xma::PACKET_BYTES),
             skip: words.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             dry_since: None,
@@ -1147,11 +1150,25 @@ fn fill_block(words: &ContextWords, voice: &mut Voice) -> Option<u32> {
     let write = words.field(0, 27, 5) % size;
     let address = words.get(7) as usize + write as usize * BLOCK_BYTES;
     let out = heap_bytes(address as u32, BLOCK_BYTES)?;
-    for pair in out.as_chunks_mut::<2>().0 {
-        let sample = voice.pcm.pop_front().unwrap_or(0);
-        voice.trace.peak = voice.trace.peak.max(sample.saturating_abs());
-        pair.copy_from_slice(&sample.to_le_bytes());
+    let take = voice.pcm.len().min(SAMPLES_PER_BLOCK);
+    let (s0, s1) = voice.pcm.as_slices();
+    let n0 = take.min(s0.len());
+    let n1 = take - n0;
+    let dst = out.as_chunks_mut::<2>().0;
+    let mut peak = voice.trace.peak;
+    for (dst_pair, &sample) in dst[..n0].iter_mut().zip(&s0[..n0]) {
+        peak = peak.max(sample.saturating_abs());
+        *dst_pair = sample.to_le_bytes();
     }
+    for (dst_pair, &sample) in dst[n0..n0 + n1].iter_mut().zip(&s1[..n1]) {
+        peak = peak.max(sample.saturating_abs());
+        *dst_pair = sample.to_le_bytes();
+    }
+    if take < SAMPLES_PER_BLOCK {
+        dst[take..].fill([0, 0]);
+    }
+    voice.trace.peak = peak;
+    voice.pcm.drain(..take);
     voice.trace.produced += SAMPLES_PER_BLOCK / words.channels();
     Some((write + 1) % size)
 }
@@ -1280,7 +1297,7 @@ fn decode_with(context: &mut DecoderContext<'_>, voice: &mut Voice, seams: Seams
     if at < 32 {
         at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
     }
-    let Some(frame) = xma::read_frame(data, at) else {
+    let Some(frame) = xma::read_frame_into(data, at, &mut voice.frame_buf) else {
         // This input is used up. A frame that runs past its end goes on in the next input.
         if xma::crosses_end(data, at) {
             seam::add(seam::CROSSED);
@@ -1305,13 +1322,13 @@ fn decode_with(context: &mut DecoderContext<'_>, voice: &mut Voice, seams: Seams
     voice.scratch.clear();
     voice.scratch.reserve(xma::FRAME_SAMPLES * channels);
     voice.trace.frames += 1;
-    if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut voice.scratch) {
+    if let Err(e) = decoder.decode(&voice.frame_buf, frame.bits, &mut voice.scratch) {
         voice.trace.bad_frames += 1;
         if voice.trace.bad_frames <= 2 {
             tracing::debug!(
                 at,
                 bits = frame.bits,
-                head = ?&frame.data[..frame.data.len().min(8)],
+                head = ?&voice.frame_buf[..voice.frame_buf.len().min(8)],
                 %e,
                 "XMA frame did not decode"
             );
@@ -1585,60 +1602,72 @@ pub(crate) fn sound_thread_seen() {
 /// rather keeps the decoder out of the way of everything sets 0.
 fn wake_decoder() {
     static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
-    DECODER
-        .get_or_init(|| {
-            let t = tuning();
-            let asked = std::env::var("LARP_XMA_PRIORITY")
-                .ok()
-                .and_then(|v| v.trim().parse::<i32>().ok());
-            let priority = asked.map_or(1, |p| p.clamp(-2, 2));
-            // `LARP_AUDIO_PRIORITY=0` leaves the decoder at ordinary priority;
-            // otherwise `LARP_XMA_PRIORITY` or Windows' "Pro Audio" sound class applies.
-            let classed = t.priority && asked.is_none() && sound_threads();
-            let boost = t.priority && !classed;
-            tracing::info!(
-                priority = if t.priority { priority } else { 0 },
-                classed,
-                "XMA decoder: thread (LARP_AUDIO_PRIORITY, LARP_XMA_PRIORITY)"
-            );
-            std::thread::Builder::new()
-                .name("larp XMA decoder".into())
-                .spawn(move || {
-                    #[cfg(windows)]
-                    if classed {
-                        use windows_sys::Win32::System::Threading::{
-                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
-                            THREAD_PRIORITY_TIME_CRITICAL,
-                        };
-                        let class = sound_class();
-                        // Never leave raw `TIME_CRITICAL` without MMCSS; fall
-                        // back to `THREAD_PRIORITY_ABOVE_NORMAL`.
-                        let target = if class {
-                            THREAD_PRIORITY_TIME_CRITICAL
-                        } else {
-                            THREAD_PRIORITY_ABOVE_NORMAL
-                        };
-                        // SAFETY: this thread's own priority.
-                        let set = unsafe { SetThreadPriority(GetCurrentThread(), target) } != 0;
-                        tracing::info!(class, set, "XMA decoder: sound class priority set");
-                    } else if boost && priority != 0 {
-                        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-                        // SAFETY: this thread's own priority.
-                        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+    static PARKED: AtomicBool = AtomicBool::new(false);
+    static DIRTY: AtomicBool = AtomicBool::new(false);
+    let thread = DECODER.get_or_init(|| {
+        let t = tuning();
+        let asked = std::env::var("LARP_XMA_PRIORITY")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok());
+        let priority = asked.map_or(1, |p| p.clamp(-2, 2));
+        // `LARP_AUDIO_PRIORITY=0` leaves the decoder at ordinary priority;
+        // otherwise `LARP_XMA_PRIORITY` or Windows' "Pro Audio" sound class applies.
+        let classed = t.priority && asked.is_none() && sound_threads();
+        let boost = t.priority && !classed;
+        tracing::info!(
+            priority = if t.priority { priority } else { 0 },
+            classed,
+            "XMA decoder: thread (LARP_AUDIO_PRIORITY, LARP_XMA_PRIORITY)"
+        );
+        std::thread::Builder::new()
+            .name("larp XMA decoder".into())
+            .spawn(move || {
+                #[cfg(windows)]
+                if classed {
+                    use windows_sys::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                        THREAD_PRIORITY_TIME_CRITICAL,
+                    };
+                    let class = sound_class();
+                    // Never leave raw `TIME_CRITICAL` without MMCSS; fall
+                    // back to `THREAD_PRIORITY_ABOVE_NORMAL`.
+                    let target = if class {
+                        THREAD_PRIORITY_TIME_CRITICAL
+                    } else {
+                        THREAD_PRIORITY_ABOVE_NORMAL
+                    };
+                    // SAFETY: this thread's own priority.
+                    let set = unsafe { SetThreadPriority(GetCurrentThread(), target) } != 0;
+                    tracing::info!(class, set, "XMA decoder: sound class priority set");
+                } else if boost && priority != 0 {
+                    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+                    // SAFETY: this thread's own priority.
+                    unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+                }
+                let mut busy = Vec::new();
+                loop {
+                    DIRTY.store(false, Ordering::SeqCst);
+                    #[cfg(feature = "diagnostics")]
+                    voice_log(&xma());
+                    seam_counts_line();
+                    xma().pump(&mut busy);
+                    if DIRTY.load(Ordering::Acquire) {
+                        continue;
                     }
-                    let mut busy = Vec::new();
-                    loop {
-                        #[cfg(feature = "diagnostics")]
-                        voice_log(&xma());
-                        seam_counts_line();
-                        xma().pump(&mut busy);
+                    PARKED.store(true, Ordering::SeqCst);
+                    if !DIRTY.load(Ordering::SeqCst) {
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
                         std::thread::park_timeout(std::time::Duration::from_millis(2));
                     }
-                })
-                .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
-        })
-        .unpark();
+                    PARKED.store(false, Ordering::Release);
+                }
+            })
+            .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
+    });
+    DIRTY.store(true, Ordering::SeqCst);
+    if PARKED.load(Ordering::SeqCst) && PARKED.swap(false, Ordering::AcqRel) {
+        thread.unpark();
+    }
 }
 
 /// Runs an XMA command; false for one this does not know.
@@ -1816,10 +1845,12 @@ extern "system" fn submit(
     data: *const c_void,
     notification: u32,
 ) -> HRESULT {
-    static SEEN: Mutex<u64> = Mutex::new(0);
-    if command < 64 && *lock(&SEEN) & 1 << command == 0 {
-        *lock(&SEEN) |= 1 << command;
-        tracing::info!(command, "first coprocessor command of this kind");
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    if command < 64 {
+        let bit = 1u64 << command;
+        if SEEN.load(Ordering::Relaxed) & bit == 0 && SEEN.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+            tracing::info!(command, "first coprocessor command of this kind");
+        }
     }
     let mut state = state(this);
     let word = |at: usize| -> Option<u32> {
@@ -2205,6 +2236,7 @@ mod tests {
             decoder: None,
             pcm: std::iter::repeat_n(0, blocks * SAMPLES_PER_BLOCK).collect(),
             scratch: Vec::new(),
+            frame_buf: Vec::new(),
             skip: 0,
             ended: true,
             dry_since: None,
@@ -2590,6 +2622,7 @@ mod tests {
             decoder: None,
             pcm: VecDeque::new(),
             scratch: Vec::new(),
+            frame_buf: Vec::new(),
             skip: 0,
             ended: false,
             dry_since: None,
@@ -2683,6 +2716,7 @@ mod tests {
             decoder: None,
             pcm: VecDeque::new(),
             scratch: Vec::new(),
+            frame_buf: Vec::new(),
             skip: 0,
             ended: false,
             dry_since: None,
@@ -2819,6 +2853,7 @@ mod tests {
             decoder: None,
             pcm: (1..=samples as i16).collect(),
             scratch: Vec::new(),
+            frame_buf: Vec::new(),
             skip: 0,
             ended: false,
             dry_since: None,
@@ -3286,6 +3321,70 @@ mod tests {
         assert_eq!((read, write, writable), (2, 0, 1), "two blocks freed, none written while held");
         assert!(full, "refilled once the voice was free");
         assert_eq!(left, Some(5 * SAMPLES_PER_BLOCK), "three blocks written from what was ahead");
+    }
+
+    #[test]
+    fn step_copies_wrapped_pcm_ring_via_as_slices() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let (mut output, mut output_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut output, &mut output_apu, 0x400, 0x100, 2), S_OK);
+
+        let mut words = [0u32; 16];
+        let context = Context(words.as_mut_ptr());
+        // 2 output blocks, writable, 48 kHz mono, no valid input (ended=true tail drain).
+        context.set(0, 2 << 22);
+        context.set(1, 1 << 31 | 3 << 27);
+        context.set(7, output_apu);
+        context.set(9, 1);
+
+        let mut pcm = VecDeque::with_capacity(SAMPLES_PER_BLOCK + 16);
+        let cap = pcm.capacity();
+        let keep_first = 16usize;
+        let pop_count = cap - 32;
+        for _ in 0..pop_count {
+            pcm.push_back(0);
+        }
+        for i in 0..keep_first as i16 {
+            pcm.push_back((i - 64) * 10);
+        }
+        for _ in 0..pop_count {
+            pcm.pop_front();
+        }
+        for i in keep_first as i16..SAMPLES_PER_BLOCK as i16 {
+            pcm.push_back((i - 64) * 10);
+        }
+        let (s0, s1) = pcm.as_slices();
+        assert!(!s0.is_empty() && !s1.is_empty(), "expected wrapped VecDeque slices");
+
+        let mut voice = Voice {
+            decoder: None,
+            pcm,
+            scratch: Vec::new(),
+            frame_buf: Vec::new(),
+            skip: 0,
+            ended: true,
+            dry_since: None,
+            carried: false,
+            head: None,
+            trace: Trace {
+                since: Instant::now(),
+                produced: 0,
+                frames: 0,
+                bad_frames: 0,
+                peak: 0,
+                ended_ms: None,
+            },
+        };
+        let ring = Mutex::new(Taken::default());
+        assert!(step(context, &mut voice, &ring, 0));
+        assert!(voice.pcm.is_empty());
+        assert_eq!(voice.trace.peak, 640);
+        // SAFETY: output holds at least one 256-byte block.
+        let written = unsafe { std::slice::from_raw_parts(output.cast::<u8>(), BLOCK_BYTES) };
+        for (i, chunk) in written.as_chunks::<2>().0.iter().enumerate() {
+            assert_eq!(i16::from_le_bytes(*chunk), (i as i16 - 64) * 10);
+        }
+        ApuFree(output);
     }
 }
 
