@@ -16,6 +16,7 @@
 //!
 //! A system call writing into a guarded block fails (none is known to).
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
@@ -68,6 +69,32 @@ static KEPT: AtomicBool = AtomicBool::new(false);
 /// Whether a submission-wide `ask_once` is currently active.
 pub(crate) fn kept() -> bool {
     KEPT.load(Ordering::Acquire)
+}
+
+/// Returns the covering range in sorted, disjoint `ahead` for `[first, last)`, if any.
+fn ahead_range(ahead: &[(usize, usize)], first: usize, last: usize) -> Option<(usize, usize)> {
+    let idx = ahead.partition_point(|&(a, _)| a <= first);
+    (idx > 0 && last <= ahead[idx - 1].1).then(|| ahead[idx - 1])
+}
+
+/// Returns true when `[first, last)` is wholly covered by an entry in sorted, disjoint `ahead`.
+fn ahead_covers(ahead: &[(usize, usize)], first: usize, last: usize) -> bool {
+    ahead_range(ahead, first, last).is_some()
+}
+
+/// Inserts `[first, last)` into `ahead`, merging overlapping/adjacent ranges so `ahead` remains sorted and disjoint.
+fn insert_ahead_range(ahead: &mut Vec<(usize, usize)>, mut first: usize, mut last: usize) {
+    if first >= last {
+        return;
+    }
+    let start = ahead.partition_point(|&(_, b)| b < first);
+    let mut end = start;
+    while end < ahead.len() && ahead[end].0 <= last {
+        first = first.min(ahead[end].0);
+        last = last.max(ahead[end].1);
+        end += 1;
+    }
+    ahead.splice(start..end, [(first, last)]);
 }
 
 fn prepare_found(j: &mut Journal, count: usize) {
@@ -239,8 +266,8 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
             crate::vmcalls::spared();
             continue;
         }
-        if !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) && ask_kernel(j, first, last) {
-            j.ahead.push((first, last));
+        if !ahead_covers(&j.ahead, first, last) && ask_kernel(j, first, last) {
+            insert_ahead_range(&mut j.ahead, first, last);
         }
     }
     j.kept = !j.ahead.is_empty();
@@ -292,7 +319,7 @@ fn ask_run(j: &mut Journal, pieces: &[(usize, usize)]) {
     let first = pieces[0].0;
     let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
     if ask_kernel(j, first, last) {
-        j.ahead.push((first, last));
+        insert_ahead_range(&mut j.ahead, first, last);
         return;
     }
     let (a, b) = pieces.split_at(pieces.len() / 2);
@@ -361,9 +388,7 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal_read();
-    j.ahead
-        .iter()
-        .any(|&(a, b)| a <= first && last <= b)
+    ahead_covers(&j.ahead, first, last)
         .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
 }
 
@@ -381,7 +406,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     // refresh threads share the journal without serializing on a mutex.
     {
         let j = journal_read();
-        if j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+        if ahead_covers(&j.ahead, first, last) {
             return Some((
                 j.ahead_asked,
                 j.written
@@ -394,7 +419,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     let mut j = journal_write();
     let j = &mut *j;
     // Re-check after acquiring the write lock.
-    if j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+    if ahead_covers(&j.ahead, first, last) {
         return Some((
             j.ahead_asked,
             j.written
@@ -771,25 +796,41 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     Some(guard_view(start, end))
 }
 
+thread_local! {
+    static CLEAN_SCRATCH: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+fn range_all_clean(g: &Guards, first: usize, last: usize) -> bool {
+    if first >= last {
+        return true;
+    }
+    if first + 1 == last {
+        return g.clean.contains(&first);
+    }
+    g.clean.range(first..last).count() == last - first
+}
+
 /// [`guard`] for memory known to be a view, under the guards' lock
 /// throughout.
 fn guard_view(start: usize, end: usize) -> Vec<usize> {
     let _zone = larp_tracy::zone_fine!("guards: guard a view");
     install();
+    let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     let mut g = guards();
+    if range_all_clean(&g, first, last) {
+        // Nothing written, mapped or new since the range was last taken.
+        return Vec::new();
+    }
+    CLEAN_SCRATCH.with_borrow_mut(|clean| {
+        clean.clear();
+        clean.extend(g.clean.range(first..last).copied());
+        guard_view_with(&mut g, first, last, clean)
+    })
+}
+
+fn guard_view_with(g: &mut Guards, first: usize, last: usize, clean: &[usize]) -> Vec<usize> {
     let mut written = Vec::new();
     let mut run: Option<usize> = None;
-    let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
-    // The range's clean blocks, in order: read off the set in one pass,
-    // not looked up one block at a time. A frame asks about some 10 GB of
-    // view memory, 150,000 blocks, nearly all clean: the lookups were most
-    // of the 60-90 ms a frame of "guards". What the loop adds to
-    // the set meanwhile is the block it stands at or ones before it.
-    let clean: Vec<usize> = g.clean.range(first..last).copied().collect();
-    if clean.len() == last - first {
-        // Nothing written, mapped or new since the range was last taken.
-        return written;
-    }
     let mut next_clean = 0;
     let mut uncommitted_until = first;
     for block in first..=last {
@@ -816,8 +857,8 @@ fn guard_view(start: usize, end: usize) -> Vec<usize> {
                 g.clean.insert(block);
                 // A view of its bytes mapped since ([`views_mapped`]) is
                 // guarded now (none changes if all are read-only already).
-                protect_aliases(&mut g, block, block + 1);
-            } else if !g.hot.is_empty() && still_hot(&mut g, block) {
+                protect_aliases(g, block, block + 1);
+            } else if !g.hot.is_empty() && still_hot(g, block) {
                 // Resting unguarded ([`hot`]): reported written above, not
                 // made read-only.
             } else {
@@ -826,10 +867,9 @@ fn guard_view(start: usize, end: usize) -> Vec<usize> {
             }
         }
         if let Some(from) = run.take() {
-            protect(&mut g, from, block);
+            protect(g, from, block);
         }
     }
-    drop(g);
     written
 }
 
@@ -1054,6 +1094,14 @@ fn protect_aliases(g: &mut Guards, from: usize, to: usize) {
 /// The number of aliases whose protection changed.
 fn release_aliases(g: &mut Guards, block: usize) -> usize {
     use windows_sys::Win32::System::Memory::PAGE_READWRITE;
+    release_aliases_with(g, block, &mut |a| set_block(a, PAGE_READWRITE))
+}
+
+fn release_aliases_with(
+    g: &mut Guards,
+    block: usize,
+    set_rw: &mut impl FnMut(usize) -> bool,
+) -> usize {
     let mut opened = 0;
     for a in g.alias_of.remove(&block).unwrap_or_default() {
         let Some(shown) = g.alias.get_mut(&a) else { continue };
@@ -1061,7 +1109,7 @@ fn release_aliases(g: &mut Guards, block: usize) -> usize {
         if shown.is_empty() {
             g.alias.remove(&a);
             if !g.protected.contains(&a) {
-                opened += usize::from(set_block(a, PAGE_READWRITE));
+                opened += usize::from(set_rw(a));
             }
         }
     }
@@ -1094,6 +1142,31 @@ fn open(g: &mut Guards, start: usize, end: usize) -> bool {
     let opened = open_into(g, start, end, &mut to_open);
     open_blocks(to_open);
     opened
+}
+
+/// Zero-allocation fast path for unaliased single-block faults in [`install`]'s
+/// VEH handler; falls back to [`open`] if `block` is an alias of other guarded
+/// blocks.
+fn open_single_block(g: &mut Guards, block: usize) -> bool {
+    use windows_sys::Win32::System::Memory::PAGE_READWRITE;
+    if g.alias.contains_key(&block) {
+        return open(g, block * BLOCK, (block + 1) * BLOCK);
+    }
+    open_unaliased_single_block(g, block, |b| set_block(b, PAGE_READWRITE))
+}
+
+fn open_unaliased_single_block(
+    g: &mut Guards,
+    block: usize,
+    mut set_rw: impl FnMut(usize) -> bool,
+) -> bool {
+    if !g.protected.remove(&block) {
+        return false;
+    }
+    g.clean.remove(&block);
+    let _ = set_rw(block);
+    let _ = release_aliases_with(g, block, &mut set_rw);
+    true
 }
 
 /// Before our writes into title memory at `ranges` (address, length), all
@@ -1713,7 +1786,7 @@ fn install() {
         // and passed the fault on as the title's own.
         #[cfg(feature = "diagnostics")]
         let observed = unobserve(at, at + 1);
-        if open(&mut g, at, at + 1) {
+        if open_single_block(&mut g, at / BLOCK) {
             faulted(&mut g, at / BLOCK);
             // The writer log takes the locks of the title's events: not
             // under the guards'.
@@ -1891,7 +1964,7 @@ pub(crate) mod calls {
                 continue;
             }
             let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-            if let Some(&(a, b)) = ahead.iter().find(|&&(a, b)| a <= first && last <= b) {
+            if let Some((a, b)) = super::ahead_range(ahead, first, last) {
                 covered(a, b, start, end);
             }
         }
@@ -1957,5 +2030,101 @@ mod adaptive_hot_tests {
         assert!((super::adaptive_hot_ms(33.3) - 58.275).abs() < 1e-6);
         assert!((super::adaptive_hot_ms(65.0) - 113.75).abs() < 1e-6);
         assert!((super::adaptive_hot_ms(150.0) - 200.0).abs() < 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod watch_fast_path_tests {
+    use super::*;
+
+    fn empty_guards() -> Guards {
+        Guards {
+            protected: BTreeSet::new(),
+            clean: BTreeSet::new(),
+            absent: BTreeSet::new(),
+            alias: BTreeMap::new(),
+            alias_of: BTreeMap::new(),
+            views: BTreeSet::new(),
+            guarded_at: BTreeMap::new(),
+            hot: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn ahead_ranges_stay_sorted_disjoint_and_cover_queries() {
+        let mut ahead = Vec::new();
+        insert_ahead_range(&mut ahead, 20, 30);
+        insert_ahead_range(&mut ahead, 5, 10);
+        // Adjacent merges cleanly, overlapping merges cleanly.
+        insert_ahead_range(&mut ahead, 10, 15);
+        insert_ahead_range(&mut ahead, 14, 22);
+        insert_ahead_range(&mut ahead, 40, 50);
+        assert_eq!(ahead, vec![(5, 30), (40, 50)]);
+
+        assert!(ahead_covers(&ahead, 5, 30));
+        assert!(ahead_covers(&ahead, 8, 25));
+        assert!(ahead_covers(&ahead, 40, 50));
+        assert!(!ahead_covers(&ahead, 4, 10));
+        assert!(!ahead_covers(&ahead, 25, 35));
+        assert!(!ahead_covers(&ahead, 30, 40));
+        assert!(!ahead_covers(&ahead, 45, 51));
+    }
+
+    #[test]
+    fn guard_view_clean_fast_path_and_mixed_recovery() {
+        let mut g = empty_guards();
+        g.clean.extend([10, 11, 12, 13]);
+        assert!(range_all_clean(&g, 10, 11));
+        assert!(range_all_clean(&g, 10, 14));
+        assert!(range_all_clean(&g, 10, 10));
+
+        // Block 12 became dirty (e.g. written via runtime while still protected).
+        g.protected.extend([10, 11, 12, 13]);
+        g.clean.remove(&12);
+        assert!(!range_all_clean(&g, 10, 14));
+
+        let clean: Vec<usize> = g.clean.range(10..14).copied().collect();
+        let written = guard_view_with(&mut g, 10, 14, &clean);
+        assert_eq!(written, vec![12]);
+        assert!(range_all_clean(&g, 10, 14));
+    }
+
+    #[test]
+    fn open_single_block_unaliased_clears_state_and_releases_aliases() {
+        let mut g = empty_guards();
+        g.protected.extend([100, 101]);
+        g.clean.extend([100, 101]);
+        g.alias_of.entry(100).or_default().insert(200);
+        g.alias_of.entry(101).or_default().insert(200);
+        g.alias.entry(200).or_default().extend([100, 101]);
+
+        let mut unprotected = Vec::new();
+        assert!(open_unaliased_single_block(&mut g, 100, |b| {
+            unprotected.push(b);
+            true
+        }));
+        // Alias 200 still guards block 101, so only 100 is unprotected.
+        assert_eq!(unprotected, vec![100]);
+        assert!(!g.protected.contains(&100));
+        assert!(!g.clean.contains(&100));
+        assert!(!g.alias_of.contains_key(&100));
+        assert_eq!(g.alias.get(&200).map(|s| s.len()), Some(1));
+
+        // Opening 101 drops the last owner of alias 200 and unprotects both.
+        unprotected.clear();
+        assert!(open_unaliased_single_block(&mut g, 101, |b| {
+            unprotected.push(b);
+            true
+        }));
+        assert_eq!(unprotected, vec![101, 200]);
+        assert!(!g.alias.contains_key(&200));
+
+        // Second fault on already-opened block returns false and touches nothing.
+        unprotected.clear();
+        assert!(!open_unaliased_single_block(&mut g, 100, |b| {
+            unprotected.push(b);
+            true
+        }));
+        assert!(unprotected.is_empty());
     }
 }
