@@ -11,7 +11,7 @@
 use std::cell::OnceCell;
 use std::ffi::{CString, c_char, c_void};
 use std::mem::offset_of;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use larp_formats::gfx;
@@ -89,9 +89,22 @@ static TITLE: OnceLock<Title> = OnceLock::new();
 /// until then.
 static STYLE: OnceLock<Style> = OnceLock::new();
 
-/// Whether a movie has been answered with a copy yet, so that the first
-/// answer is logged.
-static SERVED: AtomicBool = AtomicBool::new(false);
+/// Maximum distinct `(tag, name)` pairs tracked for one-shot serve/skip logs.
+const MAX_LOGGED_PAIRS: usize = 256;
+
+/// Distinct `(tag, name)` pairs already logged by [`serve`] or skipped by
+/// the icon-movie allowlist.
+static SERVED_LOGGED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+static SKIPPED_LOGGED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+fn mark_pair_once(list: &Mutex<Vec<(String, String)>>, tag: &str, name: &str) -> bool {
+    let mut guard = list.lock().unwrap_or_else(PoisonError::into_inner);
+    if guard.iter().any(|(t, n)| t == tag && n == name) || guard.len() >= MAX_LOGGED_PAIRS {
+        return false;
+    }
+    guard.push((tag.to_owned(), name.to_owned()));
+    true
+}
 
 /// Warnings logged once each, however often their cause comes back.
 #[derive(Clone, Copy, Debug)]
@@ -225,12 +238,25 @@ impl<'a> InMemory<'a> {
     }
 }
 
-/// The address text for one of our movies, tagged with the name the movie
-/// was asked for by. With the store's own tag in the text instead, the
-/// title's screen stayed black (supported build, measured).
+/// Returns `true` only when `name`'s basename (after the last `/` or `\`)
+/// is `gamepad_icons.gfx` or `gamepad_icons_<suffix>.gfx` (case-insensitive).
+fn is_icon_movie_name(name: &str) -> bool {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name).as_bytes();
+    base.eq_ignore_ascii_case(b"gamepad_icons.gfx")
+        || (base.len() > 18
+            && base[..14].eq_ignore_ascii_case(b"gamepad_icons_")
+            && base[base.len() - 4..].eq_ignore_ascii_case(b".gfx"))
+}
+
+/// The address text for one of our movies, tagged with a colon-free prefix
+/// derived from the name the movie was asked for by. Using `darner_` instead
+/// of `darner:` keeps the rewritten tag distinct from the store's own tag
+/// while guaranteeing exactly two colons (`memory:` and the single delimiter
+/// `:`) so path parsers do not treat the tag as a device-mount prefix.
 fn address_text(movie: &[u8], name: &str) -> Option<CString> {
+    let sanitized = name.replace(':', "_");
     CString::new(format!(
-        "memory:${:016X},{},0:darner:{name}",
+        "memory:${:016X},{},0:darner_{sanitized}",
         movie.as_ptr().addr(),
         movie.len()
     ))
@@ -374,6 +400,19 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
 ///
 /// `memory` names bytes the title holds readable for this call.
 unsafe fn keep(memory: &InMemory) {
+    if memory.tag.starts_with("darner_") || memory.tag.starts_with("darner:") {
+        return;
+    }
+    {
+        let kept = kept();
+        if kept
+            .drawn
+            .iter()
+            .any(|d| d.redrawn.as_ptr().addr() == memory.address)
+        {
+            return;
+        }
+    }
     // SAFETY: forwarded from the caller.
     let redrawn = unsafe { copy_of(memory) }.and_then(redrawn);
     let mut kept = kept();
@@ -390,6 +429,12 @@ unsafe fn keep(memory: &InMemory) {
         len: memory.len,
         redrawn,
     });
+    drop(kept);
+    tracing::info!(
+        tag = memory.tag,
+        len = memory.len,
+        "prompts: stored icon movie"
+    );
 }
 
 /// The redrawn copy of the movie the store keeps at `memory`.
@@ -409,21 +454,41 @@ fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
         return;
     };
     // SAFETY: the name in the caller's record, owned by the caller.
-    let Some(text) =
-        unsafe { UiText::read(name) }.and_then(|name| address_text(movie, name.as_str()))
-    else {
+    let Some(name_text) = (unsafe { UiText::read(name) }) else {
+        return;
+    };
+    let name_str = name_text.as_str();
+    if !is_icon_movie_name(name_str) {
+        if mark_pair_once(&SKIPPED_LOGGED, memory.tag, name_str) {
+            tracing::warn!(
+                tag = memory.tag,
+                name = name_str,
+                "prompts: skipping non-icon movie matching a stored icon movie"
+            );
+        }
+        return;
+    }
+    let Some(text) = address_text(movie, name_str) else {
         return;
     };
     // SAFETY: the title's own string assignment on the answer string, the
     // way the title's function has just assigned it; the text is copied.
     unsafe { (title.assign_string)(out, text.as_ptr()) };
-    if !SERVED.swap(true, Ordering::Relaxed) {
+    if mark_pair_once(&SERVED_LOGGED, memory.tag, name_str) {
         match STYLE.get().copied().unwrap_or(Style::KeyCaps) {
             Style::KeyCaps => {
-                tracing::info!("prompts: the title loads the icon movie with key caps");
+                tracing::info!(
+                    tag = memory.tag,
+                    name = name_str,
+                    "prompts: the title loads the icon movie with key caps"
+                );
             }
             Style::PlayStation => {
-                tracing::info!("prompts: the title loads the icon movie with PlayStation symbols");
+                tracing::info!(
+                    tag = memory.tag,
+                    name = name_str,
+                    "prompts: the title loads the icon movie with PlayStation symbols"
+                );
             }
         }
     }
@@ -473,7 +538,7 @@ mod tests {
     use super::super::fixtures::{icon_movie, known_icons};
     use super::{
         InMemory, LARGEST_MOVIE_BYTES, Location, Request, TEXT_BUFFER_BYTES, TITLE, Title,
-        UiString, UiText, address_text, movie_address,
+        UiString, UiText, address_text, is_icon_movie_name, kept, movie_address,
     };
 
     /// A UI runtime string block: twelve bytes of header, then the text and
@@ -526,15 +591,36 @@ mod tests {
         let movie = [1u8; 9];
 
         let text = address_text(&movie, "our.movie").unwrap();
+        let text_str = text.to_str().unwrap();
 
+        assert_eq!(text_str.bytes().filter(|&b| b == b':').count(), 2);
         assert_eq!(
-            InMemory::parse(text.to_str().unwrap()),
+            InMemory::parse(text_str),
             Some(InMemory {
                 address: movie.as_ptr().addr(),
                 len: 9,
-                tag: "darner:our.movie",
+                tag: "darner_our.movie",
             })
         );
+    }
+
+    #[test]
+    fn address_text_has_exactly_two_colons_and_sanitizes_name_colons() {
+        let movie = [1u8; 9];
+
+        for (name, expected_tag) in [
+            ("gamepad_icons.gfx", "darner_gamepad_icons.gfx"),
+            ("device:gamepad_icons.gfx", "darner_device_gamepad_icons.gfx"),
+            ("a:b:c.gfx", "darner_a_b_c.gfx"),
+        ] {
+            let text = address_text(&movie, name).unwrap();
+            let s = text.to_str().unwrap();
+            assert_eq!(s.bytes().filter(|&b| b == b':').count(), 2, "{s}");
+            let parsed = InMemory::parse(s).expect("parses back");
+            assert_eq!(parsed.tag, expected_tag);
+            assert!(!parsed.tag.contains(':'));
+            assert!(parsed.tag.starts_with("darner_"));
+        }
     }
 
     #[test]
@@ -589,6 +675,15 @@ mod tests {
         unsafe { out.write(UiString(this.addr())) };
     }
 
+    static TEST_HOOK: Mutex<()> = Mutex::new(());
+
+    fn init_test_title() {
+        let _ = TITLE.set(Title {
+            build_address,
+            assign_string,
+        });
+    }
+
     static ASSIGNED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
     /// A stand-in for the title's string assignment: it records the text.
@@ -629,15 +724,9 @@ mod tests {
 
     #[test]
     fn a_movie_loaded_by_name_is_answered_with_the_redrawn_copy_of_what_the_store_holds() {
-        assert!(
-            TITLE
-                .set(Title {
-                    build_address,
-                    assign_string,
-                })
-                .is_ok()
-        );
-        let name = block(b"our.movie");
+        let _guard = TEST_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+        init_test_title();
+        let name = block(b"gamepad_icons.gfx");
         let icons = icon_movie(&known_icons());
         let again = icons.clone();
         let other = [&b"GFX\x0b"[..], &13u32.to_le_bytes(), &[0; 5]].concat();
@@ -650,7 +739,8 @@ mod tests {
         let served = ask(3, &name, &one);
         assert_eq!(served.len(), 1);
         let ours = InMemory::parse(&served[0]).unwrap();
-        assert_eq!(ours.tag, "darner:our.movie");
+        assert_eq!(ours.tag, "darner_gamepad_icons.gfx");
+        assert!(!ours.tag.contains(':'));
         assert_ne!(ours.address, icons.as_ptr().addr());
         // Only a movie loaded by a movie is answered with the copy.
         assert_eq!(ask(2, &name, &one), [""; 0]);
@@ -668,5 +758,101 @@ mod tests {
         assert_eq!(ask(0, &name, &replaced), [""; 0]);
         assert_eq!(ask(3, &name, &one), [""; 0]);
         assert_eq!(ask(3, &name, &two), served);
+    }
+
+    #[test]
+    fn icon_movie_allowlist_matches_only_gamepad_icons_basenames() {
+        for accepted in [
+            "gamepad_icons.gfx",
+            "GAMEPAD_ICONS.GFX",
+            "path/to/gamepad_icons.gfx",
+            "path\\to\\gamepad_icons.gfx",
+            "gamepad_icons_xboxseriesx.gfx",
+            "ui/sub\\Gamepad_Icons_PS5.Gfx",
+        ] {
+            assert!(is_icon_movie_name(accepted), "expected match: {accepted}");
+        }
+        for rejected in [
+            "minigame_hud.gfx",
+            "some/dir/other.gfx",
+            "gamepad_icons_.gfx",
+            "gamepad_icons.swf",
+            "gamepad_icons_xbox.swf",
+            "other_gamepad_icons.gfx",
+            "",
+            "/",
+            "gamepad_icons.gfx/",
+            "minigame_\u{00e9}\u{00e9}\u{00e9}\u{00e9}.gfx",
+        ] {
+            assert!(!is_icon_movie_name(rejected), "expected reject: {rejected}");
+        }
+    }
+
+    #[test]
+    fn non_icon_movie_names_are_never_rewritten_by_serve() {
+        let _guard = TEST_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+        init_test_title();
+        let icons = icon_movie(&known_icons());
+        let stored = in_memory(&icons, "allowlist-test-tag");
+        let icon_name = block(b"gamepad_icons.gfx");
+        assert_eq!(ask(0, &icon_name, &stored), [""; 0]);
+
+        for non_icon in ["minigame_hud.gfx", "some/dir/other.gfx", "gamepad_icons_.gfx"] {
+            let req = block(non_icon.as_bytes());
+            assert_eq!(ask(3, &req, &stored), [""; 0], "should not rewrite {non_icon}");
+        }
+
+        for accepted in [
+            "gamepad_icons.gfx",
+            "path/to/gamepad_icons.gfx",
+            "gamepad_icons_xboxseriesx.gfx",
+        ] {
+            let req = block(accepted.as_bytes());
+            let served = ask(3, &req, &stored);
+            assert_eq!(served.len(), 1, "expected rewrite for {accepted}");
+            assert_eq!(served[0].bytes().filter(|&b| b == b':').count(), 2);
+            let parsed = InMemory::parse(&served[0]).unwrap();
+            assert_eq!(parsed.tag, format!("darner_{accepted}"));
+            assert!(!parsed.tag.contains(':'));
+        }
+    }
+
+    #[test]
+    fn keep_ignores_darner_tags_and_redrawn_address_reentry() {
+        let _guard = TEST_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+        init_test_title();
+        let icons = icon_movie(&known_icons());
+        let stored = in_memory(&icons, "reentry-seed-tag");
+        let icon_name = block(b"gamepad_icons.gfx");
+
+        assert_eq!(ask(0, &icon_name, &stored), [""; 0]);
+        let served = ask(3, &icon_name, &stored);
+        assert_eq!(served.len(), 1);
+        let ours = InMemory::parse(&served[0]).unwrap();
+        let drawn_before = kept().drawn.len();
+
+        for darner_tag in ["darner_gamepad_icons.gfx", "darner:gamepad_icons.gfx"] {
+            let entry = in_memory(&icons, darner_tag);
+            assert_eq!(ask(0, &icon_name, &entry), [""; 0]);
+            assert!(
+                !kept().stored.iter().any(|s| s.tag == darner_tag),
+                "{darner_tag} must not be stored"
+            );
+        }
+
+        let redrawn_reentry = block(
+            format!(
+                "memory:${:016X},{},0:reentry-raw-tag",
+                ours.address, ours.len
+            )
+            .as_bytes(),
+        );
+        assert_eq!(ask(0, &icon_name, &redrawn_reentry), [""; 0]);
+        let kept = kept();
+        assert!(
+            !kept.stored.iter().any(|s| s.tag == "reentry-raw-tag"),
+            "redrawn address must not be re-stored"
+        );
+        assert_eq!(kept.drawn.len(), drawn_before);
     }
 }

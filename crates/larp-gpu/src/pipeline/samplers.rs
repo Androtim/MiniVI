@@ -17,6 +17,13 @@
 //! the table's order, and kept ([`prime`]). The places are part of a blob's
 //! name ([`places`]): blobs written before this are not read.
 //!
+//! The places, and a [`GENERATION`], also go into the serialized root
+//! signature itself, as one unused static sampler ([`sentinel`]): the
+//! driver's own shader cache is keyed by it, so it cannot serve an entry
+//! compiled before this or under another run's places, and blobs named by
+//! the root signatures before it (larp 1.2.2, 1.2.3 / MiniXS 2.0.x) are not
+//! read either.
+//!
 //! The same idea as Darner's static sampler order (TrustNo1/Darner,
 //! GPL-3.0-or-later) and its Wine version in gamingwithhomie/larp #1008.
 
@@ -199,21 +206,7 @@ fn words(s: &StaticSampler) -> Words {
 
 /// A root signature with the one static sampler `w`.
 fn root_with(device: &ID3D12Device, w: &Words) -> windows::core::Result<ID3D12RootSignature> {
-    let sampler = D3D12_STATIC_SAMPLER_DESC {
-        Filter: D3D12_FILTER(w[0] as i32),
-        AddressU: D3D12_TEXTURE_ADDRESS_MODE(w[1] as i32),
-        AddressV: D3D12_TEXTURE_ADDRESS_MODE(w[2] as i32),
-        AddressW: D3D12_TEXTURE_ADDRESS_MODE(w[3] as i32),
-        MipLODBias: f32::from_bits(w[4]),
-        MaxAnisotropy: w[5],
-        ComparisonFunc: D3D12_COMPARISON_FUNC(w[6] as i32),
-        BorderColor: D3D12_STATIC_BORDER_COLOR(w[7] as i32),
-        MinLOD: f32::from_bits(w[8]),
-        MaxLOD: f32::from_bits(w[9]),
-        ShaderRegister: 0,
-        RegisterSpace: 0,
-        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-    };
+    let sampler = static_sampler_desc(w, 0, 0, D3D12_SHADER_VISIBILITY_ALL);
     let desc = D3D12_ROOT_SIGNATURE_DESC {
         NumStaticSamplers: 1,
         pStaticSamplers: &sampler,
@@ -225,13 +218,71 @@ fn root_with(device: &ID3D12Device, w: &Words) -> windows::core::Result<ID3D12Ro
         let mut blob: Option<ID3DBlob> = None;
         D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
-        let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        let bytes =
+            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
         device.CreateRootSignature(0, bytes)
+    }
+}
+
+/// Bumped to compile every pipeline with static samplers once more, past
+/// the driver's cache and the blobs, in a later release.
+const GENERATION: u32 = 1;
+
+/// The register spaces [`sentinel`] takes: far from those larp's shaders
+/// bind (space 0 and 1) and below the ones D3D12 reserves
+/// (`0xFFFFFFF0..=0xFFFFFFFF`).
+const SENTINEL_SPACE_BASE: u32 = 0x4000_0000;
+const SENTINEL_SPACE_MASK: u32 = 0x0FFF_FFFF;
+
+/// A static sampler no shader reads, for the root signature of a pipeline
+/// whose samplers have `places` ([`places`]): its space follows the places
+/// and its register is the [`GENERATION`], so the serialized root signature
+/// changes with both. It has the state of `TITLE[0]`, which [`prime`] made
+/// first, so the driver gives it no new place, and static samplers take
+/// none of a root signature's 64 DWORDs. `None` where the places are empty
+/// (no samplers, or not NVIDIA on native Windows): nothing changes there.
+pub(crate) fn sentinel(places: &[u8]) -> Option<D3D12_STATIC_SAMPLER_DESC> {
+    if places.is_empty() {
+        return None;
+    }
+    let hash = blake3::hash(places);
+    let tag = u32::from_le_bytes(hash.as_bytes()[..4].try_into().unwrap()) & SENTINEL_SPACE_MASK;
+    Some(static_sampler_desc(
+        &TITLE[0],
+        GENERATION,
+        SENTINEL_SPACE_BASE | tag,
+        D3D12_SHADER_VISIBILITY_ALL,
+    ))
+}
+
+/// The static sampler with the state `w` at `register` in `space`.
+fn static_sampler_desc(
+    w: &Words,
+    register: u32,
+    space: u32,
+    visibility: D3D12_SHADER_VISIBILITY,
+) -> D3D12_STATIC_SAMPLER_DESC {
+    D3D12_STATIC_SAMPLER_DESC {
+        Filter: D3D12_FILTER(w[0] as i32),
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE(w[1] as i32),
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE(w[2] as i32),
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE(w[3] as i32),
+        MipLODBias: f32::from_bits(w[4]),
+        MaxAnisotropy: w[5],
+        ComparisonFunc: D3D12_COMPARISON_FUNC(w[6] as i32),
+        BorderColor: D3D12_STATIC_BORDER_COLOR(w[7] as i32),
+        MinLOD: f32::from_bits(w[8]),
+        MaxLOD: f32::from_bits(w[9]),
+        ShaderRegister: register,
+        RegisterSpace: space,
+        ShaderVisibility: visibility,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use windows::core::Interface;
+
     use super::*;
 
     fn sampler(w: &Words) -> StaticSampler {
@@ -251,6 +302,116 @@ mod tests {
     fn the_titles_samplers_are_distinct() {
         let distinct: std::collections::HashSet<_> = TITLE.iter().collect();
         assert_eq!(distinct.len(), TITLE.len());
+    }
+
+    /// The words of a static sampler's state.
+    fn state(d: &D3D12_STATIC_SAMPLER_DESC) -> Words {
+        [
+            d.Filter.0 as u32,
+            d.AddressU.0 as u32,
+            d.AddressV.0 as u32,
+            d.AddressW.0 as u32,
+            d.MipLODBias.to_bits(),
+            d.MaxAnisotropy,
+            d.ComparisonFunc.0 as u32,
+            d.BorderColor.0 as u32,
+            d.MinLOD.to_bits(),
+            d.MaxLOD.to_bits(),
+        ]
+    }
+
+    #[test]
+    fn sentinel_follows_the_places() {
+        assert!(sentinel(&[]).is_none());
+        let title = [b"sampler places".as_slice(), &0u32.to_le_bytes()].concat();
+        let a = sentinel(&title).expect("a sentinel");
+        let again = sentinel(&title).expect("a sentinel");
+        assert_eq!(
+            (a.RegisterSpace, a.ShaderRegister),
+            (again.RegisterSpace, again.ShaderRegister)
+        );
+        // Another run's places (a sampler not in the list).
+        let other = [title.as_slice(), &1234u128.to_le_bytes()].concat();
+        let b = sentinel(&other).expect("a sentinel");
+        assert_ne!(a.RegisterSpace, b.RegisterSpace);
+        for d in [&a, &b] {
+            assert!(
+                (0x4000_0000..=0x4FFF_FFFF).contains(&d.RegisterSpace),
+                "{:#x}",
+                d.RegisterSpace
+            );
+            assert!(d.RegisterSpace > 1 && d.RegisterSpace < 0xFFFF_FFF0);
+            assert_eq!(d.ShaderRegister, GENERATION);
+            assert_eq!(d.ShaderVisibility, D3D12_SHADER_VISIBILITY_ALL);
+            assert_eq!(state(d), TITLE[0]);
+        }
+    }
+
+    /// Needs an NVIDIA card on native Windows, where [`prime`] makes the
+    /// list: root signatures with the title's samplers and the sentinel are
+    /// accepted, compute and graphics, and the places stay the list's.
+    /// Skipped elsewhere.
+    #[test]
+    #[ignore = "needs an NVIDIA card on native Windows"]
+    fn sentinel_root_is_accepted() {
+        let device = &crate::host::host().expect("a device").device;
+        if crate::host::on_wine() || !nvidia(device) {
+            eprintln!("not NVIDIA on native Windows, static samplers are not primed; skipped");
+            return;
+        }
+        let title: Vec<StaticSampler> = TITLE.iter().map(sampler).collect();
+        let places = places(device, &title);
+        assert!(!places.is_empty(), "primed on native Windows NVIDIA");
+        let space = larp_shader::emit::SAMPLER_SPACE;
+        let mut samplers: Vec<_> = TITLE
+            .iter()
+            .enumerate()
+            .map(|(n, w)| static_sampler_desc(w, n as u32, space, D3D12_SHADER_VISIBILITY_ALL))
+            .collect();
+        samplers.extend(sentinel(&places));
+        assert_eq!(samplers.len(), TITLE.len() + 1);
+        for compute in [true, false] {
+            let bytes = super::super::host::serialize_root_signature(&[], &samplers, compute)
+                .expect("serialized");
+            // SAFETY: a plain call with live bytes.
+            let root: windows::core::Result<ID3D12RootSignature> =
+                unsafe { device.CreateRootSignature(0, &bytes) };
+            root.unwrap_or_else(|e| panic!("compute {compute}: refused: {e}"));
+        }
+        for (i, w) in TITLE.iter().enumerate() {
+            let name = super::places(device, &[sampler(w)]);
+            assert_eq!(
+                name,
+                [b"sampler places".as_slice(), &(i as u32).to_le_bytes()].concat()
+            );
+        }
+        // With LARP_D3D12_DEBUG=1: the debug layer has no warning or error.
+        let Ok(queue) = device.cast::<ID3D12InfoQueue>() else {
+            eprintln!("no D3D12 debug layer (LARP_D3D12_DEBUG=1 for one)");
+            return;
+        };
+        let mut bad = Vec::new();
+        // SAFETY: each message is read into a buffer of the size the queue
+        // reports.
+        unsafe {
+            for i in 0..queue.GetNumStoredMessages() {
+                let mut size = 0;
+                if queue.GetMessage(i, None, &mut size).is_err() || size == 0 {
+                    continue;
+                }
+                let mut buffer = vec![0u64; size.div_ceil(8)];
+                let message = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                if queue.GetMessage(i, Some(message), &mut size).is_ok() {
+                    let m = &*message;
+                    let text = std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength);
+                    if m.Severity.0 <= D3D12_MESSAGE_SEVERITY_WARNING.0 {
+                        bad.push(format!("{}: {}", m.Severity.0, String::from_utf8_lossy(text)));
+                    }
+                }
+            }
+        }
+        eprintln!("D3D12 debug layer: on, {} warnings or errors", bad.len());
+        assert!(bad.is_empty(), "{bad:#?}");
     }
 
     #[test]
