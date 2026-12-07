@@ -67,6 +67,7 @@ struct BuildInputs<'a> {
     mesh_ls32: u8,
     host_wave64: bool,
     bvh_fences: bool,
+    coherent_views: bool,
     heap_first_lane: &'a str,
     quad_live: bool,
     loop_exit: bool,
@@ -102,6 +103,7 @@ fn build_key(inputs: &BuildInputs<'_>) -> [u8; 32] {
         inputs.mesh_ls32,
         u8::from(inputs.host_wave64),
         u8::from(inputs.bvh_fences),
+        u8::from(inputs.coherent_views),
         u8::from(inputs.quad_live),
         u8::from(inputs.loop_exit),
         u8::from(inputs.join_edges),
@@ -164,6 +166,7 @@ fn build_with(sources: &[&str], encode_version: u32, epoch: u32) -> [u8; 32] {
         mesh_ls32: larp_shader::emit::mesh_ls32() as u8,
         host_wave64: larp_shader::emit::host_wave64(),
         bvh_fences: larp_shader::emit::bvh_fences_enabled(),
+        coherent_views: larp_shader::emit::coherent_views_enabled(),
         heap_first_lane: larp_shader::emit::heap_first_lane().describe(),
         quad_live: larp_shader::emit::quad_live_on(),
         loop_exit: larp_shader::emit::loop_exit(),
@@ -535,6 +538,7 @@ mod tests {
             mesh_ls32: 1,
             host_wave64: false,
             bvh_fences: false,
+            coherent_views: false,
             heap_first_lane: "0",
             quad_live: true,
             loop_exit: false,
@@ -610,6 +614,10 @@ mod tests {
         let mut changed_nonuniform = sample_inputs(&["translator_a", "translator_b"], &switches);
         changed_nonuniform.heap_nonuniform = "compute";
         assert_ne!(base, build_key(&changed_nonuniform));
+
+        let mut changed_coherent = sample_inputs(&["translator_a", "translator_b"], &switches);
+        changed_coherent.coherent_views = true;
+        assert_ne!(base, build_key(&changed_coherent));
     }
 
     #[test]

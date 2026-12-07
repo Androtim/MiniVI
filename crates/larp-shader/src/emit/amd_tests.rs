@@ -16,7 +16,10 @@ use super::by_hash;
 use super::container::{self, SigElement};
 use super::{HostShader, lower, rdna};
 use crate::dxbc::{Container, FourCC};
-use crate::native::{HwStage, NativeProgram, PsInput, StageIo, Usage};
+use crate::native::{
+    ComputeIo, HwStage, NativeProgram, PsInput, ResourceType, RootParam, RootType, StageIo, Usage,
+    UsedResource,
+};
 use crate::{ShaderError, io, ir, resource, structure};
 
 const PERSP_CENTER: u32 = 1 << 1;
@@ -209,6 +212,7 @@ impl Drop for ResetGating {
         lower::TEST_RDNA2.set(None);
         lower::TEST_WAVE_MAX.set(None);
         lower::TEST_BVH_FENCES.set(None);
+        lower::TEST_COHERENT_VIEWS.set(None);
         lower::TEST_HEAP_FIRST_LANE.set(None);
         lower::TEST_HEAP_NONUNIFORM.set(None);
         lower::TEST_QUAD_LIVE.set(None);
@@ -387,6 +391,7 @@ fn amd_vendor_gating_leaves_nvidia_untouched() {
     lower::TEST_WAVE_MAX.set(Some(32));
 
     assert!(!lower::bvh_fences_enabled(), "BVH fences must be off on non-AMD");
+    assert!(!lower::coherent_views_enabled(), "coherent_views must be off on non-AMD");
     assert_eq!(lower::heap_first_lane(), lower::HeapFirstLane::Off, "heap_first_lane must be off on non-AMD");
     assert_eq!(lower::heap_nonuniform(), lower::HeapNonuniform::None);
     assert!(lower::quad_live_on(), "quad_live must stay enabled on non-AMD");
@@ -407,6 +412,7 @@ fn amd_defaults_match_rdna_generations() {
     // RDNA 3 / RDNA 4 (not RDNA 2)
     lower::TEST_RDNA2.set(Some(false));
     assert!(lower::bvh_fences_enabled(), "AMD default enables BVH fences");
+    assert!(lower::coherent_views_enabled(), "AMD default enables coherent_views");
     assert_eq!(
         lower::heap_first_lane(),
         lower::HeapFirstLane::Pixel,
@@ -694,5 +700,116 @@ fn f16_interp_emits_omod_clamp_and_write_half() {
         assert!(lo_txt.contains("dx.op.unary.f32(i32 7"), "missing clamp/saturate\n{lo_txt}");
         assert!(lo_txt.contains("-65536"), "write_half low must mask high bits (0xFFFF0000)\n{lo_txt}");
         assert!(hi_txt.contains("shl i32"), "write_half high must shift by 16\n{hi_txt}");
+    }
+}
+
+#[test]
+fn coherent_views_gates_uav_coherency_and_readonly_uav_stores() {
+    let _reset = ResetGating;
+    lower::TEST_COHERENT_VIEWS.set(Some(true));
+    assert!(lower::coherent_views_enabled());
+    lower::TEST_COHERENT_VIEWS.set(Some(false));
+    assert!(!lower::coherent_views_enabled());
+
+    // Compute program reading a typed UAV via `buffer_load_format_x`, crossing an
+    // `s_barrier`, and writing a typed UAV via `buffer_store_format_xyzw`.
+    let s_mov_b32 = |sdst: u8, src0: u8| 0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32;
+    let s_load_dwordx4 = |dst: u8, base: u8| -> [u32; 2] {
+        [0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1), 125 << 25]
+    };
+    let vop1 = |op: u16, vdst: u8, src0: u16| -> u32 {
+        0x7E00_0000 | (vdst as u32) << 17 | (op as u32) << 9 | (src0 as u32 & 0x1FF)
+    };
+    let mubuf = |op: u8, vdata: u8, vaddr: u8, srsrc: u8, idxen: bool| -> [u32; 2] {
+        [
+            0x38 << 26 | (op as u32 & 0x7F) << 18 | (idxen as u32) << 13,
+            0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | vaddr as u32,
+        ]
+    };
+    let mut words = vec![s_mov_b32(5, 0x80)];
+    words.extend_from_slice(&s_load_dwordx4(8, 4));
+    for i in 0..4u8 {
+        words.push(vop1(0x001, i + 1, i as u16));
+    }
+    words.push(vop1(0x001, 5, 128)); // v5 = 0
+    words.extend_from_slice(&mubuf(0x07, 1, 5, 8, true)); // buffer_store_format_xyzw
+    words.push(0xBF8A_0000); // s_barrier
+    words.extend_from_slice(&mubuf(0x00, 1, 5, 8, true)); // buffer_load_format_x v1
+    words.extend_from_slice(&mubuf(0x07, 1, 5, 8, true)); // store loaded v1 so DCE keeps load
+    words.push(S_ENDPGM);
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 1,
+            },
+        ],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        }],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 5 << 1,
+            threads: [64, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let c = Container {
+        digest: [0; 16],
+        version: (0, 0),
+        size: 0,
+        parts: Vec::new(),
+        raw: &[],
+    };
+    let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).expect("builds IR");
+    let st = structure::structure(&p).expect("structures CFG");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("tracks resources");
+    let io = io::raise(&p, &native).expect("raises io");
+
+    let emit_with = |on: bool| {
+        lower::TEST_COHERENT_VIEWS.set(Some(on));
+        let shader = super::emit(&c, &native, &p, &st, &io, &res).expect("translates CS");
+        lower::TEST_COHERENT_VIEWS.set(None);
+        shader.dxil
+    };
+
+    let off = emit_with(false);
+    let on = emit_with(true);
+    differ(&off, &on, "coherent_views off vs on");
+    validate(&off);
+    validate(&on);
+
+    if let (Some(off_txt), Some(on_txt)) = (dump_dxil(&off), dump_dxil(&on)) {
+        // Off has 2 stores (the program's own); On adds a no-op store at index -1 (`u32::MAX`)
+        // alongside the load and marks the UAV globally coherent (0x4000 -> 20490 vs 4106).
+        assert_eq!(count(&off_txt, "call void @dx.op.bufferStore.f32"), 2, "{off_txt}");
+        assert_eq!(count(&on_txt, "call void @dx.op.bufferStore.f32"), 3, "{on_txt}");
+        assert!(on_txt.contains("i32 -1,"), "{on_txt}");
+        assert!(on_txt.contains("i32 undef, float 0.000000e+00"), "{on_txt}");
+        assert!(on_txt.contains("globallycoherent"), "expected globallycoherent UAV\n{on_txt}");
+        assert!(on_txt.contains("i32 20490,"), "expected bit 14 globally coherent (0x500a)\n{on_txt}");
+        assert!(!off_txt.contains("globallycoherent"), "unexpected globallycoherent when disabled\n{off_txt}");
+        assert!(!off_txt.contains("i32 20490,"), "unexpected bit 14 when disabled\n{off_txt}");
     }
 }

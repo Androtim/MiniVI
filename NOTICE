@@ -626,6 +626,44 @@ Upstream Foundations & Attributions
         (`crates/larp-gpu/src/{host.rs,pipeline/make.rs}`,
         `docs/environment-variables.md`).
 
+29. arthurvanl (`blueoutpost/CNF-Larp-linux-amd`), CaullenOmdahl (PR #495, PR #496) & larpcity/larp (`f91f97b`, `29ca96b`, `f243a15`, `4869b47`, `5e6f497`)
+    - License: GPL-3.0-or-later
+    - Repositories:
+      * https://github.com/blueoutpost/CNF-Larp-linux-amd
+      * https://github.com/Androtim/MiniXS
+      * https://github.com/larpcity/larp
+    - Contributions (`v2.1.0-rc.1` AMD-gated coherent UAVs, F3 stream budget HUD,
+      opt-in streamed mip cap, and upstream safety hardening):
+      * `arthurvanl` (PR #493, ported from `blueoutpost/CNF-Larp-linux-amd` for
+        `larpcity/larp` issue #1119): Mark UAVs globally coherent and emit
+        no-op stores on read-only typed heap UAV loads in barrier-exchanging
+        compute shaders to prevent stale WGP dual-CU reads (open/tearing
+        character mouths and face geometry), gated default-on strictly to AMD
+        GPUs via `LARP_COHERENT_VIEWS` and wired into `SWITCHES`,
+        `shader_cache::BuildInputs`, and `warm-manifest-v1.bin`
+        (`crates/larp-shader/src/emit/{lower,mod,shader,amd_tests}.rs`,
+        `crates/larp-shader/src/lib.rs`,
+        `crates/larp-gpu/src/{host,shader_cache,pipeline/manifest}.rs`,
+        `docs/environment-variables.md`).
+      * `CaullenOmdahl` (PR #495 & PR #496): Track and format effective stream
+        pool budget and source (`title` / `auto` / `set`) in the F3
+        performance overlay while preserving `AUTO_LEAST` and `STREAMING_PAUSE`
+        loan/repay (`crates/larp-gpu/src/{pager,overlay/perf}.rs`), and add
+        opt-in streamed mip dimension cap `LARP_MAX_TEX_DIM` (off by default,
+        minimum 64 px, bypassing CPU-read, shifted cubemap, 3D, and single-mip
+        textures) (`crates/larp-gpu/src/mips.rs`,
+        `docs/environment-variables.md`).
+      * `larpcity/larp` hardening (`f91f97b` / #2154, `29ca96b` / #2161,
+        `f243a15` / #2251, `4869b47` / #2428, `5e6f497` / #2476): Guard
+        diagnostics `capture::probe` target shape before `CopyTextureRegion`
+        (`crates/larp-gpu/src/capture.rs`), retry `Cache::get_or_convert` with
+        a fresh `.tmp-*` name on `AlreadyExists` (`crates/larp-pipeline/src/cache.rs`),
+        refuse `State::rectangles` draws whose scratch size overflows `u64` or
+        `u32::MAX` (`crates/larp-gpu/src/draw.rs`), stop `xma::next_frame` on
+        the `0x7fff` end-of-packet sentinel (`crates/larp-formats/src/xma.rs`),
+        and validate `rel32` reach with `i32::try_from` in static-TLS patching
+        (`crates/larp-loader/src/tls.rs`).
+
 Third-Party Code Included in Source Tree
 ----------------------------------------
 

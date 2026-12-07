@@ -536,6 +536,7 @@ fn translation_settings() -> [u8; 32] {
         larp_shader::emit::mesh_ls32() as u8,
         u8::from(larp_shader::emit::host_wave64()),
         u8::from(larp_shader::emit::bvh_fences_enabled()),
+        u8::from(larp_shader::emit::coherent_views_enabled()),
         u8::from(larp_shader::emit::quad_live_on()),
         u8::from(larp_shader::emit::loop_exit()),
         u8::from(larp_shader::emit::join_edges()),

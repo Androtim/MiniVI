@@ -2959,6 +2959,7 @@ fn create() -> windows::core::Result<Host> {
                 rdna2,
                 rdna4,
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),
+                coherent_views = larp_shader::emit::coherent_views_enabled(),
                 heap_first_lane = larp_shader::emit::heap_first_lane().describe(),
                 heap_nonuniform = larp_shader::emit::heap_nonuniform().describe(),
                 quad_live = larp_shader::emit::quad_live_on(),
