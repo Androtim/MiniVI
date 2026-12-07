@@ -2182,14 +2182,19 @@ fn windows_pipeline_identity_uses_device_instance_across_luid_changes() {
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
     static HOST: OnceLock<Option<Host>> = OnceLock::new();
-    HOST.get_or_init(|| match create() {
-        Ok(host) => Some(host),
-        Err(e) => {
-            tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
-            None
-        }
-    })
-    .as_ref()
+    let host = HOST
+        .get_or_init(|| match create() {
+            Ok(host) => Some(host),
+            Err(e) => {
+                tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
+                None
+            }
+        })
+        .as_ref();
+    if let Some(host) = host {
+        crate::rt::init_empty_fallback(host);
+    }
+    host
 }
 
 fn create() -> windows::core::Result<Host> {
@@ -14509,6 +14514,17 @@ impl Host {
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
             .is_some_and(|d| d.VendorId == 0x10de && d.DedicatedVideoMemory > 0)
+    }
+
+    /// Whether the host GPU adapter is a software or remote rasterizer (`WARP`).
+    pub(crate) fn is_software(&self) -> bool {
+        self.adapter
+            .as_ref()
+            .and_then(|a| {
+                // SAFETY: plain DXGI descriptor query on a live adapter.
+                unsafe { a.GetDesc1() }.ok()
+            })
+            .is_some_and(|d| crate::adapter::is_software_desc(&d))
     }
 
     /// NVIDIA display driver version (e.g. `61664` for `616.64`) on native

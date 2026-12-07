@@ -940,6 +940,15 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     uint w, h, d;
     scattered.GetDimensions(w, h, d);
     if (at.x >= w || at.y >= h || at.z >= d) return;
+    float3 c = scattered[at];
+    if (any(isnan(c)) || any(isinf(c))) {
+        scattered[at] = 0.0;
+        return;
+    }
+    c = max(c, 0.0);
+    float has = energy(c);
+    if (has <= 0.0) return;
+
     float2 uv = (float2(at.xy) + 0.5) / float2(w, h);
     bool has_st = cells[INT_META_IDX].w > 0.5;
     float int_w = 1.0;
@@ -964,16 +973,28 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     uint2 q = min(uint2(uv * float2(PX, PY)), uint2(PX - 1, PY - 1));
     uint at0 = (q.y * PX + q.x) * 3;
     float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+    seen_there = ok3(seen_there) ? max(seen_there, 0.0) : float3(0.0, 0.0, 0.0);
     float seen_luma = max(dot(seen_there, LUMA), 0.0);
-    float cells_luma = max(dot(has_st ? room_bounce_base() : cells[CELLS].rgb, LUMA), 0.0);
+    float3 room_base = room_bounce_base();
+    float base_luma = max(dot(room_base, LUMA), 1e-5);
+    float3 cells_rgb = ok3(cells[CELLS].rgb) ? max(cells[CELLS].rgb, 0.0) : float3(0.0, 0.0, 0.0);
+    float3 ref_rgb = has_st ? room_base : cells_rgb;
+    float cells_luma = max(dot(ref_rgb, LUMA), 0.0);
     float room = min(cells_luma, seen_luma);
     float far = float(at.z) / float(d);
     float cap = air * lerp(room, seen_luma, far);
-    float3 c = scattered[at];
-    float has = dot(c, LUMA);
-    if (has > cap) {
-        float3 out_c = c * (cap / has);
-        scattered[at] = lerp(c, out_c, int_w);
+    if (has > cap || (has_st && is_sky_tinted(c) && has > base_luma * 1.15)) {
+        float scale = min(cap / max(has, 1e-6), 1.0);
+        float3 clamped = c * scale;
+        if (has_st || cells_luma > 1e-5) {
+            float3 tint_ref = has_st ? room_base : ref_rgb;
+            float tint_luma = has_st ? base_luma : cells_luma;
+            float target_luma = min(cap, max(dot(clamped, LUMA), 0.0));
+            float3 room_tint = tint_ref * (target_luma / tint_luma);
+            float tint_w = (has_st && is_sky_tinted(c)) ? 0.90 : saturate(1.0 - scale);
+            clamped = lerp(clamped, room_tint, tint_w);
+        }
+        scattered[at] = lerp(c, clamped, int_w);
     }
 }
 #endif
@@ -1712,13 +1733,15 @@ fn gathered_points_fresh(gathered_frame: u64, current_frame: u64) -> bool {
 
 /// Whether `Role::Miss` must run `place` + `gather` before `reflect_light`.
 ///
-/// Reuses `cells`/`points` ONLY when `place` + `gather` already ran on the
-/// current frame (`gathered_frame == current_frame`). If `Role::Resolve` was
-/// skipped, has not run yet this frame, or ambient is not in `Set::Estimate`
-/// mode, `Role::Miss` refreshes `cells`/`points` so `reflect_light` never reads
-/// stale or uninitialized buffers.
+/// In `Set::Estimate` mode, reuses `cells`/`points` gathered on the current or
+/// immediately preceding frame ([`gathered_points_fresh`]), matching the
+/// per-frame dispatch order (`Air -> Radiance -> Miss -> Alpha -> Resolve`)
+/// without running non-stencil `place` right before `Role::Alpha`. If
+/// `Role::Resolve` was skipped for more than one frame, has never run, or
+/// ambient is not in `Set::Estimate` mode, `Role::Miss` refreshes
+/// `cells`/`points` so `reflect_light` never reads stale or uninitialized buffers.
 fn miss_needs_gather(set: Set, gathered_frame: u64, current_frame: u64) -> bool {
-    !(matches!(set, Set::Estimate(_)) && gathered_frame != u64::MAX && gathered_frame == current_frame)
+    !(matches!(set, Set::Estimate(_)) && gathered_points_fresh(gathered_frame, current_frame))
 }
 
 #[derive(Clone, Copy)]
@@ -1954,14 +1977,13 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 crate::barriers::compute_uav_sync(list);
             }
             Role::Miss => {
-                // Reuse the room points already gathered on this same frame
-                // when `LARP_AMBIENT` is an estimate (saving a redundant
-                // 160x90x2304 gather pass, ~5 ms GPU, while `reflect_light`
-                // still computes per-texel normals and reflection rays from
-                // this frame's depth). If `Role::Resolve` has not gathered this
-                // frame (e.g. skipped or ordered after `Role::Miss`), run
-                // `place` + `gather` so `reflect_light` never reads stale data.
-                // Ported from `HUAXIANs/VIctory-RTX` (`e49340b`, GPL-3.0).
+                // Reuse the room points already gathered on this frame or the
+                // immediately preceding frame when `LARP_AMBIENT` is an estimate
+                // (preserving interior stencil flags for `Role::Alpha` under the
+                // `Air -> Radiance -> Miss -> Alpha -> Resolve` dispatch order and
+                // saving a redundant ~5 ms gather pass). If `Role::Resolve` was
+                // skipped for 2+ frames or has never run yet, run `place` + `gather`
+                // so `reflect_light` never reads stale or uninitialized buffers.
                 let frame = crate::queue::presented();
                 if miss_needs_gather(set(), GATHERED_FRAME.load(Ordering::Relaxed), frame) {
                     l.SetPipelineState(&pass.place);
@@ -2374,6 +2396,86 @@ mod tests {
     }
 
     #[test]
+    fn clear_air_scrubs_nan_and_desaturates_blue_fog() {
+        let luma = [0.2126f32, 0.7152, 0.0722];
+        let dot_luma = |c: [f32; 3]| c[0] * luma[0] + c[1] * luma[1] + c[2] * luma[2];
+        let energy = |c: [f32; 3]| dot_luma(c).max(0.65 * c[0].max(c[1]).max(c[2]));
+        let is_sky_tinted = |c: [f32; 3]| c[2] > 1.15 * c[0].max(c[1]) && dot_luma(c) > 1e-5;
+
+        let sim_clear_air = |c_in: [f32; 3],
+                             room_base: [f32; 3],
+                             seen_there: [f32; 3],
+                             air_mult: f32,
+                             far: f32,
+                             has_st: bool,
+                             int_w: f32|
+         -> [f32; 3] {
+            if c_in.iter().any(|v| v.is_nan() || v.is_infinite()) {
+                return [0.0; 3];
+            }
+            let c = c_in.map(|v| v.max(0.0));
+            let has = energy(c);
+            if has <= 0.0 || (has_st && int_w <= 0.0) {
+                return c;
+            }
+            let seen_luma = dot_luma(seen_there).max(0.0);
+            let base_luma = dot_luma(room_base).max(1e-5);
+            let cells_luma = if has_st { base_luma } else { dot_luma(room_base).max(0.0) };
+            let room = cells_luma.min(seen_luma);
+            let cap = air_mult * (room + (seen_luma - room) * far);
+            if has > cap || (has_st && is_sky_tinted(c) && has > base_luma * 1.15) {
+                let scale = (cap / has.max(1e-6)).min(1.0);
+                let mut clamped = [c[0] * scale, c[1] * scale, c[2] * scale];
+                if has_st || cells_luma > 1e-5 {
+                    let target_luma = cap.min(dot_luma(clamped).max(0.0));
+                    let tint_w = if has_st && is_sky_tinted(c) {
+                        0.90
+                    } else {
+                        (1.0 - scale).clamp(0.0, 1.0)
+                    };
+                    for i in 0..3 {
+                        let room_tint = room_base[i] * (target_luma / base_luma);
+                        clamped[i] += (room_tint - clamped[i]) * tint_w;
+                    }
+                }
+                return [
+                    c[0] + (clamped[0] - c[0]) * int_w,
+                    c[1] + (clamped[1] - c[1]) * int_w,
+                    c[2] + (clamped[2] - c[2]) * int_w,
+                ];
+            }
+            c
+        };
+
+        let warm_room = [0.08, 0.05, 0.02];
+        // 1. NaN / Inf scrubbed to zero even in exterior (`int_w = 0.0`).
+        assert_eq!(sim_clear_air([f32::NAN, 0.2, 0.5], warm_room, [0.1; 3], 1.5, 0.5, true, 0.0), [0.0; 3]);
+        assert_eq!(sim_clear_air([0.1, f32::INFINITY, 0.5], warm_room, [0.1; 3], 1.5, 0.5, true, 1.0), [0.0; 3]);
+
+        // 2. Saturated blue fog indoors (`dot(c, LUMA) = 0.0578 < cap = 0.075`, yet `energy(c) = 0.52 > cap`)
+        //    is caught by `energy(c)` and desaturated toward `room_bounce_base()` without brightening past `clamped`.
+        let blue_fog = [0.0, 0.0, 0.8];
+        let seen_blue = [0.05, 0.05, 0.05];
+        let out_blue = sim_clear_air(blue_fog, warm_room, seen_blue, 1.5, 0.2, true, 1.0);
+        let cap_blue = 1.5 * dot_luma(seen_blue);
+        let scale_blue = cap_blue / energy(blue_fog);
+        let naive_blue = [blue_fog[0] * scale_blue, blue_fog[1] * scale_blue, blue_fog[2] * scale_blue];
+        assert!(dot_luma(out_blue) <= dot_luma(naive_blue) + 1e-6);
+        assert!(out_blue[0] > naive_blue[0], "room tint must warm red channel, got {out_blue:?}");
+        assert!(out_blue[2] < naive_blue[2], "room tint must reduce blue spike, got {out_blue:?}");
+        assert!(out_blue[2] < 0.03, "saturated blue fog must be clamped & desaturated, got {out_blue:?}");
+
+        // 3. Indoor/outdoor doorway transition looking toward bright sky (`has < cap`, yet sky-tinted):
+        //    desaturated toward `room_base` while leaving exterior froxels (`int_w = 0`) intact.
+        let doorway_sky_fog = [0.2, 0.3, 1.4];
+        let out_door = sim_clear_air(doorway_sky_fog, warm_room, [1.8, 1.8, 1.8], 1.5, 0.8, true, 1.0);
+        assert!(out_door[2] < 0.45, "doorway interior sky fog must desaturate, got {out_door:?}");
+        assert!(out_door[0] > out_door[2], "doorway interior fog must take room hue, got {out_door:?}");
+        let exterior = sim_clear_air(doorway_sky_fog, warm_room, [1.8, 1.8, 1.8], 1.5, 0.8, true, 0.0);
+        assert_eq!(exterior, doorway_sky_fog);
+    }
+
+    #[test]
     fn scrub_channel_keeps_valid_channels() {
         let scrub = |v: [f32; 3]| -> [f32; 3] {
             v.map(|c| if (c.to_bits() & 0x7f80_0000) == 0x7f80_0000 { 0.0 } else { c.max(0.0) })
@@ -2408,19 +2510,29 @@ mod tests {
     }
 
     #[test]
-    fn miss_reuses_gathered_points_only_within_current_frame() {
-        // Same frame in Estimate mode: reuse freshly gathered points.
+    fn miss_reuses_gathered_points_across_frame_order() {
+        // Same frame or immediately preceding frame (`Air -> Radiance -> Miss -> Alpha -> Resolve`
+        // order where frame N's `Resolve` ran on N-1) in Estimate mode: reuse gathered points
+        // so non-stencil `place` does not wipe interior stencil flags right before `Role::Alpha`.
+        assert!(!miss_needs_gather(Set::Estimate(0.8), 0, 0));
+        assert!(!miss_needs_gather(Set::Estimate(0.8), 0, 1));
         assert!(!miss_needs_gather(Set::Estimate(0.8), 42, 42));
-        // Uninitialized or stale previous-frame gather (e.g. skipped Resolve): must refresh.
+        assert!(!miss_needs_gather(Set::Estimate(0.8), 41, 42));
+        // Uninitialized or stale (skipped 2+ frames): must refresh.
         assert!(miss_needs_gather(Set::Estimate(0.8), u64::MAX, 0));
-        assert!(miss_needs_gather(Set::Estimate(0.8), 41, 42));
+        assert!(miss_needs_gather(Set::Estimate(0.8), u64::MAX, u64::MAX));
+        assert!(miss_needs_gather(Set::Estimate(0.8), 0, 2));
+        assert!(miss_needs_gather(Set::Estimate(0.8), 40, 42));
         assert!(miss_needs_gather(Set::Estimate(0.8), 1, 100));
         // Non-estimate modes always gather for reflections.
         assert!(miss_needs_gather(Set::Constant(0.4), 42, 42));
+        assert!(miss_needs_gather(Set::Constant(0.4), 41, 42));
         assert!(miss_needs_gather(Set::Off, 42, 42));
+        assert!(miss_needs_gather(Set::Off, 41, 42));
 
         // `without_depth` (`bound_light`) rejects uninitialized or stale points.
         assert!(!gathered_points_fresh(u64::MAX, 0));
+        assert!(!gathered_points_fresh(u64::MAX, u64::MAX));
         assert!(gathered_points_fresh(42, 42));
         assert!(gathered_points_fresh(41, 42));
         assert!(!gathered_points_fresh(40, 42));
