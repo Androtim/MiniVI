@@ -40,7 +40,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "vehicle_auto_center",
         store: Store::Controls,
-        values: &[("1", "menu.choice.on"), ("auto", "menu.choice.auto"), ("0", "menu.choice.off")],
+        values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
         first: Some("LARP_VEHICLE_AUTO_CENTER"),
     },
     Start {
@@ -155,11 +155,21 @@ fn controls_value_in(text: &str, key: &str) -> Option<String> {
 fn set_controls_value(key: &str, to: &str) -> std::io::Result<()> {
     let path = controls_path();
     let text = std::fs::read_to_string(&path).unwrap_or_default();
+    std::fs::write(path, set_controls_value_in(&text, key, to))
+}
+
+fn set_controls_value_in(text: &str, key: &str, to: &str) -> String {
     let mut found = false;
     let mut out: Vec<String> = text
+        .trim_start_matches('\u{FEFF}')
         .lines()
         .map(|l| {
-            let k = l.split([';', '#']).next().unwrap_or("").split_once('=').map(|(k, _)| k.trim().to_owned());
+            let k = l
+                .split([';', '#'])
+                .next()
+                .unwrap_or("")
+                .split_once('=')
+                .map(|(k, _)| k.trim().trim_start_matches('\u{FEFF}').to_owned());
             if k.is_some_and(|k| k.eq_ignore_ascii_case(key)) {
                 found = true;
                 format!("{key} = {to}")
@@ -171,7 +181,7 @@ fn set_controls_value(key: &str, to: &str) -> std::io::Result<()> {
     if !found {
         out.push(format!("{key} = {to}"));
     }
-    std::fs::write(path, out.join("\r\n") + "\r\n")
+    out.join("\r\n") + "\r\n"
 }
 
 /// The index of a start option's value as kept (0, the default, when not kept).
@@ -357,5 +367,14 @@ mod tests {
                 seen.push(v);
             }
         }
+    }
+
+    #[test]
+    fn vehicle_auto_center_start_option_defaults_to_auto_and_updates_bom_ini() {
+        let idx = start("vehicle_auto_center").expect("vehicle_auto_center start option");
+        assert_eq!(STARTS[idx].values[0].0, "auto");
+        let updated = set_controls_value_in("\u{FEFF}vehicle_auto_center = 1\nsensitivity = 2\n", "vehicle_auto_center", "0");
+        assert_eq!(controls_value_in(&updated, "vehicle_auto_center").as_deref(), Some("0"));
+        assert_eq!(updated.matches("vehicle_auto_center").count(), 1);
     }
 }

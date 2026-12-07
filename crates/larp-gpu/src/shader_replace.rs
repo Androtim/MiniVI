@@ -132,6 +132,25 @@ impl std::fmt::Display for Binding {
     }
 }
 
+/// A compact key for the replacement filename's 16 hexadecimal digits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ReplacementHash(u64);
+
+impl ReplacementHash {
+    fn parse(hash: &str) -> Option<Self> {
+        if hash.len() != 16 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return None;
+        }
+        u64::from_str_radix(hash, 16).ok().map(Self)
+    }
+}
+
+impl std::fmt::Display for ReplacementHash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:016x}", self.0)
+    }
+}
+
 /// A usable file of the folder.
 struct File {
     path: PathBuf,
@@ -150,7 +169,8 @@ struct File {
 }
 
 /// The usable files of the folder, or why the folder was not read.
-static FOLDER: OnceLock<Result<HashMap<(String, &'static str), File>, String>> = OnceLock::new();
+static FOLDER: OnceLock<Result<HashMap<(ReplacementHash, &'static str), File>, String>> =
+    OnceLock::new();
 
 /// Compiled replacement shader files embedded in the binary at build time.
 static EMBEDDED: OnceLock<&'static [(&'static str, &'static [u8])]> = OnceLock::new();
@@ -170,7 +190,7 @@ static UNTRANSLATED: AtomicU64 = AtomicU64::new(0);
 static WITHOUT: AtomicU64 = AtomicU64::new(0);
 
 /// The programs whose replacement in use picks structures from the view heap, by hash.
-static HEAP: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static HEAP: std::sync::Mutex<Vec<ReplacementHash>> = std::sync::Mutex::new(Vec::new());
 
 /// What `<hash>.<stage>.interface` declares, one per line (`#` begins a comment):
 /// - `user <index> group-base`: user-data dword `index` is the number of the first thread
@@ -192,7 +212,8 @@ struct Interface {
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
-    files().get(&(hash.to_owned(), stage))
+    let hash = ReplacementHash::parse(hash)?;
+    files().get(&(hash, stage))
 }
 
 /// Reads the replacement shaders once, checking `LARP_SHADER_REPLACE=0`,
@@ -235,7 +256,7 @@ fn switched_off() -> bool {
 }
 
 /// The usable files, read by [`open`] at the start.
-fn files() -> &'static HashMap<(String, &'static str), File> {
+fn files() -> &'static HashMap<(ReplacementHash, &'static str), File> {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
 }
 
@@ -287,7 +308,7 @@ impl SourceEntry {
     }
 }
 
-fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
+fn read(dir: &Path) -> Result<HashMap<(ReplacementHash, &'static str), File>, String> {
     let entries = std::fs::read_dir(dir)
         .map_err(|e| format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()))?;
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
@@ -296,7 +317,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     assemble(&dir.display().to_string(), wrapped)
 }
 
-fn read_embedded(entries: &[(&'static str, &'static [u8])]) -> Result<HashMap<(String, &'static str), File>, String> {
+fn read_embedded(entries: &[(&'static str, &'static [u8])]) -> Result<HashMap<(ReplacementHash, &'static str), File>, String> {
     let mut wrapped: Vec<SourceEntry> = entries
         .iter()
         .map(|&(name, bytes)| SourceEntry::Embedded { name, bytes })
@@ -305,7 +326,7 @@ fn read_embedded(entries: &[(&'static str, &'static [u8])]) -> Result<HashMap<(S
     assemble("embedded", wrapped)
 }
 
-fn assemble(source: &str, entries: Vec<SourceEntry>) -> Result<HashMap<(String, &'static str), File>, String> {
+fn assemble(source: &str, entries: Vec<SourceEntry>) -> Result<HashMap<(ReplacementHash, &'static str), File>, String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
     let (declarations, entries): (Vec<SourceEntry>, Vec<SourceEntry>) =
@@ -389,11 +410,13 @@ fn assemble(source: &str, entries: Vec<SourceEntry>) -> Result<HashMap<(String, 
 
 /// The (hash, stage name, stage) a file of the folder is for, by its name:
 /// `<16 lower-case hex digits>.<stage><suffix>`.
-fn key(name: &str, suffix: &str) -> Option<(String, &'static str, ShaderKind)> {
+fn key(name: &str, suffix: &str) -> Option<(ReplacementHash, &'static str, ShaderKind)> {
     name.strip_suffix(suffix)
         .and_then(|stem| stem.split_once('.'))
-        .filter(|(hash, _)| hash.len() == 16 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
-        .and_then(|(hash, stage)| STAGES.iter().find(|s| s.0 == stage).map(|s| (hash.to_owned(), s.0, s.1)))
+        .and_then(|(hash, stage)| {
+            let hash = ReplacementHash::parse(hash)?;
+            STAGES.iter().find(|s| s.0 == stage).map(|s| (hash, s.0, s.1))
+        })
 }
 
 /// The structure views a `.views` file declares: one per line, `<k> <root
@@ -493,7 +516,7 @@ fn parse_interface(text: &str) -> Result<Interface, String> {
 }
 
 /// One `.dxil` entry (from disk or embedded table): its key (hash, stage) and parsed [`File`].
-fn load_entry(entry: &SourceEntry) -> Result<((String, &'static str), File), String> {
+fn load_entry(entry: &SourceEntry) -> Result<((ReplacementHash, &'static str), File), String> {
     let name = entry.file_name();
     let Some((hash, stage, kind)) = key(name, ".dxil") else {
         return Err(
@@ -762,8 +785,9 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     REPLACED.fetch_add(1, Relaxed);
     if file.heap {
         let mut heap = HEAP.lock().unwrap_or_else(|e| e.into_inner());
-        if !heap.iter().any(|h| h == hash) {
-            heap.push(hash.to_owned());
+        let hash = ReplacementHash::parse(hash).expect("file() validated the replacement hash");
+        if !heap.contains(&hash) {
+            heap.push(hash);
         }
     }
     tracing::info!(
@@ -916,7 +940,11 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
 /// Whether the replacement in use for program `hash` picks structures from
 /// the view heap (its `.views` file's `heap` line).
 pub fn heap_structures(hash: &str) -> bool {
-    HEAP.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|h| h == hash)
+    ReplacementHash::parse(hash).is_some_and(|hash| {
+        HEAP.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&hash)
+    })
 }
 
 /// Programs replaced, files refused and files for programs that do not
@@ -963,5 +991,24 @@ mod tests {
         let iface = parse_interface("user 2 group-base\nstrides\n").expect("valid interface");
         assert_eq!(iface.group_base, Some(2));
         assert!(iface.strides);
+    }
+
+    #[test]
+    fn replacement_hash_uses_inline_u64_and_preserves_filename_format() {
+        assert_eq!(
+            std::mem::size_of::<super::ReplacementHash>(),
+            std::mem::size_of::<u64>()
+        );
+        let hash = super::ReplacementHash::parse("191ecaed66eea3b1").unwrap();
+        assert_eq!(hash.0, 0x191ecaed66eea3b1);
+        assert_eq!(hash.to_string(), "191ecaed66eea3b1");
+
+        assert!(super::ReplacementHash::parse("191ECAED66EEA3B1").is_none());
+        assert!(super::ReplacementHash::parse("191ecaed66eea3").is_none());
+        assert!(super::ReplacementHash::parse("191ecaed66eea3bZ").is_none());
+        let (parsed, stage, _) = super::key("191ecaed66eea3b1.compute.dxil", ".dxil").unwrap();
+        assert_eq!(parsed, hash);
+        assert_eq!(stage, "compute");
+        assert!(super::key("191ECAED66EEA3B1.compute.dxil", ".dxil").is_none());
     }
 }

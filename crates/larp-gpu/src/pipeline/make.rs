@@ -176,11 +176,18 @@ impl Pending {
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
         let unasked = self.asked.load(Ordering::Relaxed) == u64::MAX;
+        // A quad mask variant is kept once made, under the commit/RAM guard:
+        // runs list a few hundred (`super::created::note_quad`) and make them
+        // while the title is held; released there, each was made again at its
+        // first draw and drawn whole with its base pipeline until then, which
+        // shows (dithered clouds flickering).
+        let keep_quad = !self.computes() && can_keep_quad_variant(self.base.is_some());
         let want_used_resident = !self.computes()
             && unasked
+            && !keep_quad
             && self.used.load(Ordering::Relaxed)
             && can_keep_used_resident();
-        let warming = !self.computes() && unasked && !want_used_resident;
+        let warming = !self.computes() && unasked && !keep_quad && !want_used_resident;
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
             let released = {
@@ -204,7 +211,10 @@ impl Pending {
         let keep = made.is_none() || compute || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
-            if asked || (self.used.load(Ordering::Relaxed) && reserve_used_resident_slot()) {
+            if asked
+                || keep_quad
+                || (self.used.load(Ordering::Relaxed) && reserve_used_resident_slot())
+            {
                 true
             } else {
                 self.warmed.store(true, Ordering::Relaxed);
@@ -214,7 +224,10 @@ impl Pending {
         };
         if keep {
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
-            kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
+            let prev = kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
+            if keep_quad && made.is_some() && (prev + 1).is_multiple_of(QUAD_COMMIT_CHECK_STRIDE) {
+                refresh_quad_commit_guard();
+            }
             let _ = self.made.set(made);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
@@ -366,6 +379,39 @@ const USED_RESIDENT_CAP: u64 = 5120;
 /// Minimum available physical RAM (2 GiB) required before keeping extra
 /// previously-used graphics PSOs resident during warmup.
 const USED_MIN_AVAILABLE_RAM: u64 = 2 << 30;
+/// Minimum Windows commit headroom (4 GiB) before pausing quad mask variant retention.
+const QUAD_MIN_COMMIT_HEADROOM: u64 = 4 << 30;
+const QUAD_COMMIT_CHECK_STRIDE: u64 = 64;
+static QUAD_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
+
+fn refresh_quad_commit_guard() {
+    let headroom = crate::host::commit_headroom();
+    let avail = crate::host::available_physical_ram();
+    let low = headroom.is_some_and(|h| h < QUAD_MIN_COMMIT_HEADROOM)
+        || avail.is_some_and(|a| a < USED_MIN_AVAILABLE_RAM);
+    if low && !QUAD_COMMIT_LOW.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            commit_headroom_mib = headroom.map(|h| h >> 20),
+            avail_ram_mib = avail.map(|a| a >> 20),
+            "pipelines: Windows commit headroom or free RAM is low; pausing quad mask variant retention to avoid OOM"
+        );
+    }
+}
+
+/// Whether a quad mask variant is kept resident once made: yes, unless the
+/// Windows commit headroom fell below the guard floor ([`refresh_quad_commit_guard`]).
+fn keeps_quad_variant(is_quad_variant: bool, commit_low: bool) -> bool {
+    is_quad_variant && !commit_low
+}
+
+fn can_keep_quad_variant(is_quad_variant: bool) -> bool {
+    if !is_quad_variant {
+        return false;
+    }
+    static INITIALIZED: std::sync::Once = std::sync::Once::new();
+    INITIALIZED.call_once(refresh_quad_commit_guard);
+    keeps_quad_variant(true, QUAD_COMMIT_LOW.load(Ordering::Relaxed))
+}
 
 fn can_keep_used_resident_with(kept: u64, cap: u64, available_ram: Option<u64>) -> bool {
     kept < cap && available_ram.is_none_or(|avail| avail >= USED_MIN_AVAILABLE_RAM)
@@ -522,15 +568,29 @@ fn note_skip() {
     }
 }
 
-/// Non-blocking pipeline lookup: pushes missing entries to the front of
-/// `requested` when in-world, NEVER blocks and NEVER compiles on the render thread.
-pub(crate) fn try_ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
-    let frame = crate::frame::current();
-    record_ask(p, frame);
-    if p.made.get().is_none() {
-        start_at(p, REQUESTED, in_world());
-    }
-    p.made.get()?.as_ref()
+/// A quad mask variant that is not lasting is never waited for unless
+/// `LARP_QUAD_VARIANT_WAIT=1` ([`quad_variant_waits`]): its draw has the base
+/// pipeline meanwhile (`draw::State::quad_pipeline`). A lasting one (its pixel
+/// program bakes into a target kept across frames) keeps the wait: drawn whole
+/// there, the pixels the mask leaves out would stay.
+fn quad_wait_skips(lasting: bool, is_quad_variant: bool, quad_variant_waits: bool) -> bool {
+    !lasting && is_quad_variant && !quad_variant_waits
+}
+
+/// Whether a draw waits for its quad mask variant (`Pending::quad_of`) being
+/// made, `LARP_QUAD_VARIANT_WAIT=1` (the earlier behaviour). By default it
+/// does not: a variant not made yet is made on workers instead of holding the
+/// title's frame, while `draw::State::quad_pipeline` draws with its base
+/// pipeline meanwhile.
+fn quad_variant_waits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_QUAD_VARIANT_WAIT").as_deref() == Ok("1");
+        if on {
+            tracing::info!("pipelines: draws wait for their quad mask variant being made (LARP_QUAD_VARIANT_WAIT)");
+        }
+        on
+    })
 }
 
 /// The host pipeline if it is made (or waited on per policy); queues it on first use.
@@ -538,10 +598,16 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
     record_ask(p, frame);
     if p.made.get().is_none() {
+        let in_world_now = in_world();
+        if quad_wait_skips(p.lasting(), p.base.is_some(), quad_variant_waits()) {
+            // `quad_mask` variant: `draw::State::quad_pipeline` seamlessly falls
+            // back to the base pipeline while workers compile the variant.
+            start_at(p, REQUESTED, in_world_now);
+            return None;
+        }
         let cull = p.shaders.iter().any(|s| s.cull) && crate::cullfirst::on();
         let graphics = p.graphics.as_deref().or_else(|| p.base.as_ref().and_then(|b| b.graphics.as_deref()));
         let screen_pass = graphics.is_some_and(GraphicsState::screen_pass);
-        let in_world_now = in_world();
         match in_world_wait_policy(p.lasting(), cull, screen_pass, in_world_now, wait_mode()) {
             ReadyWait::SkipAsync => {
                 start_at(p, REQUESTED, true);
@@ -2846,5 +2912,28 @@ mod tests {
         worker.join().unwrap();
         assert!(matches!(p.made.get(), Some(None)));
         assert!(next_made.load(Ordering::Relaxed), "worker did not process its next job");
+    }
+
+    #[test]
+    fn quad_mask_variants_stay_resident_only_while_commit_headroom_holds() {
+        assert!(keeps_quad_variant(true, false));
+        // Low Windows commit headroom or low free RAM pauses quad variant retention.
+        assert!(!keeps_quad_variant(true, true));
+        assert!(!keeps_quad_variant(false, false));
+        assert!(!keeps_quad_variant(false, true));
+    }
+
+    #[test]
+    fn quad_mask_variants_are_not_waited_for_by_default() {
+        // Non-lasting quad_mask variants skip waiting by default.
+        assert!(quad_wait_skips(false, true, false));
+        // A lasting variant (a bake target) always keeps the wait.
+        assert!(!quad_wait_skips(true, true, false));
+        assert!(!quad_wait_skips(true, true, true));
+        // Opting in via `LARP_QUAD_VARIANT_WAIT=1` restores waiting on non-lasting variants.
+        assert!(!quad_wait_skips(false, true, true));
+        // Non-quad pipelines are unchanged.
+        assert!(!quad_wait_skips(false, false, false));
+        assert!(!quad_wait_skips(true, false, false));
     }
 }

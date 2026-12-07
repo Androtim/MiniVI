@@ -624,14 +624,14 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 /// program's variant in place of the program (`Shader::quad_translated`), or a
 /// pixel stage that kills by the mask where it has none, and the sample mask
 /// all enabled (the quad mask takes the pipeline's place). Queued on first use;
-/// never blocks (`make::try_ready`), so an uncompiled variant falls back to
-/// drawing whole (`State::quad_pipeline`).
+/// non-lasting variants never block unless `LARP_QUAD_VARIANT_WAIT=1`, so an
+/// uncompiled variant falls back to drawing whole (`State::quad_pipeline`).
 pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
     }
     let p = pipeline(this);
-    make::try_ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
+    make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
 }
 
 /// Host pipelines queued and not made yet.

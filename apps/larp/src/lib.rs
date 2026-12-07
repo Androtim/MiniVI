@@ -230,17 +230,67 @@ struct RunOptions<'a> {
     console: Option<Console>,
     stream_budget: Option<u64>,
     card_budget: Option<u64>,
+    auto_vram_stream_budget: bool,
     title_args: &'a [String],
 }
 
+fn resolve_run_auto_stream_budget<F>(
+    auto_vram: bool,
+    execute: bool,
+    stream_budget: Option<u64>,
+    adapter_spec: Option<&str>,
+    query_vram: F,
+) -> (Option<u64>, Option<String>)
+where
+    F: FnOnce(Option<&str>) -> Option<(String, u64)>,
+{
+    if !auto_vram || !execute || stream_budget.is_some() {
+        return (stream_budget, None);
+    }
+    let Some((adapter_name, vram_bytes)) = query_vram(adapter_spec) else {
+        return (None, None);
+    };
+    if vram_bytes > play::VRAM_TIER_8GB_MAX_BYTES {
+        return (None, None);
+    }
+    let budget = play::auto_stream_budget_for_vram(vram_bytes);
+    let note = budget.map(|mb| {
+        let vram_gib = vram_bytes as f64 / ((1u64 << 30) as f64);
+        format!(
+            "stream budget  auto-selected --stream-budget {mb} for '{adapter_name}' ({vram_gib:.2} GiB VRAM)"
+        )
+    });
+    (budget, note)
+}
+
 fn execute_run(opts: RunOptions<'_>) -> Result<()> {
+    // First thing on the execute path, before anything that can load a DLL:
+    // `run::menu_choices` below queries NVIDIA's API, and `nvapi64.dll` pulls
+    // in a `winmm.dll` proxy beside the executable as its own dependency. A
+    // proxy or mod reads the process' name once, in its `DllMain`, so
+    // `LARP_HOST_NAME` (see `host_name::apply`) has to be in place by then, or
+    // a patch gated on that name stays off.
+    let host = opts.execute.then(host_name::apply);
     // The start options chosen in the settings menu, where the
     // environment and the command line leave them.
     let (stream_budget, card_budget) =
         run::menu_choices(opts.exe, opts.stream_budget, opts.card_budget);
-    if opts.execute {
-        // Before anything that can pull a mod in (see `host_name::apply`).
-        let host = host_name::apply();
+    let adapter_env = std::env::var("LARP_ADAPTER").ok();
+    let adapter_spec = adapter_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (stream_budget, auto_budget_note) = resolve_run_auto_stream_budget(
+        opts.auto_vram_stream_budget,
+        opts.execute,
+        stream_budget,
+        adapter_spec,
+        play::query_adapter_dedicated_vram,
+    );
+    if let Some(note) = auto_budget_note {
+        larp_core::logging::out_line(&note);
+    }
+    if let Some(host) = host {
         advisor::check();
         mods::load_all(host);
     }
@@ -322,6 +372,7 @@ pub fn run_cli() -> Result<()> {
             console,
             stream_budget,
             card_budget,
+            auto_vram_stream_budget: true,
             title_args: &title_args,
         }),
         Command::Play(args) => {
@@ -335,6 +386,7 @@ pub fn run_cli() -> Result<()> {
                 console: plan.console,
                 stream_budget: plan.stream_budget,
                 card_budget: plan.card_budget,
+                auto_vram_stream_budget: false,
                 title_args: &args.title_args,
             })
         }
@@ -453,6 +505,53 @@ mod tests {
                 .iter()
                 .any(|(name, bytes)| name.ends_with(".dxil") && !bytes.is_empty()),
             "expected compiled .dxil shader replacements to be embedded"
+        );
+    }
+
+    #[test]
+    fn run_auto_stream_budget_caps_8gb_only_without_double_probing_play() {
+        // Non-execute and Play paths never probe DXGI here.
+        assert_eq!(
+            resolve_run_auto_stream_budget(true, false, None, None, |_| {
+                panic!("must not probe when execute=false")
+            }),
+            (None, None)
+        );
+        assert_eq!(
+            resolve_run_auto_stream_budget(false, true, None, None, |_| {
+                panic!("must not double-probe Command::Play")
+            }),
+            (None, None)
+        );
+        // Explicit `Some(0)` (uncapped) and `Some(mb)` bypass probing and stay intact.
+        assert_eq!(
+            resolve_run_auto_stream_budget(true, true, Some(0), None, |_| {
+                panic!("must preserve explicit Some(0)")
+            }),
+            (Some(0), None)
+        );
+        assert_eq!(
+            resolve_run_auto_stream_budget(true, true, Some(3000), None, |_| {
+                panic!("must preserve explicit Some(3000)")
+            }),
+            (Some(3000), None)
+        );
+        // `<= 8.5 GiB` selects the tier budget and formats a startup note.
+        let (budget, note) = resolve_run_auto_stream_budget(true, true, None, Some("RX 6600"), |spec| {
+            assert_eq!(spec, Some("RX 6600"));
+            Some(("AMD Radeon RX 6600".to_owned(), 8u64 << 30))
+        });
+        assert_eq!(budget, Some(2500));
+        assert!(
+            note.as_deref()
+                .is_some_and(|s| s.contains("--stream-budget 2500") && s.contains("AMD Radeon RX 6600"))
+        );
+        // `> 8.5 GiB` leaves `stream_budget` uncapped (`None`).
+        assert_eq!(
+            resolve_run_auto_stream_budget(true, true, None, None, |_| {
+                Some(("RX 7900 XTX".to_owned(), 24u64 << 30))
+            }),
+            (None, None)
         );
     }
 }
