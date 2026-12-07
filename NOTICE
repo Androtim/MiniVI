@@ -516,6 +516,41 @@ Upstream Foundations & Attributions
         occlusion queries, internal layer lists, and PIX captures, with
         `LARP_OPT_SKIP_UNTOUCHED_LISTS` defaulting ON (`crates/larp-gpu/src/{allocators.rs,barriers.rs,cardzones.rs,host.rs,list.rs,perf_flags.rs,query.rs,rt.rs}`).
 
+26. iceboerg00/larp-amd (`750aabb`) & larpcity/larp (PR #2233 / `dc8fb7b`, PR #1723 / `1759379`, `c17045a`, `a703016`, PR #2549)
+    - License: GPL-3.0-or-later
+    - Repositories:
+      * https://github.com/iceboerg00/larp-amd
+      * https://github.com/larpcity/larp
+    - Contributions (`v2.1.0-test.10` shader compiler speedup, AMD Wave64/RX 9000
+      fixes, FSR FG version pin, and Wave32 see-through tiled shadow fix):
+      * `iceboerg00/larp-amd@750aabb`: Wave64 compute retry without early-outs
+        and skips in `emit_forms`, `!host_uses_wave32()` guard in `translate()`,
+        and `[WaveSize(32)]` on four replacement compute shaders
+        (`crates/larp-shader/src/emit/mod.rs`, `shaders/replace/{136986812880cead,6871d6e4b3ac9a10,926c46bab3b86bd6,a10179ab7eda0dc3}.compute.hlsl`).
+      * `larpcity/larp` PR #2233 (`Dr.Jumbled` / `aptenstudio`, `dc8fb7b`):
+        Subset-pruned `Walked` cache in `Lower::live_edges`, `Readers`
+        descriptor/sampler indices, retry-invariant `Fixed` table hoisting,
+        `widen_with` initial `first` reuse, `deep` `without_skips` caching,
+        open-addressed `Bools::unique` + growable `Bools::memo` BDD tables,
+        and `crates/larp-shader/tests/sources.rs` completeness guard
+        (`crates/larp-shader/src/emit/{mod.rs,lower.rs,halves.rs}`,
+        `crates/larp-shader/src/structure.rs`, `crates/larp-shader/tests/sources.rs`).
+      * `larpcity/larp` PR #1723 (`SnakeD`, `1759379`) & `c17045a`: Keep
+        uniform and non-uniform `createHandleFromHeap` index values apart in
+        `Module::merge` (`heap_index_kinds`, `kinds_apart`) while still merging
+        indices of the same kind (`alt_known`, `alt_read`, `alt_joins`) to fix
+        RX 9000 `amdxc64` crashes without DXIL bloat
+        (`crates/larp-shader/src/emit/bitcode/opt.rs`).
+      * `larpcity/larp@a703016` (cherry-picked from `iceboerg00/larp-amd@3bf93ae`):
+        `LARP_FSR_FG_VERSION` FidelityFX frame generation version pinning via
+        `ffxOverrideVersion` with automatic newest-version fallback
+        (`crates/larp-gpu/src/{ffx.rs,fsrfg.rs}`, `docs/environment-variables.md`).
+      * `larpcity/larp` PR #2549 (`janvitos`): `Rule::LanePairs` for
+        see-through tiled shadow compute shaders `0xab5455fc6abb804f`,
+        `0x31d703207b51549a`, and `0x1d44a723bdebbf27`, plus regression test
+        (`crates/larp-shader/src/emit/by_hash/whole.rs`,
+        `crates/larp-shader/tests/by_hash_rules.rs`).
+
 Third-Party Code Included in Source Tree
 ----------------------------------------
 
