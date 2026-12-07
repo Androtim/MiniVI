@@ -333,14 +333,32 @@ extern "system" fn define_shape_loader_hook(load_process: *mut c_void, tag_info:
             std::mem::transmute(*(*(def as *const *const usize)).byte_add(56));
         let mut rect = AlignedRect([0.0; 4]);
         get_bounds(def, &raw mut rect.0, 0.0);
-        if *(load_process.byte_add(952) as *const u32) == 0 {
-            let char_id = u32::from(shape_id);
-            let add_res: unsafe extern "system" fn(*mut c_void, *const u32, *mut c_void) -> i64 =
-                t.fn_at(2);
-            add_res(load_task, &raw const char_id, def);
+        let (res_release, add_ref, rel): (PtrVoidFn, PtrVoidFn, PtrVoidFn) =
+            (t.fn_at(3), t.fn_at(4), t.fn_at(5));
+        let added = *(load_process.byte_add(952) as *const u32) == 0;
+        if !added {
+            res_release(def);
+            rel(loaded_cs);
+            return 0;
         }
+        let char_id = u32::from(shape_id);
+        let add_res: unsafe extern "system" fn(*mut c_void, *const u32, *mut c_void) -> i64 =
+            t.fn_at(2);
+        add_res(load_task, &raw const char_id, def);
         let provider = *(def.byte_add(32) as *const *mut c_void);
-        (t.fn_at::<PtrVoidFn>(3))(def);
+        if !provider.is_null() {
+            add_ref(provider);
+        }
+        res_release(def);
+        if provider.is_null() {
+            rel(loaded_cs);
+            return 0;
+        }
+        if (*(provider.byte_add(8) as *const AtomicI32)).load(Ordering::Acquire) <= 1 {
+            rel(loaded_cs);
+            rel(provider);
+            return 0;
+        }
 
         let mut cs_ptrs = [0usize; 3];
         cs_ptrs[loaded_style as usize] = loaded_cs as usize;
@@ -383,23 +401,25 @@ extern "system" fn define_shape_loader_hook(load_process: *mut c_void, tag_info:
             stream_dtor(alt_ptr);
             cs_ptrs[idx] = cs as usize;
         }
-        if provider.is_null() {
-            let release: PtrVoidFn = t.fn_at(5);
-            for ptr in cs_ptrs.into_iter().filter(|&p| p != 0) {
-                release(ptr as *mut c_void);
-            }
-            return 0;
-        }
-        let tracked = {
+        let (tracked, old_shapes) = {
             let mut icons = ICONS.lock().unwrap_or_else(PoisonError::into_inner);
-            icons.retain(|i| i.provider != provider as usize);
+            let old = icons
+                .iter()
+                .position(|i| i.provider == provider as usize)
+                .map(|p| icons.swap_remove(p).shapes);
             icons.push(TrackedIcon {
                 provider: provider as usize,
                 shapes: cs_ptrs,
                 applied: loaded_style,
             });
-            icons.len()
+            (icons.len(), old)
         };
+        if let Some(shapes) = old_shapes {
+            for ptr in shapes.into_iter().filter(|&p| p != 0) {
+                rel(ptr as *mut c_void);
+            }
+        }
+        rel(provider);
         ICONS_GEN.fetch_add(1, Ordering::Release);
         APPLIED_STYLE.store(u8::MAX, Ordering::Release);
         if !LOGGED_TRACK.swap(true, Ordering::Relaxed) {
@@ -551,7 +571,6 @@ extern "system" fn hal_begin_frame_hook(hal: *mut c_void) -> u8 {
     }
     let epoch = ICONS_GEN.load(Ordering::Acquire);
     let mut to_swap = Vec::new();
-    let mut all_applied = true;
     unsafe {
         let (add_ref, rel, rel_cache, attach): (PtrVoidFn, PtrVoidFn, PtrVoidFn, PtrPtrFn) =
             (t.fn_at(4), t.fn_at(5), t.fn_at(9), t.fn_at(10));
@@ -568,7 +587,6 @@ extern "system" fn hal_begin_frame_hook(hal: *mut c_void) -> u8 {
                 }
                 let new_cs = icon.shapes[want as usize];
                 if new_cs == 0 {
-                    all_applied = false;
                     continue;
                 }
                 let rc = &*((icon.provider + 8) as *const AtomicI32);
@@ -664,7 +682,7 @@ extern "system" fn hal_begin_frame_hook(hal: *mut c_void) -> u8 {
             rel(provider as *mut c_void);
         }
         APPLIED_STYLE.store(
-            if all_applied && ICONS_GEN.load(Ordering::Acquire) == epoch {
+            if ICONS_GEN.load(Ordering::Acquire) == epoch {
                 want as u8
             } else {
                 u8::MAX
