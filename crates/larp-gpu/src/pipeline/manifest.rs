@@ -389,7 +389,16 @@ fn encode(identity: &[u8; IDENTITY], mut entries: Vec<([u8; 16], [u8; 16])>) -> 
 /// whole: the file under `path` is always a whole one.
 fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = path.with_file_name(format!("warm-manifest-v1.{}.tmp", std::process::id()));
-    let written = File::create(&tmp)
+    let create_tmp = || match File::create(&tmp) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            File::create(&tmp)
+        }
+        other => other,
+    };
+    let written = create_tmp()
         .and_then(|mut file| {
             file.write_all(bytes)?;
             file.sync_data()
@@ -746,16 +755,16 @@ mod tests {
         twice.extend_from_slice(&name(9));
         assert_eq!(decode(&twice, &identity).unwrap().get(&name(3)), Some(&name(9)));
 
-        // Written whole and read back.
+        // Written whole (creating missing parent directories on cold cache) and read back.
         let nonce = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos();
         let dir = std::env::temp_dir().join(format!("larp-manifest-test-{}-{nonce}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(FILE);
+        let nested = dir.join("cold").join("cache");
+        let path = nested.join(FILE);
         write_whole(&path, &bytes).unwrap();
         write_whole(&path, &twice).unwrap();
         assert_eq!(read_capped(&path, MAX_MANIFEST_BYTES).unwrap(), twice);
         assert!(read_capped(&path, (twice.len() - 1) as u64).is_err(), "oversize manifest rejected");
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file left");
+        assert_eq!(std::fs::read_dir(&nested).unwrap().count(), 1, "no temporary file left");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

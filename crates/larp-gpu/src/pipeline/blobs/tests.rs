@@ -425,3 +425,40 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
 }
+
+#[test]
+fn unless_on_disk_resets_warming_state_if_make_panics() {
+    let scratch = Scratch::new();
+    let probe = disk(&scratch.0, A);
+    write(probe.entries.as_deref().unwrap(), PSO, BLOB_A, false);
+    drop(probe);
+
+    let store = disk(&scratch.0, A);
+    assert!(store.on_disk(PSO));
+
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        unless_on_disk(true, || -> () {
+            WARMING.set((true, true));
+            panic!("boom during host pipeline creation");
+        });
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(WARMING.get(), (false, false));
+    assert!(!passed_over());
+
+    // A subsequent direct host() / pipeline_in() call without unless_on_disk
+    // (such as a Warm::Skip concurrent-ask remake) must NOT be treated as warming.
+    let direct = pipeline_in(
+        Some(&store),
+        PSO,
+        "graphics",
+        |cached| {
+            assert_eq!(cached, Some(BLOB_A));
+            Ok(Arc::<[u8]>::from(BLOB_A))
+        },
+        |pso| Ok(pso.clone()),
+    );
+    assert_eq!(&*direct.unwrap(), BLOB_A);
+    assert!(!passed_over());
+    assert_eq!(WARMING.get(), (false, false));
+}
