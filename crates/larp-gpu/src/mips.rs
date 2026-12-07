@@ -1815,8 +1815,17 @@ pub(crate) fn submission() {
 }
 
 /// An explicit launch limit takes precedence over the target-based ceiling.
+/// For `< 11 GiB` targets (e.g., 10-12 GB cards after margin deduction), uses
+/// a conservative `target / 32` clamped to `128..256 MiB`; `>= 11 GiB` keeps
+/// `target / 24` clamped to `128..512 MiB`.
 fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
-    cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
+    cap.unwrap_or_else(|| {
+        if target < (11 << 30) {
+            (target / 32).clamp(128 << 20, 256 << 20)
+        } else {
+            (target / 24).clamp(128 << 20, 512 << 20)
+        }
+    })
 }
 
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
@@ -1838,7 +1847,11 @@ mod kept_cap_tests {
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
         assert_eq!(kept_limit(0, None), 128 << 20);
-        assert_eq!(kept_limit(7680 << 20, None), 320 << 20);
+        // Under 11 GiB targets: target / 32 clamped to 128..256 MiB.
+        assert_eq!(kept_limit(7680 << 20, None), 240 << 20);
+        assert_eq!(kept_limit((11 << 30) - 1, None), 256 << 20);
+        // At and above 11 GiB targets: target / 24 clamped to 128..512 MiB.
+        assert_eq!(kept_limit(11 << 30, None), (11 << 30) / 24);
         assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
         assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
         assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);

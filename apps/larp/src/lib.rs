@@ -126,10 +126,10 @@ enum Command {
         #[arg(long, value_enum)]
         console: Option<Console>,
         /// The title's budget for streamed memory (texture levels and
-        /// geometry) in MB, in place of the one it sets for the console it
-        /// sees: for a card with less memory than that console. Lower
-        /// only; the title drops levels to fit.
-        #[arg(long, value_name = "MB")]
+        /// geometry) in MB (or `title`/`off`/`0` to keep the title's own), in
+        /// place of the one it sets for the console it sees: for a card with
+        /// less memory than that console. Lower only; the title drops levels to fit.
+        #[arg(long, value_name = "MB|title|off", value_parser = parse_cli_stream_budget_mb)]
         stream_budget: Option<u64>,
         /// The budget of the card's memory the layer goes by, in MB, in
         /// place of the system's where it is lower: for a card other
@@ -216,6 +216,25 @@ enum Unimplemented {
     Zero,
 }
 
+pub(crate) const MAX_BUDGET_MB: u64 = 1_048_576;
+
+pub(crate) fn parse_cli_stream_budget_mb(value: &str) -> Result<u64, String> {
+    let trimmed = value.trim();
+    if matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "0" | "off" | "none" | "unlimited" | "uncapped" | "title"
+    ) {
+        return Ok(0);
+    }
+    let mb = trimmed.parse::<u64>().map_err(|_| {
+        format!("stream budget must be 0..={MAX_BUDGET_MB}, 'title', or 'off'")
+    })?;
+    if mb > MAX_BUDGET_MB {
+        return Err(format!("stream budget must be 0..={MAX_BUDGET_MB}"));
+    }
+    Ok(mb)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub(crate) enum Console {
     SeriesX,
@@ -231,12 +250,14 @@ struct RunOptions<'a> {
     stream_budget: Option<u64>,
     card_budget: Option<u64>,
     auto_vram_stream_budget: bool,
+    play_auto_stream_budget: bool,
     title_args: &'a [String],
 }
 
 fn resolve_run_auto_stream_budget<F>(
     auto_vram: bool,
     execute: bool,
+    hw_rt_enabled: bool,
     stream_budget: Option<u64>,
     adapter_spec: Option<&str>,
     query_vram: F,
@@ -250,39 +271,80 @@ where
     let Some((adapter_name, vram_bytes)) = query_vram(adapter_spec) else {
         return (None, None);
     };
-    if vram_bytes > play::VRAM_TIER_8GB_MAX_BYTES {
+    if vram_bytes > play::VRAM_TIER_12GB_MAX_BYTES {
         return (None, None);
     }
-    let budget = play::auto_stream_budget_for_vram(vram_bytes);
+    let budget = play::auto_stream_budget_for_vram_rt(vram_bytes, hw_rt_enabled);
     let note = budget.map(|mb| {
         let vram_gib = vram_bytes as f64 / ((1u64 << 30) as f64);
+        let rt_label = if hw_rt_enabled { "RT on" } else { "RT off" };
         format!(
-            "stream budget  auto-selected --stream-budget {mb} for '{adapter_name}' ({vram_gib:.2} GiB VRAM)"
+            "stream budget  auto-selected --stream-budget {mb} for '{adapter_name}' ({vram_gib:.2} GiB VRAM, {rt_label})"
         )
     });
     (budget, note)
 }
 
 fn execute_run(opts: RunOptions<'_>) -> Result<()> {
-    // First thing on the execute path, before anything that can load a DLL:
-    // `run::menu_choices` below queries NVIDIA's API, and `nvapi64.dll` pulls
-    // in a `winmm.dll` proxy beside the executable as its own dependency. A
-    // proxy or mod reads the process' name once, in its `DllMain`, so
-    // `LARP_HOST_NAME` (see `host_name::apply`) has to be in place by then, or
-    // a patch gated on that name stays off.
+    // Capture the real profile name, then apply the mod alias before querying
+    // the driver. Loading `nvapi64.dll` can pull in a `winmm.dll` proxy beside
+    // the executable as its own dependency. A proxy or mod reads the process'
+    // name once, in its `DllMain`, so `LARP_HOST_NAME` (see `host_name::apply`)
+    // has to be in place by then, or a patch gated on that name stays off.
+    #[cfg(windows)]
+    let own = nvprofile::own_name();
+    #[cfg(not(windows))]
+    let own = "MiniXS.exe".to_owned();
     let host = opts.execute.then(host_name::apply);
+    #[cfg(windows)]
+    let heap = nvprofile::query_heap_mb(&own);
+    #[cfg(not(windows))]
+    let heap = None;
+    larp_hle::settings::shader_heap_is(heap);
     // The start options chosen in the settings menu, where the
     // environment and the command line leave them.
-    let (stream_budget, card_budget) =
-        run::menu_choices(opts.exe, opts.stream_budget, opts.card_budget);
+    let cli_or_explicit_stream = if opts.play_auto_stream_budget {
+        None
+    } else {
+        opts.stream_budget
+    };
+    let (menu_stream_budget, card_budget) =
+        run::menu_choices(opts.exe, cli_or_explicit_stream, opts.card_budget);
+    let (stream_budget, menu_overrode_play_auto) = if opts.play_auto_stream_budget {
+        match menu_stream_budget {
+            Some(explicit) => (Some(explicit), true),
+            None => (opts.stream_budget, false),
+        }
+    } else {
+        (menu_stream_budget, false)
+    };
+    if menu_overrode_play_auto {
+        larp_hle::pager::mark_budget_auto(false);
+        if let Some(mb) = stream_budget {
+            let label = if mb == 0 {
+                "uncapped (title)".to_owned()
+            } else {
+                format!("{mb} MB")
+            };
+            larp_core::logging::out_line(&format!(
+                "stream budget  settings override auto-selected budget: {label}"
+            ));
+        }
+    }
     let adapter_env = std::env::var("LARP_ADAPTER").ok();
     let adapter_spec = adapter_env
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let hw_rt_enabled = std::env::var("LARP_HW_RT")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+        != Some("0");
     let (stream_budget, auto_budget_note) = resolve_run_auto_stream_budget(
         opts.auto_vram_stream_budget,
         opts.execute,
+        hw_rt_enabled,
         stream_budget,
         adapter_spec,
         play::query_adapter_dedicated_vram,
@@ -294,7 +356,7 @@ fn execute_run(opts: RunOptions<'_>) -> Result<()> {
         larp_core::logging::out_line(&note);
     }
     if let Some(host) = host {
-        advisor::check();
+        advisor::check(&own, heap);
         mods::load_all(host);
     }
     run::run(
@@ -376,6 +438,7 @@ pub fn run_cli() -> Result<()> {
             stream_budget,
             card_budget,
             auto_vram_stream_budget: true,
+            play_auto_stream_budget: false,
             title_args: &title_args,
         }),
         Command::Play(args) => {
@@ -390,6 +453,7 @@ pub fn run_cli() -> Result<()> {
                 stream_budget: plan.stream_budget,
                 card_budget: plan.card_budget,
                 auto_vram_stream_budget: false,
+                play_auto_stream_budget: plan.auto_stream_budget,
                 title_args: &args.title_args,
             })
         }
@@ -403,10 +467,7 @@ pub fn run_cli() -> Result<()> {
         Command::ZipLogs => ziplogs::run(),
         #[cfg(windows)]
         Command::NvProfile { mb, remove, exes } => {
-            let own = std::env::current_exe()
-                .ok()
-                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
-            let names = nvprofile::exe_names(own.as_deref(), &exes);
+            let names = nvprofile::exe_names(Some(&nvprofile::own_name()), &exes);
             if remove {
                 nvprofile::remove()
             } else if let Some(mb) = mb {
@@ -512,49 +573,105 @@ mod tests {
     }
 
     #[test]
-    fn run_auto_stream_budget_caps_8gb_only_without_double_probing_play() {
+    fn run_auto_stream_budget_caps_up_to_12gb_rt_aware_without_double_probing_play() {
         // Non-execute and Play paths never probe DXGI here.
         assert_eq!(
-            resolve_run_auto_stream_budget(true, false, None, None, |_| {
+            resolve_run_auto_stream_budget(true, false, true, None, None, |_| {
                 panic!("must not probe when execute=false")
             }),
             (None, None)
         );
         assert_eq!(
-            resolve_run_auto_stream_budget(false, true, None, None, |_| {
+            resolve_run_auto_stream_budget(false, true, true, None, None, |_| {
                 panic!("must not double-probe Command::Play")
             }),
             (None, None)
         );
         // Explicit `Some(0)` (uncapped) and `Some(mb)` bypass probing and stay intact.
         assert_eq!(
-            resolve_run_auto_stream_budget(true, true, Some(0), None, |_| {
+            resolve_run_auto_stream_budget(true, true, true, Some(0), None, |_| {
                 panic!("must preserve explicit Some(0)")
             }),
             (Some(0), None)
         );
         assert_eq!(
-            resolve_run_auto_stream_budget(true, true, Some(3000), None, |_| {
+            resolve_run_auto_stream_budget(true, true, true, Some(3000), None, |_| {
                 panic!("must preserve explicit Some(3000)")
             }),
             (Some(3000), None)
         );
-        // `<= 8.5 GiB` selects the tier budget and formats a startup note.
-        let (budget, note) = resolve_run_auto_stream_budget(true, true, None, Some("RX 6600"), |spec| {
-            assert_eq!(spec, Some("RX 6600"));
-            Some(("AMD Radeon RX 6600".to_owned(), 8u64 << 30))
-        });
+        // `<= 6.5 GiB` selects 1536 MiB (RT on and off).
+        assert_eq!(
+            resolve_run_auto_stream_budget(true, true, true, None, None, |_| {
+                Some(("RTX 4050 6GB".to_owned(), 6u64 << 30))
+            })
+            .0,
+            Some(1536)
+        );
+        assert_eq!(
+            resolve_run_auto_stream_budget(true, true, false, None, None, |_| {
+                Some(("RTX 4050 6GB".to_owned(), 6u64 << 30))
+            })
+            .0,
+            Some(1536)
+        );
+        // `<= 8.5 GiB` selects 2500 MiB and formats a startup note.
+        let (budget, note) =
+            resolve_run_auto_stream_budget(true, true, true, None, Some("RX 6600"), |spec| {
+                assert_eq!(spec, Some("RX 6600"));
+                Some(("AMD Radeon RX 6600".to_owned(), 8u64 << 30))
+            });
         assert_eq!(budget, Some(2500));
         assert!(
             note.as_deref()
                 .is_some_and(|s| s.contains("--stream-budget 2500") && s.contains("AMD Radeon RX 6600"))
         );
-        // `> 8.5 GiB` leaves `stream_budget` uncapped (`None`).
+        // `<= 10.5 GiB` selects 2600 (RT on) / 3000 (RT off).
         assert_eq!(
-            resolve_run_auto_stream_budget(true, true, None, None, |_| {
+            resolve_run_auto_stream_budget(true, true, true, None, None, |_| {
+                Some(("RTX 3080 10GB".to_owned(), 10u64 << 30))
+            })
+            .0,
+            Some(2600)
+        );
+        assert_eq!(
+            resolve_run_auto_stream_budget(true, true, false, None, None, |_| {
+                Some(("RTX 3080 10GB".to_owned(), 10u64 << 30))
+            })
+            .0,
+            Some(3000)
+        );
+        // `<= 12.5 GiB` selects 3000 (RT on) / 3500 (RT off).
+        let (budget_12_on, note_12_on) =
+            resolve_run_auto_stream_budget(true, true, true, None, None, |_| {
+                Some(("RTX 3080 Ti 12GB".to_owned(), 12u64 << 30))
+            });
+        assert_eq!(budget_12_on, Some(3000));
+        assert!(
+            note_12_on
+                .as_deref()
+                .is_some_and(|s| s.contains("--stream-budget 3000") && s.contains("RT on"))
+        );
+        let (budget_12_off, note_12_off) =
+            resolve_run_auto_stream_budget(true, true, false, None, None, |_| {
+                Some(("RTX 3080 Ti 12GB".to_owned(), 12u64 << 30))
+            });
+        assert_eq!(budget_12_off, Some(3500));
+        assert!(
+            note_12_off
+                .as_deref()
+                .is_some_and(|s| s.contains("--stream-budget 3500") && s.contains("RT off"))
+        );
+        // `> 12.5 GiB` leaves `stream_budget` uncapped (`None`).
+        assert_eq!(
+            resolve_run_auto_stream_budget(true, true, true, None, None, |_| {
                 Some(("RX 7900 XTX".to_owned(), 24u64 << 30))
             }),
             (None, None)
         );
+        // `run --stream-budget title` parses as `Some(0)` (explicit uncapped).
+        let parsed = Cli::try_parse_from(["MiniXS", "run", "title.exe", "--stream-budget", "title"])
+            .expect("parse --stream-budget title");
+        assert!(matches!(parsed.command, Command::Run { stream_budget: Some(0), .. }));
     }
 }

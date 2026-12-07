@@ -40,7 +40,7 @@ use super::host::{GraphicsState, HostPipeline};
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
-    pub(crate) graphics: Option<Box<GraphicsState>>,
+    pub(crate) graphics: Option<Arc<GraphicsState>>,
     queue_state: AtomicU8,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state).
@@ -73,8 +73,25 @@ unsafe impl Send for Pending {}
 unsafe impl Sync for Pending {}
 
 impl Pending {
-    pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
+    pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Arc<GraphicsState>>) -> Pending {
         let key = key_of_hashed(shaders.iter().map(|s| (s.stage, s.hash.as_str())), graphics.as_deref());
+        Self::with_key(shaders, graphics, key)
+    }
+
+    pub(crate) fn new_described(
+        shaders: Vec<Arc<Shader>>,
+        graphics: Option<Arc<GraphicsState>>,
+        described: &str,
+    ) -> Pending {
+        let key = key_of_described(shaders.iter().map(|s| (s.stage, s.hash.as_str())), described);
+        Self::with_key(shaders, graphics, key)
+    }
+
+    fn with_key(
+        shaders: Vec<Arc<Shader>>,
+        graphics: Option<Arc<GraphicsState>>,
+        key: String,
+    ) -> Pending {
         Pending {
             shaders,
             graphics,
@@ -176,7 +193,10 @@ impl Pending {
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
         let unasked = self.asked.load(Ordering::Relaxed) == u64::MAX;
-        // A quad mask variant is kept once made, under the commit/RAM guard:
+        if !self.computes() && (self.base.is_some() || self.used.load(Ordering::Relaxed)) {
+            ensure_drawn_guards_sampled();
+        }
+        // A quad mask variant is kept once made, under the commit/RAM/VRAM guards:
         // runs list a few hundred (`super::created::note_quad`) and make them
         // while the title is held; released there, each was made again at its
         // first draw and drawn whole with its base pipeline until then, which
@@ -208,13 +228,14 @@ impl Pending {
             made = host();
         }
         let compute = made.is_some() && self.computes();
+        let mut reserved_used = false;
         let keep = made.is_none() || compute || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
-            if asked
-                || keep_quad
-                || (self.used.load(Ordering::Relaxed) && reserve_used_resident_slot())
-            {
+            if asked || keep_quad {
+                true
+            } else if self.used.load(Ordering::Relaxed) && reserve_used_resident_slot() {
+                reserved_used = true;
                 true
             } else {
                 self.warmed.store(true, Ordering::Relaxed);
@@ -225,8 +246,11 @@ impl Pending {
         if keep {
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             let prev = kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
-            if keep_quad && made.is_some() && (prev + 1).is_multiple_of(QUAD_COMMIT_CHECK_STRIDE) {
-                refresh_quad_commit_guard();
+            if (keep_quad || reserved_used)
+                && made.is_some()
+                && (prev + 1).is_multiple_of(QUAD_COMMIT_CHECK_STRIDE)
+            {
+                refresh_drawn_guards();
             }
             let _ = self.made.set(made);
         } else {
@@ -275,6 +299,21 @@ impl Pending {
             .collect();
         named.join(", ")
     }
+}
+
+/// What identifies a title pipeline across runs: its shaders, by stage and
+/// container hash, and a preformatted `GraphicsState::describe()` string.
+pub(crate) fn key_of_described<'a>(
+    shaders: impl Iterator<Item = (&'a str, &'a str)>,
+    described: &str,
+) -> String {
+    let mut key = blake3::Hasher::new();
+    for (stage, hash) in shaders {
+        key.update(stage.as_bytes());
+        key.update(hash.as_bytes());
+    }
+    key.update(described.as_bytes());
+    key.finalize().to_hex()[..32].to_owned()
 }
 
 /// What identifies a title pipeline across runs: its shaders, by stage and
@@ -383,6 +422,9 @@ const USED_MIN_AVAILABLE_RAM: u64 = 2 << 30;
 const QUAD_MIN_COMMIT_HEADROOM: u64 = 4 << 30;
 const QUAD_COMMIT_CHECK_STRIDE: u64 = 64;
 static QUAD_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
+/// Set for the rest of the launch once the card's memory was seen at its
+/// target while used pipelines or quad mask variants were being kept.
+static DRAWN_VRAM_LOW: AtomicBool = AtomicBool::new(false);
 
 fn refresh_quad_commit_guard() {
     let headroom = crate::host::commit_headroom();
@@ -398,35 +440,153 @@ fn refresh_quad_commit_guard() {
     }
 }
 
-/// Whether a quad mask variant is kept resident once made: yes, unless the
-/// Windows commit headroom fell below the guard floor ([`refresh_quad_commit_guard`]).
-fn keeps_quad_variant(is_quad_variant: bool, commit_low: bool) -> bool {
-    is_quad_variant && !commit_low
+/// Whether the card's memory in use has reached or exceeded the layer's target
+/// (`crate::cardmem::Figures::target`: the budget less a sixteenth of it,
+/// at least 256 MiB).
+fn drawn_vram_pressure(used: u64, target: u64) -> bool {
+    used >= target
+}
+
+/// Evaluates the VRAM guard from a `cardmem::figures()` sample.
+/// Fails open (`false`) when figures are unavailable or report a zero budget,
+/// matching `cardmem::may_grow`.
+fn drawn_vram_guard_trips(figures: Option<crate::cardmem::Figures>) -> bool {
+    figures.is_some_and(|f| f.budget != 0 && drawn_vram_pressure(f.used, f.target()))
+}
+
+/// Samples card memory (`crate::cardmem::figures`, held per frame and at most
+/// 50 ms while none begins): never per pipeline nor under [`QUEUE`], only at
+/// startup, every [`QUAD_COMMIT_CHECK_STRIDE`] kept pipelines, and from the
+/// progress thread while a batch is being made.
+fn refresh_drawn_vram_guard() {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    static UNKNOWN_WARNED: AtomicBool = AtomicBool::new(false);
+    if DRAWN_VRAM_LOW.load(Ordering::Relaxed) {
+        return;
+    }
+    let figures = crate::cardmem::figures();
+    match figures.filter(|f| f.budget != 0) {
+        Some(f) => {
+            if drawn_vram_guard_trips(Some(f)) {
+                DRAWN_VRAM_LOW.store(true, Ordering::Relaxed);
+                if !WARNED.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        used_mib = f.used >> 20,
+                        budget_mib = f.budget >> 20,
+                        target_mib = f.target() >> 20,
+                        held = KEPT_USED_RESIDENT.load(Ordering::Relaxed),
+                        "pipelines: the card's memory reached the layer's target; pausing used-pipeline and quad mask variant retention for the rest of this launch (those held stay)"
+                    );
+                }
+            }
+        }
+        None => {
+            if !UNKNOWN_WARNED.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    "pipelines: the card's memory could not be read; used-pipeline and quad mask variant retention continues without a VRAM guard until figures are available"
+                );
+            }
+        }
+    }
+}
+
+/// Both guards of used-pipeline and quad mask variant retention:
+/// Windows commit/RAM and the card's memory.
+fn refresh_drawn_guards() {
+    refresh_quad_commit_guard();
+    refresh_drawn_vram_guard();
+}
+
+/// Samples both memory guards once at startup before any residency decision
+/// reads them. Must not be called under [`QUEUE`].
+fn ensure_drawn_guards_sampled() {
+    static SAMPLED: std::sync::Once = std::sync::Once::new();
+    SAMPLED.call_once(refresh_drawn_guards);
+}
+
+/// `LARP_DRAWN_PIPELINE_LIMIT`: how many previously-used graphics pipelines
+/// are kept resident during warmup with nothing in this run asking for them.
+/// Unset, empty, `default`, `unlimited` or `none`: [`USED_RESIDENT_CAP`]
+/// (`5120`); `0`: none; `N`: at most `N`.
+fn parse_drawn_pipeline_limit(value: Option<&str>) -> Result<Option<u64>, String> {
+    let Some(v) = value.map(str::trim) else {
+        return Ok(None);
+    };
+    if v.is_empty()
+        || ["default", "unlimited", "none"]
+            .iter()
+            .any(|w| v.eq_ignore_ascii_case(w))
+    {
+        return Ok(None);
+    }
+    v.parse::<u64>().map(Some).map_err(|_| v.to_owned())
+}
+
+fn used_resident_cap() -> u64 {
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let raw = std::env::var("LARP_DRAWN_PIPELINE_LIMIT").ok();
+        match parse_drawn_pipeline_limit(raw.as_deref()) {
+            Ok(Some(limit)) => limit,
+            Ok(None) => USED_RESIDENT_CAP,
+            Err(bad) => {
+                tracing::warn!(
+                    value = %bad,
+                    default = USED_RESIDENT_CAP,
+                    "pipelines: LARP_DRAWN_PIPELINE_LIMIT is not a count; using default cap"
+                );
+                USED_RESIDENT_CAP
+            }
+        }
+    })
+}
+
+/// Whether a quad mask variant is kept resident once made: yes, unless
+/// Windows commit headroom fell below the guard floor
+/// ([`refresh_quad_commit_guard`]) or the card's memory reached the layer's
+/// target ([`refresh_drawn_vram_guard`]).
+fn keeps_quad_variant(is_quad_variant: bool, commit_low: bool, vram_low: bool) -> bool {
+    is_quad_variant && !commit_low && !vram_low
 }
 
 fn can_keep_quad_variant(is_quad_variant: bool) -> bool {
     if !is_quad_variant {
         return false;
     }
-    static INITIALIZED: std::sync::Once = std::sync::Once::new();
-    INITIALIZED.call_once(refresh_quad_commit_guard);
-    keeps_quad_variant(true, QUAD_COMMIT_LOW.load(Ordering::Relaxed))
-}
-
-fn can_keep_used_resident_with(kept: u64, cap: u64, available_ram: Option<u64>) -> bool {
-    kept < cap && available_ram.is_none_or(|avail| avail >= USED_MIN_AVAILABLE_RAM)
-}
-
-fn can_keep_used_resident() -> bool {
-    can_keep_used_resident_with(
-        KEPT_USED_RESIDENT.load(Ordering::Relaxed),
-        USED_RESIDENT_CAP,
-        crate::host::available_physical_ram(),
+    ensure_drawn_guards_sampled();
+    keeps_quad_variant(
+        true,
+        QUAD_COMMIT_LOW.load(Ordering::Relaxed),
+        DRAWN_VRAM_LOW.load(Ordering::Relaxed),
     )
 }
 
-fn reserve_used_resident_with(counter: &AtomicU64, cap: u64, available_ram: Option<u64>) -> bool {
-    if available_ram.is_some_and(|avail| avail < USED_MIN_AVAILABLE_RAM) {
+fn can_keep_used_resident_with(
+    kept: u64,
+    cap: u64,
+    available_ram: Option<u64>,
+    vram_low: bool,
+) -> bool {
+    !vram_low && kept < cap && available_ram.is_none_or(|avail| avail >= USED_MIN_AVAILABLE_RAM)
+}
+
+fn can_keep_used_resident() -> bool {
+    ensure_drawn_guards_sampled();
+    can_keep_used_resident_with(
+        KEPT_USED_RESIDENT.load(Ordering::Relaxed),
+        used_resident_cap(),
+        crate::host::available_physical_ram(),
+        DRAWN_VRAM_LOW.load(Ordering::Relaxed),
+    )
+}
+
+fn reserve_used_resident_with(
+    counter: &AtomicU64,
+    cap: u64,
+    available_ram: Option<u64>,
+    vram_low: bool,
+) -> bool {
+    if vram_low || available_ram.is_some_and(|avail| avail < USED_MIN_AVAILABLE_RAM) {
         return false;
     }
     let mut cur = counter.load(Ordering::Relaxed);
@@ -441,11 +601,14 @@ fn reserve_used_resident_with(counter: &AtomicU64, cap: u64, available_ram: Opti
     }
 }
 
+/// Reserves a used-resident slot under [`QUEUE`] using only cached/lock-free
+/// guard state (`DRAWN_VRAM_LOW` + `available_physical_ram()`).
 fn reserve_used_resident_slot() -> bool {
     reserve_used_resident_with(
         &KEPT_USED_RESIDENT,
-        USED_RESIDENT_CAP,
+        used_resident_cap(),
         crate::host::available_physical_ram(),
+        DRAWN_VRAM_LOW.load(Ordering::Relaxed),
     )
 }
 
@@ -1255,6 +1418,24 @@ fn flush_listed_batch(
     }
 }
 
+fn pending_from_listed<'a>(
+    listed: &super::created::Listed<'a>,
+    states: &mut super::created::GraphicsStates<'a>,
+    stored: &mut super::created::ListedShaders<'_>,
+) -> Result<(Pending, bool), String> {
+    let is_compute = matches!(listed.shaders(), [("compute", _)]);
+    let (graphics, described) = listed.graphics_cached(states);
+    let shaders: Option<Vec<Arc<Shader>>> = listed
+        .shaders()
+        .iter()
+        .map(|&(stage, hash)| stored.resolve(stage, hash))
+        .collect();
+    let Some(shaders) = shaders else {
+        return Err(listed.key_with(described));
+    };
+    Ok((Pending::new_described(shaders, graphics, described), is_compute))
+}
+
 fn listed() {
     {
         let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1271,74 +1452,48 @@ fn listed() {
         let began = Instant::now();
         let catalog = super::created::load_startup_catalog_with_whole();
         let mut stored = super::created::ListedShaders::new(&catalog.shader_bytes);
+        let mut states = super::created::GraphicsStates::default();
         let has_workers = workers();
-        let mut disk_keys = std::collections::HashSet::with_capacity(catalog.list.len());
-        let [mut queued, mut variants, mut without_shader] = [0u64; 3];
+        let mut disk_keys = std::collections::HashSet::new();
+        let [mut listed_total, mut queued, mut variants, mut without_shader] = [0u64; 4];
 
-        let mut compute_indices = Vec::new();
-        let mut graphics_indices = Vec::new();
-        for (idx, listed) in catalog.list.iter().enumerate() {
-            if matches!(listed.shaders.as_slice(), [("compute", _)]) {
-                compute_indices.push(idx);
-            } else {
-                graphics_indices.push(idx);
-            }
-        }
-
-        // Order: compute first, then previously-used graphics PSOs (in `used-pipelines.txt`),
-        // then remaining warmup graphics PSOs.
+        // Order: compute first (streamed directly into batches so workers start
+        // compiling immediately), then previously-used graphics PSOs (in
+        // `used-pipelines.txt`), then remaining warmup graphics PSOs.
         let mut used_graphics = Vec::new();
         let mut other_graphics = Vec::new();
         let mut batch = Vec::with_capacity(LISTED_BATCH);
 
-        let resolve_listed = |idx: usize,
-                              stored: &mut super::created::ListedShaders<'_>,
-                              disk_keys: &mut std::collections::HashSet<String>,
-                              without_shader: &mut u64|
-         -> Option<(Pending, bool, bool)> {
-            let listed = &catalog.list[idx];
-            let shaders: Option<Vec<Arc<Shader>>> = listed
-                .shaders
-                .iter()
-                .map(|(stage, hash)| stored.resolve(stage, hash))
-                .collect();
-            let Some(shaders) = shaders else {
-                disk_keys.insert(listed.key());
-                *without_shader += 1;
-                return None;
-            };
-            let p_new = Pending::new(shaders, listed.graphics());
-            disk_keys.insert(p_new.key.clone());
-            let want_quad = p_new.graphics.is_some() && catalog.quads.contains(&p_new.key);
-            let is_used = catalog.used.contains(&p_new.key) || super::created::is_seeded_used(&p_new.key);
-            Some((p_new, is_used, want_quad))
-        };
-
-        'compute: for &idx in &compute_indices {
+        let whole = super::created::visit_listed(&catalog.list_bytes, |listed| {
             if SHUTDOWN.load(Ordering::Acquire) {
-                break 'compute;
+                return;
             }
-            if let Some(item) = resolve_listed(idx, &mut stored, &mut disk_keys, &mut without_shader) {
-                batch.push(item);
+            listed_total += 1;
+            let (p_new, is_compute) = match pending_from_listed(&listed, &mut states, &mut stored) {
+                Ok(built) => built,
+                Err(missing_key) => {
+                    disk_keys.insert(missing_key);
+                    without_shader += 1;
+                    return;
+                }
+            };
+            disk_keys.insert(p_new.key.clone());
+            let want_quad = !is_compute && p_new.graphics.is_some() && catalog.quads.contains(&p_new.key);
+            let is_used = catalog.used.contains(&p_new.key) || super::created::is_seeded_used(&p_new.key);
+            if is_compute {
+                batch.push((p_new, is_used, want_quad));
                 if batch.len() >= LISTED_BATCH {
                     flush_listed_batch(&mut batch, &catalog.used, has_workers, &mut queued, &mut variants);
                 }
+            } else if is_used {
+                used_graphics.push((p_new, true, want_quad));
+            } else {
+                other_graphics.push((p_new, false, want_quad));
             }
-        }
+        });
+        drop(states);
+        drop(catalog.list_bytes);
         flush_listed_batch(&mut batch, &catalog.used, has_workers, &mut queued, &mut variants);
-
-        'gfx_split: for &idx in &graphics_indices {
-            if SHUTDOWN.load(Ordering::Acquire) {
-                break 'gfx_split;
-            }
-            if let Some(item) = resolve_listed(idx, &mut stored, &mut disk_keys, &mut without_shader) {
-                if item.1 {
-                    used_graphics.push(item);
-                } else {
-                    other_graphics.push(item);
-                }
-            }
-        }
 
         for list in [&mut used_graphics, &mut other_graphics] {
             for item in list.drain(..) {
@@ -1360,7 +1515,7 @@ fn listed() {
             drop(catalog.shader_bytes);
             super::created::seed_disk(
                 disk_keys,
-                catalog.whole,
+                whole,
                 shader_hashes,
                 shaders_whole,
                 catalog.quads,
@@ -1369,7 +1524,7 @@ fn listed() {
         }
 
         tracing::info!(
-            listed = catalog.list.len(),
+            listed = listed_total,
             queued,
             quad_mask_variants = variants,
             without_a_stored_shader = without_shader,
@@ -1682,6 +1837,12 @@ fn progress() {
             }
             let now = Instant::now();
             let waiting = WAITING.load(Ordering::Relaxed);
+            // Sample the card's memory while a batch is being made (every 250 ms;
+            // the look is per frame), so a warmup that fills it stops preloading
+            // used pipelines and quad mask variants within a quarter of a second.
+            if waiting > 0 {
+                refresh_drawn_vram_guard();
+            }
             let finished_total = FINISHED.load(Ordering::Relaxed);
             let hits_total = super::blobs::cached_hits();
             let misses_total = super::blobs::cache_misses();
@@ -2419,15 +2580,18 @@ mod tests {
     #[test]
     fn used_resident_cap_and_ram_guard_bound_warmup_retention() {
         let count = AtomicU64::new(5118);
-        assert!(can_keep_used_resident_with(5118, 5120, Some(3 << 30)));
-        assert!(!can_keep_used_resident_with(5118, 5120, Some(1 << 30)));
-        assert!(reserve_used_resident_with(&count, 5120, Some(3 << 30)));
+        assert!(can_keep_used_resident_with(5118, 5120, Some(3 << 30), false));
+        assert!(!can_keep_used_resident_with(5118, 5120, Some(3 << 30), true));
+        assert!(!can_keep_used_resident_with(5118, 5120, Some(1 << 30), false));
+        assert!(reserve_used_resident_with(&count, 5120, Some(3 << 30), false));
         assert_eq!(count.load(Ordering::Relaxed), 5119);
-        assert!(!reserve_used_resident_with(&count, 5120, Some(1 << 30)));
+        assert!(!reserve_used_resident_with(&count, 5120, Some(3 << 30), true));
         assert_eq!(count.load(Ordering::Relaxed), 5119);
-        assert!(reserve_used_resident_with(&count, 5120, Some(3 << 30)));
+        assert!(!reserve_used_resident_with(&count, 5120, Some(1 << 30), false));
+        assert_eq!(count.load(Ordering::Relaxed), 5119);
+        assert!(reserve_used_resident_with(&count, 5120, Some(3 << 30), false));
         assert_eq!(count.load(Ordering::Relaxed), 5120);
-        assert!(!reserve_used_resident_with(&count, 5120, Some(3 << 30)));
+        assert!(!reserve_used_resident_with(&count, 5120, Some(3 << 30), false));
     }
 
     #[test]
@@ -2939,6 +3103,10 @@ mod tests {
             key_of_hashed(shaders.iter().copied(), Some(&g)),
             legacy(&shaders, Some(&g))
         );
+        assert_eq!(
+            key_of_described(shaders.iter().copied(), &g.describe()),
+            legacy(&shaders, Some(&g))
+        );
     }
 
     #[test]
@@ -2977,12 +3145,47 @@ mod tests {
     }
 
     #[test]
-    fn quad_mask_variants_stay_resident_only_while_commit_headroom_holds() {
-        assert!(keeps_quad_variant(true, false));
-        // Low Windows commit headroom or low free RAM pauses quad variant retention.
-        assert!(!keeps_quad_variant(true, true));
-        assert!(!keeps_quad_variant(false, false));
-        assert!(!keeps_quad_variant(false, true));
+    fn quad_mask_variants_stay_resident_only_while_commit_and_vram_headroom_hold() {
+        assert!(keeps_quad_variant(true, false, false));
+        // Low Windows commit headroom, low free RAM, or VRAM pressure pauses quad variant retention.
+        assert!(!keeps_quad_variant(true, true, false));
+        assert!(!keeps_quad_variant(true, false, true));
+        assert!(!keeps_quad_variant(true, true, true));
+        assert!(!keeps_quad_variant(false, false, false));
+        assert!(!keeps_quad_variant(false, true, false));
+        assert!(!keeps_quad_variant(false, false, true));
+        assert!(!keeps_quad_variant(false, true, true));
+    }
+
+    #[test]
+    fn drawn_pipeline_limit_reads_default_none_and_counts() {
+        for v in [None, Some(""), Some(" default "), Some("UNLIMITED"), Some("none")] {
+            assert_eq!(parse_drawn_pipeline_limit(v), Ok(None), "{v:?}");
+        }
+        assert_eq!(parse_drawn_pipeline_limit(Some("0")), Ok(Some(0)));
+        assert_eq!(parse_drawn_pipeline_limit(Some(" 500 ")), Ok(Some(500)));
+        assert!(parse_drawn_pipeline_limit(Some("-1")).is_err());
+        assert!(parse_drawn_pipeline_limit(Some("lots")).is_err());
+    }
+
+    /// The card's memory guard trips at the layer's target, which keeps a
+    /// sixteenth of the budget (at least 256 MiB) free, and fails open when
+    /// figures are unavailable or report a zero budget.
+    #[test]
+    fn drawn_vram_guard_trips_at_the_cards_target_and_fails_open_without_figures() {
+        let f = crate::cardmem::Figures { budget: 7 << 30, system: 7 << 30, used: 0 };
+        let target = f.target();
+        assert_eq!(target, (7u64 << 30) - (7u64 << 30) / 16);
+        assert!(!drawn_vram_pressure(target - 1, target));
+        assert!(drawn_vram_pressure(target, target));
+        assert!(drawn_vram_pressure(8 << 30, target));
+        assert!(!drawn_vram_guard_trips(Some(crate::cardmem::Figures { used: target - 1, ..f })));
+        assert!(drawn_vram_guard_trips(Some(crate::cardmem::Figures { used: target, ..f })));
+        assert!(drawn_vram_guard_trips(Some(crate::cardmem::Figures { used: 8 << 30, ..f })));
+        assert!(!drawn_vram_guard_trips(None));
+        assert!(!drawn_vram_guard_trips(Some(crate::cardmem::Figures { budget: 0, system: 0, used: 0 })));
+        let small = crate::cardmem::Figures { budget: 2 << 30, system: 2 << 30, used: 0 };
+        assert_eq!(small.target(), (2u64 << 30) - (256 << 20));
     }
 
     #[test]
@@ -3012,6 +3215,88 @@ mod tests {
         });
         let added = BLOCKED_US.load(Ordering::Relaxed).saturating_sub(before);
         assert!(added >= 10_000, "only {added} us of a >=20 ms wait counted");
+    }
+
+    #[test]
+    fn stream_created_compute_recipe_matches_disk_read_and_pending_new_key() {
+        struct TempCatalogDir(std::path::PathBuf);
+        impl Drop for TempCatalogDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = TempCatalogDir(std::env::temp_dir().join(format!(
+            "larp-stream-compute-key-test-{}-{nonce}",
+            std::process::id()
+        )));
+        std::fs::create_dir_all(&dir.0).unwrap();
+
+        let cs = super::super::shader("compute", b"stream-created-compute-shader");
+        // Stream-created compute recipe (`create_stream` sets `state = Some(...)`).
+        let mut stream_rec = super::super::created::Record::new(true);
+        stream_rec.shader(&cs);
+        let mut mask_sub = [0u8; 8];
+        mask_sub[..4].copy_from_slice(&9u32.to_le_bytes());
+        mask_sub[4..8].copy_from_slice(&0x1234_u32.to_le_bytes());
+        let mut stream_graphics = GraphicsState::default();
+        // SAFETY: valid 8-byte sample-mask subobject.
+        unsafe {
+            assert!(stream_graphics.read(9, mask_sub.as_ptr()));
+            stream_rec.subobject(9, mask_sub.as_ptr(), mask_sub.len());
+        }
+
+        // Plain `create_compute` recipe (`state = None`).
+        let mut plain_rec = super::super::created::Record::new(false);
+        plain_rec.shader(&cs);
+
+        let list_bytes = super::super::created::test_recipe_bytes(&[&stream_rec, &plain_rec]);
+        let shader_bytes = super::super::created::test_shader_bytes(&[&cs]);
+        std::fs::write(dir.0.join(super::super::created::FILE), &list_bytes).unwrap();
+        std::fs::write(dir.0.join(super::super::created::SHADERS_FILE), &shader_bytes).unwrap();
+
+        let disk_keys = super::super::created::test_disk_read_keys(&dir.0).unwrap();
+        let expected_stream = Pending::new(vec![Arc::clone(&cs)], Some(Arc::new(stream_graphics)));
+        let expected_plain = Pending::new(vec![Arc::clone(&cs)], None);
+        assert_ne!(expected_stream.key, expected_plain.key);
+        assert!(disk_keys.contains(&expected_stream.key));
+        assert!(disk_keys.contains(&expected_plain.key));
+
+        let mut stored = super::super::created::ListedShaders::new(&shader_bytes);
+        let mut states = super::super::created::GraphicsStates::default();
+        let mut built = Vec::new();
+        super::super::created::visit_listed(&list_bytes, |listed| {
+            built.push(pending_from_listed(&listed, &mut states, &mut stored).unwrap());
+        });
+        assert_eq!(built.len(), 2);
+
+        let (stream_pending, stream_is_compute) = &built[0];
+        assert!(*stream_is_compute);
+        assert!(stream_pending.graphics.is_some());
+        assert_eq!(stream_pending.key, expected_stream.key);
+        assert!(disk_keys.contains(&stream_pending.key));
+        let quads = std::collections::HashSet::from([stream_pending.key.clone()]);
+        let want_quad = !*stream_is_compute && stream_pending.graphics.is_some() && quads.contains(&stream_pending.key);
+        assert!(!want_quad, "compute recipes must never request quad mask variants");
+
+        // Missing-shader fallback path (`Err(missing_key)`) must also match `expected_stream.key`.
+        let mut empty_stored = super::super::created::ListedShaders::new(&[]);
+        let mut missing_states = super::super::created::GraphicsStates::default();
+        let mut missing_keys = Vec::new();
+        super::super::created::visit_listed(&list_bytes, |listed| {
+            if let Err(key) = pending_from_listed(&listed, &mut missing_states, &mut empty_stored) {
+                missing_keys.push(key);
+            }
+        });
+        assert_eq!(missing_keys, vec![expected_stream.key, expected_plain.key.clone()]);
+
+        let (plain_pending, plain_is_compute) = &built[1];
+        assert!(*plain_is_compute);
+        assert!(plain_pending.graphics.is_none());
+        assert_eq!(plain_pending.key, expected_plain.key);
     }
 }
 

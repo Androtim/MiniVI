@@ -156,6 +156,19 @@ static LOOK: Mutex<Look> = Mutex::new(Look {
     spares: SPARES_TIGHT,
 });
 
+/// The card's room under the target at the last look, in bytes: the
+/// target less the use, 0 past it; `u64::MAX` before a look or where the
+/// system reports no figures ([`room`]).
+static ROOM: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// The card's room under the target as of the last look ([`ROOM`]),
+/// without a look: for a caller under a lock of the title's, which a look
+/// (this module's lock, the system's figures, the heaps' count) must not
+/// be taken under (`crate::pager`'s loan).
+pub(crate) fn room() -> u64 {
+    ROOM.load(Relaxed)
+}
+
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
 /// (and after [`HELD`] where none begins). `None`: the system reports none.
@@ -172,6 +185,7 @@ fn look() -> (Option<Figures>, u64) {
         used,
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    ROOM.store(l.figures.map_or(u64::MAX, |f| f.target().saturating_sub(f.used)), Relaxed);
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);

@@ -343,6 +343,47 @@ Upstream Foundations & Attributions
         lossless legacy game-save migration on read failure, and fallback lookup
         for plain `target\shader-replace`.
 
+17. gamingwithhomie/larp (PR #1161, #1315, #1926, #1997, #2066, #2135, #2136, #2203, #2210; commits 402057, 2cf1ff7, 217c7e, 111bb0d, a1635a)
+    - License: GPL-3.0-or-later
+    - Repository: https://github.com/gamingwithhomie/larp
+    - Contributions (`v2.1.0-test.2` VRAM & runtime perf/stability batch):
+      * PR #1161 (`Logan1h`, `402057`): Signal `Host::copy_fence` immediately
+        after submission uploads (`Host::signal_copies`) to overlap copy-queue
+        work with submission preparation.
+      * PR #1315 (`MertBak`, `2cf1ff7`): Prevent `F1`/`F10` settings menu close
+        and key rebinds from wedging input on analog stick drift or stuck keys
+        (`Swallow`, `SWALLOW_MAX`, `MENU_CAPTURE`).
+      * PR #1926 (`eipastel`, `217c7e`): Look up mapped view aliases in a
+        single pass (`titleviews::aliases_of_range`, `watch::views_mapped`).
+      * PR #1997 (`MertBak`, `111bb0d`): Zero-copy catalog parsing
+        (`Listed<'a>`, `ShaderList`, `short_hash`) and startup-scoped
+        `Arc<GraphicsState>` deduplication with cached `describe()`
+        (`GraphicsStates`).
+      * PR #2066 (`aptenstudio`, `a1635a`): Treat passed-over rectangle
+        geometry-stage fallback compilations as skipped (`Fallback::PassedOver`),
+        not refused (`with_rect_fallback`).
+      * PR #2135 (`4ledmt`): Guard quad-variant and used-pipeline residency on
+        card VRAM pressure (`DRAWN_VRAM_LOW`, `refresh_drawn_vram_guard`) and
+        add `LARP_DRAWN_PIPELINE_LIMIT`.
+      * PR #2136 (`4ledmt`): Floor `< 10 GiB` automatic stream budgets at
+        `AUTO_LEAST` (`1536 MiB`) in `pager.rs` with one-shot warning and accept
+        `title` as an explicit uncapped `--stream-budget` / `LARP_STREAM_BUDGET`
+        override.
+      * PR #2203 (`Gauss999`): Lend the lowered stream pool budget while the
+        title holds its streaming pause (`STREAMING_PAUSE`, `cardmem::room`,
+        `Locked::lend` / `repay`) and repay smoothly once the pause ends.
+      * PR #2210 (`GX-Swjtu`): Capture the real executable basename
+        (`nvprofile::own_name`) before `LARP_HOST_NAME` masks the module path
+        and reuse the single startup NVIDIA shader-heap query in both settings
+        and `advisor::check`.
+
+18. hawttawtyprincess/CNF-KittyGasm (commit `8482ade`, `hypertxtc` / `hawttawtyprincess`)
+    - License: GPL-3.0-or-later
+    - Repository: https://github.com/hawttawtyprincess/CNF-KittyGasm
+    - Contribution: Null staged descriptor slots and reset view shifts in
+      `Kept::drop` (`crates/larp-gpu/src/descriptor/stage.rs`) before
+      `Staged::drop` returns the slot and retires its resource.
+
 Third-Party Code Included in Source Tree
 ----------------------------------------
 
