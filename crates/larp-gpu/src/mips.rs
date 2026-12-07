@@ -1338,17 +1338,20 @@ fn detile(
         return d;
     };
     let mut copies = Vec::with_capacity(parts.len());
+    // Reuse per-slice scratch vectors for the whole read.
+    let mut these = Vec::new();
+    let mut detile_parts = Vec::new();
     let slices: BTreeSet<u32> = parts.iter().map(|p| p.1).collect();
     for slice in slices {
         // (The title's slice in the layout as it is; the one slice of a
         // relocated one.)
         let (r, in_layout) = if whole { (layout.clone(), slice) } else { (relocated(layout, slice, offset, len, &pieces, shift), 0) };
-        let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64)> =
-            parts.iter().filter(|p| p.1 == slice).collect();
-        let detile_parts: Vec<crate::texture::Part> = these
-            .iter()
-            .map(|&&(mip, _, _, footprint, rows, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
-            .collect();
+        these.clear();
+        these.extend(parts.iter().filter(|p| p.1 == slice));
+        detile_parts.clear();
+        detile_parts.extend(these.iter().map(|&&(mip, _, _, footprint, rows, _)| {
+            crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows }
+        }));
         if !crate::texture::detile_into(&r, bytes, data, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;

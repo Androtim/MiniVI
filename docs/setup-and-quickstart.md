@@ -6,7 +6,7 @@
 
 ## 1. Prerequisites & Folder Layout
 
-Recommended way to install and run: use **[MiniVI-Launcher](https://github.com/Androtim/MiniVI-Launcher/releases/latest)**, which manages the Agility SDK (`D3D12\D3D12Core.dll`), optional upscaler/frame-gen runtimes (`dlss\`, `fsr\`), preset selection, and log export automatically.
+Recommended way to install and run: use **[MiniXS-Launcher](https://github.com/Androtim/MiniXS-Launcher/releases/latest)**, which manages the Agility SDK (`D3D12\D3D12Core.dll`), optional upscaler/frame-gen runtimes (`dlss\`, `fsr\`), preset selection, and log export automatically.
 
 For standalone or manual setups, `MiniXS.exe` embeds all compiled replacement shaders (`shader-replace`) directly inside the executable, so no external `shader-replace\` folder is required (an adjacent `shader-replace\` folder or `LARP_SHADER_REPLACE=<dir>` still overrides it if present).
 
@@ -49,7 +49,7 @@ If your PC has both an integrated GPU and a dedicated RTX / Radeon GPU:
 1. Open **Windows Settings > System > Display > Graphics**.
 2. Add `MiniXS.exe` and set GPU preference to **High Performance**.
 
-### Step 3 — Launch via `MiniXS.exe play` (or `MiniVI-Launcher`)
+### Step 3 — Launch via `MiniXS.exe play` (or `MiniXS-Launcher`)
 
 ```powershell
 .\MiniXS.exe play "<title_dir>\<title_exe>" --series-s --dlss quality --fps 60

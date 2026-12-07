@@ -548,6 +548,23 @@ impl Hosted {
         Some(Arc::new(hosted))
     }
 
+    #[cfg(test)]
+    fn for_test(title: [u32; 14]) -> Arc<Hosted> {
+        Arc::new(Hosted {
+            desc: D3D12_RESOURCE_DESC::default(),
+            title,
+            made: OnceLock::new(),
+            kind: MIP_HANDLE,
+            ready: AtomicBool::new(false),
+            sent: AtomicU64::new(0),
+            queued: Default::default(),
+            left: AtomicBool::new(false),
+            entries: Default::default(),
+            rest: SHADER_READ,
+            present: std::sync::atomic::AtomicU32::new(NEVER_READ),
+        })
+    }
+
     /// The state each drain leaves it in ([`Hosted::rest`]).
     pub(crate) fn rest(&self) -> D3D12_RESOURCE_STATES {
         self.rest
@@ -5177,5 +5194,50 @@ mod tests {
         let seen: BTreeSet<u64> = b1.into_iter().chain(b2).chain(b3).collect();
         assert_eq!(seen.len(), set.len(), "every entry including high addresses and u64::MAX must be visited");
         assert!(seen.contains(&u64::MAX));
+    }
+
+    #[test]
+    fn reshowing_a_lingering_slot_clears_lingering_so_unmake_cannot_null_it() {
+        use std::sync::Arc;
+        use super::{Found, Hosted, Registry};
+        use crate::descriptor::View;
+
+        let mut reg = Registry::default();
+        let slot = 0x1000_0020u64;
+        let addr = 0x0040_0000u64;
+        let resource = [0u32; 14];
+        let mut desc = [0u32; 16];
+        desc[1] = 4;
+        desc[10] = addr as u32;
+        desc[11] = (addr >> 32) as u32;
+        let view = View::Placed(false, resource, desc);
+
+        let old_hosted = Hosted::for_test(resource);
+        let new_hosted = Hosted::for_test(resource);
+        let words = [0u32; 10];
+
+        reg.show(slot, &view, &Found {
+            texture: Ok((Arc::clone(&old_hosted), words)),
+            miss: None,
+            clamped: false,
+        });
+        assert!(reg.by_handle.contains_key(&slot));
+
+        // Simulate `release` moving the slot onto `lingering`.
+        if let Some(shown) = reg.by_handle.remove(&slot) {
+            reg.lingering.insert(slot, (shown, Arc::clone(&old_hosted)));
+        }
+        reg.by_address.remove(&addr);
+        assert!(!reg.by_handle.contains_key(&slot));
+        assert!(reg.lingering.contains_key(&slot));
+
+        // Explicit drain remake re-shows the slot with the new texture, clearing `lingering`.
+        reg.show(slot, &view, &Found {
+            texture: Ok((Arc::clone(&new_hosted), words)),
+            miss: None,
+            clamped: false,
+        });
+        assert!(reg.by_handle.contains_key(&slot), "re-shown slot must be live in by_handle");
+        assert!(!reg.lingering.contains_key(&slot), "re-shown slot must clear lingering entry");
     }
 }

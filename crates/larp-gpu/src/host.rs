@@ -1757,6 +1757,45 @@ struct PresentsAhead {
 
 static PRESENTS_AHEAD: Mutex<Option<PresentsAhead>> = Mutex::new(None);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PresentWait {
+    Off,
+    AtPresent,
+    BeforeNextSubmit,
+}
+
+fn parse_present_wait(raw: Option<&str>) -> PresentWait {
+    match raw.map(str::trim) {
+        Some("1") => PresentWait::AtPresent,
+        Some("3") => PresentWait::BeforeNextSubmit,
+        _ => PresentWait::Off,
+    }
+}
+
+fn present_wait() -> PresentWait {
+    static MODE: OnceLock<PresentWait> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let raw = std::env::var("LARP_PRESENT_WAIT").ok();
+        let mode = parse_present_wait(raw.as_deref());
+        match mode {
+            PresentWait::Off => {
+                if let Some(v) = raw.as_deref().map(str::trim).filter(|v| !v.is_empty() && *v != "0") {
+                    tracing::warn!(value = v, "present: unknown LARP_PRESENT_WAIT value; leaving off (0)");
+                }
+            }
+            PresentWait::AtPresent => {
+                tracing::info!("present: waiting after each deferred present until its flight lands (LARP_PRESENT_WAIT=1)");
+            }
+            PresentWait::BeforeNextSubmit => {
+                tracing::info!("present: waiting after card_before for the previous deferred present before signalling (LARP_PRESENT_WAIT=3)");
+            }
+        }
+        mode
+    })
+}
+
+static PRESENT_PENDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn presents_ahead() -> std::sync::MutexGuard<'static, Option<PresentsAhead>> {
     PRESENTS_AHEAD.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -1764,6 +1803,9 @@ fn presents_ahead() -> std::sync::MutexGuard<'static, Option<PresentsAhead>> {
 /// A present sent ahead as submission `flown`, with `air` earlier ones not
 /// finished, whose `Present` took `call`.
 fn present_ahead(flown: u64, air: u64, call: std::time::Duration) {
+    if present_wait() == PresentWait::BeforeNextSubmit {
+        PRESENT_PENDING.store(flown, Ordering::Release);
+    }
     let mut p = presents_ahead();
     let p = p.get_or_insert_with(PresentsAhead::default);
     let us = call.as_micros() as u64;
@@ -2140,14 +2182,19 @@ fn windows_pipeline_identity_uses_device_instance_across_luid_changes() {
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
     static HOST: OnceLock<Option<Host>> = OnceLock::new();
-    HOST.get_or_init(|| match create() {
-        Ok(host) => Some(host),
-        Err(e) => {
-            tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
-            None
-        }
-    })
-    .as_ref()
+    let host = HOST
+        .get_or_init(|| match create() {
+            Ok(host) => Some(host),
+            Err(e) => {
+                tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
+                None
+            }
+        })
+        .as_ref();
+    if let Some(host) = host {
+        crate::rt::init_empty_fallback(host);
+    }
+    host
 }
 
 fn create() -> windows::core::Result<Host> {
@@ -6072,6 +6119,12 @@ pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
 }
 
+/// [`settle_now`] for a queue the title suspends (`crate::queue`): what it
+/// was given has run when the call returns.
+pub(crate) fn settle_for_suspend() {
+    settle_now(WHY_SYNC);
+}
+
 /// Since the last frame-rate line, with [`late`]: the most host lists
 /// waiting in [`Line::landed`] at once, and the longest time in
 /// microseconds from a flight's landing to the reset of its lists.
@@ -7713,8 +7766,12 @@ impl Host {
                 retire(buffer);
             }
         }
+        // A view written for a texture placed where one of the same normalized
+        // shape was gets the same record key (`normalize_placed_desc`); remake
+        // unconditionally so `prev_made == key` never skips updating the slot
+        // and `lingered()` -> `unmake_shown()` cannot null live slots.
         for handle in drained.mirrors {
-            crate::descriptor::mirror_now(handle);
+            crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
         }
         // (`LARP_FILLED_LEVELS`) Slots whose texture's first level with bytes changed.
         for handle in drained.remakes {
@@ -10181,6 +10238,15 @@ impl Host {
         let card = self.card_before(runs, flown);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
+        }
+        if late && present_wait() == PresentWait::BeforeNextSubmit {
+            let pending = PRESENT_PENDING.load(Ordering::Acquire);
+            if pending != 0 && FINISHED.load(Ordering::Acquire) < pending {
+                let settling = std::time::Instant::now();
+                let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
+                relay_wait(WHY_SYNC, |_| FINISHED.load(Ordering::Acquire) >= pending);
+                settled += settling.elapsed();
+            }
         }
         self.sends_signal(&mut submitted, late);
         let prepared = std::time::Instant::now();
@@ -13909,6 +13975,27 @@ impl Host {
             }
         }
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        // The window the swap chain was made for can be destroyed after it
+        // (#1325: the title's first window went at frame 3 and another took
+        // its place). Presents to a dead window show nothing, so the visible
+        // one stayed white: make the swap chain again for the current window.
+        if let Some(p) = presenter.as_ref()
+            && !window_alive(p.hwnd)
+        {
+            tracing::warn!(
+                hwnd = format_args!("{:p}", p.hwnd.0),
+                frame,
+                "swap chain: its window was destroyed; making it again for the title's current window"
+            );
+            // As before a resize: nothing of ours still holds a back buffer.
+            settle_now(WHY_SYNC);
+            crate::dlssfg::before_resize();
+            crate::slfg::resizing();
+            // Not the window shown in any more: until a swap chain is made
+            // for another, the helpers that read it find none.
+            SHOWN_IN.store(0, Ordering::Release);
+            *presenter = None;
+        }
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
                 Ok(p) => Some(p),
@@ -14079,6 +14166,12 @@ impl Host {
                 }
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
+                    if present_wait() == PresentWait::AtPresent
+                        && FINISHED.load(Ordering::Acquire) < flown
+                    {
+                        let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
+                        relay_wait(WHY_SYNC, |_| FINISHED.load(Ordering::Acquire) >= flown);
+                    }
                 }
             }
             p.meter.frame(p.hwnd);
@@ -14212,6 +14305,12 @@ impl Host {
             })
         }
     }
+}
+
+/// Whether `hwnd` still names a window (`IsWindow`).
+fn window_alive(hwnd: HWND) -> bool {
+    // SAFETY: `IsWindow` takes any handle and only asks whether it is a window.
+    unsafe { IsWindow(Some(hwnd)) }.as_bool()
 }
 
 /// A visible top-level window of this process: the one the title made, if
@@ -14415,6 +14514,17 @@ impl Host {
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
             .is_some_and(|d| d.VendorId == 0x10de && d.DedicatedVideoMemory > 0)
+    }
+
+    /// Whether the host GPU adapter is a software or remote rasterizer (`WARP`).
+    pub(crate) fn is_software(&self) -> bool {
+        self.adapter
+            .as_ref()
+            .and_then(|a| {
+                // SAFETY: plain DXGI descriptor query on a live adapter.
+                unsafe { a.GetDesc1() }.ok()
+            })
+            .is_some_and(|d| crate::adapter::is_software_desc(&d))
     }
 
     /// NVIDIA display driver version (e.g. `61664` for `616.64`) on native
@@ -15340,5 +15450,20 @@ mod ram_leak_and_telemetry_tests {
         assert_eq!(super::present_flags_for(true, true), DXGI_PRESENT(0));
         assert_eq!(super::present_flags_for(false, false), DXGI_PRESENT(0));
         assert_eq!(super::present_flags_for(false, true), DXGI_PRESENT(0));
+    }
+
+    #[test]
+    fn parse_present_wait_accepts_opt_in_modes_and_defaults_off() {
+        use super::{PresentWait, parse_present_wait};
+        assert_eq!(parse_present_wait(None), PresentWait::Off);
+        assert_eq!(parse_present_wait(Some("")), PresentWait::Off);
+        assert_eq!(parse_present_wait(Some("0")), PresentWait::Off);
+        assert_eq!(parse_present_wait(Some(" 0 ")), PresentWait::Off);
+        assert_eq!(parse_present_wait(Some("1")), PresentWait::AtPresent);
+        assert_eq!(parse_present_wait(Some(" 1 ")), PresentWait::AtPresent);
+        assert_eq!(parse_present_wait(Some("3")), PresentWait::BeforeNextSubmit);
+        assert_eq!(parse_present_wait(Some(" 3 ")), PresentWait::BeforeNextSubmit);
+        assert_eq!(parse_present_wait(Some("2")), PresentWait::Off);
+        assert_eq!(parse_present_wait(Some("on")), PresentWait::Off);
     }
 }

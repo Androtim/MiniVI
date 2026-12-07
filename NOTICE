@@ -1,7 +1,7 @@
-MiniVI — Third-Party & Upstream Notices
+MiniXS — Third-Party & Upstream Notices
 ======================================
 
-MiniVI is distributed under the GNU General Public License, version 3 or later
+MiniXS (formerly MiniVI) is distributed under the GNU General Public License, version 3 or later
 (GPL-3.0-or-later). See LICENSE for the full license text.
 
 Upstream Foundations & Attributions
@@ -262,6 +262,25 @@ Upstream Foundations & Attributions
     - Contribution: Replacement compute shader `1aa247ed3653b616.compute.hlsl`
       (`water_shading:CS_TransmissionVolumetrics_GenerateTiles`), eliminating
       32-lane wave mosaic dark water tiles around local lights.
+
+15. gamingwithhomie/larp (PR #939, #1329, #1475, #1492, #1576, #1586, #1662)
+    - License: GPL-3.0-or-later
+    - Repository: https://github.com/gamingwithhomie/larp
+    - Contributions:
+      * PR #939: Re-record placed view descriptors via `host.remake` on
+        explicit writes so stale key matches cannot drop live slots.
+      * PR #1329: Recreate the swapchain via `IsWindow` when the title
+        destroys or replaces its window handle.
+      * PR #1475: Opt-out (`LARP_CHILD_GUARD`) null-vtable guard on child
+        entity traversal.
+      * PR #1492: Command queue suspend/resume methods (`0xb8`/`0xc0`) with
+        timeline settle.
+      * PR #1576: Eliminate O(N^2) stamped-prefix rescans and double-locking
+        in `slotfree::defer`.
+      * PR #1586: Catch panics in pipeline translation and make workers and
+        wake waiters cleanly (runtime worker recovery only; zero shader
+        translation changes).
+      * PR #1662: Reuse mip detile scratch vectors across texture slices.
 
 Third-Party Code Included in Source Tree
 ----------------------------------------
