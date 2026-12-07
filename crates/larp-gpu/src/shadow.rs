@@ -3095,7 +3095,14 @@ impl Shadow {
                 #[cfg(feature = "diagnostics")]
                 let asking = std::time::Instant::now();
                 if let Some((now, written)) = crate::watch::writes_marked(first, last, true, None) {
-                    self.watched.store(1, Ordering::Relaxed);
+                    if self.watched.load(Ordering::Relaxed) == 0 {
+                        let _ = self.watched.compare_exchange(
+                            0,
+                            1,
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                        );
+                    }
                     #[cfg(feature = "diagnostics")]
                     {
                         crate::watch::observe(first, last);

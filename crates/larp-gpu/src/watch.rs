@@ -1024,15 +1024,20 @@ pub(crate) fn writes_guarded_marked(
         add(C::Watches, 1);
         add(C::WatchUs, guard_us);
     }
-    let now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
-    let out = if guarded.is_empty() {
+    let (now, out) = if guarded.is_empty() {
         drop(pending_note);
-        journal_read_range_marked(first, last, marks)
+        wait_pending_journal_notes(first, last);
+        let now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
+        let out = journal_read_range_marked(first, last, marks);
+        (now, out)
     } else {
+        let now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
         let whole: Vec<(usize, u16)> = guarded.into_iter().map(|p| (p, u16::MAX)).collect();
-        let out = journal_record_and_read_marked(&whole, now, first, last, false, marks);
+        let _ = journal_record_and_read_marked(&whole, now, 0, 0, false, None);
         drop(pending_note);
-        out
+        wait_pending_journal_notes(first, last);
+        let out = journal_read_range_marked(first, last, marks);
+        (now, out)
     };
     publish_clean(bfirst, blast);
     Some((now, out))
@@ -1054,6 +1059,30 @@ static VIEW_EPOCH: AtomicU64 = AtomicU64::new(0);
 #[inline]
 fn block_stripe(block: usize) -> usize {
     (block / STRIPE_BLOCKS) & (BLOCK_STRIPES - 1)
+}
+
+/// Waits until all off-lock `VirtualProtect(PAGE_READWRITE)` calls in flight
+/// on stripes overlapping `[from, to)` blocks have finished.
+fn wait_off_lock_open_range(from: usize, to: usize) {
+    if from >= to {
+        return;
+    }
+    let s0 = from / STRIPE_BLOCKS;
+    let s1 = (to - 1) / STRIPE_BLOCKS;
+    if s1 - s0 + 1 >= BLOCK_STRIPES {
+        for slot in &OFF_LOCK_OPEN {
+            while slot.load(Ordering::Acquire) != 0 {
+                std::hint::spin_loop();
+            }
+        }
+        return;
+    }
+    for s in s0..=s1 {
+        let slot = &OFF_LOCK_OPEN[s & (BLOCK_STRIPES - 1)];
+        while slot.load(Ordering::Acquire) != 0 {
+            std::hint::spin_loop();
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -1453,6 +1482,12 @@ fn pending_journal_notes_zero(first_page: usize, last_page: usize) -> bool {
     (s0..=s1).all(|s| PENDING_JOURNAL_NOTES[s & (JOURNAL_SHARDS - 1)].load(Ordering::SeqCst) == 0)
 }
 
+fn wait_pending_journal_notes(first_page: usize, last_page: usize) {
+    while !pending_journal_notes_zero(first_page, last_page) {
+        std::hint::spin_loop();
+    }
+}
+
 fn publish_clean(first: usize, last: usize) {
     if !light_refresh() || first >= last {
         return;
@@ -1815,7 +1850,8 @@ fn arm_stripes_off_lock(
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     let now = hot().map(|_| std::time::Instant::now());
     for &(r_from, r_to) in runs {
-        let _stripe = BLOCK_LOCKS[block_stripe(r_from)]
+        let stripe_idx = block_stripe(r_from);
+        let _stripe = BLOCK_LOCKS[stripe_idx]
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let mut protected_blocks = Vec::new();
@@ -1879,13 +1915,21 @@ fn arm_stripes_off_lock(
                     written.extend(b * BLOCK / PAGE..(b + 1) * BLOCK / PAGE);
                 } else {
                     written.extend(b * BLOCK / PAGE..(b + 1) * BLOCK / PAGE);
-                    bump_region_epochs(b * BLOCK, (b + 1) * BLOCK);
-                    to_undo.push(b);
+                    if !g.protected.contains(&b) && !g.alias.contains_key(&b) {
+                        bump_region_epochs(b * BLOCK, (b + 1) * BLOCK);
+                        to_undo.push(b);
+                    }
                 }
             }
+            if !to_undo.is_empty() {
+                OFF_LOCK_OPEN[stripe_idx].fetch_add(1, Ordering::SeqCst);
+            }
         }
-        for b in to_undo {
-            set_block(b, PAGE_READWRITE);
+        if !to_undo.is_empty() {
+            for b in to_undo {
+                set_block(b, PAGE_READWRITE);
+            }
+            OFF_LOCK_OPEN[stripe_idx].fetch_sub(1, Ordering::Release);
         }
     }
 }
@@ -1963,6 +2007,7 @@ fn is_view(start: usize, end: usize) -> bool {
 /// noting those not committed (unmapped) absent.
 fn protect(g: &mut Guards, from: usize, to: usize) {
     let _zone = larp_tracy::zone!("guards: protect blocks");
+    wait_off_lock_open_range(from, to);
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
     let set = |from: usize, to: usize| {
         let mut old = 0;
@@ -2114,10 +2159,7 @@ fn protect_aliases(g: &mut Guards, from: usize, to: usize) {
             // Read-only already: guarded itself, or an alias of another.
             let read_only = g.protected.contains(&a) || g.alias.contains_key(&a);
             if !read_only {
-                let stripe = block_stripe(a);
-                while OFF_LOCK_OPEN[stripe].load(Ordering::Acquire) != 0 {
-                    std::hint::spin_loop();
-                }
+                wait_off_lock_open_range(a, a + 1);
                 if !set_block(a, PAGE_READONLY) {
                     continue;
                 }
@@ -2939,6 +2981,7 @@ pub(crate) fn observe(start: usize, end: usize) {
         if g.protected.contains(&block) || g.absent.contains(&block) || g.views.contains(&block) || observed.contains_key(&block) {
             continue;
         }
+        wait_off_lock_open_range(block, block + 1);
         let mut old = 0;
         // SAFETY: title memory; only its protection changes.
         if unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) } == 0 {
@@ -3359,5 +3402,261 @@ mod watch_tests {
         }
 
         LIGHT_REFRESH_HERE.set(None);
+    }
+
+    #[test]
+    fn arm_stripes_off_lock_does_not_undo_already_protected_or_aliased_block() {
+        let _guard = WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        LIGHT_REFRESH_HERE.set(Some(true));
+        let view = MappedView::new(2);
+        let b0 = view.base / BLOCK;
+        let b1 = b0 + 1;
+        let p0 = view.base / PAGE;
+
+        let _ = writes_guarded_marked(view.base, view.base + view.len, None).expect("MEM_MAPPED view");
+        assert!(!writable(view.base) && accessible(view.base, false));
+        assert!(!writable(b1 * BLOCK) && accessible(b1 * BLOCK, false));
+
+        let (epoch, snap_view) = {
+            let g = guards_read();
+            assert!(g.protected.contains(&b0) && g.clean.contains(&b0));
+            (g.remap_epoch, VIEW_EPOCH.load(Ordering::Acquire))
+        };
+
+        // Simulate a concurrent/duplicate arm_stripes_off_lock on already-protected block b0:
+        // must enter the `else` branch without pushing b0 to `to_undo` or reverting to PAGE_READWRITE.
+        let mut written = Vec::new();
+        arm_stripes_off_lock(&[(b0, b0 + 1)], epoch, snap_view, &mut written);
+        assert_eq!(written, vec![p0]);
+        assert!(!writable(view.base) && accessible(view.base, false));
+        assert!(PUBLISHED.all(b0, b0 + 1));
+        {
+            let g = guards_read();
+            assert!(g.protected.contains(&b0));
+            assert!(g.clean.contains(&b0));
+        }
+
+        // Also verify an aliased block in `g.alias` is never reverted to PAGE_READWRITE.
+        {
+            let mut g = guards_mut();
+            g.protected.remove(&b1);
+            g.clean.remove(&b1);
+            g.dirty.remove(&b1);
+            g.alias.entry(b1).or_default().insert(b0);
+            g.alias_of.entry(b0).or_default().insert(b1);
+        }
+        written.clear();
+        arm_stripes_off_lock(&[(b1, b1 + 1)], epoch, snap_view, &mut written);
+        assert_eq!(written, vec![b1 * BLOCK / PAGE]);
+        assert!(!writable(b1 * BLOCK) && accessible(b1 * BLOCK, false));
+        {
+            let mut g = guards_mut();
+            g.alias.remove(&b1);
+            if let Some(set) = g.alias_of.get_mut(&b0) {
+                set.remove(&b1);
+                if set.is_empty() {
+                    g.alias_of.remove(&b0);
+                }
+            }
+            g.protected.insert(b1);
+            g.clean.insert(b1);
+        }
+
+        // Verify stale epoch on an unguarded, unaliased block DOES restore PAGE_READWRITE.
+        assert!(try_open_guarded(view.base));
+        assert!(writable(view.base));
+        written.clear();
+        arm_stripes_off_lock(&[(b0, b0 + 1)], epoch.wrapping_sub(1), snap_view, &mut written);
+        assert!(writable(view.base));
+
+        // Concurrent arm_stripes_off_lock race across multiple threads must leave protected blocks read-only.
+        for _ in 0..8 {
+            assert!(try_open_guarded(view.base) || writable(view.base));
+            {
+                let mut g = guards_mut();
+                g.protected.remove(&b0);
+                g.clean.remove(&b0);
+                g.dirty.insert(b0);
+            }
+            let (ep, sv) = (guards_read().remap_epoch, VIEW_EPOCH.load(Ordering::Acquire));
+            let barrier = Arc::new(Barrier::new(4));
+            let mut handles = Vec::with_capacity(4);
+            for _ in 0..4 {
+                let b = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    b.wait();
+                    let mut w = Vec::new();
+                    arm_stripes_off_lock(&[(b0, b0 + 1)], ep, sv, &mut w);
+                }));
+            }
+            for h in handles {
+                h.join().expect("concurrent arm_stripes_off_lock thread panicked");
+            }
+            assert!(!writable(view.base) && accessible(view.base, false));
+            let g = guards_read();
+            assert!(g.protected.contains(&b0) && g.clean.contains(&b0));
+        }
+
+        LIGHT_REFRESH_HERE.set(None);
+    }
+
+    #[test]
+    fn writes_guarded_marked_waits_for_pending_journal_notes() {
+        let _guard = WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        LIGHT_REFRESH_HERE.set(Some(false));
+        let view = MappedView::new(2);
+        let b0 = view.base / BLOCK;
+        let b1 = b0 + 1;
+        let p0 = view.base / PAGE;
+        let p1 = p0 + 1;
+        let end = view.base + view.len;
+
+        // Establish initial guarded clean state on [b0, b1+1).
+        let _ = writes_guarded_marked(view.base, end, None).expect("MEM_MAPPED view");
+
+        // Case 1: guarded.is_empty() branch must wait for overlapping PendingNote before reading JOURNALS.
+        let note = PendingNote::acquire_for_pages(&[p0]).expect("pending note");
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let started_t = Arc::clone(&started);
+        let done_t = Arc::clone(&done);
+        let handle = std::thread::spawn(move || {
+            LIGHT_REFRESH_HERE.set(Some(false));
+            started_t.store(true, Ordering::Release);
+            let res = writes_guarded_marked(view.base, view.base + BLOCK, None).expect("view");
+            done_t.store(true, Ordering::Release);
+            LIGHT_REFRESH_HERE.set(None);
+            res
+        });
+
+        while !started.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(
+            !done.load(Ordering::Acquire),
+            "writes_guarded_marked returned stale JOURNALS while PendingNote was active"
+        );
+
+        let write_ask1 = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = journal_record_and_read_marked(&[(p0, u16::MAX)], write_ask1, 0, 0, false, None);
+        drop(note);
+
+        let (ask_after1, out1) = handle.join().expect("worker panicked");
+        assert!(done.load(Ordering::Acquire));
+        assert!(ask_after1 > write_ask1);
+        assert!(out1.contains(&(p0, write_ask1)));
+
+        // Case 2: non-empty guarded branch drops its own PendingNote before waiting for peer PendingNote
+        // (no self-deadlock) and reads both its own and the peer's journal entries.
+        assert!(try_open_guarded(b1 * BLOCK));
+        let note2 = PendingNote::acquire_for_pages(&[p0]).expect("pending note 2");
+        let started2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let started2_t = Arc::clone(&started2);
+        let done2_t = Arc::clone(&done2);
+        let handle2 = std::thread::spawn(move || {
+            LIGHT_REFRESH_HERE.set(Some(false));
+            started2_t.store(true, Ordering::Release);
+            let res = writes_guarded_marked(view.base, end, None).expect("view");
+            done2_t.store(true, Ordering::Release);
+            LIGHT_REFRESH_HERE.set(None);
+            res
+        });
+
+        while !started2.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(
+            !done2.load(Ordering::Acquire),
+            "non-empty guarded branch returned before overlapping PendingNote drained"
+        );
+
+        let write_ask2 = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = journal_record_and_read_marked(&[(p0, u16::MAX)], write_ask2, 0, 0, false, None);
+        drop(note2);
+
+        let (ask_after2, out2) = handle2.join().expect("worker 2 panicked");
+        assert!(done2.load(Ordering::Acquire));
+        assert!(out2.contains(&(p0, write_ask2)));
+        assert!(out2.contains(&(p1, ask_after2)));
+
+        LIGHT_REFRESH_HERE.set(None);
+    }
+
+    #[test]
+    fn wait_off_lock_open_range_drains_active_stripes() {
+        let _guard = WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let block = 100usize;
+        let stripe = block_stripe(block);
+        let other_block = block + STRIPE_BLOCKS;
+
+        // Unrelated stripe returns immediately even while `stripe` is active.
+        OFF_LOCK_OPEN[stripe].fetch_add(1, Ordering::SeqCst);
+        wait_off_lock_open_range(other_block, other_block + 1);
+
+        // Overlapping wait_off_lock_open_range blocks until OFF_LOCK_OPEN[stripe] drains to 0.
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let drained = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let started_t = Arc::clone(&started);
+        let drained_t = Arc::clone(&drained);
+        let h1 = std::thread::spawn(move || {
+            started_t.store(true, Ordering::Release);
+            wait_off_lock_open_range(block, block + 1);
+            drained_t.store(true, Ordering::Release);
+        });
+        while !started.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(!drained.load(Ordering::Acquire));
+        OFF_LOCK_OPEN[stripe].fetch_sub(1, Ordering::Release);
+        h1.join().expect("drain thread panicked");
+        assert!(drained.load(Ordering::Acquire));
+
+        // Wide range (>= BLOCK_STRIPES stripes) drains all slots including the last stripe.
+        let wide_stripe = BLOCK_STRIPES - 1;
+        OFF_LOCK_OPEN[wide_stripe].fetch_add(1, Ordering::SeqCst);
+        let drained_wide = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let drained_wide_t = Arc::clone(&drained_wide);
+        let h_wide = std::thread::spawn(move || {
+            wait_off_lock_open_range(0, BLOCK_STRIPES * STRIPE_BLOCKS + 1);
+            drained_wide_t.store(true, Ordering::Release);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(!drained_wide.load(Ordering::Acquire));
+        OFF_LOCK_OPEN[wide_stripe].fetch_sub(1, Ordering::Release);
+        h_wide.join().expect("wide drain thread panicked");
+        assert!(drained_wide.load(Ordering::Acquire));
+
+        // End-to-end: protect() must wait for active OFF_LOCK_OPEN before VirtualProtect(PAGE_READONLY).
+        let view = MappedView::new(1);
+        let vb = view.base / BLOCK;
+        let vs = block_stripe(vb);
+        OFF_LOCK_OPEN[vs].fetch_add(1, Ordering::SeqCst);
+        let p_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let p_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let p_started_t = Arc::clone(&p_started);
+        let p_done_t = Arc::clone(&p_done);
+        let h_prot = std::thread::spawn(move || {
+            p_started_t.store(true, Ordering::Release);
+            let mut g = guards_mut();
+            protect(&mut g, vb, vb + 1);
+            p_done_t.store(true, Ordering::Release);
+        });
+        while !p_started.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(
+            !p_done.load(Ordering::Acquire),
+            "protect() did not drain OFF_LOCK_OPEN before protecting"
+        );
+        let _ = set_block(vb, PAGE_READWRITE);
+        OFF_LOCK_OPEN[vs].fetch_sub(1, Ordering::Release);
+        h_prot.join().expect("protect thread panicked");
+        assert!(p_done.load(Ordering::Acquire));
+        assert!(!writable(view.base) && accessible(view.base, false));
     }
 }

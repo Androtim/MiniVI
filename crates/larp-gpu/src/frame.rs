@@ -47,7 +47,9 @@ fn sleep_then_spin(wait: Duration) {
     if wait.is_zero() {
         return;
     }
-    let deadline = Instant::now() + wait;
+    let Some(deadline) = Instant::now().checked_add(wait) else {
+        return;
+    };
     let (coarse, _) = sleep_spin_split(wait);
     if !coarse.is_zero() {
         std::thread::sleep(coarse);
@@ -269,5 +271,7 @@ mod tests {
         let t0 = Instant::now();
         sleep_then_spin(Duration::ZERO);
         assert!(t0.elapsed() < Duration::from_millis(5));
+
+        sleep_then_spin(Duration::MAX);
     }
 }
