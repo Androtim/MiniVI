@@ -4,7 +4,7 @@
 //! `--framegen-ready`, `--fg-type`, `--fps`, `--preload`, `--stream-budget`,
 //! repeatable `--set KEY=VAL`) and `VICTORY_*` environment variables into native
 //! `LARP_*` settings when explicit `LARP_*` overrides are unset, opens a
-//! `minivi-play-YYYYMMDD-HHMMSS.log` session log, and stamps `MiniXS v2.0.3 (<sha>)`.
+//! `minivi-play-YYYYMMDD-HHMMSS.log` session log, and stamps `MiniXS v2.1.0 (<sha>)`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -191,9 +191,9 @@ static LIVE_FILE_PATH: OnceLock<PathBuf> = OnceLock::new();
 /// Active play session summary written into `LARP_LIVE_FILE` heartbeats.
 static LIVE_HEADER: OnceLock<String> = OnceLock::new();
 
-/// Returns `"MiniXS v2.0.3 (<short-sha>)"` compiled into this binary.
+/// Returns `"MiniXS v2.1.0 (<short-sha>)"` compiled into this binary.
 pub fn build_stamp() -> String {
-    format!("MiniXS v2.0.3 ({})", env!("MINIXS_GIT_SHA"))
+    format!("MiniXS v2.1.0 ({})", env!("MINIXS_GIT_SHA"))
 }
 
 /// Applies `VICTORY_*` -> `LARP_*` translations for non-`play` invocations too.

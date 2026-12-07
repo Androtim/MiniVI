@@ -261,14 +261,27 @@ fn files() -> &'static HashMap<(ReplacementHash, &'static str), File> {
 }
 
 /// Returns the first optional developer disk override folder among
-/// `<executable's folder>\shader-replace` and `<executable's folder>\..\..\shader-replace`.
+/// [`candidates`].
 fn disk_folder() -> Result<Option<PathBuf>, String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("no replacement shaders: the executable's folder is not known ({e})"))?;
     let at = exe.parent().unwrap_or(Path::new("."));
-    let looked: Vec<PathBuf> =
-        [Some(at), at.parent().and_then(Path::parent)].into_iter().flatten().map(|d| d.join("shader-replace")).collect();
+    let looked = candidates(at);
     Ok(looked.into_iter().find(|d| d.is_dir()))
+}
+
+/// Where the disk override folder is looked for, in order, from the
+/// executable's folder `at`: beside the executable (a distribution's
+/// layout), then the build tree's `target\shader-replace`, which `build.rs`
+/// writes: one level up from `target\<profile>\` (a plain `cargo build`)
+/// and two levels up from `target\<target>\<profile>\` (a build with
+/// `--target`).
+fn candidates(at: &Path) -> Vec<PathBuf> {
+    [Some(at), at.parent(), at.parent().and_then(Path::parent)]
+        .into_iter()
+        .flatten()
+        .map(|d| d.join("shader-replace"))
+        .collect()
 }
 
 enum SourceEntry {
@@ -313,8 +326,14 @@ fn read(dir: &Path) -> Result<HashMap<(ReplacementHash, &'static str), File>, St
         .map_err(|e| format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()))?;
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
     paths.sort();
+    // The names as this pass saw them, for the warning below (no second listing).
+    let names = file_names(&paths);
     let wrapped: Vec<SourceEntry> = paths.into_iter().map(SourceEntry::Disk).collect();
-    assemble(&dir.display().to_string(), wrapped)
+    let files = assemble(&dir.display().to_string(), wrapped)?;
+    if let Some(why) = nothing_usable(files.len(), &names) {
+        tracing::warn!(folder = %dir.display(), "shader replacements: {why}");
+    }
+    Ok(files)
 }
 
 fn read_embedded(entries: &[(&'static str, &'static [u8])]) -> Result<HashMap<(ReplacementHash, &'static str), File>, String> {
@@ -406,6 +425,42 @@ fn assemble(source: &str, entries: Vec<SourceEntry>) -> Result<HashMap<(Replacem
         "shader replacements: loaded"
     );
     Ok(files)
+}
+
+/// The file names of `paths` (those that are not valid Unicode left out).
+fn file_names(paths: &[PathBuf]) -> Vec<String> {
+    paths.iter().filter_map(|p| p.file_name()?.to_str().map(str::to_owned)).collect()
+}
+
+/// Whether `name` is an HLSL source, by its extension in any case.
+fn is_hlsl(name: &str) -> bool {
+    Path::new(name).extension().is_some_and(|e| e.eq_ignore_ascii_case("hlsl"))
+}
+
+/// Why a folder that gave no usable replacement deserves a warning: every
+/// program then runs as translated, and the ray tracing programs among them
+/// (the distant shadow traces, the shadow rays, the VBuffer trace) walk the
+/// console's own structures, which nothing builds under host ray tracing, so
+/// their effects silently miss (`rt::walks_unbuilt`). The usual cause is
+/// naming the HLSL sources (`shaders\replace`) in place of the compiled
+/// folder the build writes (`target\shader-replace`). `None` when something
+/// is usable.
+fn nothing_usable(usable: usize, names: &[String]) -> Option<String> {
+    if usable > 0 {
+        return None;
+    }
+    let sources = names.iter().filter(|n| is_hlsl(n)).count();
+    Some(if sources > 0 {
+        format!(
+            "no usable replacement: the folder holds {sources} HLSL sources (.hlsl), not compiled .dxil files; \
+             name the compiled folder the build writes (target\\shader-replace, or bin\\shader-replace in the \
+             package). Without them ray traced shadows and reflections are missing"
+        )
+    } else {
+        "no usable replacement in the folder: every program runs as translated, and ray traced shadows and \
+         reflections are missing (LARP_SHADER_REPLACE=0 is the way to run without them on purpose)"
+            .to_owned()
+    })
 }
 
 /// The (hash, stage name, stage) a file of the folder is for, by its name:
@@ -972,6 +1027,55 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::{parse_interface, parse_views, read_embedded};
+
+    #[test]
+    fn replacement_folder_is_looked_for_beside_the_exe_then_in_both_build_tree_layouts() {
+        use std::path::Path;
+        let repo = Path::new("repo");
+        let target = repo.join("target");
+        // `cargo build --release -p larp`: target\release\MiniXS.exe, and build.rs
+        // writes target\shader-replace, one level up.
+        let plain = target.join("release");
+        assert_eq!(
+            super::candidates(&plain),
+            vec![
+                plain.join("shader-replace"),
+                target.join("shader-replace"),
+                repo.join("shader-replace"),
+            ]
+        );
+        // `--target x86_64-pc-windows-gnu`: target\<target>\release\MiniXS.exe,
+        // two levels up, as before.
+        let explicit = target.join("x86_64-pc-windows-gnu").join("release");
+        assert_eq!(super::candidates(&explicit)[2], target.join("shader-replace"));
+    }
+
+    #[test]
+    fn a_folder_of_sources_or_of_nothing_is_warned_about_and_a_usable_one_is_not() {
+        let names = |list: &[&str]| list.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        let sources = names(&["002e93a6cc2aa355.compute.hlsl", "002e93a6cc2aa355.compute.views"]);
+        assert!(super::nothing_usable(0, &sources).is_some_and(|w| w.contains("1 HLSL sources") && w.contains("target\\shader-replace")));
+        assert!(super::nothing_usable(0, &names(&[])).is_some_and(|w| w.contains("no usable replacement in the folder")));
+        assert_eq!(super::nothing_usable(85, &sources), None);
+        // Any case of the extension.
+        assert!(super::nothing_usable(0, &names(&["002E93A6CC2AA355.COMPUTE.HLSL"])).is_some_and(|w| w.contains("1 HLSL sources")));
+    }
+
+    #[test]
+    fn a_folder_of_hlsl_sources_reads_as_nothing_usable_and_its_names_give_the_hint() {
+        let dir = std::env::temp_dir().join(format!("larp-shader-replace-sources-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["002e93a6cc2aa355.compute.hlsl", "02737aba304c298a.compute.HLSL", "002e93a6cc2aa355.compute.views"] {
+            std::fs::write(dir.join(name), b"// source, not a container").unwrap();
+        }
+        let files = super::read(&dir).expect("a readable folder");
+        let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).collect();
+        paths.sort();
+        let warning = super::nothing_usable(files.len(), &super::file_names(&paths));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(files.is_empty());
+        assert!(warning.is_some_and(|w| w.contains("2 HLSL sources") && w.contains("target\\shader-replace")));
+    }
 
     #[test]
     fn embedded_empty_table_loads_without_disk_folder() {

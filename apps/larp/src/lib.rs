@@ -37,8 +37,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[derive(Parser)]
 #[command(
     name = "MiniXS",
-    version = concat!("2.0.3 (", env!("MINIXS_GIT_SHA"), ")"),
-    about = "MiniXS v2.0.3 - Windows Direct3D 12 console compatibility runtime"
+    version = concat!("2.1.0 (", env!("MINIXS_GIT_SHA"), ")"),
+    about = "MiniXS v2.1.0 - Windows Direct3D 12 console compatibility runtime"
 )]
 struct Cli {
     /// Display language (e.g. en, de, fr, es, pl, pt-BR, tr, zh-CN, zh-TW, auto).

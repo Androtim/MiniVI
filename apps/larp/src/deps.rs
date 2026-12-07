@@ -551,7 +551,7 @@ pub fn get_mfg(dir: Option<PathBuf>) -> Result<()> {
 pub fn preload(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     crate::translate::run(paths, false, false, false, jobs)?;
     println!(
-        "Note: MiniXS v2.0.3 caches compiled GPU pipeline blobs automatically on demand \
+        "Note: MiniXS v2.1.0 caches compiled GPU pipeline blobs automatically on demand \
          (use `MiniXS.exe play --preload` to warm known pipelines and exit)."
     );
     Ok(())
@@ -560,9 +560,9 @@ pub fn preload(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
 /// `MiniXS.exe warm`: compatibility no-op for `MiniVI-Launcher` v1 upgrade migrations.
 pub fn warm(used: bool) -> Result<()> {
     if used {
-        println!("MiniXS v2.0.3 caches individual GPU pipeline blobs automatically on demand; `warm --used` is not required.");
+        println!("MiniXS v2.1.0 caches individual GPU pipeline blobs automatically on demand; `warm --used` is not required.");
     } else {
-        println!("MiniXS v2.0.3 caches individual GPU pipeline blobs automatically on demand; `warm` is not required.");
+        println!("MiniXS v2.1.0 caches individual GPU pipeline blobs automatically on demand; `warm` is not required.");
     }
     Ok(())
 }

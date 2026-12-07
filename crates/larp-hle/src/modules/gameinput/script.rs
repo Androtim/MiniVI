@@ -211,13 +211,22 @@ impl Scripted {
                 elapsed.as_secs_f64(),
                 step.what
             );
+            // A button's latest step decides when it goes up: a release an
+            // earlier press left pending is dropped.
             match step.what {
                 What::Press(bit, held) => {
                     self.buttons |= bit;
+                    self.releases.retain(|&(_, b)| b != bit);
                     self.releases.push((now + held, bit));
                 }
-                What::Down(bit) => self.buttons |= bit,
-                What::Up(bit) => self.buttons &= !bit,
+                What::Down(bit) => {
+                    self.buttons |= bit;
+                    self.releases.retain(|&(_, b)| b != bit);
+                }
+                What::Up(bit) => {
+                    self.buttons &= !bit;
+                    self.releases.retain(|&(_, b)| b != bit);
+                }
                 What::Stick(s, x, y) => self.sticks[s] = (x != 0.0 || y != 0.0).then_some((x, y)),
                 What::Trigger(s, v) => self.triggers[s] = (v != 0.0).then_some(v),
             }
@@ -348,5 +357,54 @@ mod tests {
     fn script_with_byte_order_mark_parses() {
         let steps = parse("\u{FEFF}1.0s press A 100\n").expect("script with BOM");
         assert_eq!(steps.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+
+    struct NoPad;
+
+    impl Source for NoPad {
+        fn pad(&mut self, _: usize) -> Option<PadState> {
+            None
+        }
+        fn keys(&mut self) -> Vec<super::super::KeyState> {
+            Vec::new()
+        }
+        fn rumbler(&self) -> super::super::Rumbler {
+            Box::new(|_, _, _| {})
+        }
+    }
+
+    fn scripted(text: &str) -> Scripted {
+        Scripted {
+            host: Box::new(NoPad),
+            started: Instant::now(),
+            pending: parse(text).unwrap(),
+            buttons: 0,
+            releases: Vec::new(),
+            sticks: [None; 2],
+            triggers: [None; 2],
+        }
+    }
+
+    #[test]
+    fn a_held_button_outlasts_an_earlier_press_of_it() {
+        // `down` holds the button until an `up`: the release a `press` of the
+        // same button left pending must not let it go.
+        let mut s = scripted("0s press A 1\n0s down A\n");
+        s.advance();
+        std::thread::sleep(Duration::from_millis(20));
+        s.advance();
+        assert_eq!(s.buttons & A, A);
+
+        // A second press holds the button for its own time from when it is made.
+        let mut s = scripted("0s press B 1\n0s press B 10000\n");
+        s.advance();
+        std::thread::sleep(Duration::from_millis(20));
+        s.advance();
+        assert_eq!(s.buttons & B, B);
     }
 }
