@@ -189,6 +189,68 @@ static UNTRANSLATED: AtomicU64 = AtomicU64::new(0);
 /// Programs replaced without a translation (an interface from the layout and the file).
 static WITHOUT: AtomicU64 = AtomicU64::new(0);
 
+/// What the replacement source [`open`] read holds, taken just before reading:
+/// the source kind (`env-dir`, `disk-dir`, or `embedded`) and, for disk
+/// folders, its path and every file by name and bytes ([`folder_identity`]).
+static READ_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
+
+/// What identifies the replacements this run uses, for the pipelines' warm
+/// manifest (`pipeline::manifest`): whether they are switched off, whether
+/// the NVIDIA 616.x shadow replacement OOM skip is active, whether and why the
+/// source was not read, and what it holds ([`READ_IDENTITY`]).
+pub(crate) fn identity() -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(&[
+        u8::from(switched_off()),
+        u8::from(skip_nvidia_shadow_oom_now(false)),
+    ]);
+    match FOLDER.get() {
+        None => {
+            hash.update(b"unopened");
+        }
+        Some(Err(why)) => {
+            hash.update(b"unread");
+            hash.update(&(why.len() as u64).to_le_bytes());
+            hash.update(why.as_bytes());
+        }
+        Some(Ok(_)) => {
+            hash.update(b"read");
+            hash.update(READ_IDENTITY.get().map_or(&[0u8; 32][..], |id| &id[..]));
+        }
+    }
+    *hash.finalize().as_bytes()
+}
+
+/// The replacement source's tag (`env-dir` or `disk-dir`), its path, and its
+/// files by name and bytes in sorted order; a file that does not read counts
+/// by its error's kind.
+fn folder_identity(source: &[u8], dir: &Path) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    let mut part = |bytes: &[u8]| {
+        hash.update(&(bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    };
+    part(source);
+    part(dir.as_os_str().as_encoded_bytes());
+    match std::fs::read_dir(dir) {
+        Ok(entries) => {
+            let mut names: Vec<_> =
+                entries.flatten().filter(|e| e.path().is_file()).map(|e| e.file_name()).collect();
+            names.sort();
+            part(format!("{}", names.len()).as_bytes());
+            for name in names {
+                part(name.as_encoded_bytes());
+                match std::fs::read(dir.join(&name)) {
+                    Ok(bytes) => part(&bytes),
+                    Err(e) => part(format!("unreadable: {:?}", e.kind()).as_bytes()),
+                }
+            }
+        }
+        Err(e) => part(format!("none: {:?}", e.kind()).as_bytes()),
+    }
+    *hash.finalize().as_bytes()
+}
+
 /// The programs whose replacement in use picks structures from the view heap, by hash.
 static HEAP: std::sync::Mutex<Vec<ReplacementHash>> = std::sync::Mutex::new(Vec::new());
 
@@ -230,16 +292,27 @@ pub fn open() -> Result<(), String> {
                 return Ok(HashMap::new());
             }
             if let Some(dir) = std::env::var_os("LARP_SHADER_REPLACE").filter(|v| !v.is_empty()) {
-                return read(&PathBuf::from(dir));
+                let dir = PathBuf::from(dir);
+                // Before the files load: an edit while reading changes this, so it fails closed.
+                let _ = READ_IDENTITY.set(folder_identity(b"env-dir", &dir));
+                return read(&dir);
             }
+            let read_embedded_with_id = |entries| {
+                // Embedded replacement bytes are already hashed in `manifest::Parts::exe`.
+                let _ = READ_IDENTITY.set(*blake3::hash(b"embedded").as_bytes());
+                read_embedded(entries)
+            };
             match disk_folder() {
-                Ok(Some(dir)) => read(&dir),
+                Ok(Some(dir)) => {
+                    let _ = READ_IDENTITY.set(folder_identity(b"disk-dir", &dir));
+                    read(&dir)
+                }
                 Ok(None) => match EMBEDDED.get().copied() {
-                    Some(entries) => read_embedded(entries),
+                    Some(entries) => read_embedded_with_id(entries),
                     None => Err("no replacement shaders on disk and none embedded".to_owned()),
                 },
                 Err(e) => match EMBEDDED.get().copied() {
-                    Some(entries) => read_embedded(entries),
+                    Some(entries) => read_embedded_with_id(entries),
                     None => Err(e),
                 },
             }
@@ -755,13 +828,7 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
     Ok(with)
 }
 
-/// Checks whether the `191ecaed66eea3b1` replacement shader should be skipped
-/// on native Windows NVIDIA drivers in the affected `616.00..621.00` range
-/// (issue #249 compiler OOM), unless overridden via `LARP_NVIDIA_SHADOW_REPLACE`.
-fn skip_nvidia_shadow_oom(hash: &str, stage: &str) -> bool {
-    if stage != "compute" || hash != "191ecaed66eea3b1" {
-        return false;
-    }
+fn skip_nvidia_shadow_oom_now(warn: bool) -> bool {
     match std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok().as_deref().map(str::trim) {
         Some("1") => return false,
         Some("0") => return true,
@@ -771,14 +838,23 @@ fn skip_nvidia_shadow_oom(hash: &str, stage: &str) -> bool {
         return false;
     };
     if (61600..62100).contains(&version) {
-        tracing::warn!(
-            hash,
-            driver = format_args!("{}.{:02}", version / 100, version % 100),
-            "shader replacement skipped on NVIDIA 616.x driver to avoid compiler OOM (#249); falling back to translated shader (set LARP_NVIDIA_SHADOW_REPLACE=1 to force)"
-        );
+        if warn {
+            tracing::warn!(
+                hash = "191ecaed66eea3b1",
+                driver = format_args!("{}.{:02}", version / 100, version % 100),
+                "shader replacement skipped on NVIDIA 616.x driver to avoid compiler OOM (#249); falling back to translated shader (set LARP_NVIDIA_SHADOW_REPLACE=1 to force)"
+            );
+        }
         return true;
     }
     false
+}
+
+/// Checks whether the `191ecaed66eea3b1` replacement shader should be skipped
+/// on native Windows NVIDIA drivers in the affected `616.00..621.00` range
+/// (issue #249 compiler OOM), unless overridden via `LARP_NVIDIA_SHADOW_REPLACE`.
+fn skip_nvidia_shadow_oom(hash: &str, stage: &str) -> bool {
+    stage == "compute" && hash == "191ecaed66eea3b1" && skip_nvidia_shadow_oom_now(true)
 }
 
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
@@ -1114,5 +1190,19 @@ mod tests {
         assert_eq!(parsed, hash);
         assert_eq!(stage, "compute");
         assert!(super::key("191ECAED66EEA3B1.compute.dxil", ".dxil").is_none());
+    }
+
+    #[test]
+    fn folder_identity_tracks_source_tag_filenames_and_contents() {
+        let dir = std::env::temp_dir().join(format!("larp-shader-replace-id-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("191ecaed66eea3b1.compute.dxil"), b"v1").unwrap();
+        let disk = super::folder_identity(b"disk-dir", &dir);
+        let env = super::folder_identity(b"env-dir", &dir);
+        assert_ne!(disk, env);
+        assert_eq!(disk, super::folder_identity(b"disk-dir", &dir));
+        std::fs::write(dir.join("191ecaed66eea3b1.compute.dxil"), b"v2").unwrap();
+        assert_ne!(disk, super::folder_identity(b"disk-dir", &dir));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

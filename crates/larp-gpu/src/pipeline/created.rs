@@ -44,7 +44,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, TryLockError};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -268,6 +268,7 @@ pub(crate) fn waiting() -> bool {
 /// The files as the saves of this run know them: the keys of the list's
 /// records, the hashes of the stored containers, each file's length up to
 /// its last whole record, and the pipelines with a quad mask variant or a use.
+#[cfg_attr(test, derive(PartialEq, Debug))]
 struct Disk {
     keys: HashSet<String>,
     whole: u64,
@@ -277,9 +278,94 @@ struct Disk {
     used: HashSet<String>,
     /// True after a periodic `flush()` write that has not yet been `sync_data()`'d.
     pending_sync: bool,
+    /// Seeded (`seed_disk`) and not yet checked against the files by a save
+    /// (`Disk::still_seeded`): the content fingerprints as the startup read took them.
+    seed: Option<SeedFingerprints>,
 }
 
 static DISK: Mutex<Option<Disk>> = Mutex::new(None);
+
+/// A catalog file as it was read, to tell later whether it still holds the
+/// exact same bytes without re-parsing its records: missing, or its length
+/// and BLAKE3 content hash ([`read_fingerprinted`]). Using a content digest
+/// instead of filesystem metadata avoids timestamp-resolution and delayed-
+/// write-time holes (such as FAT's 2 s granularity or same-length in-place
+/// overwrites with an unchanged mtime).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum FileFingerprint {
+    Missing,
+    Present { len: u64, hash: blake3::Hash },
+}
+
+impl FileFingerprint {
+    /// Whether the file at `path` still matches `self` and ends at `whole`
+    /// (no torn trailing bytes). Checks length before streaming the digest so
+    /// grown, truncated, missing, or torn files reject without hashing.
+    fn matches_at(self, path: &Path, whole: u64) -> bool {
+        match self {
+            Self::Missing => {
+                whole == 0 && matches!(File::open(path), Err(error) if error.kind() == io::ErrorKind::NotFound)
+            }
+            Self::Present { len, hash } => {
+                if len != whole {
+                    return false;
+                }
+                let Ok(file) = File::open(path) else { return false };
+                if file.metadata().ok().map(|meta| meta.len()) != Some(len) {
+                    return false;
+                }
+                let mut reader = BufReader::with_capacity(CATALOG_BUFFER_CAPACITY, file);
+                let mut hasher = blake3::Hasher::new();
+                let mut read_len = 0u64;
+                loop {
+                    let chunk = match reader.fill_buf() {
+                        Ok([]) => break,
+                        Ok(chunk) => chunk,
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => return false,
+                    };
+                    let n = chunk.len();
+                    read_len = read_len.saturating_add(n as u64);
+                    if read_len > len {
+                        return false;
+                    }
+                    hasher.update(chunk);
+                    reader.consume(n);
+                }
+                read_len == len && hasher.finalize() == hash
+            }
+        }
+    }
+}
+
+/// Content fingerprints of the list and shader store as the listed thread
+/// read them ([`load_startup_catalog_with_whole`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct SeedFingerprints {
+    list: FileFingerprint,
+    shaders: FileFingerprint,
+}
+
+impl Default for SeedFingerprints {
+    fn default() -> Self {
+        Self { list: FileFingerprint::Missing, shaders: FileFingerprint::Missing }
+    }
+}
+
+/// The file's bytes and its content fingerprint from one open file: empty and
+/// [`FileFingerprint::Missing`] for a missing file, any other error returned.
+fn read_fingerprinted(path: &Path) -> io::Result<(Vec<u8>, FileFingerprint)> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), FileFingerprint::Missing)),
+        Err(error) => return Err(error),
+    };
+    let cap = file.metadata().ok().and_then(|meta| usize::try_from(meta.len()).ok()).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(cap);
+    file.read_to_end(&mut bytes)?;
+    let fingerprint = FileFingerprint::Present { len: bytes.len() as u64, hash: blake3::hash(&bytes) };
+    Ok((bytes, fingerprint))
+}
 
 impl Disk {
     fn read(dir: &Path) -> io::Result<Self> {
@@ -316,7 +402,20 @@ impl Disk {
             quads,
             used,
             pending_sync: false,
+            seed: None,
         })
+    }
+
+    /// Whether the list and the shader store still hold the exact bytes a seed
+    /// read ([`seed_disk`]) and end at their last whole record (no torn record
+    /// follows). Replaced or rewritten since (even with equal length and
+    /// unchanged timestamp), appended to by another instance sharing the cache
+    /// folder, or unreadable: changed. True for an index not seeded, or
+    /// checked already.
+    fn still_seeded(&self, dir: &Path) -> bool {
+        let Some(seed) = self.seed else { return true };
+        seed.list.matches_at(&dir.join(FILE), self.whole)
+            && seed.shaders.matches_at(&dir.join(SHADERS_FILE), self.shaders_whole)
     }
 }
 
@@ -348,6 +447,9 @@ pub(super) fn test_disk_read_keys(dir: &Path) -> io::Result<HashSet<String>> {
 
 /// Seeds the cached on-disk catalog index from data already parsed during
 /// startup preloading so the first [`save`] never re-reads or re-hashes it.
+/// Only into an empty, uncontended index (`try_lock`); without fingerprints
+/// (e.g. a startup read error other than a missing file), nothing is seeded
+/// and the first save reads the files itself.
 pub(crate) fn seed_disk(
     keys: HashSet<String>,
     whole: u64,
@@ -355,19 +457,42 @@ pub(crate) fn seed_disk(
     shaders_whole: u64,
     quads: HashSet<String>,
     used: HashSet<String>,
-) {
-    let mut disk = DISK.lock().unwrap_or_else(|e| e.into_inner());
-    if disk.is_none() {
-        *disk = Some(Disk {
-            keys,
-            whole,
-            shaders,
-            shaders_whole,
-            quads,
-            used,
-            pending_sync: false,
-        });
+    fingerprints: Option<SeedFingerprints>,
+) -> bool {
+    seed_disk_into(&DISK, keys, whole, shaders, shaders_whole, quads, used, fingerprints)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seed_disk_into(
+    disk: &Mutex<Option<Disk>>,
+    keys: HashSet<String>,
+    whole: u64,
+    shaders: HashSet<String>,
+    shaders_whole: u64,
+    quads: HashSet<String>,
+    used: HashSet<String>,
+    fingerprints: Option<SeedFingerprints>,
+) -> bool {
+    let Some(fingerprints) = fingerprints else { return false };
+    let mut guard = match disk.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => return false,
+    };
+    if guard.is_some() {
+        return false;
     }
+    *guard = Some(Disk {
+        keys,
+        whole,
+        shaders,
+        shaders_whole,
+        quads,
+        used,
+        pending_sync: false,
+        seed: Some(fingerprints),
+    });
+    true
 }
 
 fn open_at(path: &Path, whole: u64) -> io::Result<File> {
@@ -563,6 +688,16 @@ fn save_to_sync(
             }
         }
     };
+    // A seed's boundaries and hashes are the files' at the start: read the
+    // files instead if they changed since, rather than cut what another
+    // instance appended off at them, or leave out what a replaced file no
+    // longer holds ([`Disk::still_seeded`]).
+    if disk.as_ref().is_some_and(|seeded| !seeded.still_seeded(dir)) {
+        *disk = None;
+    }
+    if let Some(seeded) = disk.as_mut() {
+        seeded.seed = None;
+    }
     let disk = match disk {
         Some(disk) => disk,
         slot => match Disk::read(dir) {
@@ -715,10 +850,12 @@ pub(crate) struct StartupCatalog {
     pub(crate) shader_bytes: Vec<u8>,
     pub(crate) quads: HashSet<String>,
     pub(crate) used: HashSet<String>,
+    pub(crate) fingerprints: Option<SeedFingerprints>,
 }
 
 /// Reads `created-pipelines.bin`, `created-shaders.bin`, `quad-pipelines.txt`,
-/// and `used-pipelines.txt` in parallel without copying recipe subobjects.
+/// and `used-pipelines.txt` in parallel without copying recipe subobjects,
+/// computing content fingerprints for `seed_disk` alongside the reads.
 pub(crate) fn load_startup_catalog_with_whole() -> StartupCatalog {
     let Some(dir) = super::blobs::dir() else {
         return StartupCatalog {
@@ -726,20 +863,47 @@ pub(crate) fn load_startup_catalog_with_whole() -> StartupCatalog {
             shader_bytes: Vec::new(),
             quads: HashSet::new(),
             used: HashSet::new(),
+            fingerprints: None,
         };
     };
+    load_startup_catalog_in(dir)
+}
+
+fn load_startup_catalog_in(dir: &Path) -> StartupCatalog {
     std::thread::scope(|scope| {
-        let recipes = scope.spawn(|| std::fs::read(dir.join(FILE)).unwrap_or_default());
-        let shaders = scope.spawn(|| std::fs::read(dir.join(SHADERS_FILE)).unwrap_or_default());
-        let quads = read_key_lines(dir, QUADS_FILE);
-        let used = read_key_lines(dir, USED_FILE);
-        let list_bytes = recipes.join().expect("startup catalog recipes thread panicked");
-        let shader_bytes = shaders.join().expect("startup catalog shaders thread panicked");
-        StartupCatalog {
-            list_bytes,
-            shader_bytes,
-            quads,
-            used,
+        let recipes = scope.spawn(|| read_fingerprinted(&dir.join(FILE)));
+        let shaders = scope.spawn(|| read_fingerprinted(&dir.join(SHADERS_FILE)));
+        let quads_res = try_read_key_lines(dir, QUADS_FILE);
+        let used_res = try_read_key_lines(dir, USED_FILE);
+        let recipes_res = recipes.join().expect("startup catalog recipes thread panicked");
+        let shaders_res = shaders.join().expect("startup catalog shaders thread panicked");
+        match (recipes_res, shaders_res, quads_res, used_res) {
+            (Ok((list_bytes, list_fp)), Ok((shader_bytes, shaders_fp)), Ok(quads), Ok(used)) => StartupCatalog {
+                list_bytes,
+                shader_bytes,
+                quads,
+                used,
+                fingerprints: Some(SeedFingerprints { list: list_fp, shaders: shaders_fp }),
+            },
+            (recipes_res, shaders_res, quads_res, used_res) => {
+                for (file, err) in [
+                    (FILE, recipes_res.as_ref().err()),
+                    (SHADERS_FILE, shaders_res.as_ref().err()),
+                    (QUADS_FILE, quads_res.as_ref().err()),
+                    (USED_FILE, used_res.as_ref().err()),
+                ] {
+                    if let Some(e) = err {
+                        tracing::warn!(error = %e, file, "pipelines: catalog file could not be read for seeding");
+                    }
+                }
+                StartupCatalog {
+                    list_bytes: recipes_res.map(|(b, _)| b).unwrap_or_default(),
+                    shader_bytes: shaders_res.map(|(b, _)| b).unwrap_or_default(),
+                    quads: quads_res.unwrap_or_default(),
+                    used: used_res.unwrap_or_default(),
+                    fingerprints: None,
+                }
+            }
         }
     })
 }
@@ -907,8 +1071,16 @@ pub(crate) fn quads() -> HashSet<String> {
 }
 
 fn read_key_lines(dir: &Path, filename: &str) -> HashSet<String> {
-    let listed = std::fs::read_to_string(dir.join(filename)).unwrap_or_default();
-    listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect()
+    try_read_key_lines(dir, filename).unwrap_or_default()
+}
+
+fn try_read_key_lines(dir: &Path, filename: &str) -> io::Result<HashSet<String>> {
+    let listed = match std::fs::read_to_string(dir.join(filename)) {
+        Ok(listed) => listed,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error),
+    };
+    Ok(listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect())
 }
 
 /// One creation read back from the file, borrowing its raw subobject bytes
@@ -1387,5 +1559,306 @@ mod tests {
 
         *SEEDED_USED.write().unwrap() = None;
         HAS_SEEDED_USED.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod seed_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "larp-seed-{tag}-{}-{}-{seq}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn stored_short(container: &[u8]) -> u64 {
+        u64::from_str_radix(&blake3::hash(container).to_hex()[..16], 16).unwrap()
+    }
+
+    /// A record body: its shaders by stage number and hash, then a stream
+    /// with no subobjects (`stream`) or no stream.
+    fn body(shaders: &[(u8, u64)], stream: bool) -> Vec<u8> {
+        let mut body = vec![shaders.len() as u8];
+        for (stage, hash) in shaders {
+            body.push(*stage);
+            body.extend_from_slice(&hash.to_le_bytes());
+        }
+        body.push(u8::from(stream));
+        body
+    }
+
+    fn file_of(tag: &[u8; 8], bodies: &[&[u8]], torn: Option<(u32, &[u8])>) -> Vec<u8> {
+        let mut file = tag.to_vec();
+        for body in bodies {
+            file.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            file.extend_from_slice(body);
+        }
+        if let Some((len, part)) = torn {
+            file.extend_from_slice(&len.to_le_bytes());
+            file.extend_from_slice(part);
+        }
+        file
+    }
+
+    /// What `load_startup_catalog_in` + `make::listed` reads and hands to
+    /// [`seed_disk_into`], including the multi-stage container `same` check.
+    fn seed_like_listed(dir: &Path, disk: &Mutex<Option<Disk>>) -> bool {
+        let catalog = load_startup_catalog_in(dir);
+        let Some(fingerprints) = catalog.fingerprints else {
+            return false;
+        };
+        let mut stored = ListedShaders::new(&catalog.shader_bytes);
+        let mut states = GraphicsStates::default();
+        let mut keys = HashSet::new();
+        let whole = visit_listed(&catalog.list_bytes, |listed| {
+            let (graphics, described) = listed.graphics_cached(&mut states);
+            let shaders: Option<Vec<Arc<Shader>>> =
+                listed.shaders().iter().map(|&(stage, hash)| stored.resolve(stage, hash)).collect();
+            let Some(shaders) = shaders else {
+                keys.insert(listed.key_with(described));
+                return;
+            };
+            // A container first resolved under another stage keeps that stage.
+            let same = shaders.iter().zip(listed.shaders()).all(|(s, &(stage, _))| s.stage == stage);
+            let p = super::super::make::Pending::new_described(shaders, graphics, described);
+            keys.insert(if same { p.key().to_owned() } else { listed.key_with(described) });
+        });
+        seed_disk_into(
+            disk,
+            keys,
+            whole,
+            stored.shader_hashes(),
+            stored.whole(),
+            catalog.quads,
+            catalog.used,
+            Some(fingerprints),
+        )
+    }
+
+    fn write_catalog(dir: &Path, key_files: bool) {
+        let (c1, c2) = (b"first stored container".as_slice(), b"second stored container".as_slice());
+        let (h1, h2) = (stored_short(c1), stored_short(c2));
+        let unstored = stored_short(b"never stored");
+        let a = body(&[(1, h1)], false);
+        let b = body(&[(0, h2), (1, h1)], true);
+        // A record naming a shader the store lacks: still listed (its key
+        // counts), though the listed thread cannot queue it.
+        let c = body(&[(0, unstored)], false);
+        // `h1` again, now under stage 0 after `a` resolved it under stage 1:
+        // the resolved shader keeps stage 1, so the record keeps its own key.
+        let d = body(&[(0, h1)], false);
+        let list = file_of(TAG, &[&a, &b, &c, &d], Some((64, &[1, 2, 3])));
+        std::fs::write(dir.join(FILE), list).unwrap();
+        let shaders = file_of(SHADERS_TAG, &[c1, c2], Some((100, &[9, 9, 9])));
+        std::fs::write(dir.join(SHADERS_FILE), shaders).unwrap();
+        if key_files {
+            std::fs::write(dir.join(QUADS_FILE), "q1\n\nq2\n").unwrap();
+            std::fs::write(dir.join(USED_FILE), "u1\n").unwrap();
+        }
+    }
+
+    #[test]
+    fn a_seeded_index_equals_the_one_a_save_reads() {
+        let cases: [(&str, fn(&Path)); 4] = [
+            ("full", |dir| write_catalog(dir, true)),
+            ("no-key-files", |dir| write_catalog(dir, false)),
+            ("wrong-tags", |dir| {
+                std::fs::write(dir.join(FILE), b"NOTATAG1\x02\x00\x00\x00\x00\x00").unwrap();
+                std::fs::write(dir.join(SHADERS_FILE), b"NOTATAG1\x01\x00\x00\x00\x07").unwrap();
+                std::fs::write(dir.join(QUADS_FILE), "q\n").unwrap();
+            }),
+            ("empty", |_| {}),
+        ];
+        for (name, setup) in cases {
+            let dir = temp_dir(name);
+            setup(&dir);
+            let disk = Mutex::new(None);
+            assert!(seed_like_listed(&dir, &disk), "{name}: seeded");
+            let seeded = disk.into_inner().unwrap().unwrap();
+            let fingerprints = seeded.seed.unwrap_or_else(|| panic!("{name}: not left to check"));
+            let expect_missing = name == "empty";
+            assert_eq!(fingerprints.list == FileFingerprint::Missing, expect_missing, "{name}: {fingerprints:?}");
+            assert_eq!(
+                fingerprints.shaders == FileFingerprint::Missing,
+                expect_missing,
+                "{name}: {fingerprints:?}"
+            );
+            // Trusted only where no torn record or unknown tag follows the
+            // last whole record: elsewhere the first save reads and repairs.
+            assert_eq!(seeded.still_seeded(&dir), name == "empty", "{name}");
+            let seeded = Disk { seed: None, ..seeded };
+            let read = Disk::read(&dir).unwrap();
+            assert_eq!(seeded, read, "{name}");
+            if name == "full" {
+                assert_eq!(seeded.keys.len(), 4);
+                assert_eq!(seeded.shaders.len(), 2);
+                assert!(seeded.whole > TAG.len() as u64);
+                assert_eq!(seeded.quads.len(), 2);
+                assert_eq!(seeded.used.len(), 1);
+            }
+            if name == "wrong-tags" || name == "empty" {
+                assert_eq!((seeded.whole, seeded.shaders_whole), (0, 0));
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_first_save_keeps_records_appended_since_the_seed() {
+        let (ours, theirs, mine) = (body(&[(1, 1)], false), body(&[(1, 2)], false), body(&[(1, 3)], false));
+        let noted_mine = || Mutex::new(Some(Noted { fresh: vec![("mine".to_owned(), mine.clone())], ..Noted::default() }));
+        for grown in [false, true] {
+            let dir = temp_dir(if grown { "grown" } else { "unchanged" });
+            std::fs::write(dir.join(FILE), file_of(TAG, &[&ours], None)).unwrap();
+            let seed = Mutex::new(None);
+            assert!(seed_like_listed(&dir, &seed));
+            let mut disk = seed.into_inner().unwrap();
+            let before: &[&[u8]] = if grown {
+                std::fs::write(dir.join(FILE), file_of(TAG, &[&ours, &theirs], None)).unwrap();
+                &[&ours, &theirs]
+            } else {
+                &[&ours]
+            };
+            assert!(matches!(save_to(&dir, &mut disk, &noted_mine(), append_shaders), Some(Ok((1, _)))), "{grown}");
+            let after: Vec<&[u8]> = before.iter().copied().chain([mine.as_slice()]).collect();
+            assert_eq!(std::fs::read(dir.join(FILE)).unwrap(), file_of(TAG, &after, None), "{grown}");
+            let disk = disk.unwrap();
+            assert!(disk.seed.is_none(), "{grown}: checked once");
+            assert_eq!(disk.keys.len(), after.len(), "{grown}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_first_save_rereads_when_a_file_is_replaced_with_same_length_contents() {
+        let a = super::super::shader("pixel", b"stored shader container A");
+        let b = super::super::shader("pixel", b"stored shader container B");
+        assert_eq!(a.container.len(), b.container.len());
+        assert_ne!(a.hash, b.hash);
+        for mode in ["renamed", "in-place", "in-place-same-mtime"] {
+            let dir = temp_dir(&format!("replaced-{mode}"));
+            let path = dir.join(SHADERS_FILE);
+            let seeded = file_of(SHADERS_TAG, &[&a.container], None);
+            std::fs::write(&path, &seeded).unwrap();
+            let seed = Mutex::new(None);
+            assert!(seed_like_listed(&dir, &seed));
+            let mut disk = seed.into_inner().unwrap();
+            assert!(disk.as_ref().unwrap().shaders.contains(&a.hash));
+            assert!(disk.as_ref().unwrap().still_seeded(&dir), "mode={mode}");
+
+            let replaced = file_of(SHADERS_TAG, &[&b.container], None);
+            assert_eq!(replaced.len(), seeded.len());
+            match mode {
+                "renamed" => {
+                    let staged = dir.join("staged.bin");
+                    std::fs::write(&staged, &replaced).unwrap();
+                    std::fs::rename(&staged, &path).unwrap();
+                }
+                "in-place" => {
+                    let then = std::fs::metadata(&path).unwrap().modified().unwrap();
+                    let mut file = OpenOptions::new().write(true).truncate(true).open(&path).unwrap();
+                    file.write_all(&replaced).unwrap();
+                    file.set_modified(then + std::time::Duration::from_secs(2)).unwrap();
+                }
+                "in-place-same-mtime" => {
+                    let then = std::fs::metadata(&path).unwrap().modified().unwrap();
+                    let mut file = OpenOptions::new().write(true).truncate(true).open(&path).unwrap();
+                    file.write_all(&replaced).unwrap();
+                    file.set_modified(then).unwrap();
+                    assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), then);
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), seeded.len() as u64);
+            assert!(!disk.as_ref().unwrap().still_seeded(&dir), "mode={mode}: replacement seen");
+
+            let noted = Mutex::new(Some(Noted::default()));
+            let mut record = Record::new(false);
+            record.shader(&a);
+            let key = super::super::make::key_of(std::iter::once((a.stage, a.hash.as_str())), None);
+            noted.lock().unwrap().as_mut().unwrap().note(&key, &record, std::slice::from_ref(&a));
+            assert!(matches!(save_to(&dir, &mut disk, &noted, append_shaders), Some(Ok((1, 1)))), "mode={mode}");
+
+            let mut stored = Vec::new();
+            visit_shaders(&std::fs::read(&path).unwrap(), |_, body| stored.push(body.to_vec()));
+            assert_eq!(stored, [b.container.clone(), a.container.clone()], "mode={mode}: A written again");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn an_unreadable_file_is_an_error_and_seeds_nothing() {
+        let dir = temp_dir("unreadable-list");
+        std::fs::create_dir_all(dir.join(FILE)).unwrap();
+        assert!(Disk::read(&dir).is_err());
+        let disk = Mutex::new(None);
+        assert!(!seed_like_listed(&dir, &disk));
+        assert!(disk.lock().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dir = temp_dir("unreadable-shaders");
+        std::fs::create_dir_all(dir.join(SHADERS_FILE)).unwrap();
+        assert!(Disk::read(&dir).is_err());
+        assert!(!seed_like_listed(&dir, &disk));
+        assert!(disk.lock().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dir = temp_dir("unreadable-quads");
+        write_catalog(&dir, false);
+        std::fs::create_dir_all(dir.join(QUADS_FILE)).unwrap();
+        assert!(!seed_like_listed(&dir, &disk));
+        assert!(disk.lock().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dir = temp_dir("unreadable-used");
+        write_catalog(&dir, false);
+        std::fs::create_dir_all(dir.join(USED_FILE)).unwrap();
+        assert!(!seed_like_listed(&dir, &disk));
+        assert!(disk.lock().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_seed_never_replaces_an_index_or_waits_for_one() {
+        let dir = temp_dir("present");
+        write_catalog(&dir, true);
+        let existing = Disk::read(&dir).unwrap();
+        let disk = Mutex::new(Some(Disk::read(&dir).unwrap()));
+        let other = HashSet::from(["other".to_owned()]);
+        assert!(!seed_disk_into(
+            &disk,
+            other.clone(),
+            1,
+            other.clone(),
+            1,
+            other.clone(),
+            other.clone(),
+            Some(SeedFingerprints::default()),
+        ));
+        assert_eq!(disk.lock().unwrap().as_ref(), Some(&existing));
+
+        // Held by a save reading the files: left to it (`try_lock` returns false).
+        let empty = Mutex::new(None);
+        let held = empty.lock().unwrap();
+        assert!(!seed_disk_into(
+            &empty,
+            other.clone(),
+            1,
+            other.clone(),
+            1,
+            other.clone(),
+            other,
+            Some(SeedFingerprints::default()),
+        ));
+        drop(held);
+        assert!(empty.lock().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
