@@ -411,10 +411,11 @@ fn menu_path(settings: &Path) -> PathBuf {
 /// The menu's own file as key and value.
 fn menu_values(settings: &Path) -> std::collections::BTreeMap<String, String> {
     let text = std::fs::read_to_string(menu_path(settings)).unwrap_or_default();
-    text.lines()
+    text.trim_start_matches('\u{FEFF}')
+        .lines()
         .filter_map(|l| {
             let (k, v) = l.split_once('=')?;
-            Some((k.trim().to_owned(), v.trim().to_owned()))
+            Some((k.trim().trim_start_matches('\u{FEFF}').to_owned(), v.trim().to_owned()))
         })
         .filter(|(k, v)| !k.is_empty() && !v.is_empty())
         .collect()

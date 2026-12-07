@@ -177,8 +177,9 @@ fn is_explicit_uncap_str(raw: &str) -> bool {
 }
 
 fn explicit_uncapped_env() -> bool {
-    std::env::var("LARP_STREAM_BUDGET")
-        .ok()
+    ["LARP_STREAM_BUDGET", "LARP_STREAM_BUDGET_MB"]
+        .into_iter()
+        .find_map(|key| std::env::var(key).ok().filter(|raw| !raw.trim().is_empty()))
         .is_some_and(|raw| is_explicit_uncap_str(&raw))
 }
 
@@ -201,7 +202,12 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if physical == 0 || physical >= (10 << 30) {
         return 0;
     }
-    (process_budget.min(physical) / 3) & !0xFFFF
+    let effective = if process_budget == 0 {
+        physical
+    } else {
+        process_budget.min(physical)
+    };
+    (effective / 3) & !0xFFFF
 }
 
 /// The budget the launch asked for (`larp run --stream-budget`) takes
@@ -1112,12 +1118,16 @@ mod tests {
         // gate (pressure, or a low --card-budget) is not a small card.
         assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), 0);
         assert_eq!(auto_stream_budget(0, 4 << 30, 16 << 30), 0);
-        // At and above the physical gate, and with either figure unknown,
+        // At and above the physical gate, and with physical unknown,
         // nothing is asked for.
         assert_eq!(auto_stream_budget(0, 10 << 30, 10 << 30), 0);
         assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
         assert_eq!(auto_stream_budget(0, 0, 0), 0);
         assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
+        // Unknown/zero process budget on an 8 GiB card falls back to physical VRAM.
+        let eight_gib_zero_process = auto_stream_budget(0, 0, 8 << 30);
+        assert!(eight_gib_zero_process > 0);
+        assert_eq!(eight_gib_zero_process, ((8 << 30) / 3) & !0xFFFF);
     }
 
     #[test]

@@ -45,3 +45,10 @@ Every line of `MiniXS` is open-source (`GPL-3.0-or-later`). Install Rust (`rustu
 ```powershell
 cargo build --release --locked --bin MiniXS
 ```
+
+---
+
+### 7. Optional title wait polling (`LARP_WAIT_SPIN_US`)
+- **Off by default.** Set `LARP_WAIT_SPIN_US=50` in the process environment before launch to briefly poll non-alertable single-object title waits (`WaitForSingleObject` / `WaitForSingleObjectEx`, no caller-RVA filter) before blocking.
+- Capped at `200` µs (start at `50` µs and benchmark the same route, as longer spin windows can steal worker CPU time and hurt frame time). Finite wait timeouts may be extended by the spin window plus one in-flight polling call.
+- Note: `LARP_WAIT_SPIN` without `_US` is a no-op.

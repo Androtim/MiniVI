@@ -21,7 +21,7 @@
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::OnceLock;
 
-/// Optional build version stamp shown in the performance overlay (`MiniXS v2.0.0 (<sha>)`).
+/// Optional build version stamp shown in the performance overlay (`MiniXS v2.0.2 (<sha>)`).
 static BUILD_LABEL: OnceLock<String> = OnceLock::new();
 
 /// Sets the build stamp displayed inside the F3 performance overlay. Later calls are ignored.

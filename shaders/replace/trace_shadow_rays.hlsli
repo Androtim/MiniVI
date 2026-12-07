@@ -35,7 +35,7 @@ struct BindlessCBV_1_1_1
 // the heap view (the raw view of the title's graphics heap as the card reads it in place, at the view heap
 // slot after the null slot that ends the title's slots) at the offset in its low 28 bits times 16; otherwise
 // the dword is the slot of a raw view that begins at them. Row `row` of them (16 bytes).
-static const uint TITLE_LIMIT = 606782u;
+static const uint TITLE_LIMIT = 606782u; // the title's slots end here (descriptor::host::title_end)
 static const uint HEAP_VIEW_SLOT = 606783u;
 float4 table_cbv(uint e, uint row)
 {
@@ -46,10 +46,15 @@ float4 table_cbv(uint e, uint row)
 // The bytes (0, 4, 8 or 12) by which the raw view at each host view heap slot begins before the
 // console's view (larp_shader::emit::SLOT_SHIFTS, t253 space1): added to every byte offset through a
 // view from the heap, except where the sum passes 2^32, as the translation does.
+// Whether view heap slot `slot` (a light record's) shows a host ray-tracing structure: one of the title's
+// slots whose shift is the structure mark (SHIFT_STRUCTURE), which the layer writes with the slot's structure
+// view and only then. Any other slot is not traced (the ray misses): a texture, buffer or null view read as
+// a structure is undefined, and on AMD RDNA 2 the walk took its bytes as a node address and page-faulted or
+// hung the GPU at the world's first frames.
 static const uint SHIFT_STRUCTURE = 0x80u;
 ByteAddressBuffer view_shifts : register(t253, space1);
 uint shifted(uint slot, uint off) { uint s = view_shifts.Load<uint>(min(slot, 2097151u) * 4); uint b = off + s; return b < s ? off : b; }
-bool shows_structure(uint slot) { return slot < TITLE_LIMIT && (view_shifts.Load<uint>(min(slot, TITLE_LIMIT) * 4u) & SHIFT_STRUCTURE) != 0u; }
+bool shows_structure(uint slot) { return slot < TITLE_LIMIT && view_shifts.Load<uint>(min(slot, TITLE_LIMIT) * 4u) == SHIFT_STRUCTURE; }
 ByteAddressBuffer heap_srv_raw(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 RWByteAddressBuffer heap_uav_raw(uint i) { RWByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 Texture2D<float4> heap_tex2d(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[i]; return r; }

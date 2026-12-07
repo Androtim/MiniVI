@@ -4,7 +4,7 @@
 //! `--framegen-ready`, `--fg-type`, `--fps`, `--preload`, `--stream-budget`,
 //! repeatable `--set KEY=VAL`) and `VICTORY_*` environment variables into native
 //! `LARP_*` settings when explicit `LARP_*` overrides are unset, opens a
-//! `minivi-play-YYYYMMDD-HHMMSS.log` session log, and stamps `MiniXS v2.0.0 (<sha>)`.
+//! `minivi-play-YYYYMMDD-HHMMSS.log` session log, and stamps `MiniXS v2.0.2 (<sha>)`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -110,7 +110,7 @@ fn parse_explicit_stream_budget(raw: &str, source_name: &str) -> Result<Explicit
 }
 
 #[cfg(windows)]
-fn query_adapter_dedicated_vram(adapter_spec: Option<&str>) -> Option<(String, u64)> {
+pub(crate) fn query_adapter_dedicated_vram(adapter_spec: Option<&str>) -> Option<(String, u64)> {
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
     };
@@ -168,7 +168,7 @@ fn query_adapter_dedicated_vram(adapter_spec: Option<&str>) -> Option<(String, u
 }
 
 #[cfg(not(windows))]
-fn query_adapter_dedicated_vram(_adapter_spec: Option<&str>) -> Option<(String, u64)> {
+pub(crate) fn query_adapter_dedicated_vram(_adapter_spec: Option<&str>) -> Option<(String, u64)> {
     None
 }
 
@@ -190,9 +190,9 @@ static LIVE_FILE_PATH: OnceLock<PathBuf> = OnceLock::new();
 /// Active play session summary written into `LARP_LIVE_FILE` heartbeats.
 static LIVE_HEADER: OnceLock<String> = OnceLock::new();
 
-/// Returns `"MiniXS v2.0.0 (<short-sha>)"` compiled into this binary.
+/// Returns `"MiniXS v2.0.2 (<short-sha>)"` compiled into this binary.
 pub fn build_stamp() -> String {
-    format!("MiniXS v2.0.0 ({})", env!("MINIXS_GIT_SHA"))
+    format!("MiniXS v2.0.2 ({})", env!("MINIXS_GIT_SHA"))
 }
 
 /// Applies `VICTORY_*` -> `LARP_*` translations for non-`play` invocations too.
@@ -439,7 +439,7 @@ where
             .is_some_and(|u| u != "off");
         if !has_non_empty(base_env, "LARP_UPSCALER")
             && !has_non_empty(&explicit_set, "LARP_UPSCALER")
-            && !(upscaler == "off" && victory_upscaler_active)
+            && !victory_upscaler_active
         {
             translated.insert("LARP_UPSCALER".to_owned(), upscaler.to_owned());
         }
@@ -720,6 +720,15 @@ pub fn translate_victory_vars(env: &BTreeMap<String, String>) -> BTreeMap<String
             out.insert("LARP_HW_RT".to_owned(), "0".to_owned());
         } else if hw_rt == Some(true) || rays == Some(true) {
             out.insert("LARP_HW_RT".to_owned(), "1".to_owned());
+        }
+    }
+
+    if get_vic("VICTORY_MNK").and_then(parse_bool_flag) == Some(true) {
+        if !has_larp("LARP_CONTROLS") {
+            out.insert("LARP_CONTROLS".to_owned(), "mnk".to_owned());
+        }
+        if !has_larp("LARP_PROMPTS") {
+            out.insert("LARP_PROMPTS".to_owned(), "keys".to_owned());
         }
     }
 
@@ -1459,5 +1468,54 @@ mod tests {
         assert_eq!(plan.updates.get("LARP_DSP_CONVOLVE").map(String::as_str), Some("0"));
         assert_eq!(plan.updates.get("LARP_FSR_VERSION").map(String::as_str), Some("3"));
         assert!(!plan.updates.contains_key("LARP_DSP_GAIN"));
+    }
+
+    #[test]
+    fn victory_mnk_sets_controls_and_prompts_without_overriding_explicit_larp() {
+        let mut on = BTreeMap::new();
+        on.insert("VICTORY_MNK".into(), "1".into());
+        let out_on = translate_victory_vars(&on);
+        assert_eq!(out_on.get("LARP_CONTROLS").map(String::as_str), Some("mnk"));
+        assert_eq!(out_on.get("LARP_PROMPTS").map(String::as_str), Some("keys"));
+
+        // `0` and unset leave `LARP_CONTROLS` and `LARP_PROMPTS` untouched.
+        let mut off = BTreeMap::new();
+        off.insert("VICTORY_MNK".into(), "0".into());
+        let out_off = translate_victory_vars(&off);
+        assert!(!out_off.contains_key("LARP_CONTROLS"));
+        assert!(!out_off.contains_key("LARP_PROMPTS"));
+
+        let out_unset = translate_victory_vars(&BTreeMap::new());
+        assert!(!out_unset.contains_key("LARP_CONTROLS"));
+        assert!(!out_unset.contains_key("LARP_PROMPTS"));
+
+        // Explicit `LARP_CONTROLS` / `LARP_PROMPTS` take precedence over `VICTORY_MNK=1`.
+        let mut explicit = BTreeMap::new();
+        explicit.insert("VICTORY_MNK".into(), "1".into());
+        explicit.insert("LARP_CONTROLS".into(), "pad".into());
+        explicit.insert("LARP_PROMPTS".into(), "xbox".into());
+        let out_explicit = translate_victory_vars(&explicit);
+        assert!(!out_explicit.contains_key("LARP_CONTROLS"));
+        assert!(!out_explicit.contains_key("LARP_PROMPTS"));
+    }
+
+    #[test]
+    fn dlss_quality_preserves_victory_fsr_upscaler_while_setting_scale() {
+        let TestCmd::Play(args) = TestCli::parse_from([
+            "MiniXS",
+            "play",
+            "title.exe",
+            "--dlss",
+            "quality",
+            "--set",
+            "VICTORY_UPSCALER=6",
+        ])
+        .cmd;
+        let plan = build_play_plan(&args, &BTreeMap::new()).expect("plan");
+        assert_eq!(plan.updates.get("LARP_UPSCALER").map(String::as_str), Some("fsr"));
+        assert_eq!(
+            plan.updates.get("LARP_UPSCALER_SCALE").map(String::as_str),
+            Some("0.6667")
+        );
     }
 }
