@@ -393,6 +393,30 @@ Upstream Foundations & Attributions
       the serialized D3D12 root signature so stale driver cache entries and
       pre-sentinel pipeline blobs cannot be reused across upgrades.
 
+20. gamingwithhomie/larp (PR #840 / #1525, #1326, #1380, #1617, #1651, #1669, #1672, #2017; commits `7bcc875`, `0152f15`, `c2549c2`, `658645a`, `105be52`, `174ff25`, `32fbe23`, `018661f`) & lobomfz/VIctory-xmem (PR #273; commit `f9b5585`)
+    - License: GPL-3.0-or-later
+    - Repositories: https://github.com/gamingwithhomie/larp,
+      https://github.com/lobomfz/VIctory-xmem
+    - Contributions (`v2.1.0-test.4` DualSense USB haptics, light bar & trigger intensity):
+      * gamingwithhomie/larp PR #840 / #1525 (`MertBak`, `7bcc875`), PR #1380
+        (`0152f15`), PR #1651 (`c2549c2`), PR #1617 (`658645a`), PR #1669
+        (`105be52`), and lobomfz/VIctory-xmem#273 (`f9b5585`): Full PS5 DualSense
+        stack — USB `PadHaptics` 4-channel WASAPI actuator streaming
+        (`gameinput/haptics.rs`) with stale/stereo endpoint skipping and fast
+        reconnect wake, PS5 R2 vehicle throttle notch (`vehicle_notch.rs`),
+        PS5 dual-motor rumble split (`ps5_rumble.rs`), DualShock 4 RGB light bar,
+        per-trigger rumble fallback preservation (`per_trigger`), and idempotent
+        trigger/motor release on connect, disconnect, console close, and exit.
+      * PR #2017 (`174ff25`): Shared word-valued environment variable reader
+        (`larp_core::switch::word`, `word_in`) used by `LARP_DS_TRIGGER_STRENGTH`.
+      * PR #1326 (`MertBak`, `32fbe23`): Live `F10 → Controls → Pad` controls for
+        DualSense light bar (`ds_lightbar`), USB `PadHaptics` mode (`ds_haptics`),
+        and actuator gain (`haptics_gain`) with 9-language localization.
+      * PR #1672 (`MertBak`, `018661f`): Live PS5-style DualSense trigger
+        intensity scaling (`Strong`, `Medium`, `Weak`, `Off` via
+        `LARP_DS_TRIGGER_STRENGTH` and `F10 → Controls`) in `ps5_trigger.rs` and
+        `playstation.rs`.
+
 Third-Party Code Included in Source Tree
 ----------------------------------------
 

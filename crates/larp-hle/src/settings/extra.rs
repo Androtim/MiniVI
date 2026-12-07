@@ -69,7 +69,57 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("auto", "menu.choice.auto"), ("xbox", "Xbox"), ("playstation", "PlayStation"), ("keys", "look.prompts.keys")],
         first: Some("LARP_PROMPTS"),
     },
-    Start { key: "ds_triggers", store: Store::Menu, values: OFF_ON, first: Some("LARP_DS_TRIGGERS") },
+    Start {
+        key: "ds_triggers",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
+        first: Some("LARP_DS_TRIGGERS"),
+    },
+    Start {
+        key: "ds_trigger_strength",
+        store: Store::Menu,
+        values: &[
+            ("strong", "look.intensity.strong"),
+            ("medium", "look.intensity.medium"),
+            ("weak", "look.intensity.weak"),
+            ("off", "menu.choice.off"),
+        ],
+        first: Some("LARP_DS_TRIGGER_STRENGTH"),
+    },
+    Start {
+        key: "ds_lightbar",
+        store: Store::Menu,
+        values: &[
+            ("dynamic", "look.lightbar.dynamic"),
+            ("off", "menu.choice.off"),
+            ("blue", "look.lightbar.blue"),
+            ("red", "look.lightbar.red"),
+            ("amber", "look.lightbar.amber"),
+            ("magenta", "look.lightbar.magenta"),
+            ("white", "look.lightbar.white"),
+        ],
+        first: Some("LARP_DS_LIGHTBAR"),
+    },
+    Start {
+        key: "ds_haptics",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
+        first: Some("LARP_DS_HAPTICS"),
+    },
+    Start {
+        key: "haptics_gain",
+        store: Store::Menu,
+        values: &[
+            ("8", "+8 dB"),
+            ("0", "0 dB"),
+            ("4", "+4 dB"),
+            ("6", "+6 dB"),
+            ("10", "+10 dB"),
+            ("12", "+12 dB"),
+            ("14", "+14 dB"),
+        ],
+        first: Some("LARP_HAPTICS_GAIN_DB"),
+    },
     Start { key: "mfg_unlocker", store: Store::Menu, values: OFF_ON, first: Some("LARP_MFG_UNLOCKER") },
     Start { key: "perf_overlay", store: Store::Menu, values: OFF_ON, first: Some("LARP_PERF_OVERLAY") },
     Start { key: "advisor", store: Store::Menu, values: ON_OFF, first: Some("LARP_NO_ADVISOR") },
@@ -243,6 +293,32 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         println!("settings       menu: display_mode -> {}{}", name(o.values[to].1), if now { "" } else { " at the next start" });
         return;
     }
+    if o.key == "ds_trigger_strength" {
+        crate::modules::gameinput::set_dualsense_trigger_intensity(value);
+        println!("settings       menu: ds_trigger_strength -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "ds_lightbar" {
+        crate::modules::gameinput::set_dualsense_lightbar((value != "dynamic").then_some(value));
+        println!("settings       menu: ds_lightbar -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "ds_haptics" {
+        let now = crate::modules::gameinput::set_dualsense_haptics(value);
+        println!(
+            "settings       menu: ds_haptics -> {}{}",
+            name(o.values[to].1),
+            if now { "" } else { " at the next start" }
+        );
+        return;
+    }
+    if o.key == "haptics_gain" {
+        if let Ok(db) = value.parse::<f32>() {
+            crate::modules::gameinput::set_dualsense_haptics_gain_db(db);
+        }
+        println!("settings       menu: haptics_gain -> {}", name(o.values[to].1));
+        return;
+    }
     println!("settings       menu: {} at the next start -> {}", o.key, name(o.values[to].1));
 }
 
@@ -261,7 +337,7 @@ pub(super) fn restart() -> bool {
     match cmd.spawn() {
         Ok(_) => {
             println!("settings       menu: restarting");
-            crate::modules::gameinput::stop_rumble_before_exit();
+            crate::modules::gameinput::shutdown();
             std::process::exit(0);
         }
         Err(e) => {
@@ -376,5 +452,37 @@ mod tests {
         let updated = set_controls_value_in("\u{FEFF}vehicle_auto_center = 1\nsensitivity = 2\n", "vehicle_auto_center", "0");
         assert_eq!(controls_value_in(&updated, "vehicle_auto_center").as_deref(), Some("0"));
         assert_eq!(updated.matches("vehicle_auto_center").count(), 1);
+    }
+
+    #[test]
+    fn dualsense_start_options_have_expected_defaults_and_env_vars() {
+        let triggers = &STARTS[start("ds_triggers").expect("ds_triggers")];
+        assert_eq!(triggers.values.iter().map(|v| v.0).collect::<Vec<_>>(), ["auto", "1", "0"]);
+        assert_eq!(triggers.first, Some("LARP_DS_TRIGGERS"));
+
+        let strength = &STARTS[start("ds_trigger_strength").expect("ds_trigger_strength")];
+        assert_eq!(
+            strength.values.iter().map(|v| v.0).collect::<Vec<_>>(),
+            ["strong", "medium", "weak", "off"]
+        );
+        assert_eq!(strength.first, Some("LARP_DS_TRIGGER_STRENGTH"));
+
+        let lightbar = &STARTS[start("ds_lightbar").expect("ds_lightbar")];
+        assert_eq!(
+            lightbar.values.iter().map(|v| v.0).collect::<Vec<_>>(),
+            ["dynamic", "off", "blue", "red", "amber", "magenta", "white"]
+        );
+        assert_eq!(lightbar.first, Some("LARP_DS_LIGHTBAR"));
+
+        let haptics = &STARTS[start("ds_haptics").expect("ds_haptics")];
+        assert_eq!(haptics.values.iter().map(|v| v.0).collect::<Vec<_>>(), ["auto", "1", "0"]);
+        assert_eq!(haptics.first, Some("LARP_DS_HAPTICS"));
+
+        let gain = &STARTS[start("haptics_gain").expect("haptics_gain")];
+        assert_eq!(
+            gain.values.iter().map(|v| v.0).collect::<Vec<_>>(),
+            ["8", "0", "4", "6", "10", "12", "14"]
+        );
+        assert_eq!(gain.first, Some("LARP_HAPTICS_GAIN_DB"));
     }
 }

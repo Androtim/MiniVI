@@ -34,9 +34,14 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_KEYBOARD_DRIVING` | `0`, `1` | `0` | Set `1` for keyboard driving: at the wheel W / S are gas / brake, Shift / Ctrl lean, Space is handbrake, right / left mouse buttons are LB / RB (toggle live with `F5`, or remap `Mouse1`/`Mouse2` in `controls.ini`). |
 | `LARP_PROMPTS` | `auto`, `playstation`, `keys`, `xbox` | `auto` | In-game button icon style, chosen once at start. `auto` = key caps with `LARP_CONTROLS=mnk` or when no controller is connected, PlayStation symbols if a DualSense/DS4 is connected, otherwise Xbox; `keys` = PC keyboard key caps. |
 | `LARP_DUALSENSE` | `0`, `1` | `1` | Enables the native PlayStation HID reader (DualSense / DualSense Edge / DualShock 4) over SDL when a Sony pad is connected (`0` falls back to SDL). |
-| `LARP_DS_TRIGGERS` | `0`, `1`, `2`, `3` | `1` when Sony pad present, `0` otherwise | Forwards DualSense adaptive-trigger effects and title light bar colours over USB & Bluetooth (`0` disables). |
-| `LARP_DS_TRIGGER_RUMBLE` | `0`, `1`, `wall` | `0` | Mirrors controller rumble onto DualSense triggers (`wall` selects rigid wall mode instead of vibration). |
-| `LARP_DS_LIGHTBAR` | `RRGGBB` hex or `off` | blue | Custom DualSense LED lightbar color (e.g. `FF0080`) or `off`. |
+| `LARP_DS_TRIGGERS` | `0`/`off`, `1`/`on`, `2`, `3` | auto (active while a PS pad is connected, including late-connected pads) | `1` forces the title's native PS5 adaptive triggers (`ps5_trigger`), dynamic light bar, R2 vehicle throttle notch, and PS5 rumble curve (supported console build); `0` disables all hooks; `2` fixed strong test; `3` PS5 preset demo. Triggers are automatically released (`0x05`) and motors stopped on disconnect and exit. |
+| `LARP_DS_TRIGGER_STRENGTH` | `strong`, `medium`, `weak`, `off` | `strong` | Live adaptive-trigger force intensity scaling, matching the console trigger effect intensity setting. Also adjustable live in `F10 → Controls`. |
+| `LARP_DS_TRIGGER_RUMBLE` | `wall` | dynamic vibration (`0x26`) | Scalar trigger rumble fallback style: default uses dynamic 28–80 Hz vibration (`0x26`); set `wall` for rigid feedback (`0x21`). |
+| `LARP_DS_LIGHTBAR` | `#RRGGBB`, `off`, `blue`, `red`, `amber`, `magenta`, `white` | dynamic (title-controlled) | Overrides the DualSense/DS4 LED lightbar with a fixed color (or `off` to disable the LED); leave unset to follow the title's live PS5 light bar. Also adjustable live in `F10 → Controls`. |
+| `LARP_DS_HAPTICS` | `0`/`off`, `1`/`on` | auto (starts when a PS pad is connected, including late-connected pads) | Routes the title's `PadHaptics` mixer submix to channels 3–4 (the actuators) of the 4-channel USB DualSense audio endpoint via WASAPI (supported console build). Channels 1–2 are zeroed, so the DualSense built-in speaker stays silent. Also toggleable live in `F10 → Controls`. |
+| `LARP_HAPTICS_GAIN_DB` | float dB | `8.0` | Gain in dB applied to the `PadHaptics` USB actuator stream. Also adjustable live (`0` to `+14 dB`) in `F10 → Controls`. |
+| `LARP_HAPTICS_LOG` | `0`, `1` | `0` | Logs `PadHaptics` mixer frame rates, drops, and peak levels every 5 seconds. |
+| `LARP_PAD_EFFECTS_LOG` | `0`, `1` | `0` | Logs PS5 R2 vehicle throttle notch state transitions. |
 
 ### Display, HDR, Upscaling & Frame Generation
 | Variable | Values | Default | Description |
