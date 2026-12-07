@@ -48,8 +48,8 @@ pub struct PlayArgs {
     /// Warm shader pipelines (`LARP_PRELOAD=1`) and exit cleanly.
     #[arg(long)]
     pub preload: bool,
-    /// Streamed memory pool budget in MiB.
-    #[arg(long, value_name = "MB")]
+    /// Streamed memory pool budget in MiB (or `title`/`off`/`0` to keep the title's own).
+    #[arg(long, value_name = "MB|title|off", value_parser = crate::parse_cli_stream_budget_mb)]
     pub stream_budget: Option<u64>,
     /// GPU memory budget limit in MiB.
     #[arg(long, value_name = "MB")]
@@ -66,27 +66,53 @@ pub struct PlayArgs {
 pub const VRAM_TIER_6GB_MAX_BYTES: u64 = (6 * 1024 + 512) << 20;
 /// 8.5 GiB threshold covering 8 GB VRAM GPUs.
 pub const VRAM_TIER_8GB_MAX_BYTES: u64 = (8 * 1024 + 512) << 20;
-/// 12.5 GiB threshold covering 10-12 GB VRAM GPUs.
+/// 10.5 GiB threshold covering 10 GB VRAM GPUs.
+pub const VRAM_TIER_10GB_MAX_BYTES: u64 = (10 * 1024 + 512) << 20;
+/// 12.5 GiB threshold covering 12 GB VRAM GPUs.
 pub const VRAM_TIER_12GB_MAX_BYTES: u64 = (12 * 1024 + 512) << 20;
-const STREAM_BUDGET_6GB_MB: u64 = 1500;
+const STREAM_BUDGET_6GB_MB: u64 = 1536;
 const STREAM_BUDGET_8GB_MB: u64 = 2500;
-const STREAM_BUDGET_12GB_MB: u64 = 3500;
+const STREAM_BUDGET_10GB_RT_ON_MB: u64 = 2600;
+const STREAM_BUDGET_10GB_RT_OFF_MB: u64 = 3000;
+const STREAM_BUDGET_12GB_RT_ON_MB: u64 = 3000;
+const STREAM_BUDGET_12GB_RT_OFF_MB: u64 = 3500;
 
-/// Selects the automatic stream-budget cap (in MiB) from dedicated adapter VRAM:
-/// - `<= 6.5 GiB`: `Some(1500)`
-/// - `<= 8.5 GiB`: `Some(2500)`
-/// - `<= 12.5 GiB`: `Some(3500)`
+/// Selects the automatic stream-budget cap (in MiB) from dedicated adapter VRAM
+/// and whether hardware ray tracing (`LARP_HW_RT != 0`) is enabled:
+/// - `<= 6.5 GiB`: `Some(1536)` (RT On & Off — safe streaming floor)
+/// - `<= 8.5 GiB`: `Some(2500)` (RT On & Off)
+/// - `<= 10.5 GiB`: `Some(2600)` (RT On) / `Some(3000)` (RT Off)
+/// - `<= 12.5 GiB`: `Some(3000)` (RT On) / `Some(3500)` (RT Off)
 /// - `> 12.5 GiB`: `None` (uncapped)
-pub fn auto_stream_budget_for_vram(dedicated_vram_bytes: u64) -> Option<u64> {
+pub fn auto_stream_budget_for_vram_rt(
+    dedicated_vram_bytes: u64,
+    hw_rt_enabled: bool,
+) -> Option<u64> {
     if dedicated_vram_bytes <= VRAM_TIER_6GB_MAX_BYTES {
         Some(STREAM_BUDGET_6GB_MB)
     } else if dedicated_vram_bytes <= VRAM_TIER_8GB_MAX_BYTES {
         Some(STREAM_BUDGET_8GB_MB)
+    } else if dedicated_vram_bytes <= VRAM_TIER_10GB_MAX_BYTES {
+        Some(if hw_rt_enabled {
+            STREAM_BUDGET_10GB_RT_ON_MB
+        } else {
+            STREAM_BUDGET_10GB_RT_OFF_MB
+        })
     } else if dedicated_vram_bytes <= VRAM_TIER_12GB_MAX_BYTES {
-        Some(STREAM_BUDGET_12GB_MB)
+        Some(if hw_rt_enabled {
+            STREAM_BUDGET_12GB_RT_ON_MB
+        } else {
+            STREAM_BUDGET_12GB_RT_OFF_MB
+        })
     } else {
         None
     }
+}
+
+/// Selects the automatic stream-budget cap (in MiB) assuming hardware RT is enabled.
+#[allow(dead_code)]
+pub fn auto_stream_budget_for_vram(dedicated_vram_bytes: u64) -> Option<u64> {
+    auto_stream_budget_for_vram_rt(dedicated_vram_bytes, true)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,13 +125,13 @@ fn parse_explicit_stream_budget(raw: &str, source_name: &str) -> Result<Explicit
     let trimmed = raw.trim();
     if matches!(
         trimmed.to_ascii_lowercase().as_str(),
-        "0" | "off" | "none" | "unlimited" | "uncapped"
+        "0" | "off" | "none" | "unlimited" | "uncapped" | "title"
     ) {
         return Ok(ExplicitStreamBudget::Uncapped);
     }
     let mb = trimmed
         .parse::<u64>()
-        .with_context(|| format!("invalid {source_name} '{raw}': expected integer MiB or 'off'"))?;
+        .with_context(|| format!("invalid {source_name} '{raw}': expected integer MiB or 'off'/'title'"))?;
     Ok(ExplicitStreamBudget::Mb(mb))
 }
 
@@ -503,12 +529,22 @@ where
     }
 
     // Resolve stream-budget: explicit `--stream-budget` or `LARP_STREAM_BUDGET`
-    // (`VICTORY_STREAM_BUDGET` normalized above) ALWAYS wins over VRAM auto-presets.
+    // (`VICTORY_STREAM_BUDGET` normalized above) / `LARP_STREAM_BUDGET_MB` ALWAYS
+    // wins over VRAM auto-presets (`settings.ini` overrides auto-preset in `execute_run`).
     let explicit_env_budget = updates
         .get("LARP_STREAM_BUDGET")
         .or_else(|| base_env.get("LARP_STREAM_BUDGET"))
+        .or_else(|| updates.get("LARP_STREAM_BUDGET_MB"))
+        .or_else(|| base_env.get("LARP_STREAM_BUDGET_MB"))
         .map(|s| s.trim())
         .filter(|s| !s.is_empty());
+
+    let hw_rt_enabled = updates
+        .get("LARP_HW_RT")
+        .or_else(|| base_env.get("LARP_HW_RT"))
+        .map(String::as_str)
+        .map(str::trim)
+        != Some("0");
 
     let (stream_budget, auto_stream_budget, vram_preset_note) = if let Some(mb) = args.stream_budget {
         let resolved = (mb > 0).then_some(mb);
@@ -536,11 +572,12 @@ where
             .map(String::as_str);
         match query_vram(adapter_spec) {
             Some((adapter_name, vram_bytes)) => {
-                let tier = auto_stream_budget_for_vram(vram_bytes);
+                let tier = auto_stream_budget_for_vram_rt(vram_bytes, hw_rt_enabled);
                 let vram_gib = vram_bytes as f64 / ((1u64 << 30) as f64);
+                let rt_label = if hw_rt_enabled { "RT on" } else { "RT off" };
                 let note = match tier {
                     Some(mb) => Some(format!(
-                        "play: auto-selected --stream-budget {mb} for '{adapter_name}' ({vram_gib:.2} GiB VRAM)"
+                        "play: auto-selected --stream-budget {mb} for '{adapter_name}' ({vram_gib:.2} GiB VRAM, {rt_label})"
                     )),
                     None => Some(format!(
                         "play: leaving stream budget uncapped for '{adapter_name}' ({vram_gib:.2} GiB VRAM)"
@@ -1325,32 +1362,44 @@ mod tests {
     }
 
     #[test]
-    fn vram_tier_auto_presets_cover_6gb_8gb_12gb_and_uncapped_above_12_5_gib() {
+    fn vram_tier_auto_presets_cover_6gb_8gb_10gb_12gb_rt_on_off_and_uncapped_above_12_5_gib() {
         let base = BTreeMap::new();
+        let mut rt_off_base = BTreeMap::new();
+        rt_off_base.insert("LARP_HW_RT".to_owned(), "0".to_owned());
+        let mut victory_rt_off_base = BTreeMap::new();
+        victory_rt_off_base.insert("VICTORY_HW_RT".to_owned(), "0".to_owned());
         let args = base_args();
 
-        // 6 GB card (<= 6.5 GiB): default 1500 MiB
+        // 6 GB card (<= 6.5 GiB): 1536 MiB for both RT on & off (#2136 safe floor)
         let plan_6gb = build_play_plan_with_vram(&args, &base, |_| {
             Some(("RTX 4050 6GB".to_owned(), 6u64 << 30))
         })
         .expect("6GB plan");
-        assert_eq!(plan_6gb.stream_budget, Some(1500));
+        assert_eq!(plan_6gb.stream_budget, Some(1536));
         assert!(plan_6gb.auto_stream_budget);
         assert!(
             plan_6gb
                 .vram_preset_note
                 .as_deref()
-                .is_some_and(|n| n.contains("--stream-budget 1500"))
+                .is_some_and(|n| n.contains("--stream-budget 1536"))
+        );
+        assert_eq!(
+            build_play_plan_with_vram(&args, &rt_off_base, |_| {
+                Some(("RTX 4050 6GB".to_owned(), 6u64 << 30))
+            })
+            .expect("6GB RT off plan")
+            .stream_budget,
+            Some(1536)
         );
 
-        // Exactly 6.5 GiB boundary: still 1500 MiB
+        // Exactly 6.5 GiB boundary: still 1536 MiB
         let plan_6_5 = build_play_plan_with_vram(&args, &base, |_| {
             Some(("Boundary 6.5 GiB".to_owned(), VRAM_TIER_6GB_MAX_BYTES))
         })
         .expect("6.5GiB plan");
-        assert_eq!(plan_6_5.stream_budget, Some(1500));
+        assert_eq!(plan_6_5.stream_budget, Some(1536));
 
-        // 8 GB card (<= 8.5 GiB): default 2500 MiB
+        // 8 GB card (<= 8.5 GiB): 2500 MiB for both RT on & off
         let plan_8gb = build_play_plan_with_vram(&args, &base, |_| {
             Some(("RTX 4060 Ti 8GB".to_owned(), 8u64 << 30))
         })
@@ -1363,36 +1412,78 @@ mod tests {
                 .as_deref()
                 .is_some_and(|n| n.contains("--stream-budget 2500"))
         );
+        assert_eq!(
+            build_play_plan_with_vram(&args, &rt_off_base, |_| {
+                Some(("RTX 4060 Ti 8GB".to_owned(), 8u64 << 30))
+            })
+            .expect("8GB RT off plan")
+            .stream_budget,
+            Some(2500)
+        );
 
-        // 10 GB card (<= 12.5 GiB): default 3500 MiB
-        let plan_10gb = build_play_plan_with_vram(&args, &base, |_| {
+        // 10 GB card (<= 10.5 GiB): 2600 MiB (RT on) / 3000 MiB (RT off)
+        let plan_10gb_on = build_play_plan_with_vram(&args, &base, |_| {
             Some(("RTX 3080 10GB".to_owned(), 10u64 << 30))
         })
-        .expect("10GB plan");
-        assert_eq!(plan_10gb.stream_budget, Some(3500));
+        .expect("10GB RT on plan");
+        assert_eq!(plan_10gb_on.stream_budget, Some(2600));
+        assert!(plan_10gb_on.auto_stream_budget);
+        assert_eq!(
+            build_play_plan_with_vram(&args, &rt_off_base, |_| {
+                Some(("RTX 3080 10GB".to_owned(), 10u64 << 30))
+            })
+            .expect("10GB RT off plan")
+            .stream_budget,
+            Some(3000)
+        );
+        assert_eq!(
+            build_play_plan_with_vram(&args, &base, |_| {
+                Some(("Boundary 10.5 GiB".to_owned(), VRAM_TIER_10GB_MAX_BYTES))
+            })
+            .expect("10.5GiB plan")
+            .stream_budget,
+            Some(2600)
+        );
 
-        // 12 GB card (<= 12.5 GiB): default 3500 MiB
+        // 12 GB card (<= 12.5 GiB): 3000 MiB (RT on) / 3500 MiB (RT off)
         let plan_12gb = build_play_plan_with_vram(&args, &base, |_| {
             Some(("RTX 3080 Ti 12GB".to_owned(), 12u64 << 30))
         })
         .expect("12GB plan");
-        assert_eq!(plan_12gb.stream_budget, Some(3500));
+        assert_eq!(plan_12gb.stream_budget, Some(3000));
         assert!(plan_12gb.auto_stream_budget);
         assert!(
             plan_12gb
                 .vram_preset_note
                 .as_deref()
-                .is_some_and(|n| n.contains("--stream-budget 3500"))
+                .is_some_and(|n| n.contains("--stream-budget 3000"))
+        );
+        assert_eq!(
+            build_play_plan_with_vram(&args, &rt_off_base, |_| {
+                Some(("RTX 3080 Ti 12GB".to_owned(), 12u64 << 30))
+            })
+            .expect("12GB RT off plan")
+            .stream_budget,
+            Some(3500)
+        );
+        assert_eq!(
+            build_play_plan_with_vram(&args, &victory_rt_off_base, |_| {
+                Some(("RTX 3080 Ti 12GB".to_owned(), 12u64 << 30))
+            })
+            .expect("12GB VICTORY_HW_RT=0 plan")
+            .stream_budget,
+            Some(3500)
         );
 
-        // Exactly 12.5 GiB boundary: still 3500 MiB
+        // Exactly 12.5 GiB boundary: still 3000 MiB (RT on) / 3500 MiB (RT off)
         let plan_12_5 = build_play_plan_with_vram(&args, &base, |_| {
             Some(("Boundary 12.5 GiB".to_owned(), VRAM_TIER_12GB_MAX_BYTES))
         })
         .expect("12.5GiB plan");
-        assert_eq!(plan_12_5.stream_budget, Some(3500));
+        assert_eq!(plan_12_5.stream_budget, Some(3000));
+        assert_eq!(auto_stream_budget_for_vram(12u64 << 30), Some(3000));
 
-        // Just above 12.5 GiB and 16 GB card: uncapped (None)
+        // Just above 12.5 GiB and 16 GB card: uncapped (None) for both RT on & off
         let plan_over = build_play_plan_with_vram(&args, &base, |_| {
             Some(("Over 12.5 GiB".to_owned(), VRAM_TIER_12GB_MAX_BYTES + 1))
         })
@@ -1405,6 +1496,14 @@ mod tests {
         .expect("16GB plan");
         assert_eq!(plan_16gb.stream_budget, None);
         assert!(!plan_16gb.auto_stream_budget);
+        assert_eq!(
+            build_play_plan_with_vram(&args, &rt_off_base, |_| {
+                Some(("RTX 5080 16GB".to_owned(), 16u64 << 30))
+            })
+            .expect("16GB RT off plan")
+            .stream_budget,
+            None
+        );
     }
 
     #[test]
@@ -1430,13 +1529,27 @@ mod tests {
         assert_eq!(plan_env.stream_budget, Some(2200));
         assert!(!plan_env.auto_stream_budget);
 
-        // Explicit `LARP_STREAM_BUDGET=0` / `off` uncamps even on a 6 GB GPU.
-        env.insert("LARP_STREAM_BUDGET".to_owned(), "off".to_owned());
-        let plan_uncap = build_play_plan_with_vram(&base_args(), &env, |_| {
-            Some(("RTX 2060 6GB".to_owned(), 6u64 << 30))
-        })
-        .expect("uncapped override plan");
-        assert_eq!(plan_uncap.stream_budget, None);
+        // Explicit `LARP_STREAM_BUDGET=0` / `off` / `title` uncaps even on a 6 GB GPU.
+        for val in ["off", "title", " Title "] {
+            env.insert("LARP_STREAM_BUDGET".to_owned(), val.to_owned());
+            let plan_uncap = build_play_plan_with_vram(&base_args(), &env, |_| {
+                Some(("RTX 2060 6GB".to_owned(), 6u64 << 30))
+            })
+            .expect("uncapped override plan");
+            assert_eq!(plan_uncap.stream_budget, None, "{val}");
+            assert!(!plan_uncap.auto_stream_budget, "{val}");
+        }
+
+        // `--stream-budget title` parses as `Some(0)` (explicit uncapped).
+        let TestCmd::Play(title_args) = TestCli::parse_from([
+            "MiniXS",
+            "play",
+            "title.exe",
+            "--stream-budget",
+            "title",
+        ])
+        .cmd;
+        assert_eq!(title_args.stream_budget, Some(0));
 
         // VICTORY_STREAM_BUDGET also translates and overrides auto-preset.
         let mut vic_env = BTreeMap::new();

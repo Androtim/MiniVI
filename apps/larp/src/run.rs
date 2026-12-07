@@ -614,17 +614,8 @@ fn pick_prompt_style(
 /// The start options chosen in the settings menu (its own file beside the
 /// title's settings file, `larp_hle::settings`): each variable the
 /// environment does not set is set from it, each budget the command line
-/// does not give is taken from it. Also reads NVIDIA's shader heap for the
-/// menu. Run before anything reads them (the advisor, the mods, the title).
+/// does not give is taken from it. Run before the advisor, mods and title.
 pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Option<u64>, Option<u64>) {
-    #[cfg(windows)]
-    {
-        let own = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-            .unwrap_or_else(|| "MiniXS.exe".to_owned());
-        larp_hle::settings::shader_heap_is(crate::nvprofile::query_heap_mb(&own));
-    }
     let Ok(cfg) = larp_core::Config::load() else { return (stream, card) };
     let title_dir = exe.parent().unwrap_or(Path::new("."));
     let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
@@ -664,15 +655,31 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         }
     }
     let budget = |key: &str| value(key).and_then(|v| v.parse::<u64>().ok()).filter(|&mb| mb > 0);
+    let menu_stream = value("stream_budget").and_then(|v| parse_stream_budget_value(&v));
     let env_stream = std::env::var("LARP_STREAM_BUDGET").ok();
     let env_stream_mb = std::env::var("LARP_STREAM_BUDGET_MB").ok();
     let stream = resolve_stream_budget_choice(
         stream,
         env_stream.as_deref(),
         env_stream_mb.as_deref(),
-        budget("stream_budget"),
+        menu_stream,
     );
     (stream, card.or_else(|| budget("card_budget")))
+}
+
+fn parse_stream_budget_value(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "0" | "off" | "none" | "unlimited" | "uncapped" | "title"
+    ) {
+        Some(0)
+    } else {
+        trimmed.parse::<u64>().ok().filter(|&mb| mb > 0)
+    }
 }
 
 fn resolve_stream_budget_choice(
@@ -681,7 +688,7 @@ fn resolve_stream_budget_choice(
     env_fallback: Option<&str>,
     menu_budget: Option<u64>,
 ) -> Option<u64> {
-    // Preserve Some(0) so `pager::lower_budget` treats explicit `--stream-budget 0` as uncapped.
+    // Preserve Some(0) so `pager::lower_budget` treats explicit `--stream-budget 0` / `title` as uncapped.
     if let Some(mb) = stream {
         return Some(mb);
     }
@@ -691,16 +698,7 @@ fn resolve_stream_budget_choice(
         .map(str::trim)
         .find(|s| !s.is_empty());
     match raw {
-        Some(raw) => {
-            if matches!(
-                raw.to_ascii_lowercase().as_str(),
-                "0" | "off" | "none" | "unlimited" | "uncapped"
-            ) {
-                Some(0)
-            } else {
-                raw.parse::<u64>().ok().filter(|&mb| mb > 0).or(menu_budget)
-            }
-        }
+        Some(raw) => parse_stream_budget_value(raw).or(menu_budget),
         None => menu_budget,
     }
 }
@@ -746,7 +744,7 @@ mod prompt_style_tests {
 
 #[cfg(test)]
 mod stream_budget_env_tests {
-    use super::resolve_stream_budget_choice;
+    use super::{parse_stream_budget_value, resolve_stream_budget_choice};
 
     #[test]
     fn cli_and_env_fallbacks_preserve_uncapped_and_accept_mb_alias() {
@@ -766,6 +764,11 @@ mod stream_budget_env_tests {
             resolve_stream_budget_choice(None, None, Some("off"), Some(4000)),
             Some(0)
         );
+        assert_eq!(
+            resolve_stream_budget_choice(None, Some("title"), None, Some(4000)),
+            Some(0)
+        );
+        assert_eq!(parse_stream_budget_value(" Title "), Some(0));
         assert_eq!(
             resolve_stream_budget_choice(None, None, None, Some(4000)),
             Some(4000)

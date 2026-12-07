@@ -413,10 +413,10 @@ fn menu_keys_held(keys: &[KeyState]) -> u32 {
         .fold(0, |all, (_, action)| all | action)
 }
 
-/// The settings menu's share of a poll (`crate::settings`): the actions
-/// held on the host's pads and keyboard. While the menu takes the input
-/// the title gets pads at rest and no keys.
-fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
+/// Extracts the settings-menu action bitmask, digital gamepad button bitmask
+/// (excluding analog stick/trigger axes), and raw keyboard virtual keys for
+/// a single poll.
+fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, u32, Vec<u8>) {
     use crate::settings as menu;
     const BUTTONS: [(u32, u32); 10] = [
         (UP, menu::UP),
@@ -449,13 +449,102 @@ fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
             }
         }
     }
+    let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+    let pad_buttons = pads.iter().flatten().fold(0u32, |all, p| all | p.buttons);
+    (held, pad_buttons, raw_vks)
+}
+
+/// The settings menu's share of a poll (`crate::settings`): the actions
+/// held on the host's pads and keyboard. While the menu takes the input
+/// the title gets pads at rest and no keys.
+fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
+    use crate::settings as menu;
+    let (held, pad_buttons, raw_vks) = menu_poll_state(pads, keys);
     let pad_pressed = pads.iter().flatten().any(PadState::pressed);
     if pad_pressed || !keys.is_empty() {
         menu::from_pad(pad_pressed && keys.is_empty());
     }
-    let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
-    let anything = !keys.is_empty() || pad_pressed;
-    menu::input_with_keys(held, anything, &raw_vks)
+    menu::input_with_state(held, pad_buttons, &raw_vks)
+}
+
+#[cfg(test)]
+#[test]
+fn menu_poll_state_boundary_between_analog_drift_and_digital_close_button() {
+    use crate::settings as menu;
+    use std::time::{Duration, Instant};
+
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_millis(20);
+
+    // Analog drift above the old 0.25 PadState::pressed() threshold (and up to
+    // the 0.5 stick-to-direction boundary) must not hold title input after the
+    // digital close button releases, while the held digital close button itself
+    // remains swallowed until release (#1254).
+    let drifting_close = PadState {
+        buttons: B,
+        left_x: 0.35,
+        right_y: -0.35,
+        left_trigger: 0.35,
+        ..Default::default()
+    };
+    assert!(drifting_close.pressed());
+    let pads_closing = [Some(drifting_close), None, None, None];
+    let (held_close, btns_close, vks_close) = menu_poll_state(&pads_closing, &[]);
+    assert_eq!(held_close, menu::BACK);
+    assert_eq!(btns_close, B);
+    let sw = menu::Swallow::start(held_close, btns_close, &vks_close, t0);
+    // Digital close button still held: stays swallowed.
+    assert!(sw.active(held_close, btns_close, &vks_close, t1));
+
+    // Release B while keeping analog drift above 0.25: PadState::pressed() is
+    // still true, but menu_poll_state emits no action or digital button, so
+    // swallow ends immediately.
+    let drifting_idle = PadState {
+        buttons: 0,
+        ..drifting_close
+    };
+    assert!(drifting_idle.pressed());
+    let (held_drift, btns_drift, vks_drift) = menu_poll_state(&[Some(drifting_idle), None, None, None], &[]);
+    assert_eq!((held_drift, btns_drift), (0, 0));
+    assert!(!sw.active(held_drift, btns_drift, &vks_drift, t1));
+
+    // Exact 0.5 boundary still emits no direction; above 0.5 maps to RIGHT
+    // without setting pad_buttons, and does not keep a B-close swallow active.
+    let at_half = PadState { left_x: 0.5, ..Default::default() };
+    assert!(at_half.pressed());
+    assert_eq!(menu_poll_state(&[Some(at_half), None, None, None], &[]).0, 0);
+
+    let past_half = PadState { left_x: 0.55, ..Default::default() };
+    let (held_past, btns_past, vks_past) = menu_poll_state(&[Some(past_half), None, None, None], &[]);
+    assert_eq!((held_past, btns_past), (menu::RIGHT, 0));
+    assert!(!sw.active(held_past, btns_past, &vks_past, t1));
+
+    // Even if the stick was deflected past 0.5 at the moment of close, the
+    // swallow still clears cleanly at SWALLOW_MAX.
+    let held_past_close = PadState { buttons: B, left_x: 0.55, ..Default::default() };
+    let (h, b, v) = menu_poll_state(&[Some(held_past_close), None, None, None], &[]);
+    assert_eq!((h, b), (menu::BACK | menu::RIGHT, B));
+    let sw_deflected = menu::Swallow::start(h, b, &v, t0);
+    assert!(sw_deflected.active(held_past, btns_past, &vks_past, t1));
+    assert!(!sw_deflected.active(held_past, btns_past, &vks_past, t0 + menu::SWALLOW_MAX));
+
+    // Controller close chord (View+Menu) with analog drift stays swallowed
+    // across a slow (~1 s) hold while either chord button is held, then
+    // releases despite ongoing drift (or at SWALLOW_MAX if held past the cap).
+    let chord_close = PadState { buttons: VIEW | MENU, left_x: 0.35, ..Default::default() };
+    let (ch, cb, cv) = menu_poll_state(&[Some(chord_close), None, None, None], &[]);
+    assert_eq!((ch, cb), (menu::TOGGLE, VIEW | MENU));
+    let sw_chord = menu::Swallow::start(ch, cb, &cv, t0);
+    let at_1s = t0 + Duration::from_secs(1);
+    assert!(sw_chord.active(ch, cb, &cv, at_1s));
+    let view_only = PadState { buttons: VIEW, left_x: 0.35, ..Default::default() };
+    let (vh, vb, vv) = menu_poll_state(&[Some(view_only), None, None, None], &[]);
+    assert!(sw_chord.active(vh, vb, &vv, at_1s));
+    let menu_only = PadState { buttons: MENU, left_x: 0.35, ..Default::default() };
+    let (mh, mb, mv) = menu_poll_state(&[Some(menu_only), None, None, None], &[]);
+    assert!(sw_chord.active(mh, mb, &mv, at_1s));
+    assert!(!sw_chord.active(held_drift, btns_drift, &vks_drift, at_1s + Duration::from_millis(50)));
+    assert!(!sw_chord.active(ch, cb, &cv, t0 + menu::SWALLOW_MAX));
 }
 
 #[repr(C)]
