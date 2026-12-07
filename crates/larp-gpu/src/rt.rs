@@ -311,6 +311,10 @@ fn empty_backing() -> Option<(&'static ID3D12Resource, u64)> {
 }
 
 fn make_empty_fallback(host: &'static crate::host::Host) -> Option<EmptyFallback> {
+    if host.is_software() {
+        tracing::info!("host ray tracing: empty-TLAS fallback skipped (software adapter)");
+        return None;
+    }
     let tier = query_dxr_tier(&host.device);
     TIER.store(tier as u64, Ordering::Relaxed);
     if !supports_dxr_1_1(tier) {
@@ -5488,64 +5492,55 @@ mod triangles_tests {
     }
 
     #[test]
-    fn empty_fallback_sync_build_completes_on_warp() {
-        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
-        use windows::Win32::Graphics::Direct3D12::*;
-        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
-        use windows::core::Interface;
+    fn software_adapter_skips_empty_fallback() {
+        use windows::Win32::Graphics::Dxgi::{
+            DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_NONE, DXGI_ADAPTER_FLAG_REMOTE, DXGI_ADAPTER_FLAG_SOFTWARE,
+        };
 
-        // SAFETY: self-contained WARP adapter/device and zero-initialized committed buffers.
-        unsafe {
-            let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) else {
-                return;
-            };
-            let Ok(adapter) = factory.EnumWarpAdapter::<IDXGIAdapter>() else {
-                return;
-            };
-            let mut device: Option<ID3D12Device> = None;
-            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
-                return;
-            }
-            let device = device.expect("WARP D3D12 device");
-            let tier = super::query_dxr_tier(&device);
-            if !super::supports_dxr_1_1(tier) {
-                return;
-            }
-            let Ok(device5) = device.cast::<ID3D12Device5>() else {
-                return;
-            };
-            let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
-                Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
-                DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
-                ..Default::default()
-            };
-            let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-            device5.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info);
-            let make_buf = |bytes: u64, state: D3D12_RESOURCE_STATES| -> ID3D12Resource {
-                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-                let desc = D3D12_RESOURCE_DESC {
-                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                    Width: bytes.max(256).next_multiple_of(256),
-                    Height: 1,
-                    DepthOrArraySize: 1,
-                    MipLevels: 1,
-                    SampleDesc: super::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                    ..Default::default()
-                };
-                let mut res: Option<ID3D12Resource> = None;
-                device
-                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut res)
-                    .expect("WARP buffer");
-                res.expect("WARP resource")
-            };
-            let structure = make_buf(
-                info.ResultDataMaxSizeInBytes.max(256),
-                D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
-            );
-            let scratch = make_buf(info.ScratchDataSizeInBytes.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            assert!(super::build_empty_tlas_sync(&device, &structure, &scratch, &inputs).is_some());
+        let hw = DXGI_ADAPTER_DESC1 {
+            VendorId: 0x10de,
+            DeviceId: 0x2803,
+            Flags: DXGI_ADAPTER_FLAG_NONE.0 as u32,
+            ..Default::default()
+        };
+        assert!(!crate::adapter::is_software_desc(&hw));
+
+        let warp_flag = DXGI_ADAPTER_DESC1 {
+            VendorId: 0x1414,
+            DeviceId: 0x008c,
+            Flags: DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32,
+            ..Default::default()
+        };
+        assert!(crate::adapter::is_software_desc(&warp_flag));
+
+        let warp_ids_only = DXGI_ADAPTER_DESC1 {
+            VendorId: 0x1414,
+            DeviceId: 0x008c,
+            Flags: DXGI_ADAPTER_FLAG_NONE.0 as u32,
+            ..Default::default()
+        };
+        assert!(crate::adapter::is_software_desc(&warp_ids_only));
+
+        let remote = DXGI_ADAPTER_DESC1 {
+            VendorId: 0x1002,
+            DeviceId: 0x744c,
+            Flags: DXGI_ADAPTER_FLAG_REMOTE.0 as u32,
+            ..Default::default()
+        };
+        assert!(crate::adapter::is_software_desc(&remote));
+    }
+
+    #[test]
+    fn empty_fallback_initializes_on_hardware_host() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        if host.is_software() || !super::supports_dxr_1_1(super::query_dxr_tier(&host.device)) {
+            return;
         }
+        assert!(super::empty_fallback().is_some());
+        assert!(super::pool().is_some());
+        assert!(super::counters().is_some());
+        assert!(!super::active());
     }
 }

@@ -14519,6 +14519,17 @@ impl Host {
             .is_some_and(|d| d.VendorId == 0x10de && d.DedicatedVideoMemory > 0)
     }
 
+    /// Whether the host GPU adapter is a software or remote rasterizer (`WARP`).
+    pub(crate) fn is_software(&self) -> bool {
+        self.adapter
+            .as_ref()
+            .and_then(|a| {
+                // SAFETY: plain DXGI descriptor query on a live adapter.
+                unsafe { a.GetDesc1() }.ok()
+            })
+            .is_some_and(|d| crate::adapter::is_software_desc(&d))
+    }
+
     /// NVIDIA display driver version (e.g. `61664` for `616.64`) on native
     /// Windows (`VendorId == 0x10de` and `!on_wine()`), via `IDXGIAdapter::CheckInterfaceSupport`.
     pub(crate) fn nvidia_driver_version(&self) -> Option<u32> {

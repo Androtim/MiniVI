@@ -262,14 +262,18 @@ pub(crate) fn name_of(desc: &DXGI_ADAPTER_DESC1) -> String {
     String::from_utf16_lossy(&desc.Description[..len])
 }
 
-fn listed_of(desc: &DXGI_ADAPTER_DESC1, integrated: Option<bool>) -> Listed {
+pub(crate) fn is_software_desc(desc: &DXGI_ADAPTER_DESC1) -> bool {
     let flags = (DXGI_ADAPTER_FLAG_SOFTWARE.0 | DXGI_ADAPTER_FLAG_REMOTE.0) as u32;
+    desc.Flags & flags != 0 || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c)
+}
+
+fn listed_of(desc: &DXGI_ADAPTER_DESC1, integrated: Option<bool>) -> Listed {
     Listed {
         name: name_of(desc),
         vendor: desc.VendorId,
         dedicated: desc.DedicatedVideoMemory as u64,
         // The Basic Render Driver, also when not flagged.
-        software: desc.Flags & flags != 0 || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c),
+        software: is_software_desc(desc),
         integrated,
     }
 }
