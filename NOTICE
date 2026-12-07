@@ -484,6 +484,22 @@ Upstream Foundations & Attributions
         `boost_maker` / `boost_on_pop` worker priority inheritance +
         extended hold-end diagnostics (`crates/larp-gpu/src/pipeline/make.rs`).
 
+24. larpcity/larp (PR #1448, commit `5807999`) & Community Tester Sott
+    - License: GPL-3.0-or-later
+    - Repository: https://github.com/larpcity/larp
+    - Contributions (`v2.1.0-test.8` present fast-path, DXR 1.1 TMin/rsqrt UB
+      guards, warm-manifest capture exclusion, and startup NVIDIA heap check):
+      * PR #1448 (`ExzoTikStyle`, `5807999`): Fast-path `Host::execute_own`
+        bypassing `Host::submit`, lock-free `REGISTERING` / `IdleRetireGateGuard`
+        / `SUBMIT_WINDOW` retirement synchronization, `Host::sweep` settle
+        extraction, and `present_back_end_transitions` skipping the redundant
+        backbuffer barrier when the overlay is hidden (`crates/larp-gpu/src/host.rs`).
+      * Tester **Sott**: DXR 1.1 `TraceRayInline` `TMin < 0` (`0.0f <= _1148`)
+        and zero-length `rsqrt` guards (`shaders/replace/0873f80dd84a3c5c.compute.hlsl`,
+        `shaders/replace/32ed072b9f845048.compute.hlsl`), `TRIANGLES::vertex()`
+        empty-mesh `vertices == 0u` guard (`crates/larp-gpu/src/rt.rs`), and
+        unused `windows-core` workspace dependency cleanup (`Cargo.toml`).
+
 Third-Party Code Included in Source Tree
 ----------------------------------------
 
