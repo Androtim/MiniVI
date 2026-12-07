@@ -192,7 +192,55 @@ unsafe impl Send for Ready {}
 // SAFETY: as above.
 unsafe impl Sync for Ready {}
 
+/// Lightweight fallback resources when hardware ray tracing is inactive (`!bvh::hooked()`):
+/// an empty top-level acceleration structure, a small zeroed default-heap positions-pool
+/// UAV buffer, and the full-size zeroed counters UAV buffer (`COUNTS_DWORDS * 4` bytes).
+struct EmptyFallback {
+    empty: ID3D12Resource,
+    empty_gpu: u64,
+    #[allow(dead_code)]
+    pool: ID3D12Resource,
+    pool_gpu: u64,
+    #[allow(dead_code)]
+    counts: ID3D12Resource,
+    counts_gpu: u64,
+}
+
+// SAFETY: D3D12 resources are free-threaded and live for the process lifetime.
+unsafe impl Send for EmptyFallback {}
+// SAFETY: as above.
+unsafe impl Sync for EmptyFallback {}
+
+/// Byte size of the fallback dummy positions-pool UAV buffer (4 KiB; never indexed
+/// because the empty TLAS has 0 instances and commits no hits).
+const FALLBACK_POOL_BYTES: u64 = 4096;
+
+static EMPTY_FALLBACK: OnceLock<Option<EmptyFallback>> = OnceLock::new();
+static EMPTY_INIT_LOCK: Mutex<()> = Mutex::new(());
+thread_local! {
+    static IN_EMPTY_INIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 static READY: OnceLock<Option<Ready>> = OnceLock::new();
+
+/// Queries the host device's DirectX Raytracing tier (`D3D12_OPTIONS5.RaytracingTier`),
+/// returning `0` on failure without panicking.
+fn query_dxr_tier(device: &ID3D12Device) -> i32 {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+    // SAFETY: a plain query into a struct of its size.
+    let asked = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS5,
+            (&raw mut options).cast(),
+            size_of_val(&options) as u32,
+        )
+    };
+    if asked.is_ok() { options.RaytracingTier.0 } else { 0 }
+}
+
+fn supports_dxr_1_1(tier: i32) -> bool {
+    tier >= D3D12_RAYTRACING_TIER_1_1.0
+}
 
 /// [`Ready`], made at the first ask (from a builder hook, the prebuild's or the structure
 /// memory's detour: no lock of the layer is held there, and making it runs a list of ours);
@@ -220,6 +268,98 @@ fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
 }
 
+/// Eagerly initializes [`EmptyFallback`] once right after host device creation when
+/// BVH hooks are inactive (`!bvh::hooked()`). Never called lazily inside `show()` because
+/// `show()` holds `HostHeap::made_locks`, whereas `make_empty()` executes a command list
+/// (`submit()` -> `texture_drain()` -> `descriptor::remake()` -> `HostHeap::made_locks`).
+pub(crate) fn init_empty_fallback(host: &'static crate::host::Host) {
+    if crate::bvh::hooked() || EMPTY_FALLBACK.get().is_some() {
+        return;
+    }
+    if IN_EMPTY_INIT.with(std::cell::Cell::get) {
+        return;
+    }
+    struct InitGuard;
+    impl Drop for InitGuard {
+        fn drop(&mut self) {
+            IN_EMPTY_INIT.with(|flag| flag.set(false));
+        }
+    }
+    let _lock = EMPTY_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::bvh::hooked() || EMPTY_FALLBACK.get().is_some() {
+        return;
+    }
+    IN_EMPTY_INIT.with(|flag| flag.set(true));
+    let _guard = InitGuard;
+    let fb = make_empty_fallback(host);
+    let _ = EMPTY_FALLBACK.set(fb);
+}
+
+fn empty_fallback() -> Option<&'static EmptyFallback> {
+    if crate::bvh::hooked() {
+        return None;
+    }
+    EMPTY_FALLBACK.get().and_then(Option::as_ref)
+}
+
+fn empty_backing() -> Option<(&'static ID3D12Resource, u64)> {
+    if let Some(r) = made() {
+        return Some((&r.empty, r.empty_gpu));
+    }
+    empty_fallback().map(|fb| (&fb.empty, fb.empty_gpu))
+}
+
+fn make_empty_fallback(host: &'static crate::host::Host) -> Option<EmptyFallback> {
+    let tier = query_dxr_tier(&host.device);
+    TIER.store(tier as u64, Ordering::Relaxed);
+    if !supports_dxr_1_1(tier) {
+        tracing::info!(
+            tier = format_args!("{}.{}", tier / 10, tier % 10),
+            "host ray tracing: empty-TLAS fallback skipped (GPU below DXR 1.1)"
+        );
+        return None;
+    }
+    let device5 = host.device.cast::<ID3D12Device5>().ok()?;
+    let empty = make_empty(host, &device5, false)?;
+    let pool = committed_buffer(
+        host,
+        FALLBACK_POOL_BYTES,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        "ray tracing fallback positions pool",
+    )?;
+    crate::host::name(&pool, || "host ray tracing: fallback positions pool".into());
+    let counts_bytes = u64::from(COUNTS_DWORDS) * 4;
+    let counts = committed_buffer(
+        host,
+        counts_bytes,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        "ray tracing fallback counts",
+    )?;
+    crate::host::name(&counts, || "host ray tracing: fallback counts".into());
+    // SAFETY: live buffers owned by `EmptyFallback` for the process lifetime.
+    let (empty_gpu, pool_gpu, counts_gpu) = unsafe {
+        (
+            empty.GetGPUVirtualAddress(),
+            pool.GetGPUVirtualAddress(),
+            counts.GetGPUVirtualAddress(),
+        )
+    };
+    tracing::info!(
+        tier = format_args!("{}.{}", tier / 10, tier % 10),
+        pool_bytes = FALLBACK_POOL_BYTES,
+        counts_bytes,
+        "host ray tracing: empty-TLAS fallback active (ray-query shaders bound to empty structure)"
+    );
+    Some(EmptyFallback {
+        empty,
+        empty_gpu,
+        pool,
+        pool_gpu,
+        counts,
+        counts_gpu,
+    })
+}
+
 /// Whether hardware ray tracing is currently active (BVH hooks active and host GPU
 /// supports DXR 1.1; when `READY` is not yet initialized, checks DXR tier once without
 /// creating or submitting a command list).
@@ -233,35 +373,17 @@ pub(crate) fn active() -> bool {
     static DXR_1_1: OnceLock<bool> = OnceLock::new();
     *DXR_1_1.get_or_init(|| {
         let Some(host) = host() else { return false };
-        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
-        // SAFETY: a plain query into a struct of its size.
-        let asked = unsafe {
-            host.device.CheckFeatureSupport(
-                D3D12_FEATURE_D3D12_OPTIONS5,
-                (&raw mut options).cast(),
-                size_of_val(&options) as u32,
-            )
-        };
-        asked.is_ok() && options.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_1.0
+        supports_dxr_1_1(query_dxr_tier(&host.device))
     })
 }
 
 fn make_ready() -> Option<Ready> {
     let _zone = larp_tracy::zone!("ray tracing: set-up");
     let host = host()?;
-    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
-    // SAFETY: a plain query into a struct of its size.
-    let asked = unsafe {
-        host.device.CheckFeatureSupport(
-            D3D12_FEATURE_D3D12_OPTIONS5,
-            (&raw mut options).cast(),
-            size_of_val(&options) as u32,
-        )
-    };
-    let tier = if asked.is_ok() { options.RaytracingTier.0 } else { 0 };
+    let tier = query_dxr_tier(&host.device);
     TIER.store(tier as u64, Ordering::Relaxed);
     tracing::info!(tier = format_args!("{}.{}", tier / 10, tier % 10), "host ray tracing: the device's ray-tracing tier");
-    if tier < D3D12_RAYTRACING_TIER_1_1.0 {
+    if !supports_dxr_1_1(tier) {
         tracing::warn!("host ray tracing: needs tier 1.1 (inline ray queries, the tier-1.1 vertex formats)");
         return None;
     }
@@ -282,7 +404,7 @@ fn make_ready() -> Option<Ready> {
     crate::host::name(&counts, || "host ray tracing counts".into());
     // SAFETY: the mapping of a buffer of that many bytes.
     unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
-    let empty = make_empty(host, &device)?;
+    let empty = make_empty(host, &device, true)?;
     // SAFETY: live buffers owned by `Ready` for the process lifetime.
     let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
     let counts_gpu = unsafe { counts.GetGPUVirtualAddress() };
@@ -612,8 +734,10 @@ const X_WITHOUT: usize = 8;
 const X_ARRAYS_MOVED: usize = 9;
 static POS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
-/// The empty top level, built on a list of ours and run now.
-fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Option<ID3D12Resource> {
+/// The empty top level, built on a list of ours and run now. When `placed` is false
+/// (lightweight RT-OFF fallback), allocates committed buffers directly to avoid creating a
+/// 128 MiB `heaps` pool.
+fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5, placed: bool) -> Option<ID3D12Resource> {
     let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
@@ -622,13 +746,20 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
     let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
     // SAFETY: plain inputs, no descriptions.
     unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
-    let structure = buffer(
-        info.ResultDataMaxSizeInBytes,
+    let alloc = |size: u64, state: D3D12_RESOURCE_STATES, what: &'static str| {
+        if placed {
+            buffer(size, state, what)
+        } else {
+            committed_buffer(host, size, state, what)
+        }
+    };
+    let structure = alloc(
+        info.ResultDataMaxSizeInBytes.max(256),
         D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
         "ray tracing structure",
     )?;
     let scratch =
-        buffer(info.ScratchDataSizeInBytes.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")?;
+        alloc(info.ScratchDataSizeInBytes.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")?;
     crate::host::name(&structure, || "host ray tracing: the empty top level".into());
     let list = host.new_list().ok()?;
     let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
@@ -668,6 +799,17 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
         crate::host::note_buffer(what, &made, size);
         return Some(made);
     }
+    committed_buffer(host, size, state, what)
+}
+
+/// A committed zero-initialized default-heap UAV buffer in `state`.
+#[track_caller]
+fn committed_buffer(
+    host: &crate::host::Host,
+    size: u64,
+    state: D3D12_RESOURCE_STATES,
+    what: &'static str,
+) -> Option<ID3D12Resource> {
     crate::made::at(what, size);
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     let desc = D3D12_RESOURCE_DESC {
@@ -682,7 +824,7 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
         ..Default::default()
     };
     let mut made: Option<ID3D12Resource> = None;
-    // SAFETY: plain creation of a buffer.
+    // SAFETY: plain creation of a committed default-heap buffer (zeroed by D3D12).
     let r = unsafe {
         host.device
             .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made)
@@ -1304,43 +1446,47 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     }
     #[cfg(not(feature = "diagnostics"))]
     let _ = view;
-    let ready = made();
-    let Some(ready) = ready else {
-        count(hash, P_DROPPED);
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            tracing::warn!(
-                "host ray tracing: a program translated with ray queries is dispatched before the host side is ready \
-                 (no builder call yet, the builder not hooked, or the tier refused): its dispatches are dropped until it is"
-            );
-        });
-        return None;
-    };
-    let pool = ready.copies.gpu;
-    if let Some(title) = title
-        && let Some(s) = map_read().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top)
-    {
-        list.keep(&s.resource);
-        keep_span(list, &s.span);
-        if let Some(holds) = &s.holds {
-            keep_holds(list, holds);
-        }
-        if let Some(r) = &s.ranges {
-            list.hold(Box::new(r.clone()));
-        }
-        let array = match &s.range {
-            Some(r) => {
-                list.hold(Box::new(r.clone()));
-                pool + r.at
+    if let Some(ready) = made() {
+        let pool = ready.copies.gpu;
+        if let Some(title) = title
+            && let Some(s) = map_read().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top)
+        {
+            list.keep(&s.resource);
+            keep_span(list, &s.span);
+            if let Some(holds) = &s.holds {
+                keep_holds(list, holds);
             }
-            None => pool,
-        };
-        count(hash, P_BOUND_HOST);
-        return Some((s.gpu, array));
+            if let Some(r) = &s.ranges {
+                list.hold(Box::new(r.clone()));
+            }
+            let array = match &s.range {
+                Some(r) => {
+                    list.hold(Box::new(r.clone()));
+                    pool + r.at
+                }
+                None => pool,
+            };
+            count(hash, P_BOUND_HOST);
+            return Some((s.gpu, array));
+        }
+        list.keep(&ready.empty);
+        count(hash, P_BOUND_EMPTY);
+        return Some((ready.empty_gpu, pool));
     }
-    list.keep(&ready.empty);
-    count(hash, P_BOUND_EMPTY);
-    Some((ready.empty_gpu, pool))
+    if let Some(fb) = empty_fallback() {
+        list.keep(&fb.empty);
+        count(hash, P_BOUND_EMPTY);
+        return Some((fb.empty_gpu, fb.pool_gpu));
+    }
+    count(hash, P_DROPPED);
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::warn!(
+            "host ray tracing: a program translated with ray queries is dispatched before the host side is ready \
+             (no builder call yet, the builder not hooked, or the tier refused): its dispatches are dropped until it is"
+        );
+    });
+    None
 }
 
 // ---- the prebuilt structures' buffers ----
@@ -1883,9 +2029,9 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     let mut s = heap_slots();
     let s = s.get_or_insert_with(Slots::default);
     let shown = s.built.get(&title).cloned().or_else(|| {
-        made().map(|r| Shown {
-            resource: r.empty.clone(),
-            gpu: r.empty_gpu,
+        empty_backing().map(|(resource, gpu)| Shown {
+            resource: resource.clone(),
+            gpu,
             span: None,
             holds: None,
         })
@@ -2005,11 +2151,15 @@ impl Drop for Remake {
 /// (an in-place rebuild changes what a top level holds). False before [`Ready`] is made: the
 /// dispatch is dropped (counted for `hash`).
 pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
-    if made().is_none() {
+    let fallback = if made().is_some() { None } else { empty_fallback() };
+    if made().is_none() && fallback.is_none() {
         count(hash, P_DROPPED);
         return false;
     }
     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
+    if let Some(fb) = fallback {
+        list.keep(&fb.empty);
+    }
     // A slot the title wrote with another view since is let go of here.
     let entries: Vec<(u64, u64)> = heap_slots()
         .as_ref()
@@ -2079,7 +2229,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
 #[cfg(feature = "diagnostics")]
 fn heap_counts() -> [u64; 7] {
     let (mut host, mut empty) = (0u64, 0u64);
-    let empty_gpu = made().map(|r| r.empty_gpu);
+    let empty_gpu = empty_backing().map(|(_, gpu)| gpu);
     if let Some(s) = heap_slots().as_ref() {
         for (_, now) in s.by_handle.values() {
             match now {
@@ -2093,14 +2243,18 @@ fn heap_counts() -> [u64; 7] {
     [host, empty, h(H_RETIRED), h(H_RUN), h(H_UNREADY), h(H_DISPATCHES), h(H_NONE_SHOWN)]
 }
 
-/// The pool's address ([`SLOT_POOL`]); `None` before [`Ready`] is made.
+/// The pool's address ([`SLOT_POOL`]); `None` before [`Ready`] or [`EmptyFallback`] is made.
 pub(crate) fn pool() -> Option<u64> {
-    Some(made()?.copies.gpu)
+    made()
+        .map(|r| r.copies.gpu)
+        .or_else(|| empty_fallback().map(|fb| fb.pool_gpu))
 }
 
 /// The host address of the sites' counters (`larp_shader::emit::sites::SLOT_RT_COUNTS`).
 pub(crate) fn counters() -> Option<u64> {
-    made().map(|r| r.counts_gpu)
+    made()
+        .map(|r| r.counts_gpu)
+        .or_else(|| empty_fallback().map(|fb| fb.counts_gpu))
 }
 
 /// A listed program bound with its walks (its translation without queries).
@@ -5237,5 +5391,33 @@ mod triangles_tests {
         let blob = code.expect("compiled DXBC blob");
         // SAFETY: valid COM blob returned by D3DCompile.
         assert!(unsafe { blob.GetBufferSize() } > 0);
+    }
+
+    #[test]
+    fn empty_fallback_buffers_cover_position_counts_and_alignment() {
+        use super::{
+            COUNTS_DWORDS, D3D12_RAYTRACING_TIER_1_0, D3D12_RAYTRACING_TIER_1_1, FALLBACK_POOL_BYTES,
+            POSITION_COUNTS_AT, supports_dxr_1_1,
+        };
+
+        // 6 positions replacement shaders InterlockedAdd at byte offset 34000 (`POSITION_COUNTS_AT * 4`)
+        // across 16 dwords, requiring at least 34,064 zeroed bytes.
+        assert_eq!(POSITION_COUNTS_AT * 4, 34_000);
+        assert_eq!(COUNTS_DWORDS * 4, 34_064);
+        assert!(FALLBACK_POOL_BYTES >= 256 && FALLBACK_POOL_BYTES.is_multiple_of(256));
+
+        assert!(!supports_dxr_1_1(0));
+        assert!(!supports_dxr_1_1(D3D12_RAYTRACING_TIER_1_0.0));
+        assert!(supports_dxr_1_1(D3D12_RAYTRACING_TIER_1_1.0));
+        assert!(supports_dxr_1_1(D3D12_RAYTRACING_TIER_1_1.0 + 1));
+    }
+
+    #[test]
+    fn active_stays_false_without_bvh_hooks() {
+        // Without BVH hooks (`LARP_HW_RT=0`), `rt::active()` must stay false without
+        // touching the D3D12 device so `ambient.rs` remains active and no BVH builds run.
+        assert!(!crate::bvh::hooked());
+        assert!(!super::active());
+        assert!(super::empty_fallback().is_none());
     }
 }
