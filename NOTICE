@@ -467,6 +467,23 @@ Upstream Foundations & Attributions
         mode via `LARP_DS_TOUCHPAD` (`crates/larp-hle/src/modules/gameinput/touchpad.rs`,
         `playstation.rs`, `gameinput.rs`, `mapmouse.rs`, `docs/`).
 
+23. larpcity/larp (PR #2007, commit `ecbd66e`)
+    - License: GPL-3.0-or-later
+    - Repository: https://github.com/larpcity/larp
+    - Contributions (`v2.1.0-test.7` zero-cache warm pipeline manifest,
+      catalog seeding hardening, device2 caching, and worker priority inheritance):
+      * Selective zero-cache port of PR #2007 (`Dr.Jumbled` / `aptenstudio`,
+        `ecbd66e`): `warm-manifest-v1.bin` (`LARP_WARM_MANIFEST`) keyed by
+        executable, translation settings, shader replacement identity, driver
+        version, static sampler identity, D3D12 runtime modules, and
+        non-runtime switches (`crates/larp-gpu/src/pipeline/manifest.rs`,
+        `shader_replace.rs`, `pipeline/samplers.rs`, `pipeline/blobs.rs`),
+        `FileFingerprint` / `SeedFingerprints` catalog index hardening
+        (`crates/larp-gpu/src/pipeline/created.rs`), `ID3D12Device2` caching
+        (`crates/larp-gpu/src/pipeline/host.rs`), and `Pending.maker` /
+        `boost_maker` / `boost_on_pop` worker priority inheritance +
+        extended hold-end diagnostics (`crates/larp-gpu/src/pipeline/make.rs`).
+
 Third-Party Code Included in Source Tree
 ----------------------------------------
 

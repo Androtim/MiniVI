@@ -7,7 +7,7 @@
 
 use std::borrow::Cow;
 use std::ffi::{CStr, CString};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -1305,7 +1305,14 @@ fn stream_pipeline<S>(
         SizeInBytes: size_of::<S>(),
         pPipelineStateSubobjectStream: std::ptr::from_mut(stream).cast(),
     };
-    let device = device.cast::<ID3D12Device2>()?;
+    let cast;
+    let device = match device2(device) {
+        Some(device) => device,
+        None => {
+            cast = device.cast::<ID3D12Device2>()?;
+            &cast
+        }
+    };
     super::blobs::pipeline(
         name,
         kind,
@@ -1328,6 +1335,24 @@ fn stream_pipeline<S>(
             }
         },
     )
+}
+
+/// The host device's `ID3D12Device2`, asked of it once rather than at each
+/// stream pipeline (mesh pipelines and those with the depth bounds test).
+/// Shared between threads: D3D12 devices are free-threaded (as `make`'s
+/// `Pending` relies on), and the binding marks the interface `Send + Sync`.
+struct Device2(ID3D12Device2);
+
+/// The `ID3D12Device2` of `device` if it is the device the first stream
+/// pipeline was made on and has one; `None` for any other (a test's second
+/// device), whose caller asks it afresh. The kept interface holds a
+/// reference on that device, so its address is never reused by another.
+fn device2(device: &ID3D12Device) -> Option<&'static ID3D12Device2> {
+    use windows::core::Interface;
+    static DEVICE2: OnceLock<(usize, Option<Device2>)> = OnceLock::new();
+    let raw = device.as_raw() as usize;
+    let (saved, device2) = DEVICE2.get_or_init(|| (raw, device.cast::<ID3D12Device2>().ok().map(Device2)));
+    if *saved == raw { device2.as_ref().map(|d| &d.0) } else { None }
 }
 
 /// A graphics pipeline enabling the depth bounds test: `D3D12_GRAPHICS_PIPELINE_STATE_DESC`

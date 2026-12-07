@@ -53,6 +53,7 @@ Inspect `<data_dir>\<TitleId>\crashes.log` (`#0` at the end of the file):
 ## 4. Visual, Audio & Input Notes
 
 - **Input unresponsive on title screen:** Normal until queued startup shader pipelines finish compiling.
+- **Previously compiled pipelines hitch on first use again (suspect warm manifest):** Menu warmup skips pipelines whose compiled blob is already on disk using `warm-manifest-v1.bin` under `<cache_dir>\pipelines\blobs-*\`. It rebuilds automatically for a new build, driver, D3D12 runtime, replacement shaders, translation setting, or any non-runtime `LARP_`/`VKD3D_` setting, and missing blobs are compiled normally. To verify or reset just the manifest without clearing the rest of your pipeline cache, close `MiniXS.exe` and delete only `warm-manifest-v1.bin`, or launch once with `LARP_WARM_MANIFEST=verify` and check the log for `pipeline warm manifest: an entry names another blob`. `LARP_WARM_MANIFEST=0` disables it.
 - **DualSense / DualShock 4:** Close Steam Input and DS4Windows before launching if virtual controllers interfere with native HID polling.
 - **Older GPUs without DXR / Shader Model 6.6:** DX12 Ultimate (Shader Model 6.6, hardware ray tracing, tiled resources) is required for the full feature set.
 
