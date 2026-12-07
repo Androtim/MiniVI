@@ -977,7 +977,8 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     float seen_luma = max(dot(seen_there, LUMA), 0.0);
     float3 room_base = room_bounce_base();
     float base_luma = max(dot(room_base, LUMA), 1e-5);
-    float3 ref_rgb = has_st ? room_base : max(cells[CELLS].rgb, 0.0);
+    float3 cells_rgb = ok3(cells[CELLS].rgb) ? max(cells[CELLS].rgb, 0.0) : float3(0.0, 0.0, 0.0);
+    float3 ref_rgb = has_st ? room_base : cells_rgb;
     float cells_luma = max(dot(ref_rgb, LUMA), 0.0);
     float room = min(cells_luma, seen_luma);
     float far = float(at.z) / float(d);

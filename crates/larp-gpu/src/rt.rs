@@ -270,8 +270,9 @@ fn made() -> Option<&'static Ready> {
 
 /// Eagerly initializes [`EmptyFallback`] once right after host device creation when
 /// BVH hooks are inactive (`!bvh::hooked()`). Never called lazily inside `show()` because
-/// `show()` holds `HostHeap::made_locks`, whereas `make_empty()` executes a command list
-/// (`submit()` -> `texture_drain()` -> `descriptor::remake()` -> `HostHeap::made_locks`).
+/// `show()` holds `HostHeap::made_locks`, and `make_empty_fallback` executes its one-shot empty
+/// TLAS build on a self-contained queue/allocator/fence so `Host::submit`, `allocators`, and
+/// `mips` locks are never acquired during initialization.
 pub(crate) fn init_empty_fallback(host: &'static crate::host::Host) {
     if crate::bvh::hooked() || EMPTY_FALLBACK.get().is_some() {
         return;
@@ -761,22 +762,85 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5, placed: 
     let scratch =
         alloc(info.ScratchDataSizeInBytes.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")?;
     crate::host::name(&structure, || "host ray tracing: the empty top level".into());
-    let list = host.new_list().ok()?;
-    let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
-    // SAFETY: an open list of ours and live buffers.
+    if placed {
+        let list = host.new_list().ok()?;
+        let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
+        // SAFETY: an open list of ours and live buffers.
+        unsafe {
+            let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                DestAccelerationStructureData: structure.GetGPUVirtualAddress(),
+                Inputs: inputs,
+                SourceAccelerationStructureData: 0,
+                ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
+            };
+            l4.BuildRaytracingAccelerationStructure(&desc, None);
+        }
+        list.keep(&scratch);
+        list.close();
+        host.execute(&[&list]);
+    } else {
+        build_empty_tlas_sync(&host.device, &structure, &scratch, &inputs)?;
+    }
+    Some(structure)
+}
+
+/// Builds an empty top-level acceleration structure on a self-contained one-shot direct queue
+/// and waits for GPU completion before returning (`scratch` stays alive across the wait).
+/// Avoids `Host::new_list()` and `Host::execute()` so `init_empty_fallback()` never re-enters
+/// `allocators`, `mips`, `texevents`, or `HostHeap` locks if `host()` is first called under one.
+fn build_empty_tlas_sync(
+    device: &ID3D12Device,
+    structure: &ID3D12Resource,
+    scratch: &ID3D12Resource,
+    inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+) -> Option<()> {
+    struct EventHandle(windows::Win32::Foundation::HANDLE);
+    impl Drop for EventHandle {
+        fn drop(&mut self) {
+            // SAFETY: valid event handle returned by `CreateEventW`.
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+
+    // SAFETY: self-contained one-shot queue/allocator/list/fence on a live device; `scratch`
+    // outlives `WaitForSingleObject`.
     unsafe {
+        let queue: ID3D12CommandQueue = device
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })
+            .ok()?;
+        let allocator: ID3D12CommandAllocator = device
+            .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+            .ok()?;
+        let list: ID3D12GraphicsCommandList4 = device
+            .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+            .ok()?;
         let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
             DestAccelerationStructureData: structure.GetGPUVirtualAddress(),
-            Inputs: inputs,
+            Inputs: *inputs,
             SourceAccelerationStructureData: 0,
             ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
         };
-        l4.BuildRaytracingAccelerationStructure(&desc, None);
+        list.BuildRaytracingAccelerationStructure(&desc, None);
+        list.Close().ok()?;
+        let raw_list: ID3D12CommandList = list.cast().ok()?;
+        queue.ExecuteCommandLists(&[Some(raw_list)]);
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+        let event = EventHandle(
+            windows::Win32::System::Threading::CreateEventW(None, false, false, None).ok()?,
+        );
+        fence.SetEventOnCompletion(1, event.0).ok()?;
+        queue.Signal(&fence, 1).ok()?;
+        let wait = windows::Win32::System::Threading::WaitForSingleObject(
+            event.0,
+            windows::Win32::System::Threading::INFINITE,
+        );
+        (wait == windows::Win32::Foundation::WAIT_OBJECT_0).then_some(())
     }
-    list.keep(&scratch);
-    list.close();
-    host.execute(&[&list]);
-    Some(structure)
 }
 
 /// A device-local buffer that shaders may write, starting in `state`; `what` it is for, as
@@ -1430,11 +1494,11 @@ pub(crate) fn released(at: usize, len: usize) {
 }
 
 /// The host GPU address of the top level a structure view names, for a translated query
-/// (`draw.rs`): the host structure mapped at `title`, else our empty one; kept alive with
-/// what it holds until `list` is reset. `None` before [`Ready`] is made: the dispatch is
-/// dropped. Counted for the program `hash` (as logs name it), whose structure view `view`
-/// (its slot: `sites::view_slot` for a program of the table, the `k` a replacement's
-/// declaration gives otherwise) this is.
+/// (`draw.rs`): the host structure mapped at `title`, else our empty one (`Ready` or
+/// `EmptyFallback`); kept alive with what it holds until `list` is reset. `None` before either
+/// [`Ready`] or [`EmptyFallback`] is made: the dispatch is dropped. Counted for the program
+/// `hash` (as logs name it), whose structure view `view` (its slot: `sites::view_slot` for a
+/// program of the table, the `k` a replacement's declaration gives otherwise) this is.
 ///
 /// Beside it, from the same look-up, the address of that top level's instance array
 /// ([`SLOT_INSTANCES`]): for the empty top level, or one with no instances, the pool's start
@@ -2023,8 +2087,8 @@ static H: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// Makes the host slot at `at` for the title slot `handle`, which holds a structure view of the
 /// top level at `title`: a structure view of the newest top level built there, else of our empty
-/// one. What the slot keeps; `None` before [`Ready`] is made (the slot is made null, and made
-/// again at the first bind of a program that reads it).
+/// one ([`Ready`] or [`EmptyFallback`]). What the slot keeps; `None` before either is made (the
+/// slot is made null, and made again at the first bind of a program that reads it).
 pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
     let mut s = heap_slots();
     let s = s.get_or_insert_with(Slots::default);
@@ -2146,10 +2210,10 @@ impl Drop for Remake {
 }
 
 /// At a bind of a program that picks structures from the view heap (`shader_replace`, a
-/// `.views` file's `heap` line) on `list`: the slots made before the host side was ready are
-/// made, and the list keeps what every slot shows and the structure at its title address now
-/// (an in-place rebuild changes what a top level holds). False before [`Ready`] is made: the
-/// dispatch is dropped (counted for `hash`).
+/// `.views` file's `heap` line) on `list`: the slots made before [`Ready`] or [`EmptyFallback`]
+/// existed are made, and the list keeps what every slot shows and the structure at its title
+/// address now (an in-place rebuild changes what a top level holds). False when neither
+/// [`Ready`] nor [`EmptyFallback`] is active: the dispatch is dropped (counted for `hash`).
 pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
     let fallback = if made().is_some() { None } else { empty_fallback() };
     if made().is_none() && fallback.is_none() {
@@ -5414,10 +5478,74 @@ mod triangles_tests {
 
     #[test]
     fn active_stays_false_without_bvh_hooks() {
-        // Without BVH hooks (`LARP_HW_RT=0`), `rt::active()` must stay false without
-        // touching the D3D12 device so `ambient.rs` remains active and no BVH builds run.
+        // Without BVH hooks (`LARP_HW_RT=0`), `rt::active()` must stay false regardless of
+        // whether `EMPTY_FALLBACK` has been initialized in this process so `ambient.rs` remains
+        // active and no BVH builds run.
         assert!(!crate::bvh::hooked());
         assert!(!super::active());
-        assert!(super::empty_fallback().is_none());
+        let expected_some = super::EMPTY_FALLBACK.get().is_some_and(Option::is_some);
+        assert_eq!(super::empty_fallback().is_some(), expected_some);
+    }
+
+    #[test]
+    fn empty_fallback_sync_build_completes_on_warp() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
+        use windows::core::Interface;
+
+        // SAFETY: self-contained WARP adapter/device and zero-initialized committed buffers.
+        unsafe {
+            let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) else {
+                return;
+            };
+            let Ok(adapter) = factory.EnumWarpAdapter::<IDXGIAdapter>() else {
+                return;
+            };
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
+                return;
+            }
+            let device = device.expect("WARP D3D12 device");
+            let tier = super::query_dxr_tier(&device);
+            if !super::supports_dxr_1_1(tier) {
+                return;
+            }
+            let Ok(device5) = device.cast::<ID3D12Device5>() else {
+                return;
+            };
+            let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+                Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+                DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+                ..Default::default()
+            };
+            let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+            device5.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info);
+            let make_buf = |bytes: u64, state: D3D12_RESOURCE_STATES| -> ID3D12Resource {
+                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: bytes.max(256).next_multiple_of(256),
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: super::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    ..Default::default()
+                };
+                let mut res: Option<ID3D12Resource> = None;
+                device
+                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut res)
+                    .expect("WARP buffer");
+                res.expect("WARP resource")
+            };
+            let structure = make_buf(
+                info.ResultDataMaxSizeInBytes.max(256),
+                D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+            );
+            let scratch = make_buf(info.ScratchDataSizeInBytes.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            assert!(super::build_empty_tlas_sync(&device, &structure, &scratch, &inputs).is_some());
+        }
     }
 }
