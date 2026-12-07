@@ -311,6 +311,38 @@ Upstream Foundations & Attributions
         creation order on native Windows NVIDIA (`samplers.rs`) and include
         their places in cached pipeline blob keys.
 
+16. gamingwithhomie/larp (PR #748, #1006, #1033, #1092, #1249, #1293, #1317, #1347, #1426, #1491, #1505, #1522, #1531, #1691, #1760, #1769, #1897; commits addb9cc, 4e4e005, 1903165, ca51378, b7a19c6, eae4837, 44bcc6d, 282e5f2, 68da316, 085f157, 3d1a55a, 2a2078f, de9b9cd, eb85fe3, 73cc417, 3782be1, e6a5d54, 71db814, 2d63cd7, 16a6aa1)
+    - License: GPL-3.0-or-later
+    - Repository: https://github.com/gamingwithhomie/larp
+    - Contributions (`v2.1.0` shader & runtime batch):
+      * PR #1691 (`3782be1`, `e6a5d54`): Fix water-reflection / night silhouette
+        halos and wave32 reflection, probe, and shadow passes (`alike.rs`
+        scalar-maker tracing, `whole.rs`, `idle_lds_reads.rs`), and revert the
+        automatic game-TAA bypass for external upscalers.
+      * PR #1006 / #1033 (`4e4e005`, `1903165`, `ca51378`, `b7a19c6`, `eae4837`):
+        Preserve scalar `R32_UINT` classifier UAV views (`uint_buffer`) and emit
+        typed integer buffer atomics (`buffer_atomic`) for heap-picked 32-bit
+        integer views (`integer_view`).
+      * PR #1505 batch — PR #1092 (`44bcc6d`), PR #1249 (`282e5f2`), PR #1293
+        (`68da316` = `0184c6d` + `8f45a5c`), PR #1347 (`085f157` = `0d2f75b` +
+        `214411c` + `0eeeb08` + `431c053`): Decode lookup tables, zero-alloc
+        `valu_dwords`, `Successors`, indexed `Readers`, fixed `MD5_K`,
+        `CS_ShadowRenderTiledMiscCB` `Rule::LanePairs`, integer `image_load`
+        (`textureLoad.i32`), and descriptor-join wave-wide skip widening with
+        non-uniform fallback (`split_join`).
+      * PR #1769 (`2d63cd7`): Accelerate shader translation with lazy
+        `whole_blocks`, flat `pdom`, batched `split_join`, `InstSet::remove`
+        guard, and hash-chained `Bools` / dirty-tracked `paths`.
+      * Runtime wins — PR #748 (`addb9cc`), PR #1317 (`3d1a55a`), PR #1426
+        (`2a2078f`), PR #1491 (`de9b9cd`), PR #1522 (`eb85fe3`), PR #1531
+        (`73cc417`), PR #1760 (`71db814`), and PR #1897 (`16a6aa1`): Clear
+        pending scripted button releases on new steps, collision-safe `zip-logs`
+        archive creation, warnings for unusable replacement shader folders,
+        opt-in `LARP_TITLE_MEMORY=title` per-region memory accounting, `0x`-prefixed
+        `LARP_LEAVE_OUT` parsing, queue suspend flight-landing test hook,
+        lossless legacy game-save migration on read failure, and fallback lookup
+        for plain `target\shader-replace`.
+
 Third-Party Code Included in Source Tree
 ----------------------------------------
 

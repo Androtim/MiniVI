@@ -95,6 +95,7 @@ Please open an issue using [the bug report template](.github/ISSUE_TEMPLATE/bug_
 Licensed under **GPL-3.0-or-later** — see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE) for full third-party notices and commit-by-commit upstream attributions:
 
 - **Core upstream foundation (`v2.0` branch):** [`gamingwithhomie/larp`](https://github.com/gamingwithhomie/larp), `CNF`, `Darner`, [`iceboerg00/larp-amd`](https://github.com/iceboerg00/larp-amd), [`wizard369op/wizardslop`](https://github.com/wizard369op/wizardslop), [`Tim-van-Oudheusden/VIctory-xmem-RDNA3`](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3), and community contributors (see [`NOTICE`](NOTICE) for specific PR attributions including `#939`, `#1090`, `#1135`, `#1329`, `#1436`, `#1475`, `#1492`, `#1549`, `#1560`, `#1576`, `#1585`, `#1586`, `#1629`, `#1640`, `#1662`, `#1679`, `#1751`, `#1858`).
+- **MiniXS v2.1.0 shader & runtime batch:** Upstream `gamingwithhomie/larp` PRs `#748`, `#1006`, `#1033`, `#1092`, `#1249`, `#1293`, `#1317`, `#1347`, `#1426`, `#1491`, `#1505`, `#1522`, `#1531`, `#1691`, `#1760`, `#1769`, `#1897` (and commits `4e4e005`, `1903165`, `ca51378`, `b7a19c6`, `eae4837`, `3782be1`, `e6a5d54`, `2d63cd7`, `085f157`, `68da316`, `282e5f2`, `44bcc6d`).
 - **Historical MiniVI v1 (`main` branch):** `trustno1-coder/VIctory-NVIDIA`, `readmet3xt-lab/foxhound`, `Marvisak/VIctory`, `fxceless/victory-fork`, `codec-d/cool_fox`, `avatarmanz/VIctory-7900XTX`, `Belobug/VIctory-Belobug-AMD`, and `DexNom/VIctory`.
 
 ---
