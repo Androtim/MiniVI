@@ -26,6 +26,8 @@ larp-loader.workspace = true
 larp-hle.workspace = true
 larp-shader = { workspace = true, features = ["host"] }
 larp-game.workspace = true
+# Only for the diagnostics build's counting allocator (`GLOBAL`).
+larp-gpu.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 memchr.workspace = true
@@ -44,6 +46,7 @@ mimalloc.workspace = true
 # the host debug layer, scripted keys). Off in a plain release build.
 diagnostics = [
     "larp-core/diagnostics",
+    "larp-gpu/diagnostics",
     "larp-hle/diagnostics",
     "larp-loader/diagnostics",
     "larp-shader/diagnostics",
