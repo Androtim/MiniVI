@@ -5,6 +5,7 @@
 //! user data, root views for the title's root views, static samplers for
 //! the immediate samplers, and directly indexed heaps.
 
+use std::borrow::Cow;
 use std::ffi::{CStr, CString};
 use std::sync::Arc;
 
@@ -725,6 +726,8 @@ impl HostPipeline {
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         let mut samplers = Vec::new();
         let mut bound = Vec::new();
+        // Where the driver keeps the static samplers (`super::samplers`).
+        let mut places = Vec::new();
         for &(shader, visibility, quad) in &stages {
             let translated = translation(shader, quad)?;
             let t = &translated.host;
@@ -832,6 +835,7 @@ impl HostPipeline {
                     });
                 }
             }
+            places.extend(super::samplers::places(&host.device, &t.static_samplers));
             for (n, s) in t.static_samplers.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
                     Filter: D3D12_FILTER(s.filter as i32),
@@ -858,6 +862,12 @@ impl HostPipeline {
                 return None;
             }
         };
+        // Only names the cached blobs from here on (`root_blob` is cached in `host.root_signatures`).
+        let root_blob_key: Cow<'_, [u8]> = if places.is_empty() {
+            Cow::Borrowed(&*root_blob)
+        } else {
+            Cow::Owned([&*root_blob, places.as_slice()].concat())
+        };
         let code = |i: usize| {
             stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
                 D3D12_SHADER_BYTECODE::default(),
@@ -874,7 +884,7 @@ impl HostPipeline {
                 CS: code(0),
                 ..Default::default()
             };
-            let name = super::blobs::name("compute", &root_blob, &[code_slice(&code(0))], "");
+            let name = super::blobs::name("compute", &root_blob_key, &[code_slice(&code(0))], "");
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -944,7 +954,7 @@ impl HostPipeline {
             // "triangles": the stream names its topology (`mesh_pipeline`).
             let name = super::blobs::name(
                 "mesh triangles",
-                &root_blob,
+                &root_blob_key,
                 &[code_slice(&code(0)), code_slice(&code(1))],
                 &state,
             );
@@ -1055,13 +1065,13 @@ impl HostPipeline {
         let name = |gs: Option<&Arc<[u8]>>| match gs {
             Some(gs) => super::blobs::name(
                 "graphics rectangles",
-                &root_blob,
+                &root_blob_key,
                 &[code_slice(&code(0)), code_slice(&code(1)), &gs[..]],
                 &state,
             ),
             None => super::blobs::name(
                 "graphics",
-                &root_blob,
+                &root_blob_key,
                 &[code_slice(&code(0)), code_slice(&code(1))],
                 &state,
             ),

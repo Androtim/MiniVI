@@ -125,15 +125,29 @@ fn upscaler_of(taken: u64) -> u32 {
     (taken >> UPSCALER_SHIFT) as u32
 }
 
-/// The upscaler asked for, as it can answer: the default is DLSS where it
-/// is ready, else FSR where it is, else the title's own; one asked that is
-/// not ready leaves the title's own ([`status`] says why).
-fn asked_upscaler() -> u32 {
-    match ASKED_UPSCALER.load(Relaxed) {
-        DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
-        u if ready(u) => u,
-        _ => OWN,
+fn resolve_upscaler(asked: u32, is_ready: impl Fn(u32) -> bool) -> (u32, bool) {
+    match asked {
+        DEFAULT => ([DLSS, FSR].into_iter().find(|&u| is_ready(u)).unwrap_or(OWN), false),
+        DLSS if !is_ready(DLSS) && is_ready(FSR) => (FSR, true),
+        u if is_ready(u) => (u, false),
+        _ => (OWN, false),
     }
+}
+
+/// The upscaler asked for, as it can answer: the default is DLSS where it
+/// is ready, else FSR where it is, else the title's own; explicit `DLSS`
+/// falls back to `FSR` when DLSS is unavailable on this GPU and FSR is ready;
+/// any other asked upscaler that is not ready leaves the title's own
+/// ([`status`] says why).
+fn asked_upscaler() -> u32 {
+    let (resolved, fell_back_to_fsr) = resolve_upscaler(ASKED_UPSCALER.load(Relaxed), ready);
+    if fell_back_to_fsr {
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Relaxed) {
+            tracing::info!("DLSS unavailable on this GPU; falling back to FSR");
+        }
+    }
+    resolved
 }
 
 fn asked_for() -> u64 {
@@ -1542,7 +1556,10 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{DLSS, FSR, NOT_TAKEN, OWN, external_active, external_active_with};
+    use super::{
+        DEFAULT, DITTO, DLSS, FSR, NOT_TAKEN, OWN, external_active, external_active_with,
+        resolve_upscaler,
+    };
 
     #[test]
     fn external_active_requires_loaded_non_own_upscaler() {
@@ -1559,5 +1576,22 @@ mod tests {
         // Live build or ready external upscaler enables automatic TAA bypass.
         assert!(external_active_with(true, false, NOT_TAKEN, false, DLSS, |u| u == DLSS));
         assert!(external_active_with(true, false, u64::from(OWN) << 32, true, FSR, |u| u == FSR));
+    }
+
+    #[test]
+    fn dlss_falls_back_to_fsr_when_dlss_unavailable_and_fsr_ready() {
+        // Explicit DLSS with !dlss_ready && fsr_ready falls back cleanly to FSR and flags the log.
+        assert_eq!(resolve_upscaler(DLSS, |u| matches!(u, FSR | OWN)), (FSR, true));
+        // Explicit DLSS with dlss_ready stays DLSS.
+        assert_eq!(resolve_upscaler(DLSS, |u| matches!(u, DLSS | FSR | OWN)), (DLSS, false));
+        // Explicit DLSS with neither DLSS nor FSR falls back to OWN without the FSR fallback flag.
+        assert_eq!(resolve_upscaler(DLSS, |u| u == OWN), (OWN, false));
+        // Explicit OWN (e.g. LARP_UPSCALER=off / own) stays OWN even when FSR is ready.
+        assert_eq!(resolve_upscaler(OWN, |u| matches!(u, FSR | OWN)), (OWN, false));
+        // Explicit FSR or DITTO do not cross-fallback when unavailable.
+        assert_eq!(resolve_upscaler(FSR, |u| matches!(u, DLSS | OWN)), (OWN, false));
+        assert_eq!(resolve_upscaler(DITTO, |u| matches!(u, FSR | OWN)), (OWN, false));
+        // Default resolution picks FSR when !dlss_ready && fsr_ready without triggering the DLSS fallback note.
+        assert_eq!(resolve_upscaler(DEFAULT, |u| matches!(u, FSR | OWN)), (FSR, false));
     }
 }

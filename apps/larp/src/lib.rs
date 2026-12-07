@@ -37,8 +37,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[derive(Parser)]
 #[command(
     name = "MiniXS",
-    version = concat!("2.0.2 (", env!("MINIXS_GIT_SHA"), ")"),
-    about = "MiniXS v2.0.2 - Windows Direct3D 12 console compatibility runtime"
+    version = concat!("2.0.3 (", env!("MINIXS_GIT_SHA"), ")"),
+    about = "MiniXS v2.0.3 - Windows Direct3D 12 console compatibility runtime"
 )]
 struct Cli {
     /// Display language (e.g. en, de, fr, es, pl, pt-BR, tr, zh-CN, zh-TW, auto).
@@ -287,6 +287,9 @@ fn execute_run(opts: RunOptions<'_>) -> Result<()> {
         adapter_spec,
         play::query_adapter_dedicated_vram,
     );
+    if opts.auto_vram_stream_budget {
+        larp_hle::pager::mark_budget_auto(auto_budget_note.is_some());
+    }
     if let Some(note) = auto_budget_note {
         larp_core::logging::out_line(&note);
     }

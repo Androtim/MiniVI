@@ -2304,14 +2304,20 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        let adapter_desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
+        // Before anything else has a static sampler (`pipeline::samplers`).
+        if native
+            && let Some(ref d) = adapter_desc
+            && d.VendorId == 0x10de
+            && !crate::adapter::is_software_desc(d)
+        {
+            crate::pipeline::samplers::prime(&device);
+        }
         crate::hostcaps::report(&device, adapter.as_ref());
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
-        let card = adapter
-            .as_ref()
-            .and_then(|a| a.GetDesc1().ok())
-            .map(|d| (d.VendorId, d.DeviceId));
+        let card = adapter_desc.map(|d| (d.VendorId, d.DeviceId));
         let is_amd = card.is_some_and(|(vendor, _)| vendor == 0x1002);
         larp_shader::emit::set_host_amd(is_amd);
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
@@ -2394,7 +2400,7 @@ fn create() -> windows::core::Result<Host> {
         let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-        match adapter.as_ref().and_then(|adapter| adapter.GetDesc1().ok()) {
+        match adapter_desc {
             Some(desc) => {
                 let luid = desc.AdapterLuid;
                 tracing::info!(
