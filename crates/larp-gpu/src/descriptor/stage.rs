@@ -765,6 +765,9 @@ impl Hasher for KeyHasher {
 pub(crate) struct Kept {
     staged: Staged,
     view: View,
+    /// Whether `view` names a buffer resource object, captured while its
+    /// resource is live so [`Drop`] never dereferences freed pointers.
+    is_buffer: bool,
     /// The record's words (generation above, `i` below).
     key: u64,
     /// The addresses whose changes the view is made again for ([`range`]).
@@ -804,7 +807,7 @@ impl Drop for Kept {
         if self.staged.resource.is_some()
             && let Some(heap) = heap()
         {
-            super::host::null_for(&self.view, cpu(heap, self.staged.slot));
+            super::host::null_for_detached(&self.view, self.is_buffer, cpu(heap, self.staged.slot));
             super::host::write_shift(heap.shifts.as_deref(), heap.base + self.staged.slot, 0);
         }
     }
@@ -1751,6 +1754,10 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     // Before the making: a change it does not see comes after.
     let stamp = SEQ.load(SeqCst);
     let null = of_nothing(&view);
+    let is_buffer = matches!(
+        &view,
+        View::Shader(r, _) | View::Unordered(r, _, _) if crate::resource::buffer_bytes(*r as This).is_some()
+    );
     #[cfg(feature = "diagnostics")]
     {
         crate::nullviews::clear();
@@ -1835,6 +1842,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     Ok(Arc::new(Kept {
         staged,
         view,
+        is_buffer,
         key,
         range,
         stamp,

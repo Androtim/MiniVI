@@ -107,7 +107,7 @@ pub fn run(
         Console::SeriesS => larp_hle::console::Console::SeriesS,
     });
     larp_core::logging::out_line(&format!("console        {}", larp_hle::console::current().name()));
-    larp_hle::cardmem::ask(card_budget.map(|mb| mb << 20));
+    larp_hle::cardmem::ask(card_budget.map(|mb| mb.saturating_mul(1 << 20)));
     let dlls = larp_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
         larp_core::logging::out_line(&format!("title dll      {name} at {:#x}", dll.base()));
@@ -231,7 +231,7 @@ pub fn run(
     crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
-    crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
+    crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb.saturating_mul(1 << 20))).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
     crate::hooks::render_phases(&hash, image.base());
@@ -678,7 +678,11 @@ fn parse_stream_budget_value(raw: &str) -> Option<u64> {
     ) {
         Some(0)
     } else {
-        trimmed.parse::<u64>().ok().filter(|&mb| mb > 0)
+        trimmed
+            .parse::<u64>()
+            .ok()
+            .filter(|&mb| mb > 0)
+            .map(|mb| mb.min(crate::MAX_BUDGET_MB))
     }
 }
 
@@ -777,5 +781,10 @@ mod stream_budget_env_tests {
             resolve_stream_budget_choice(None, Some("invalid"), Some("2800"), Some(4000)),
             Some(4000)
         );
+        assert_eq!(parse_stream_budget_value(&u64::MAX.to_string()), Some(crate::MAX_BUDGET_MB));
+        assert_eq!(parse_stream_budget_value("1048577"), Some(crate::MAX_BUDGET_MB));
+        assert_eq!(parse_stream_budget_value("1048576"), Some(crate::MAX_BUDGET_MB));
+        assert_eq!((crate::MAX_BUDGET_MB).saturating_mul(1 << 20), crate::MAX_BUDGET_MB << 20);
+        assert_eq!(u64::MAX.saturating_mul(1 << 20), u64::MAX);
     }
 }

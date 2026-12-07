@@ -1418,6 +1418,24 @@ fn flush_listed_batch(
     }
 }
 
+fn pending_from_listed<'a>(
+    listed: &super::created::Listed<'a>,
+    states: &mut super::created::GraphicsStates<'a>,
+    stored: &mut super::created::ListedShaders<'_>,
+) -> Result<(Pending, bool), String> {
+    let is_compute = matches!(listed.shaders(), [("compute", _)]);
+    let (graphics, described) = listed.graphics_cached(states);
+    let shaders: Option<Vec<Arc<Shader>>> = listed
+        .shaders()
+        .iter()
+        .map(|&(stage, hash)| stored.resolve(stage, hash))
+        .collect();
+    let Some(shaders) = shaders else {
+        return Err(listed.key_with(described));
+    };
+    Ok((Pending::new_described(shaders, graphics, described), is_compute))
+}
+
 fn listed() {
     {
         let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1451,25 +1469,16 @@ fn listed() {
                 return;
             }
             listed_total += 1;
-            let is_compute = matches!(listed.shaders(), [("compute", _)]);
-            let (graphics, described) = if is_compute {
-                (None, "")
-            } else {
-                listed.graphics_cached(&mut states)
+            let (p_new, is_compute) = match pending_from_listed(&listed, &mut states, &mut stored) {
+                Ok(built) => built,
+                Err(missing_key) => {
+                    disk_keys.insert(missing_key);
+                    without_shader += 1;
+                    return;
+                }
             };
-            let shaders: Option<Vec<Arc<Shader>>> = listed
-                .shaders()
-                .iter()
-                .map(|&(stage, hash)| stored.resolve(stage, hash))
-                .collect();
-            let Some(shaders) = shaders else {
-                disk_keys.insert(listed.key_with(described));
-                without_shader += 1;
-                return;
-            };
-            let p_new = Pending::new_described(shaders, graphics, described);
             disk_keys.insert(p_new.key.clone());
-            let want_quad = p_new.graphics.is_some() && catalog.quads.contains(&p_new.key);
+            let want_quad = !is_compute && p_new.graphics.is_some() && catalog.quads.contains(&p_new.key);
             let is_used = catalog.used.contains(&p_new.key) || super::created::is_seeded_used(&p_new.key);
             if is_compute {
                 batch.push((p_new, is_used, want_quad));
@@ -3206,6 +3215,88 @@ mod tests {
         });
         let added = BLOCKED_US.load(Ordering::Relaxed).saturating_sub(before);
         assert!(added >= 10_000, "only {added} us of a >=20 ms wait counted");
+    }
+
+    #[test]
+    fn stream_created_compute_recipe_matches_disk_read_and_pending_new_key() {
+        struct TempCatalogDir(std::path::PathBuf);
+        impl Drop for TempCatalogDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = TempCatalogDir(std::env::temp_dir().join(format!(
+            "larp-stream-compute-key-test-{}-{nonce}",
+            std::process::id()
+        )));
+        std::fs::create_dir_all(&dir.0).unwrap();
+
+        let cs = super::super::shader("compute", b"stream-created-compute-shader");
+        // Stream-created compute recipe (`create_stream` sets `state = Some(...)`).
+        let mut stream_rec = super::super::created::Record::new(true);
+        stream_rec.shader(&cs);
+        let mut mask_sub = [0u8; 8];
+        mask_sub[..4].copy_from_slice(&9u32.to_le_bytes());
+        mask_sub[4..8].copy_from_slice(&0x1234_u32.to_le_bytes());
+        let mut stream_graphics = GraphicsState::default();
+        // SAFETY: valid 8-byte sample-mask subobject.
+        unsafe {
+            assert!(stream_graphics.read(9, mask_sub.as_ptr()));
+            stream_rec.subobject(9, mask_sub.as_ptr(), mask_sub.len());
+        }
+
+        // Plain `create_compute` recipe (`state = None`).
+        let mut plain_rec = super::super::created::Record::new(false);
+        plain_rec.shader(&cs);
+
+        let list_bytes = super::super::created::test_recipe_bytes(&[&stream_rec, &plain_rec]);
+        let shader_bytes = super::super::created::test_shader_bytes(&[&cs]);
+        std::fs::write(dir.0.join(super::super::created::FILE), &list_bytes).unwrap();
+        std::fs::write(dir.0.join(super::super::created::SHADERS_FILE), &shader_bytes).unwrap();
+
+        let disk_keys = super::super::created::test_disk_read_keys(&dir.0).unwrap();
+        let expected_stream = Pending::new(vec![Arc::clone(&cs)], Some(Arc::new(stream_graphics)));
+        let expected_plain = Pending::new(vec![Arc::clone(&cs)], None);
+        assert_ne!(expected_stream.key, expected_plain.key);
+        assert!(disk_keys.contains(&expected_stream.key));
+        assert!(disk_keys.contains(&expected_plain.key));
+
+        let mut stored = super::super::created::ListedShaders::new(&shader_bytes);
+        let mut states = super::super::created::GraphicsStates::default();
+        let mut built = Vec::new();
+        super::super::created::visit_listed(&list_bytes, |listed| {
+            built.push(pending_from_listed(&listed, &mut states, &mut stored).unwrap());
+        });
+        assert_eq!(built.len(), 2);
+
+        let (stream_pending, stream_is_compute) = &built[0];
+        assert!(*stream_is_compute);
+        assert!(stream_pending.graphics.is_some());
+        assert_eq!(stream_pending.key, expected_stream.key);
+        assert!(disk_keys.contains(&stream_pending.key));
+        let quads = std::collections::HashSet::from([stream_pending.key.clone()]);
+        let want_quad = !*stream_is_compute && stream_pending.graphics.is_some() && quads.contains(&stream_pending.key);
+        assert!(!want_quad, "compute recipes must never request quad mask variants");
+
+        // Missing-shader fallback path (`Err(missing_key)`) must also match `expected_stream.key`.
+        let mut empty_stored = super::super::created::ListedShaders::new(&[]);
+        let mut missing_states = super::super::created::GraphicsStates::default();
+        let mut missing_keys = Vec::new();
+        super::super::created::visit_listed(&list_bytes, |listed| {
+            if let Err(key) = pending_from_listed(&listed, &mut missing_states, &mut empty_stored) {
+                missing_keys.push(key);
+            }
+        });
+        assert_eq!(missing_keys, vec![expected_stream.key, expected_plain.key.clone()]);
+
+        let (plain_pending, plain_is_compute) = &built[1];
+        assert!(*plain_is_compute);
+        assert!(plain_pending.graphics.is_none());
+        assert_eq!(plain_pending.key, expected_plain.key);
     }
 }
 

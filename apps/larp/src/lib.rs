@@ -216,7 +216,7 @@ enum Unimplemented {
     Zero,
 }
 
-const MAX_BUDGET_MB: u64 = 1_048_576;
+pub(crate) const MAX_BUDGET_MB: u64 = 1_048_576;
 
 pub(crate) fn parse_cli_stream_budget_mb(value: &str) -> Result<u64, String> {
     let trimmed = value.trim();

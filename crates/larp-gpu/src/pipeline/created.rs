@@ -51,10 +51,10 @@ use windows::Win32::Graphics::Direct3D12::*;
 use super::Shader;
 use super::host::GraphicsState;
 
-const FILE: &str = "created-pipelines.bin";
+pub(super) const FILE: &str = "created-pipelines.bin";
 const TAG: &[u8; 8] = b"VICPSOS1";
 /// The containers of the listed creations' shaders, each behind its length.
-const SHADERS_FILE: &str = "created-shaders.bin";
+pub(super) const SHADERS_FILE: &str = "created-shaders.bin";
 const SHADERS_TAG: &[u8; 8] = b"VICPSHD1";
 const CATALOG_BUFFER_CAPACITY: usize = 64 * 1024;
 /// The keys of the pipelines a draw asked a quad mask variant of, a line each.
@@ -318,6 +318,32 @@ impl Disk {
             pending_sync: false,
         })
     }
+}
+
+#[cfg(test)]
+pub(super) fn test_recipe_bytes(records: &[&Record]) -> Vec<u8> {
+    let mut bytes = TAG.to_vec();
+    for record in records {
+        let body = record.body();
+        bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&body);
+    }
+    bytes
+}
+
+#[cfg(test)]
+pub(super) fn test_shader_bytes(shaders: &[&Shader]) -> Vec<u8> {
+    let mut bytes = SHADERS_TAG.to_vec();
+    for shader in shaders {
+        bytes.extend_from_slice(&(shader.container.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&shader.container);
+    }
+    bytes
+}
+
+#[cfg(test)]
+pub(super) fn test_disk_read_keys(dir: &Path) -> io::Result<HashSet<String>> {
+    Ok(Disk::read(dir)?.keys)
 }
 
 /// Seeds the cached on-disk catalog index from data already parsed during
