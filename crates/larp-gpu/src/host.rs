@@ -7926,13 +7926,10 @@ impl Host {
         drop(seen);
         drop(ops);
         for (handle, _) in shows {
-            let (slots, creation_slots) = crate::texevents::mip_slots_to_remake(handle);
-            crate::mips::remade((slots.len() + creation_slots.len()) as u64);
+            let slots = crate::texevents::slots_showing(handle);
+            crate::mips::remade(slots.len() as u64);
             for slot in slots {
                 crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
-            }
-            for slot in creation_slots {
-                crate::descriptor::mirror_now(slot);
             }
         }
     }
