@@ -384,6 +384,15 @@ Upstream Foundations & Attributions
       `Kept::drop` (`crates/larp-gpu/src/descriptor/stage.rs`) before
       `Staged::drop` returns the slot and retires its resource.
 
+19. gamingwithhomie/larp (PR #2206; commit `ffeab70`, `aptenstudio` / `Dr.Jumbled`)
+    - License: GPL-3.0-or-later
+    - Repository: https://github.com/gamingwithhomie/larp
+    - Contribution (`v2.1.0-test.3` NVIDIA DXCache upgrade guard): Encode native
+      Windows NVIDIA static-sampler places and `GENERATION` in an unused sentinel
+      static sampler (`samplers::sentinel`, `host.rs`, `host/tests.rs`) inside
+      the serialized D3D12 root signature so stale driver cache entries and
+      pre-sentinel pipeline blobs cannot be reused across upgrades.
+
 Third-Party Code Included in Source Tree
 ----------------------------------------
 

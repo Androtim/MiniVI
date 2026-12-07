@@ -1,8 +1,10 @@
 use std::cell::{Cell, RefCell};
 
+use larp_shader::emit::SAMPLER_SPACE;
 use windows::Win32::Foundation::{E_ABORT, E_INVALIDARG};
+use windows::Win32::Graphics::Direct3D12::*;
 
-use super::{Fallback, with_rect_fallback};
+use super::{Fallback, serialize_root_signature, with_rect_fallback};
 
 /// What a creation does: made, refused by the host, or passed over
 /// because its blob is on disk (`super::super::blobs::unless_on_disk`).
@@ -91,4 +93,60 @@ fn without_a_geometry_stage_a_refusal_is_not_retried() {
     assert_eq!(retries, 0);
     let (made, ..) = run(false, &[Outcome::PassedOver]);
     assert!(matches!(made, Fallback::PassedOver), "{made:?}");
+}
+
+/// One static sampler with `TITLE[0]`'s state, as a translated shader
+/// gives it.
+fn title_sampler() -> D3D12_STATIC_SAMPLER_DESC {
+    D3D12_STATIC_SAMPLER_DESC {
+        Filter: D3D12_FILTER(0x15),
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE(3),
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE(3),
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE(3),
+        MipLODBias: 0.0,
+        MaxAnisotropy: 1,
+        ComparisonFunc: D3D12_COMPARISON_FUNC(1),
+        BorderColor: D3D12_STATIC_BORDER_COLOR(0),
+        MinLOD: 0.0,
+        MaxLOD: 12.0,
+        ShaderRegister: 0,
+        RegisterSpace: SAMPLER_SPACE,
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    }
+}
+
+/// The bytes of the root signature with the title sampler, and the
+/// sentinel of `places` as `HostPipeline::new` adds it.
+fn root(places: &[u8], compute: bool) -> Vec<u8> {
+    let mut samplers = vec![title_sampler()];
+    samplers.extend(super::super::samplers::sentinel(places));
+    serialize_root_signature(&[], &samplers, compute).expect("serialized")
+}
+
+/// Where the places are empty (AMD, Intel, Wine) the root signature is
+/// the one before the sentinel; with places (NVIDIA, native Windows) it
+/// and the blob's name differ from it, so blobs named before the sentinel
+/// (MiniXS 2.0.x / larp 1.2.2, 1.2.3) are not read, and other places give
+/// other bytes.
+#[test]
+fn static_sampler_root_differs_with_sentinel() {
+    let title = [b"sampler places".as_slice(), &0u32.to_le_bytes()].concat();
+    let other = [title.as_slice(), &1234u128.to_le_bytes()].concat();
+    for compute in [true, false] {
+        let before = serialize_root_signature(&[], &[title_sampler()], compute).expect("serialized");
+        assert_eq!(root(&[], compute), before, "compute {compute}: unchanged without places");
+
+        let with = root(&title, compute);
+        assert_ne!(with, before, "compute {compute}");
+        assert_ne!(root(&other, compute), with, "compute {compute}: other places");
+        assert_eq!(root(&title, compute), with, "compute {compute}: same places");
+
+        // The blob names, the places appended as `HostPipeline::new` does.
+        let kind = if compute { "compute" } else { "graphics" };
+        let named = |mut root: Vec<u8>| {
+            root.extend(&title);
+            super::super::blobs::name(kind, &root, &[b"code"], "")
+        };
+        assert_ne!(named(with), named(before), "compute {compute}: blob name");
+    }
 }

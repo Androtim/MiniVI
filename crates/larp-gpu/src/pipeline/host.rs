@@ -931,6 +931,10 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
+        // Also carry the sampler places in the serialized root signature so
+        // NVIDIA's driver cache cannot serve pre-#1858 entries (or another run's
+        // places), and already-poisoned v2.0.x/v1.2.2/v1.2.3 blobs are bypassed.
+        samplers.extend(super::samplers::sentinel(&places));
         let (root, root_blob) = match root_signature(host, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
@@ -1561,6 +1565,27 @@ fn root_signature(
     {
         return Ok(hit);
     }
+    let bytes = serialize_root_signature(params, samplers, compute)?;
+    // SAFETY: a plain call with live bytes.
+    let (root, blob_bytes): (ID3D12RootSignature, Arc<[u8]>) =
+        (unsafe { host.device.CreateRootSignature(0, &bytes)? }, Arc::from(bytes));
+    let entry = host
+        .root_signatures
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(key)
+        .or_insert_with(|| (root, blob_bytes))
+        .clone();
+    Ok(entry)
+}
+
+/// The serialized root signature (version 1.1) of [`root_signature`]: no
+/// device needed.
+pub(super) fn serialize_root_signature(
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    compute: bool,
+) -> windows::core::Result<Vec<u8>> {
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {
@@ -1582,7 +1607,7 @@ fn root_signature(
     };
     // SAFETY: the description points at live arrays; the blob is read in
     // full before it is released.
-    let (root, blob_bytes): (ID3D12RootSignature, Arc<[u8]>) = unsafe {
+    unsafe {
         let mut blob: Option<ID3DBlob> = None;
         let mut error: Option<ID3DBlob> = None;
         if let Err(e) = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) {
@@ -1596,18 +1621,12 @@ fn root_signature(
             return Err(e);
         }
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
-        let bytes =
-            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        (host.device.CreateRootSignature(0, bytes)?, Arc::from(bytes))
-    };
-    let entry = host
-        .root_signatures
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .entry(key)
-        .or_insert_with(|| (root, blob_bytes))
-        .clone();
-    Ok(entry)
+        Ok(std::slice::from_raw_parts(
+            blob.GetBufferPointer().cast::<u8>(),
+            blob.GetBufferSize(),
+        )
+        .to_vec())
+    }
 }
 
 #[cfg(test)]
