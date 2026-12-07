@@ -438,6 +438,35 @@ Upstream Foundations & Attributions
       * Commit `520f3a7`: Hybrid sleep + 1.5 ms spin tail frame pacer in
         `crates/larp-gpu/src/frame.rs`.
 
+22. larpcity/larp (PR #1716, #1717, #2100, #2392, #2485, #2490, #2537, #2544, #2546; commits `45ea36c`, `bc0ba8d`, `6e5e678`, `feb3edc`, `f4223d7`, `d256160`)
+    - License: GPL-3.0-or-later
+    - Repository: https://github.com/larpcity/larp
+    - Contributions (`v2.1.0-test.6` zero-cache GPU allocation, detiling, virtual
+      memory, DLSS Turing/Ampere, and PlayStation touchpad batch):
+      * PR #1717 (`eipastel`, `45ea36c`): Shared 16 MiB heaps for `<= 1 MiB`
+        GPU-owned host copies (`crates/larp-gpu/src/ownedslab.rs`, `shadow.rs`).
+      * PR #1716 (`AntoanBG3`, `bc0ba8d`): Macro-tile cache-line coalesced
+        `detile`/`tile` and static `SWIZZLE_TABLES` LUTs (`crates/larp-formats/src/texture.rs`,
+        `crates/larp-formats/tests/detile_bench.rs`).
+      * PR #2392 (`eipastel`, `6e5e678`): Skip redundant edge placeholder splits
+        in `xmem::join` via `Placeholders::starts`/`ends` (`crates/larp-hle/src/modules/xmem.rs`).
+      * PR #2100 (`aptenstudio`, `feb3edc`) & PR #2537 (`prikhi`): Composed
+        `Counting<MiMalloc>` allocator (`crates/larp-gpu/src/copystat.rs`,
+        `apps/larp/src/main.rs`, `apps/larp/src/bin/larp.rs`) and `Counting::realloc`
+        drop-before-realloc big-block race fix.
+      * PR #2546 (`barisuraz`): Pre-Ada NVIDIA Turing/Ampere PCI ID detection
+        and default DLSS Preset E (`crates/larp-gpu/src/host.rs`, `dlss.rs`,
+        extended with `0x2000..=0x20ff` GA100/A100).
+      * PR #2544 (`BeegSchmooze`): Honor `LARP_KEPT_MIPS_MB` when no card
+        budget is reported (`crates/larp-gpu/src/mips.rs`), preserving MiniXS
+        `< 11 GiB` ceiling scaling.
+      * PR #2485 (`MertBak`, `f4223d7`): Map `SDL_GAMEPAD_BUTTON_TOUCHPAD` (20)
+        to `VIEW` (`crates/larp-hle/src/modules/gameinput/sdl.rs`).
+      * PR #2490 (`MertBak`, `d256160`): DualSense & DualShock 4 capacitive
+        touchpad map pan/pinch-zoom, gameplay D-pad swipes, and `split` click
+        mode via `LARP_DS_TOUCHPAD` (`crates/larp-hle/src/modules/gameinput/touchpad.rs`,
+        `playstation.rs`, `gameinput.rs`, `mapmouse.rs`, `docs/`).
+
 Third-Party Code Included in Source Tree
 ----------------------------------------
 
