@@ -582,6 +582,14 @@ Upstream Foundations & Attributions
         on ultrawide and hide the Windows arrow cursor over the map
         (`crates/larp-gpu/src/planes.rs`, `crates/larp-hle/src/mapmouse.rs`,
         `crates/larp-hle/src/modules/gameinput/mouse.rs`).
+      * `blueoutpost/CNF-Larp-linux-amd` (for `larpcity/larp` issue #1119):
+        Mark UAVs globally coherent in compute programs that hand data between
+        their threads through memory across group barriers, and give read-only
+        heap UAV handles a store that writes nothing, so AMD RDNA hosts no
+        longer read stale bytes from the other CU of a WGP (open/tearing NPC
+        and Jason mouths); `LARP_COHERENT_VIEWS=0` disables it
+        (`crates/larp-shader/src/emit/{lower,shader}.rs`,
+        `crates/larp-shader/src/lib.rs`).
 
 Third-Party Code Included in Source Tree
 ----------------------------------------
