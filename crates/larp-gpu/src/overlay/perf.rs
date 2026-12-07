@@ -405,6 +405,9 @@ mod sampler {
                     ));
                 }
             }
+            if let Some((bytes, source)) = crate::pager::effective_budget() {
+                rows.push(line("Stream", crate::pager::format_stream_budget(bytes, source), Tone::Value));
+            }
             // Host pipelines made and loaded so far; and, while any is being
             // made, those being made now and those queued behind them (the
             // queue's count holds both).
