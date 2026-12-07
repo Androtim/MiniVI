@@ -183,32 +183,67 @@ static LOANS: AtomicU64 = AtomicU64::new(0);
 /// Whether the launch explicitly asked for an uncapped pool (`budget == Some(0)`),
 /// suppressing auto-lowering on adapters under 10 GiB.
 static EXPLICIT_UNCAPPED: AtomicBool = AtomicBool::new(false);
-/// Effective stream budget source tags (`0 = title/uncapped`, `1 = explicit`, `2 = auto`).
-pub(crate) const BUDGET_TITLE: u8 = 0;
-pub(crate) const BUDGET_EXPLICIT: u8 = 1;
-pub(crate) const BUDGET_AUTO: u8 = 2;
-/// Effective stream pool budget (in bytes) recorded by [`lower_budget`]; 0 before [`open`].
+/// Effective stream pool budget (bytes) and source recorded in [`lower_budget`];
+/// 0 before [`open`].
 static EFFECTIVE_BUDGET: AtomicU64 = AtomicU64::new(0);
-/// Source of [`EFFECTIVE_BUDGET`] (`0 = title/uncapped`, `1 = explicit`, `2 = auto`).
-static BUDGET_SOURCE: AtomicU8 = AtomicU8::new(BUDGET_TITLE);
+static EFFECTIVE_SOURCE: AtomicU8 = AtomicU8::new(0);
 /// Set by the front end when an auto VRAM tier (`1500`/`2500`/`3500 MB`) was selected.
 static BUDGET_AUTO_MARKED: AtomicBool = AtomicBool::new(false);
+
+/// Origin of the active streamed-memory pool budget shown in diagnostic overlays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BudgetSource {
+    Title = 1,
+    Auto = 2,
+    Set = 3,
+}
+
+impl BudgetSource {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Title => "title",
+            Self::Auto => "auto",
+            Self::Set => "set",
+        }
+    }
+
+    fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Title),
+            2 => Some(Self::Auto),
+            3 => Some(Self::Set),
+            _ => None,
+        }
+    }
+}
 
 /// Marks whether the launch stream budget was chosen automatically from GPU VRAM.
 pub fn mark_budget_auto(auto: bool) {
     BUDGET_AUTO_MARKED.store(auto, Relaxed);
 }
 
-/// Returns the effective stream pool budget in bytes and its source
-/// (`0 = title/uncapped`, `1 = explicit`, `2 = auto`), or `None` before [`open`].
-pub(crate) fn effective_budget() -> Option<(u64, u8)> {
+/// Active stream pool budget in bytes and its source (`title`, `auto`, or `set`),
+/// once [`lower_budget`] has inspected the title's pool budget.
+pub(crate) fn effective_budget() -> Option<(u64, BudgetSource)> {
     let bytes = EFFECTIVE_BUDGET.load(Acquire);
-    (bytes != 0).then(|| (bytes, BUDGET_SOURCE.load(Relaxed)))
+    let source = BudgetSource::from_u8(EFFECTIVE_SOURCE.load(Relaxed))?;
+    (bytes != 0).then_some((bytes, source))
 }
 
-fn record_effective_budget(bytes: u64, source: u8) {
-    BUDGET_SOURCE.store(source, Relaxed);
+fn record_effective_budget(bytes: u64, source: BudgetSource) {
+    EFFECTIVE_SOURCE.store(source as u8, Relaxed);
     EFFECTIVE_BUDGET.store(bytes, Release);
+}
+
+/// Formats an effective stream budget and its source for the F3 perf overlay,
+/// matching [`crate::overlay::perf`]'s pool-row size units.
+pub(crate) fn format_stream_budget(bytes: u64, source: BudgetSource) -> String {
+    let size = if bytes >= 1 << 30 {
+        format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64)
+    } else {
+        format!("{} MB", bytes >> 20)
+    };
+    format!("{size} ({})", source.label())
 }
 /// Whether a storage read the layer serves, not finished, writes `[at, at +
 /// len)` (`larp_hle` dstorage `destination_in_flight`).
@@ -324,27 +359,33 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
 /// multiple of 64 KiB, as the title counts its use (a small page is
 /// refused where the use equals the budget). Only lower: one at or above
 /// the title's leaves the title's.
+/// Resolves the effective pool budget and source from launch settings, host VRAM,
+/// and the title's own pool budget. Only lowers below `title_own`.
 fn resolve_effective_budget(
-    own: u64,
-    asked_raw: u64,
+    asked: u64,
     explicit_uncapped: bool,
     auto_marked: bool,
-    process: u64,
+    process_budget: u64,
     physical: u64,
-) -> (u64, u8, bool) {
-    if asked_raw == 0 && explicit_uncapped {
-        return (own, BUDGET_TITLE, false);
+    title_own: u64,
+) -> Option<(u64, BudgetSource)> {
+    if title_own == 0 {
+        return None;
     }
-    let asked = auto_stream_budget(asked_raw, process, physical);
-    if asked == 0 || own == 0 || asked >= own {
-        return (own, BUDGET_TITLE, false);
+    let asked = asked & !0xFFFF;
+    if asked == 0 && explicit_uncapped {
+        return Some((title_own, BudgetSource::Title));
     }
-    let source = if asked_raw == 0 || auto_marked {
-        BUDGET_AUTO
+    let target = auto_stream_budget(asked, process_budget, physical);
+    if target == 0 || target >= title_own {
+        return Some((title_own, BudgetSource::Title));
+    }
+    let source = if asked == 0 || auto_marked {
+        BudgetSource::Auto
     } else {
-        BUDGET_EXPLICIT
+        BudgetSource::Set
     };
-    (asked, source, true)
+    Some((target, source))
 }
 
 fn lower_budget() {
@@ -366,7 +407,11 @@ fn lower_budget() {
         } else {
             tracing::info!("streamed memory: keeping the title's own budget (--stream-budget title)");
         }
-        record_effective_budget(own, BUDGET_TITLE);
+        if let Some((effective, source)) =
+            resolve_effective_budget(0, true, false, process, physical, own)
+        {
+            record_effective_budget(effective, source);
+        }
         return;
     }
     if asked_raw == 0 {
@@ -387,24 +432,30 @@ fn lower_budget() {
             }
         }
     }
-    let (effective, source_tag, should_lower) =
-        resolve_effective_budget(own, asked_raw, explicit_uncapped, auto_marked, process, physical);
+    let target = auto_stream_budget(asked_raw, process, physical);
     let is_auto = asked_raw == 0 || auto_marked;
-    let source = if is_auto { "auto for this card's memory" } else { "--stream-budget" };
-    if !should_lower {
-        let asked = auto_stream_budget(asked_raw, process, physical);
-        if asked != 0 && (own == 0 || asked >= own) {
+    let source_label = if is_auto { "auto for this card's memory" } else { "--stream-budget" };
+    if own == 0 || target == 0 || target >= own {
+        if target != 0 && (own == 0 || target >= own) {
             tracing::warn!(
-                asked_mb = asked >> 20,
+                asked_mb = target >> 20,
                 title_mb = own >> 20,
                 "streamed memory: the budget asked for ({}) is not below the title's, which stays",
-                source
+                source_label
             );
         }
-        record_effective_budget(own, BUDGET_TITLE);
+        if let Some((effective, source)) =
+            resolve_effective_budget(asked_raw, explicit_uncapped, auto_marked, process, physical, own)
+        {
+            record_effective_budget(effective, source);
+        }
         return;
     }
-    let asked = effective;
+    let Some((effective, effective_source)) =
+        resolve_effective_budget(asked_raw, explicit_uncapped, auto_marked, process, physical, own)
+    else {
+        return;
+    };
     let mut categories = [[0u64; 2]; CATEGORIES];
     for (i, c) in categories.iter_mut().enumerate() {
         let at = (t.categories + i * 8) as *mut u64;
@@ -413,21 +464,21 @@ fn lower_budget() {
         // them before a hand-out.
         unsafe {
             c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
+            c[1] = ((u128::from(c[0]) * u128::from(effective) / u128::from(own)) as u64) & !0xFFFF;
             at.write_volatile(c[1]);
         }
     }
     // SAFETY: the title's pool budget, as above.
-    unsafe { (t.budget as *mut u64).write_volatile(asked) };
+    unsafe { (t.budget as *mut u64).write_volatile(effective) };
     OWN.store(own, Relaxed);
-    LOWERED.store(asked, Relaxed);
-    record_effective_budget(asked, source_tag);
+    LOWERED.store(effective, Relaxed);
+    record_effective_budget(effective, effective_source);
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
         "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
         own >> 20,
-        asked >> 20,
-        source,
+        effective >> 20,
+        source_label,
         mb(0),
         mb(1)
     );
@@ -1407,44 +1458,70 @@ mod tests {
     }
 
     #[test]
-    fn effective_budget_records_title_explicit_and_auto_sources() {
-        let own = 4800 * MIB;
+    fn resolve_effective_budget_tracks_source_and_only_lowers() {
+        const GIB: u64 = 1 << 30;
+        let title_own = 4800 * MIB;
 
-        // Explicit uncapped keeps title budget.
+        // Explicit uncapped keeps the title's pool budget and labels it `title`.
         assert_eq!(
-            resolve_effective_budget(own, 0, true, false, 8 << 30, 8 << 30),
-            (own, BUDGET_TITLE, false)
+            resolve_effective_budget(0, true, false, 8 * GIB, 8 * GIB, title_own),
+            Some((title_own, BudgetSource::Title))
         );
-        // Large card (> 10 GiB) with no ask keeps title budget.
+        // Large (>= 10 GiB) cards without an explicit ask keep the title's budget.
         assert_eq!(
-            resolve_effective_budget(own, 0, false, false, 16 << 30, 16 << 30),
-            (own, BUDGET_TITLE, false)
+            resolve_effective_budget(0, false, false, 16 * GIB, 16 * GIB, title_own),
+            Some((title_own, BudgetSource::Title))
         );
-        // Explicit ask below title budget records explicit source.
+        // Small (< 10 GiB) cards without an explicit ask lower via `auto`.
+        let expected_8g = ((8 * GIB) / 3) & !0xFFFF;
         assert_eq!(
-            resolve_effective_budget(own, 2500 * MIB, false, false, 16 << 30, 16 << 30),
-            (2500 * MIB, BUDGET_EXPLICIT, true)
+            resolve_effective_budget(0, false, false, 8 * GIB, 8 * GIB, title_own),
+            Some((expected_8g, BudgetSource::Auto))
         );
-        // Auto VRAM tier passed via launcher/CLI (`auto_marked = true`) records auto source.
+        // Low DXGI process budget on a < 10 GiB card floors at `AUTO_LEAST` (1536 MiB).
         assert_eq!(
-            resolve_effective_budget(own, 1536 * MIB, false, true, 6 << 30, 6 << 30),
-            (1536 * MIB, BUDGET_AUTO, true)
+            resolve_effective_budget(0, false, false, 4300 * MIB, 6 * GIB, title_own),
+            Some((AUTO_LEAST, BudgetSource::Auto))
         );
-        // Pager fallback auto cap when `asked_raw == 0` on < 10 GiB card also records auto source,
-        // and low DXGI budget clamps to AUTO_LEAST (1536 MiB).
-        let expected_8g = ((8 << 30) / 3) & !0xFFFF;
+        // Auto VRAM tier passed via launcher/CLI (`auto_marked = true`) records `auto`.
         assert_eq!(
-            resolve_effective_budget(own, 0, false, false, 8 << 30, 8 << 30),
-            (expected_8g, BUDGET_AUTO, true)
+            resolve_effective_budget(1536 * MIB, false, true, 6 * GIB, 6 * GIB, title_own),
+            Some((1536 * MIB, BudgetSource::Auto))
+        );
+        // Explicit ask below title budget lowers via `set`.
+        assert_eq!(
+            resolve_effective_budget(2500 * MIB, false, false, 16 * GIB, 16 * GIB, title_own),
+            Some((2500 * MIB, BudgetSource::Set))
+        );
+        // Explicit or auto ask at/above title budget leaves the title's standing.
+        assert_eq!(
+            resolve_effective_budget(6000 * MIB, false, false, 16 * GIB, 16 * GIB, title_own),
+            Some((title_own, BudgetSource::Title))
+        );
+        // Zero title budget stays unrecorded (`None`).
+        assert_eq!(
+            resolve_effective_budget(0, false, false, 8 * GIB, 8 * GIB, 0),
+            None
+        );
+    }
+
+    #[test]
+    fn format_stream_budget_matches_overlay_units_and_source_labels() {
+        assert_eq!(
+            format_stream_budget(2500 << 20, BudgetSource::Set),
+            "2.4 GB (set)"
         );
         assert_eq!(
-            resolve_effective_budget(own, 0, false, false, 4300 * MIB, 6 << 30),
-            (AUTO_LEAST, BUDGET_AUTO, true)
+            format_stream_budget(768 << 20, BudgetSource::Auto),
+            "768 MB (auto)"
         );
-        // Ask at or above title budget leaves title budget in place.
         assert_eq!(
-            resolve_effective_budget(own, 6000 * MIB, false, false, 16 << 30, 16 << 30),
-            (own, BUDGET_TITLE, false)
+            format_stream_budget(1536 << 20, BudgetSource::Auto),
+            "1.5 GB (auto)"
+        );
+        assert_eq!(
+            format_stream_budget(4 << 30, BudgetSource::Title),
+            "4.0 GB (title)"
         );
     }
 

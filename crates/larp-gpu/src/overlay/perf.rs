@@ -218,20 +218,9 @@ mod sampler {
         if bytes >= 1 << 30 { format!("{:.1} GB", gb(bytes)) } else { format!("{} MB", bytes >> 20) }
     }
 
-    /// Formats the effective stream pool budget (`bytes`, `source` from
-    /// [`crate::pager::effective_budget`]) for the `"Stream"` row within `COLUMNS`.
-    fn stream_budget_text(bytes: u64, source: u8) -> String {
-        match source {
-            crate::pager::BUDGET_AUTO => format!("{} MB (auto)", bytes >> 20),
-            crate::pager::BUDGET_EXPLICIT => format!("{} MB", bytes >> 20),
-            _ if bytes >= 1 << 30 => format!("{:.1} GB (title)", gb(bytes)),
-            _ => format!("{} MB (title)", bytes >> 20),
-        }
-    }
-
-    fn append_stream_row(rows: &mut Vec<Row>, budget: Option<(u64, u8)>) {
+    fn append_stream_row(rows: &mut Vec<Row>, budget: Option<(u64, crate::pager::BudgetSource)>) {
         if let Some((bytes, source)) = budget {
-            rows.push(line("Stream", stream_budget_text(bytes, source), Tone::Value));
+            rows.push(line("Stream", crate::pager::format_stream_budget(bytes, source), Tone::Value));
         }
     }
 
@@ -449,23 +438,24 @@ mod sampler {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::pager::{BUDGET_AUTO, BUDGET_EXPLICIT, BUDGET_TITLE};
+        use crate::pager::{BudgetSource, format_stream_budget};
 
         #[test]
         fn stream_budget_row_formats_sources_and_fits_panel_columns() {
-            assert_eq!(stream_budget_text(1500 << 20, BUDGET_AUTO), "1500 MB (auto)");
-            assert_eq!(stream_budget_text(2500 << 20, BUDGET_EXPLICIT), "2500 MB");
-            assert_eq!(stream_budget_text(5 << 30, BUDGET_TITLE), "5.0 GB (title)");
-            assert_eq!(stream_budget_text(800 << 20, BUDGET_TITLE), "800 MB (title)");
+            assert_eq!(format_stream_budget(1536 << 20, BudgetSource::Auto), "1.5 GB (auto)");
+            assert_eq!(format_stream_budget(768 << 20, BudgetSource::Auto), "768 MB (auto)");
+            assert_eq!(format_stream_budget(2500 << 20, BudgetSource::Set), "2.4 GB (set)");
+            assert_eq!(format_stream_budget(5 << 30, BudgetSource::Title), "5.0 GB (title)");
+            assert_eq!(format_stream_budget(800 << 20, BudgetSource::Title), "800 MB (title)");
 
             let mut rows = Vec::new();
             append_stream_row(&mut rows, None);
             assert!(rows.is_empty());
 
             for sample in [
-                (1500 << 20, BUDGET_AUTO),
-                (2500 << 20, BUDGET_EXPLICIT),
-                (12 << 30, BUDGET_TITLE),
+                (1536 << 20, BudgetSource::Auto),
+                (2500 << 20, BudgetSource::Set),
+                (12 << 30, BudgetSource::Title),
             ] {
                 rows.clear();
                 append_stream_row(&mut rows, Some(sample));
