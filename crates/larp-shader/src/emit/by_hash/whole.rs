@@ -13,6 +13,17 @@
     // deciding the extra depth samples, the flag-word epilogue at 0x54b4-0x555c) are the
     // whole console wave's with no exchange.
     (0x804b342cb4b9d1e9, Rule::LanePairs),
+    // The tiled shadow programs of see-through casters: CascadesAlpha (the twin of
+    // CS_ShadowRenderTiledCascades, 191ecaed66eea3b1, whose replacement names the wave-wide
+    // values of this family), MiscAlpha and MiscHairAlpha. 16 x 16 threads: one tile per group,
+    // four console waves. With the title's tinted see-through shadows on (the default), their
+    // stripped form (deep `without_skips`, the host waves exchanging) stands on an RTX 4070
+    // SUPER (Proton) as 16 x 16-pixel stair steps where their tiles meet the others' (an arm
+    // against a deck, the edge of a head); with those shadows off, or CascadesAlpha left out
+    // (LARP_LEAVE_OUT), the ones on the arm are gone. In lane pairs, all of them are gone.
+    (0xab5455fc6abb804f, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlpha
+    (0x31d703207b51549a, Rule::LanePairs), // CS_ShadowRenderTiledMiscAlpha
+    (0x1d44a723bdebbf27, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlpha
 
     // CS_GenerateShadowMasks_HairOnly (8 x 8 threads: one 8 x 8-pixel tile per console wave).
     // The wave is the tile, and its 64 lanes are also 64 workers on a list:
