@@ -551,6 +551,38 @@ Upstream Foundations & Attributions
         (`crates/larp-shader/src/emit/by_hash/whole.rs`,
         `crates/larp-shader/tests/by_hash_rules.rs`).
 
+27. larpcity/larp (`7c24b49` / PR #709, `709f863` / PR #2288, `de9b7f4` / PR #2761, `6410ff7` / PR #2470 / PR #2516, PR #2259, PR #2626, PR #2756)
+    - License: GPL-3.0-or-later
+    - Repository: https://github.com/larpcity/larp
+    - Contributions (`v2.1.0-test.11` zero-cache stability, AMD phone photos,
+      and controls / ultrawide UX polish):
+      * `larpcity/larp@7c24b49` (PR #709, ported from `Victory-xmem` PR #466 by
+        `vMohammad24`): Wrap the 16-bit range allocator's `slot_ensure` in its
+        own recursive lock and reject `-1` in `is_free_node_head`
+        (`apps/larp/src/{hooks,run}.rs`, `crates/larp-game/src/hooks.rs`).
+      * `larpcity/larp@709f863` (PR #2288): Use `wrapping_mul` in `clwb_loop`
+        emulation near `u64::MAX` (`crates/larp-loader/src/crash.rs`).
+      * `larpcity/larp@de9b7f4` (PR #2761): Refuse GPUs missing
+        `SV_Barycentrics` or SM 6.6 mesh shaders at startup with a clear
+        user-facing error (`crates/larp-gpu/src/host.rs`).
+      * `larpcity/larp@6410ff7` (PR #2470 / PR #2516): Log and crash-log a
+        hook's lost return before aborting (`apps/larp/src/copyback.rs`,
+        `crates/larp-hle/src/{lib,mapmouse,mousehook,vehicle}.rs`).
+      * `larpcity/larp` PR #2259: Bracket `copy_into_block` with a `COPY_SOURCE`
+        barrier (or copy-before/after barriers) to fix black in-game phone
+        photos on AMD (`crates/larp-gpu/src/{barriers,host,list,resource}.rs`).
+      * `larpcity/larp` PR #2626: Back F10 controls rows (`sensitivity`,
+        `invert_y`, `wheel_invert`, `vehicle_auto_center`, `mouse_camera`) with
+        `LiveStore` so edits survive key rebinds, decode UTF-16 `controls.ini`,
+        preserve UTF-8 BOM, and guard first-time atomic saves
+        (`crates/larp-hle/src/modules/gameinput/mouse.rs`,
+        `crates/larp-hle/src/settings/{extra,look}.rs`,
+        `docs/controls-and-input.md`).
+      * `larpcity/larp` PR #2756: Separate map camera vs. UI interface areas
+        on ultrawide and hide the Windows arrow cursor over the map
+        (`crates/larp-gpu/src/planes.rs`, `crates/larp-hle/src/mapmouse.rs`,
+        `crates/larp-hle/src/modules/gameinput/mouse.rs`).
+
 Third-Party Code Included in Source Tree
 ----------------------------------------
 
