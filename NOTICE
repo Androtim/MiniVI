@@ -500,6 +500,22 @@ Upstream Foundations & Attributions
         empty-mesh `vertices == 0u` guard (`crates/larp-gpu/src/rt.rs`), and
         unused `windows-core` workspace dependency cleanup (`Cargo.toml`).
 
+25. larpcity/larp (PR #1557, commit `54bf91a`; PR #1230, commit `d964563`)
+    - License: GPL-3.0-or-later
+    - Repository: https://github.com/larpcity/larp
+    - Contributions (`v2.1.0-test.9` zero-cache CPU draw-call & submission
+      overhead reductions):
+      * PR #1557 (`54bf91a`): Fixed-function state deduplication (`set_topology`,
+        `set_viewports`, `set_scissors`, `set_blend_factor`, `set_stencil_ref`,
+        `set_depth_bounds` with bitwise `to_bits()` float comparisons, empty
+        viewport/scissor non-suppression, and `set_again()` / `clear()`
+        invalidation) and direct `list.list7.OMSetDepthBounds` avoiding per-call
+        `QueryInterface` (`crates/larp-gpu/src/draw.rs`).
+      * PR #1230 (`d964563`): Skip submitting untouched empty title-owned
+        command lists in `Host::submit` while guarding buffers/global barriers,
+        occlusion queries, internal layer lists, and PIX captures, with
+        `LARP_OPT_SKIP_UNTOUCHED_LISTS` defaulting ON (`crates/larp-gpu/src/{allocators.rs,barriers.rs,cardzones.rs,host.rs,list.rs,perf_flags.rs,query.rs,rt.rs}`).
+
 Third-Party Code Included in Source Tree
 ----------------------------------------
 
