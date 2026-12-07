@@ -1,6 +1,6 @@
 # MiniXS
 
-**MiniXS** is an open-source, clean-room Windows D3D12 compatibility runtime built on [`gamingwithhomie/larp`](https://github.com/gamingwithhomie/larp) (GPL-3.0-or-later), tuned for **lowest RAM/VRAM usage**, **highest sustained FPS**, and **smoothest 1% lows** across 8 GB–16 GB GPUs without cutting corners on stability or correctness.
+**MiniXS** is an open-source, clean-room Windows D3D12 compatibility runtime built on [`larpcity/larp`](https://github.com/larpcity/larp) (formerly `gamingwithhomie/larp`, GPL-3.0-or-later), tuned for **lowest RAM/VRAM usage**, **highest sustained FPS**, and **smoothest 1% lows** across 8 GB–16 GB GPUs without cutting corners on stability or correctness.
 
 - **Main Repository:** [github.com/Androtim/MiniXS](https://github.com/Androtim/MiniXS)
 - **GUI Launcher:** [github.com/Androtim/MiniXS-Launcher](https://github.com/Androtim/MiniXS-Launcher) ([Latest Release](https://github.com/Androtim/MiniXS-Launcher/releases/latest))
@@ -92,12 +92,22 @@ Please open an issue using [the bug report template](.github/ISSUE_TEMPLATE/bug_
 
 ## Credits & License
 
-Licensed under **GPL-3.0-or-later** — see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE) for full third-party notices and commit-by-commit upstream attributions:
+Licensed under **GPL-3.0-or-later** — see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE) for full third-party notices and commit-by-commit upstream attributions. MiniXS stands on the work of the broader open-source compatibility community:
 
-- **Core upstream foundation (`v2.0` branch):** [`gamingwithhomie/larp`](https://github.com/gamingwithhomie/larp), `CNF`, `Darner`, [`iceboerg00/larp-amd`](https://github.com/iceboerg00/larp-amd), [`wizard369op/wizardslop`](https://github.com/wizard369op/wizardslop), [`Tim-van-Oudheusden/VIctory-xmem-RDNA3`](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3), and community contributors (see [`NOTICE`](NOTICE) for specific PR attributions including `#939`, `#1090`, `#1135`, `#1329`, `#1436`, `#1475`, `#1492`, `#1549`, `#1560`, `#1576`, `#1585`, `#1586`, `#1629`, `#1640`, `#1662`, `#1679`, `#1751`, `#1858`).
-- **MiniXS v2.1.0 shader & runtime batch:** Upstream `gamingwithhomie/larp` PRs `#748`, `#1006`, `#1033`, `#1092`, `#1249`, `#1293`, `#1317`, `#1347`, `#1426`, `#1491`, `#1505`, `#1522`, `#1531`, `#1691`, `#1760`, `#1769`, `#1897` (and commits `4e4e005`, `1903165`, `ca51378`, `b7a19c6`, `eae4837`, `3782be1`, `e6a5d54`, `2d63cd7`, `085f157`, `68da316`, `282e5f2`, `44bcc6d`).
-- **Historical MiniVI v1 (`main` branch):** `trustno1-coder/VIctory-NVIDIA`, `readmet3xt-lab/foxhound`, `Marvisak/VIctory`, `fxceless/victory-fork`, `codec-d/cool_fox`, `avatarmanz/VIctory-7900XTX`, `Belobug/VIctory-Belobug-AMD`, and `DexNom/VIctory`.
-
+- **Core upstream runtime & PR ecosystem:** [`larpcity/larp`](https://github.com/larpcity/larp) (formerly `gamingwithhomie/larp`), `CNF` / initial `larp`, `Darner`, and upstream PR contributors (including `ZerefDragnee1l`, `brunofgmag`, `MertBak`, `Dr.Jumbled` / `aptenstudio`, `eipastel`, `ExzoTikStyle`, `erdtreefaithful`, `AntoanBG3`, `SnakeD`, `janvitos`, `vMohammad24`, `4ledmt`, `Gauss999`, `Tuxeeee`, `smacket-dev`, `SophieTheDoe`, `beamdotdev`, `RussianSanta12`, `jfmmm`, `dot-mike`, and more — see [`NOTICE`](NOTICE) for every PR and commit).
+- **Major community forks & optimizations integrated into MiniXS:**
+  - [`CaullenOmdahl/Boxon`](https://github.com/CaullenOmdahl/Boxon) — 64-way striped write-watch journals, `cold_skip` & off-lock VEH fast paths, MMCSS `"Games"` worker elevation, and hybrid spin-tail frame pacing (`v2.1` branch).
+  - [`iceboerg00/larp-amd`](https://github.com/iceboerg00/larp-amd) — AMD Radeon GPU workarounds (`LARP_BVH_FENCES`, `LARP_HEAP_FIRST_LANE`, `PORTABLE_VIEWS` cap, RDNA 2 shadow-ray guards, Wave64 compute retry & `[WaveSize(32)]` replacement shaders, `LARP_FSR_VERSION` / `LARP_FSR_FG_VERSION`).
+  - [`RicerBoy/DropItLikeItsHot`](https://github.com/RicerBoy/DropItLikeItsHot) — NVIDIA DXCache working-set trimmer, async in-world PSO compilation, DirectStorage unpacked disk cache, mapped mip-level clamps, and XMA lead-buffer/frame-stitching improvements.
+  - [`wizard369op/wizardslop`](https://github.com/wizard369op/wizardslop) — AMD RDNA float fast paths, partial 64-lane reductions, RDNA 2/4 detection, RX 9000 pipeline skip defaults, and low-4 GiB placeholder reservation.
+  - [`hawttawtyprincess/CNF-KittyGasm`](https://github.com/hawttawtyprincess/CNF-KittyGasm) — staged descriptor slot nulling on drop and scoping AMD PSO warmup caps strictly to RDNA 4 (`v2.1` branch).
+  - [`JustNowaa/JustCity`](https://github.com/JustNowaa/JustCity) — non-`TIME_CRITICAL` title thread-priority clamping (`LARP_TITLE_PRIORITY_MAX`).
+  - [`Tim-van-Oudheusden/VIctory-xmem-RDNA3`](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3), [`ReTerryDavis/ReVIctory`](https://github.com/ReTerryDavis/ReVIctory), and [`lobomfz/VIctory-xmem`](https://github.com/lobomfz/VIctory-xmem) — APU/DSP audio offloading, RT-off ambient lighting fallback foundations, and DualSense haptics integration.
+  - [`Zelbrad/VIda-LARP`](https://github.com/Zelbrad/VIda-LARP) — per-run `LARP_SET_<KEY>` environment overrides.
+  - **Gimzzy contributors** — clean-room design inspiration for unity DSP IFFT normalization and stuck-pipeline safeguards.
+  - **Community testers & contributors:** **Sott** (DXR 1.1 `TMin`/`rsqrt` & empty-mesh guards on `v2.1`) and everyone submitting logs, crash reports, and hardware telemetry in Fluxer & GitHub Issues.
+- **Historical MiniVI v1 (`main` archive):** `trustno1-coder/VIctory-NVIDIA`, `readmet3xt-lab/foxhound`, `Marvisak/VIctory`, `fxceless/victory-fork`, `codec-d/cool_fox`, `avatarmanz/VIctory-7900XTX`, `Belobug/VIctory-Belobug-AMD`, `HUAXIANs/VIctory-RTX`, and `DexNom/VIctory`.
+- **Bundled third-party libraries:** AMD Direct3D 12 Memory Allocator (`D3D12MA`, MIT) and Microsoft `mimalloc` (MIT).
 ---
 
 MiniXS is a strictly non-commercial, clean-room educational and interoperability research project (no donations, ads, or paid access) containing zero proprietary files, binaries, assets, or decryption keys. If any rights holder has concerns or requests removal of any material, please contact `minivi.landmine288@passmail.com` and we will comply promptly and without dispute.
