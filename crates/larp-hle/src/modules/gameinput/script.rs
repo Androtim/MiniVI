@@ -155,7 +155,7 @@ fn what(words: &[&str]) -> Result<What, String> {
 /// The steps of a script, or the first bad line (from 1) and what is wrong.
 fn parse(text: &str) -> Result<Vec<Step>, (usize, String)> {
     let mut steps = Vec::new();
-    for (i, line) in text.lines().enumerate() {
+    for (i, line) in text.trim_start_matches('\u{FEFF}').lines().enumerate() {
         let line = line.split('#').next().unwrap_or_default();
         let words: Vec<&str> = line.split_whitespace().collect();
         let Some((first, rest)) = words.split_first() else {
@@ -337,5 +337,16 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
             tracing::warn!(path = %path.display(), line, "input script: refused, none is played: {e}");
             host
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse;
+
+    #[test]
+    fn script_with_byte_order_mark_parses() {
+        let steps = parse("\u{FEFF}1.0s press A 100\n").expect("script with BOM");
+        assert_eq!(steps.len(), 1);
     }
 }

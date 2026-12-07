@@ -132,7 +132,7 @@ Upstream Foundations & Attributions
      (`1193611`) bounded APU/DSP audio offload workers, and MiniVI-Launcher /
      GTAVI-Bench integration.
 
-4. iceboerg00/larp-amd (`19bb0d2`, `05e4140`, `f6954fc`, `96aa344`, `0f0ccbb`, `3655982`)
+4. iceboerg00/larp-amd (`19bb0d2`, `05e4140`, `f6954fc`, `96aa344`, `0f0ccbb`, `3655982`, `1a4d2dc`, `70dbed6`, `52b2746`)
    - License: GPL-3.0-or-later
    - Repository: https://github.com/iceboerg00/larp-amd
    - Contribution: AMD Radeon GPU workarounds — BVH structure builder atomic
@@ -141,8 +141,12 @@ Upstream Foundations & Attributions
      reads across AMD GPUs (`LARP_HEAP_FIRST_LANE`), default `PORTABLE_VIEWS`
      heap cap (`0f0ccbb` / `LARP_VIEW_HEAP`) preventing AMD RDNA 3/4 black
      opaque geometry with embedded replacement shaders, RDNA 2 `LARP_QUAD_LIVE`
-     restoration, FidelityFX provider override (`LARP_FSR_VERSION`), and 5 s log
-     flush delay before abort in `mips::unreached`.
+     restoration, FidelityFX provider override (`LARP_FSR_VERSION`), 5 s log
+     flush delay before abort in `mips::unreached`, RDNA 2 `shows_structure` /
+     `SHIFT_STRUCTURE` shadow-ray light-slot guard (`1a4d2dc` / `70dbed6` in
+     `trace_shadow_rays.hlsli`, shadow-ray replacement shaders, and
+     `descriptor/host.rs`), and UTF-8 BOM stripping in `controls.ini` bindings
+     (`52b2746`).
 
 5. wizard369op/wizardslop (`6401c09`, `6218545`, `038d9de`, `182ee94`, `e32cea6`, `8a3eed0`)
    - License: GPL-3.0-or-later
@@ -263,7 +267,7 @@ Upstream Foundations & Attributions
       (`water_shading:CS_TransmissionVolumetrics_GenerateTiles`), eliminating
       32-lane wave mosaic dark water tiles around local lights.
 
-15. gamingwithhomie/larp (PR #939, #1329, #1475, #1492, #1576, #1586, #1662)
+15. gamingwithhomie/larp (PR #939, #1329, #1475, #1492, #1576, #1586, #1640, #1662, #1679, #1751)
     - License: GPL-3.0-or-later
     - Repository: https://github.com/gamingwithhomie/larp
     - Contributions:
@@ -280,7 +284,15 @@ Upstream Foundations & Attributions
       * PR #1586: Catch panics in pipeline translation and make workers and
         wake waiters cleanly (runtime worker recovery only; zero shader
         translation changes).
+      * PR #1640: Keep quad mask pipeline variants resident while commit
+        headroom holds and avoid blocking frames on non-lasting quad mask
+        variants (`LARP_QUAD_VARIANT_WAIT`).
       * PR #1662: Reuse mip detile scratch vectors across texture slices.
+      * PR #1679: Compact shader replacement lookup keys (`ReplacementHash`)
+        to avoid per-lookup `String` allocations.
+      * PR #1751: Apply `LARP_HOST_NAME` before `run::menu_choices` queries
+        the NVIDIA API so early `winmm.dll` proxies observe the configured host
+        executable name.
 
 Third-Party Code Included in Source Tree
 ----------------------------------------

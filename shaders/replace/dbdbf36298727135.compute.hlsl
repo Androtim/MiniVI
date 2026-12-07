@@ -3358,7 +3358,7 @@ void comp_main()
                         // site 1: trace 1, the heap copy (console view 0x1DC0; root load 0x1E0C, root skip 0x7468, E 0x1E88, X 0x7480),
                         // replaced by a host ray query (trace_shadow_rays.hlsli) on the structure in the view-heap slot of light
                         // record +0x60 bits 0-23; title slot i is host slot i. Departure: a slot past the title's area (606782,
-                        // where the translation clamps view slots) is not traced: the ray misses.
+                        // where the translation clamps view slots), or one that shows no host structure (shows_structure), is not traced: the ray misses.
                         ShadowRaysPass _rp1;
                         _rp1.records = min(asuint(asfloat(table_lists.Load<uint>((min((((_110 + 640u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u);
                         _rp1.palette = min(asuint(asfloat(table_lists.Load<uint>((min((((_110 + 448u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u);
@@ -6996,7 +6996,7 @@ void comp_main()
                             {
                                 // site 3: trace 2, the heap copy (console view 0xA1F4; root load 0xA240, root skip 0xF848, E 0xA2B0, X 0xF850), replaced by a host ray query (trace_shadow_rays.hlsli) on the structure in the view-heap
                                 // slot of light record +0x60 bits 0-23 (read again, 0x9A84); title slot i is host slot i. Departure: a slot
-                                // past the title's area (606782) is not traced: the ray misses. Its result in the registers the code after X reads.
+                                // past the title's area (606782), or one that shows no host structure (shows_structure), is not traced: the ray misses. Its result in the registers the code after X reads.
                                 // The walk's lanes: the root test's (header +48 > 0, the constant 1 on the host) with the lane condition.
                                 // Trace 2 is entered with trace 1's hit kind (v14 is not reset, 0xA280-0xA2B0: _17453) and keeps no
                                 // barycentrics; the matched path compares t with v29 (_20854), live here (trace_shadow_rays.hlsli,

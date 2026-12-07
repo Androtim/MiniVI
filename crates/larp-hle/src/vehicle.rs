@@ -93,7 +93,7 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 static AC_AFTER: AtomicUsize = AtomicUsize::new(0);
 static AC_HOOKED: AtomicBool = AtomicBool::new(false);
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
-static AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as u8);
+static AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::Auto as u8);
 static LAST_MOUSE_MOVE_US: AtomicU64 = AtomicU64::new(0);
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
@@ -190,6 +190,10 @@ pub fn keyboard_driving() -> bool {
     KEYBOARD_DRIVING.load(Ordering::Relaxed)
 }
 
+fn should_hook_auto_center(mode: AutoCenterMode, mousehook_active: bool) -> bool {
+    mode != AutoCenterMode::On || mousehook_active
+}
+
 /// Turns on what `controls.ini` / the environment ask for, if the image is
 /// the supported build (`blake3_hex`).
 ///
@@ -198,7 +202,7 @@ pub fn keyboard_driving() -> bool {
 pub unsafe fn install(blake3_hex: &str, base: usize) {
     let driving = mouse::keyboard_driving_wanted();
     let ac_mode = mouse::vehicle_auto_center_mode();
-    let hook_auto_center = ac_mode != AutoCenterMode::On || crate::mousehook::active();
+    let hook_auto_center = should_hook_auto_center(ac_mode, crate::mousehook::active());
     let weapon_read = mouse::weapon_read_wanted();
     let flight_keys = mouse::flight_keys_wanted();
     if !driving && !hook_auto_center && !weapon_read && !flight_keys {
@@ -730,6 +734,16 @@ mod tests {
         assert_eq!(cycle_auto_center(), AutoCenterMode::Auto);
         assert_eq!(cycle_auto_center(), AutoCenterMode::Off);
         assert_eq!(cycle_auto_center(), AutoCenterMode::On);
+        AUTO_CENTER_MODE.store(AutoCenterMode::Auto as u8, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn auto_center_default_is_auto_and_installs_hook() {
+        assert_eq!(AutoCenterMode::default(), AutoCenterMode::Auto);
+        assert!(should_hook_auto_center(AutoCenterMode::default(), false));
+        assert!(should_hook_auto_center(AutoCenterMode::Off, false));
+        assert!(!should_hook_auto_center(AutoCenterMode::On, false));
+        assert!(should_hook_auto_center(AutoCenterMode::On, true));
     }
 
     #[test]

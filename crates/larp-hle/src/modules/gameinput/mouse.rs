@@ -75,9 +75,9 @@ static WHEEL_INVERT: AtomicBool = AtomicBool::new(false);
 #[repr(u8)]
 pub enum AutoCenterMode {
     /// Stock title behavior: auto-center vehicle camera normally.
-    #[default]
     On = 0,
     /// Hold camera free for 1.5 s after mouse motion, then auto-center smoothly (PC feel).
+    #[default]
     Auto = 1,
     /// Never auto-center vehicle camera while in a vehicle.
     Off = 2,
@@ -118,7 +118,7 @@ impl AutoCenterMode {
     }
 }
 
-static VEHICLE_AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as u8);
+static VEHICLE_AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::Auto as u8);
 /// Start-time `mouse_camera` configuration (`direct` vs `stick`), mirrored from
 /// `LARP_MOUSE_CAMERA` env or `controls.ini`; sampled once at boot by `mousehook`.
 /// Defaults to `direct` when mouse & keyboard is enabled.
@@ -983,7 +983,7 @@ fn store() -> &'static Mutex<LiveStore> {
             .or_else(|_| std::env::var("DARNER_VEHICLE_AUTO_CENTER"))
             .ok()
             .and_then(|v| AutoCenterMode::parse(&v))
-            .unwrap_or(AutoCenterMode::On);
+            .unwrap_or(AutoCenterMode::Auto);
         let mut mouse_camera_direct = mouse_camera_env().unwrap_or(true);
         let mut keyboard_driving =
             std::env::var("LARP_KEYBOARD_DRIVING").is_ok_and(|v| v.trim() == "1");
@@ -1658,7 +1658,7 @@ fn default_controls_ini_text() -> String {
         "sensitivity = 1.00".to_owned(),
         "invert_y = 0".to_owned(),
         "wheel_invert = 0".to_owned(),
-        "vehicle_auto_center = 1".to_owned(),
+        "vehicle_auto_center = auto".to_owned(),
     ];
     for m in CONTROLS.iter().filter(|m| m.default_text != "none") {
         lines.push(format!("{} = {}", m.key, m.default_text));
@@ -1684,7 +1684,7 @@ pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
         s.sens = 1.0;
         s.invert_y = false;
         s.wheel_invert = false;
-        s.vehicle_auto_center = AutoCenterMode::On;
+        s.vehicle_auto_center = AutoCenterMode::Auto;
         s.enabled = controls_mode() != ControlsMode::Pad;
         set_profile_entry(s, Profile::Modern);
     })
@@ -1708,7 +1708,7 @@ pub(crate) fn reset_standard_fps() -> Result<PathBuf, String> {
         s.sens = 1.0;
         s.invert_y = false;
         s.wheel_invert = false;
-        s.vehicle_auto_center = AutoCenterMode::On;
+        s.vehicle_auto_center = AutoCenterMode::Auto;
         s.enabled = controls_mode() != ControlsMode::Pad;
         set_profile_entry(s, Profile::Custom);
     })
@@ -3469,5 +3469,24 @@ mod tests {
         assert!(is_settings_hotkey_message(wm::WM_SYSKEYDOWN, 0x79));
         assert!(!is_settings_hotkey_message(wm::WM_KEYDOWN, 0x72));
         assert!(!is_settings_hotkey_message(wm::WM_KEYDOWN, 0x78));
+    }
+
+    #[test]
+    fn vehicle_auto_center_defaults_to_auto() {
+        assert_eq!(AutoCenterMode::default(), AutoCenterMode::Auto);
+        let parsed = parse_ini_text(&default_controls_ini_text());
+        assert_eq!(
+            parsed.get("vehicle_auto_center").and_then(|v| AutoCenterMode::parse(v)),
+            Some(AutoCenterMode::Auto)
+        );
+    }
+
+    #[test]
+    fn bindings_with_a_byte_order_mark_are_read() {
+        let plain = default_controls_ini_text();
+        let with_bom = format!("\u{FEFF}{plain}");
+        let a = build_bindings(&parse_ini_text(&with_bom));
+        let b = build_bindings(&parse_ini_text(&plain));
+        assert_eq!(a, b);
     }
 }

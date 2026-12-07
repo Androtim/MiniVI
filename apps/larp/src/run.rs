@@ -665,24 +665,44 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     }
     let budget = |key: &str| value(key).and_then(|v| v.parse::<u64>().ok()).filter(|&mb| mb > 0);
     let env_stream = std::env::var("LARP_STREAM_BUDGET").ok();
-    let stream = match stream {
-        // Preserve Some(0) so `pager::lower_budget` treats explicit `--stream-budget 0` as uncapped.
-        Some(mb) => Some(mb),
-        None => match env_stream.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(raw) => {
-                if matches!(
-                    raw.to_ascii_lowercase().as_str(),
-                    "0" | "off" | "none" | "unlimited" | "uncapped"
-                ) {
-                    Some(0)
-                } else {
-                    raw.parse::<u64>().ok().filter(|&mb| mb > 0).or_else(|| budget("stream_budget"))
-                }
-            }
-            None => budget("stream_budget"),
-        },
-    };
+    let env_stream_mb = std::env::var("LARP_STREAM_BUDGET_MB").ok();
+    let stream = resolve_stream_budget_choice(
+        stream,
+        env_stream.as_deref(),
+        env_stream_mb.as_deref(),
+        budget("stream_budget"),
+    );
     (stream, card.or_else(|| budget("card_budget")))
+}
+
+fn resolve_stream_budget_choice(
+    stream: Option<u64>,
+    env_primary: Option<&str>,
+    env_fallback: Option<&str>,
+    menu_budget: Option<u64>,
+) -> Option<u64> {
+    // Preserve Some(0) so `pager::lower_budget` treats explicit `--stream-budget 0` as uncapped.
+    if let Some(mb) = stream {
+        return Some(mb);
+    }
+    let raw = [env_primary, env_fallback]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|s| !s.is_empty());
+    match raw {
+        Some(raw) => {
+            if matches!(
+                raw.to_ascii_lowercase().as_str(),
+                "0" | "off" | "none" | "unlimited" | "uncapped"
+            ) {
+                Some(0)
+            } else {
+                raw.parse::<u64>().ok().filter(|&mb| mb > 0).or(menu_budget)
+            }
+        }
+        None => menu_budget,
+    }
 }
 
 #[cfg(test)]
@@ -721,5 +741,38 @@ mod prompt_style_tests {
             || panic!("XInput check asked"),
         );
         assert_eq!(style, Some(Style::KeyCaps));
+    }
+}
+
+#[cfg(test)]
+mod stream_budget_env_tests {
+    use super::resolve_stream_budget_choice;
+
+    #[test]
+    fn cli_and_env_fallbacks_preserve_uncapped_and_accept_mb_alias() {
+        assert_eq!(
+            resolve_stream_budget_choice(Some(0), Some("2500"), Some("3000"), Some(4000)),
+            Some(0)
+        );
+        assert_eq!(
+            resolve_stream_budget_choice(None, Some("2200"), Some("3000"), Some(4000)),
+            Some(2200)
+        );
+        assert_eq!(
+            resolve_stream_budget_choice(None, Some("   "), Some("2800"), Some(4000)),
+            Some(2800)
+        );
+        assert_eq!(
+            resolve_stream_budget_choice(None, None, Some("off"), Some(4000)),
+            Some(0)
+        );
+        assert_eq!(
+            resolve_stream_budget_choice(None, None, None, Some(4000)),
+            Some(4000)
+        );
+        assert_eq!(
+            resolve_stream_budget_choice(None, Some("invalid"), Some("2800"), Some(4000)),
+            Some(4000)
+        );
     }
 }

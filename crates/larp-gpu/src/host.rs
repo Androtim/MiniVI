@@ -810,6 +810,11 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
     memory_status().map(|m| m.ullAvailPhys)
 }
 
+/// Available Windows commit headroom in bytes (`MEMORYSTATUSEX::ullAvailPageFile`).
+pub(crate) fn commit_headroom() -> Option<u64> {
+    memory_status().map(|m| m.ullAvailPageFile)
+}
+
 /// Total physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
 pub(crate) fn total_physical_ram() -> Option<u64> {
     memory_status().map(|m| m.ullTotalPhys)

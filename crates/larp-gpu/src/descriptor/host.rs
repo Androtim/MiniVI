@@ -16,6 +16,13 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
+/// The [`SLOT_SHIFTS`] dword of a host view heap slot that shows a host
+/// ray-tracing structure (`crate::rt::show`), and of no other slot. Defined
+/// locally in `larp-gpu` so runtime/shader-replacement updates never touch
+/// `crates/larp-shader/**` or invalidate the global shader cache.
+const SHIFT_STRUCTURE: u32 = 0x80;
+const _: () = assert!(SHIFT_STRUCTURE == larp_shader::emit::SHIFT_STRUCTURE);
+
 const MADE_STRIPES: usize = 64;
 const KEPT_STRIPES: usize = 64;
 
@@ -1501,6 +1508,7 @@ impl HostHeap {
             }
         }
         self.keep(index, None);
+        self.set_shift(index, 0);
     }
 
     /// The title slots that hold buffer views.
@@ -1824,8 +1832,8 @@ impl HostHeap {
     /// zeros.
     pub(crate) fn null_raw_at(&self, index: u32) {
         null_buffer_view(self.cpu(index));
-        self.set_shift(index, 0);
         self.keep(index, None);
+        self.set_shift(index, 0);
     }
 
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
@@ -2196,8 +2204,9 @@ impl HostHeap {
                 None
             } else if let Some(title) = super::structure_address(&view) {
                 // A structure view: the host top level at its address
-                // (`crate::rt`, programs that pick it from the heap).
-                crate::rt::show(handle, title, self.cpu(index)).map(|k| (Some(k), larp_shader::emit::SHIFT_STRUCTURE))
+                // (`crate::rt`, programs that pick it from the heap), its
+                // shift the mark those programs trace only a slot with.
+                crate::rt::show(handle, title, self.cpu(index)).map(|k| (Some(k), SHIFT_STRUCTURE))
             } else if let Some(found) = judged {
                 // A placed texture of the registry (every such record was
                 // judged above): the texture `crate::texevents::hold` found
@@ -4397,5 +4406,24 @@ mod tests {
         assert_eq!(remade_kept_key(key, key, true), Some(REMADE_AWAY));
         assert_eq!(slot_remake_action(REMADE_AWAY, key, false), SlotRemakeAction::Make);
         assert_eq!(remade_kept_key(REMADE_AWAY, key, true), None);
+    }
+
+    #[test]
+    fn write_shift_marks_structure_slots_and_resets_when_overwritten() {
+        let mut table = vec![0u32; 8];
+        let held = (0..8).map(|_| std::sync::atomic::AtomicU8::new(0)).collect::<Vec<_>>().into_boxed_slice();
+        let shifts = Shifts {
+            card: table.as_mut_ptr(),
+            held,
+        };
+        write_shift(Some(&shifts), 3, SHIFT_STRUCTURE);
+        assert_eq!(table[3], 0x80);
+        // Writing another view's shift or nulling the slot clears `SHIFT_STRUCTURE`.
+        write_shift(Some(&shifts), 3, 4);
+        assert_eq!(table[3], 4);
+        write_shift(Some(&shifts), 3, SHIFT_STRUCTURE);
+        assert_eq!(table[3], 0x80);
+        write_shift(Some(&shifts), 3, 0);
+        assert_eq!(table[3], 0);
     }
 }
