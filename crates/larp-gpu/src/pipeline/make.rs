@@ -2206,10 +2206,22 @@ fn next_for(worker_index: usize, in_world_cap: usize) -> Option<Arc<Pending>> {
     )
 }
 
-/// Computes `(in_play_workers, extra_menu_workers)`: reserves up to 2 logical CPUs
-/// for DWM/title threads and caps total concurrency by physical RAM (`<= 16` above 16 GiB,
-/// `<= 8` at or below 16 GiB) when `explicit` is unset, then leaves the permanent baseline pool.
-fn worker_counts(logical: usize, total_phys_bytes: Option<u64>, explicit: Option<&str>) -> (usize, usize) {
+/// Maximum default warmup workers on native Windows AMD (`0x1002`), avoiding
+/// `amdxc64.dll` compiler lock contention and commit spikes unless overridden.
+const WIN_AMD_BUSY_CAP: usize = 4;
+
+fn is_windows_amd() -> bool {
+    static IS_WINDOWS_AMD: OnceLock<bool> = OnceLock::new();
+    *IS_WINDOWS_AMD.get_or_init(|| !crate::host::on_wine() && crate::host::host().is_some_and(|h| h.is_amd()))
+}
+
+/// Computes `(in_play_workers, extra_menu_workers)` with explicit Windows AMD awareness.
+fn worker_counts_for(
+    logical: usize,
+    total_phys_bytes: Option<u64>,
+    explicit: Option<&str>,
+    windows_amd: bool,
+) -> (usize, usize) {
     if let Some(s) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         let count = match s.to_ascii_lowercase().as_str() {
             "low" => (logical / 4).max(1),
@@ -2229,9 +2241,18 @@ fn worker_counts(logical: usize, total_phys_bytes: Option<u64>, explicit: Option
         Some(bytes) if bytes > 16 * GIB => 16,
         _ => 8,
     };
+    let ram_cap = if windows_amd { ram_cap.min(WIN_AMD_BUSY_CAP) } else { ram_cap };
     let in_play = (logical * 3 / 4).clamp(2, ram_cap);
     let menu_total = logical.saturating_sub(2).min(ram_cap).max(in_play);
     (in_play, menu_total - in_play)
+}
+
+/// Computes `(in_play_workers, extra_menu_workers)`: reserves up to 2 logical CPUs
+/// for DWM/title threads and caps total concurrency by physical RAM (`<= 16` above 16 GiB,
+/// `<= 8` at or below 16 GiB) when `explicit` is unset, then leaves the permanent baseline pool.
+#[cfg(test)]
+fn worker_counts(logical: usize, total_phys_bytes: Option<u64>, explicit: Option<&str>) -> (usize, usize) {
+    worker_counts_for(logical, total_phys_bytes, explicit, false)
 }
 
 /// In-world concurrent compile worker cap (`(logical / 8).clamp(1, 2)`), keeping
@@ -2247,12 +2268,14 @@ fn worker_count() -> (usize, usize, usize) {
         .filter(|s| !s.trim().is_empty())
         .or_else(|| std::env::var("LARP_PRELOAD_CPU").ok().filter(|s| !s.trim().is_empty()));
     let total_phys = crate::host::total_physical_ram();
-    let (in_play, extra) = worker_counts(logical, total_phys, env_val.as_deref());
+    let windows_amd = is_windows_amd();
+    let (in_play, extra) = worker_counts_for(logical, total_phys, env_val.as_deref(), windows_amd);
     let in_world_cap = if env_val.is_some() { in_play } else { in_world_worker_cap(logical) };
     tracing::info!(
         workers = in_play,
         menu_extra = extra,
         in_world_cap,
+        windows_amd,
         "host pipeline workers: started"
     );
     (in_play, extra, in_world_cap)
@@ -2455,10 +2478,7 @@ fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
         Some("0") => Some(true),
         _ => None,
     });
-    let skip_on_amd = asked.unwrap_or_else(|| {
-        static IS_WINDOWS_AMD: OnceLock<bool> = OnceLock::new();
-        *IS_WINDOWS_AMD.get_or_init(|| !crate::host::on_wine() && crate::host::host().is_some_and(|h| h.is_amd()))
-    });
+    let skip_on_amd = asked.unwrap_or_else(is_windows_amd);
     skip_on_amd && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
 }
 
@@ -2628,6 +2648,26 @@ mod tests {
         assert_eq!(worker_counts(16, ram_16g, Some("low")), (4, 0));
         assert_eq!(worker_counts(16, ram_16g, Some("max")), (16, 0));
         assert_eq!(worker_counts(16, ram_32g, Some("")), (12, 2));
+    }
+
+    #[test]
+    fn windows_amd_caps_default_warmup_workers_at_four_unless_overridden() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let ram_32g = Some(32 * GIB);
+        let ram_16g = Some(16 * GIB);
+
+        // Native Windows AMD without overrides caps at WIN_AMD_BUSY_CAP (4).
+        assert_eq!(worker_counts_for(16, ram_32g, None, true), (WIN_AMD_BUSY_CAP, 0));
+        assert_eq!(worker_counts_for(32, ram_32g, None, true), (WIN_AMD_BUSY_CAP, 0));
+        assert_eq!(worker_counts_for(16, ram_16g, None, true), (WIN_AMD_BUSY_CAP, 0));
+        assert_eq!(worker_counts_for(4, ram_32g, None, true), (3, 0));
+        assert_eq!(worker_counts_for(2, ram_32g, None, true), (2, 0));
+
+        // Explicit env overrides and non-Windows-AMD (NVIDIA/Intel/Wine) stay unchanged.
+        assert_eq!(worker_counts_for(16, ram_32g, Some("8"), true), (8, 0));
+        assert_eq!(worker_counts_for(16, ram_32g, Some("high"), true), (12, 0));
+        assert_eq!(worker_counts_for(16, ram_32g, None, false), (12, 2));
+        assert_eq!(worker_counts_for(32, ram_32g, None, false), (16, 0));
     }
 
     #[test]

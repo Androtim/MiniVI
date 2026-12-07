@@ -417,6 +417,27 @@ Upstream Foundations & Attributions
         `LARP_DS_TRIGGER_STRENGTH` and `F10 → Controls`) in `ps5_trigger.rs` and
         `playstation.rs`.
 
+21. CaullenOmdahl/Boxon (commits `19db553`, `fe60e06`, `520f3a7`)
+    - License: GPL-3.0-or-later
+    - Repository: https://github.com/CaullenOmdahl/Boxon
+    - Contributions (`v2.1.0-test.5` zero-cache CPU, bandwidth & 1%-low
+      efficiency improvements):
+      * Commit `19db553`: 64-way address-striped write-watch journals and locks
+        (`JOURNALS`, `WRITE_WATCH_LOCKS`), `PUBLISHED` clean-guard atomic
+        bitmap + per-block `REGION_EPOCHS` zero-alloc fast paths, unaliased
+        off-lock VEH block opening (hardened with per-stripe `BLOCK_LOCKS`
+        serialization), `partition_point` sorted `AHEAD` range checks, 4 KiB
+        sub-page dirty bitmasks (`SUB_JOURNALS`), and 2 MiB `cold_skip` chunk
+        cursor skipping (`crates/larp-gpu/src/cold_skip.rs`, `watch.rs`,
+        `shadow.rs`).
+      * Commit `fe60e06`: Native Windows AMD default PSO warmup worker cap
+        (`WIN_AMD_BUSY_CAP = 4` in `crates/larp-gpu/src/pipeline/make.rs`) and
+        dynamic `avrt.dll` (`AvSetMmThreadCharacteristicsW` / `"Games"`) MMCSS
+        priority elevation on the `larp-land` and `larp-relay` worker threads
+        (`crates/larp-gpu/src/host.rs`).
+      * Commit `520f3a7`: Hybrid sleep + 1.5 ms spin tail frame pacer in
+        `crates/larp-gpu/src/frame.rs`.
+
 Third-Party Code Included in Source Tree
 ----------------------------------------
 
