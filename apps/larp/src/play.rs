@@ -584,14 +584,15 @@ where
         .or_else(|| base_env.get("LARP_ADAPTER"))
         .cloned();
     // An explicit budget is kept as given; the card is asked only to say when it is above
-    // what the automatic preset would pick for it.
+    // the automatic estimate for it (`auto_stream_budget_for_vram_rt_res`).
     let over_tier_note = |mb: u64, query_vram: F| {
         let (adapter_name, vram_bytes) = query_vram(adapter_spec.as_deref())?;
-        let tier = auto_stream_budget_for_vram_rt_res(vram_bytes, hw_rt_enabled, res_pixels)?;
-        (mb > tier).then(|| {
+        let est_mb = auto_stream_budget_for_vram_rt_res(vram_bytes, hw_rt_enabled, res_pixels)?;
+        (mb > est_mb).then(|| {
+            let vram_gib = vram_bytes as f64 / ((1u64 << 30) as f64);
+            let rt_label = if hw_rt_enabled { "RT on" } else { "RT off" };
             format!(
-                "play: explicit stream budget {mb} is above the {tier} the automatic preset picks for '{adapter_name}' ({:.2} GiB VRAM): the card's memory may run full; leave the budget unset for the automatic one",
-                vram_bytes as f64 / ((1u64 << 30) as f64)
+                "play: explicit stream budget {mb} MB is above the auto estimate ~{est_mb} MB for '{adapter_name}' ({vram_gib:.2} GiB VRAM, {rt_label}): the card's memory may run full; leave the budget unset for the automatic one"
             )
         })
     };
