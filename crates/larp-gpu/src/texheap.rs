@@ -9,7 +9,7 @@
 //! is there already asks the kernel for nothing.
 //!
 //! The heaps and their pieces are D3D12 Memory Allocator's (`d3d12ma/`,
-//! built by `build.rs`), behind the functions here: heaps of [`BLOCK`]
+//! built by `build.rs`), behind the functions here: heaps of [`block_size`]
 //! bytes in two pools of the layer's, by what they may hold
 //! (`d3d12ma/shim.cpp` has why the pools are the layer's and their heaps of
 //! one size), and a piece taken back when the host destroys the texture
@@ -71,9 +71,31 @@ unsafe extern "C" {
     fn larp_d3d12ma_spares(heaps: *mut c_void, count: u64, max_release: u64) -> i32;
 }
 
-/// The size of a heap of the pools': textures of up to this are cut from
-/// such heaps (the allocator's own default size for its heaps).
-pub(crate) const BLOCK: u64 = 64 << 20;
+/// Default size of a heap of the pools' (`64 MiB`): used on adapters with
+/// `>= 9 GiB` DXGI budget or when no card budget is reported.
+pub(crate) const BLOCK_LARGE: u64 = 64 << 20;
+/// Tighter heap size (`32 MiB`) used when live DXGI budget is `< 9 GiB` to
+/// cut empty heap fragmentation nearly in half without visual loss.
+pub(crate) const BLOCK_TIGHT: u64 = 32 << 20;
+const BLOCK_TIGHT_UNDER: u64 = 9 << 30;
+
+static BLOCK_SIZE: OnceLock<u64> = OnceLock::new();
+
+/// Chooses the pool heap block size (`32 MiB` when `0 < budget < 9 GiB`,
+/// otherwise `64 MiB`).
+pub(crate) fn choose_block_size(budget: u64) -> u64 {
+    if budget > 0 && budget < BLOCK_TIGHT_UNDER {
+        BLOCK_TIGHT
+    } else {
+        BLOCK_LARGE
+    }
+}
+
+/// Active pool heap block size, initialized once from live DXGI budget when
+/// creating the D3D12MA allocator (`32 MiB` under `9 GiB`, else `64 MiB`).
+pub(crate) fn block_size() -> u64 {
+    BLOCK_SIZE.get().copied().unwrap_or(BLOCK_LARGE)
+}
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
 struct Allocator(*mut c_void);
@@ -135,6 +157,13 @@ static SPARE_STATE: Mutex<SpareState> = Mutex::new(SpareState::new(crate::cardme
 const MAX_SHED_PER_TICK: u64 = 2;
 
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
+    if let Some(a) = ALLOCATOR.get() {
+        return a.as_ref();
+    }
+    let block = *BLOCK_SIZE.get_or_init(|| {
+        let budget = crate::cardmem::figures().map_or(0, |f| f.budget);
+        choose_block_size(budget)
+    });
     ALLOCATOR
         .get_or_init(|| {
             // SAFETY: plain queries and object creation; the allocator
@@ -144,7 +173,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
+                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, &mut allocator).ok()?;
                     let mut state = SPARE_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     state.apply_initial(allocator, |alloc, desired| {
                         larp_d3d12ma_spares(alloc, desired as u64, MAX_SHED_PER_TICK) != 0
@@ -157,7 +186,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     tracing::info!(
                         "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
                          layer's pools, a heap made while the card's budget allows",
-                        BLOCK >> 20
+                        block >> 20
                     );
                     Some(allocator)
                 }
@@ -183,7 +212,7 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(BLOCK);
+    let grow = crate::cardmem::may_grow(block_size());
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -273,7 +302,19 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::{MAX_SHED_PER_TICK, SpareState};
+    use super::{BLOCK_LARGE, BLOCK_TIGHT, MAX_SHED_PER_TICK, SpareState, choose_block_size};
+
+    #[test]
+    fn choose_block_size_uses_32mib_under_9gib_and_64mib_otherwise() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(choose_block_size(0), BLOCK_LARGE);
+        assert_eq!(choose_block_size(6 * GIB), BLOCK_TIGHT);
+        assert_eq!(choose_block_size(8 * GIB), BLOCK_TIGHT);
+        assert_eq!(choose_block_size((9 * GIB) - 1), BLOCK_TIGHT);
+        assert_eq!(choose_block_size(9 * GIB), BLOCK_LARGE);
+        assert_eq!(choose_block_size(12 * GIB), BLOCK_LARGE);
+        assert_eq!(choose_block_size(16 * GIB), BLOCK_LARGE);
+    }
 
     struct MockPools {
         spare_target: AtomicUsize,

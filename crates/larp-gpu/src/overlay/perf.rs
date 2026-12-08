@@ -218,31 +218,42 @@ mod sampler {
         if bytes >= 1 << 30 { format!("{:.1} GB", gb(bytes)) } else { format!("{} MB", bytes >> 20) }
     }
 
-    fn append_stream_row(rows: &mut Vec<Row>, budget: Option<(u64, crate::pager::BudgetSource)>) {
-        append_stream_row_with_drop(rows, budget, crate::cardmem::auto_texture_drop());
+    fn dynamic_stage_tag(stage: u32) -> Option<&'static str> {
+        match stage {
+            0 => None,
+            1 => Some("[2K]"),
+            2 => Some("[1K]"),
+            3 => Some("[1K-1]"),
+            _ => Some("[512-2]"),
+        }
     }
 
-    fn append_stream_row_with_drop(
+    fn append_stream_row(rows: &mut Vec<Row>, budget: Option<(u64, crate::pager::BudgetSource)>) {
+        append_stream_row_with_stage(rows, budget, crate::cardmem::dynamic_stage());
+    }
+
+    fn append_stream_row_with_stage(
         rows: &mut Vec<Row>,
         budget: Option<(u64, crate::pager::BudgetSource)>,
-        dyn_drop: u32,
+        dyn_stage: u32,
     ) {
-        match (budget, dyn_drop) {
-            (Some((bytes, source)), 0) => {
+        let tag = dynamic_stage_tag(dyn_stage);
+        match (budget, tag) {
+            (Some((bytes, source)), None) => {
                 rows.push(line("Stream", crate::pager::format_stream_budget(bytes, source), Tone::Value));
             }
-            (Some((bytes, source)), drop) => {
+            (Some((bytes, source)), Some(tag)) => {
                 let base = crate::pager::format_stream_budget(bytes, source);
-                let text = if base.len() + 9 < usize::from(COLUMNS) - "Stream".len() {
-                    format!("{base} [dyn -{drop}]")
+                let text = if base.len() + 1 + tag.len() < usize::from(COLUMNS) - "Stream".len() {
+                    format!("{base} {tag}")
                 } else {
-                    format!("{base} [dyn-{drop}]")
+                    format!("{base}{tag}")
                 };
                 rows.push(line("Stream", text, Tone::Fixed));
             }
-            (None, 0) => {}
-            (None, drop) => {
-                rows.push(line("Stream", format!("[dyn -{drop}]"), Tone::Fixed));
+            (None, None) => {}
+            (None, Some(tag)) => {
+                rows.push(line("Stream", tag, Tone::Fixed));
             }
         }
     }
@@ -481,7 +492,7 @@ mod sampler {
                 (12 << 30, BudgetSource::Title),
             ] {
                 rows.clear();
-                append_stream_row_with_drop(&mut rows, Some(sample), 0);
+                append_stream_row_with_stage(&mut rows, Some(sample), 0);
                 assert_eq!(rows.len(), 1);
                 let spans = &rows[0].spans;
                 assert_eq!(spans.len(), 2);
@@ -491,16 +502,17 @@ mod sampler {
                 assert_eq!(spans[1].column as usize + spans[1].text.len(), COLUMNS as usize);
             }
 
-            // Dynamic VRAM drop badge keeps alignment crisp without colliding with `"Stream"`.
-            for (sample, drop, expected) in [
-                (Some((1536 << 20, BudgetSource::Auto)), 1, "1.5 GB (auto) [dyn -1]"),
-                (Some((2500 << 20, BudgetSource::Set)), 2, "2.4 GB (set) [dyn -2]"),
-                (Some((5 << 30, BudgetSource::Title)), 1, "5.0 GB (title) [dyn -1]"),
-                (Some((12 << 30, BudgetSource::Title)), 1, "12.0 GB (title) [dyn-1]"),
-                (None, 1, "[dyn -1]"),
+            // 4-stage Dynamic VRAM indicator keeps right-alignment crisp with >= 1 space gap from `"Stream"`.
+            for (sample, stage, expected) in [
+                (Some((1536 << 20, BudgetSource::Auto)), 1, "1.5 GB (auto) [2K]"),
+                (Some((2500 << 20, BudgetSource::Set)), 2, "2.4 GB (set) [1K]"),
+                (Some((5 << 30, BudgetSource::Title)), 3, "5.0 GB (title) [1K-1]"),
+                (Some((12 << 30, BudgetSource::Title)), 4, "12.0 GB (title) [512-2]"),
+                (None, 1, "[2K]"),
+                (None, 4, "[512-2]"),
             ] {
                 rows.clear();
-                append_stream_row_with_drop(&mut rows, sample, drop);
+                append_stream_row_with_stage(&mut rows, sample, stage);
                 assert_eq!(rows.len(), 1);
                 let spans = &rows[0].spans;
                 assert_eq!(spans.len(), 2);

@@ -41,7 +41,7 @@
 //! line ([`line`]).
 
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
@@ -199,29 +199,35 @@ fn look() -> (Option<Figures>, u64) {
     let heaps = l.heaps;
     let next_spares = spare_blocks_with_hysteresis(figures, l.spares);
     l.spares = next_spares;
-    let gov_change = if dynamic_vram_enabled() && TEXTURE_DROP_PLACED.load(Relaxed) {
+    let gov_change = if dynamic_vram_enabled() {
         l.governor.step(figures, now)
     } else {
         None
     };
     drop(l);
-    if let Some((old, new, reason)) = gov_change {
-        AUTO_TEXTURE_DROP.store(u64::from(new), Relaxed);
+    if let Some((old_stage, new_stage, reason)) = gov_change {
+        let (max_dim, tex_drop) = stage_policy(new_stage);
+        DYNAMIC_STAGE.store(new_stage, Relaxed);
+        AUTO_MAX_TEX_DIM.store(max_dim, Relaxed);
+        AUTO_TEXTURE_DROP.store(u64::from(tex_drop), Relaxed);
         tracing::info!(
-            old_drop = old,
-            new_drop = new,
+            old_stage,
+            new_stage,
+            max_tex_dim = max_dim,
+            auto_texture_drop = tex_drop,
             used_mb = figures.map_or(0, |f| f.used >> 20),
             target_mb = figures.map_or(0, |f| f.target() >> 20),
             budget_mb = figures.map_or(0, |f| f.budget >> 20),
-            "card memory: dynamic VRAM texture drop {old} -> {new} ({reason})"
+            "card memory: dynamic VRAM stage {old_stage} -> {new_stage} (max_tex_dim={max_dim}, drop=-{tex_drop}; {reason})"
         );
     }
     crate::texheap::keep_spares(next_spares);
     (figures, heaps)
 }
 
-/// Maximum empty heaps kept per streamed-texture pool (`<= 768 MiB` at
-/// `64 MiB` per block), scaled down dynamically as target headroom shrinks.
+/// Maximum empty heaps kept per streamed-texture pool (`<= 12` blocks:
+/// `<= 768 MiB` at `64 MiB` blocks, `<= 384 MiB` at `32 MiB` blocks), scaled
+/// down dynamically as target headroom shrinks.
 pub(crate) const SPARES_ROOM: usize = 12;
 /// Minimum empty heaps kept per pool when use exceeds target, headroom is
 /// tight, or the system reports no figures.
@@ -229,22 +235,35 @@ pub(crate) const SPARES_TIGHT: usize = 2;
 /// Hysteresis band required before lowering an already-raised spare count.
 const SPARE_HYSTERESIS_BYTES: u64 = 256 << 20;
 
-/// Computes the unbuffered target spare count for `figures` by scaling
-/// linearly with half of available target headroom (`<= 768 MiB` per pool).
-pub(crate) fn spare_blocks(figures: Option<Figures>) -> usize {
+/// Computes the unbuffered target spare count for `figures` and heap `block`
+/// size by scaling linearly with half of available target headroom.
+pub(crate) fn spare_blocks_for_block(figures: Option<Figures>, block: u64) -> usize {
+    let block = block.max(1);
     match figures {
         Some(f) if f.used <= f.target() => {
             let headroom = f.target().saturating_sub(f.used);
-            ((headroom / 2 / crate::texheap::BLOCK) as usize).clamp(SPARES_TIGHT, SPARES_ROOM)
+            ((headroom / 2 / block) as usize).clamp(SPARES_TIGHT, SPARES_ROOM)
         }
         _ => SPARES_TIGHT,
     }
 }
 
-/// Updates the spare block target with a `256 MiB` hysteresis band before
-/// lowering from `current`, while raising immediately when headroom grows.
-pub(crate) fn spare_blocks_with_hysteresis(figures: Option<Figures>, current: usize) -> usize {
-    let raw = spare_blocks(figures);
+/// Computes the unbuffered target spare count for `figures` using the active
+/// texture heap block size.
+#[cfg(test)]
+pub(crate) fn spare_blocks(figures: Option<Figures>) -> usize {
+    spare_blocks_for_block(figures, crate::texheap::block_size())
+}
+
+/// Updates the spare block target for `block` with a `256 MiB` hysteresis band
+/// before lowering from `current`, while raising immediately when headroom grows.
+pub(crate) fn spare_blocks_with_hysteresis_for_block(
+    figures: Option<Figures>,
+    current: usize,
+    block: u64,
+) -> usize {
+    let block = block.max(1);
+    let raw = spare_blocks_for_block(figures, block);
     if raw >= current {
         return raw;
     }
@@ -255,9 +274,15 @@ pub(crate) fn spare_blocks_with_hysteresis(figures: Option<Figures>, current: us
         return SPARES_TIGHT;
     }
     let headroom = f.target().saturating_sub(f.used);
-    let padded = (((headroom + SPARE_HYSTERESIS_BYTES) / 2 / crate::texheap::BLOCK) as usize)
+    let padded = (((headroom + SPARE_HYSTERESIS_BYTES) / 2 / block) as usize)
         .clamp(SPARES_TIGHT, SPARES_ROOM);
     if padded < current { padded } else { current }
+}
+
+/// Updates the spare block target with a `256 MiB` hysteresis band before
+/// lowering from `current`, while raising immediately when headroom grows.
+pub(crate) fn spare_blocks_with_hysteresis(figures: Option<Figures>, current: usize) -> usize {
+    spare_blocks_with_hysteresis_for_block(figures, current, crate::texheap::block_size())
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -276,12 +301,17 @@ pub(crate) fn figures() -> Option<Figures> {
 static USER_TEXTURE_DROP: AtomicU64 = AtomicU64::new(0);
 /// Dynamic texture-detail drop managed by [`DynamicGovernor`] (`0..=2`).
 static AUTO_TEXTURE_DROP: AtomicU64 = AtomicU64::new(0);
+/// Dynamic mip dimension cap managed by [`DynamicGovernor`] (`0`, `2048`, `1024`, `512`).
+static AUTO_MAX_TEX_DIM: AtomicU32 = AtomicU32::new(0);
+/// Active 4-stage governor level (`0..=4`).
+static DYNAMIC_STAGE: AtomicU32 = AtomicU32::new(0);
 
 /// Whether the title's band choice is the layer's (`stream_band` placed).
 static TEXTURE_DROP_PLACED: AtomicBool = AtomicBool::new(false);
 
 static DYNAMIC_VRAM_ON: OnceLock<bool> = OnceLock::new();
 
+const MAX_DYNAMIC_STAGE: u32 = 4;
 const HARD_OVER_BUDGET_HOLD: Duration = Duration::from_secs(2);
 const HARD_OVER_BUDGET_COOLDOWN: Duration = Duration::from_secs(4);
 const SOFT_OVER_TARGET_HOLD: Duration = Duration::from_secs(5);
@@ -291,11 +321,28 @@ const RECOVERY_COOLDOWN: Duration = Duration::from_secs(10);
 const RECOVERY_MARGIN_MIN: u64 = 512 << 20;
 const RECOVERY_MARGIN_MAX: u64 = 1024 << 20;
 
-/// Pure hysteresis state machine driving [`AUTO_TEXTURE_DROP`] from live DXGI
-/// VRAM pressure without stepping the title's stream pool budget mid-world.
+/// Maps governor `stage` (`0..=4`) to `(auto_max_tex_dim, auto_texture_drop)`:
+/// - `0` (Healthy): `(0, 0)`
+/// - `1` (Mild pressure): `(2048, 0)`
+/// - `2` (Moderate pressure): `(1024, 0)`
+/// - `3` (Heavy pressure): `(1024, 1)`
+/// - `4` (Emergency): `(512, 2)`
+pub(crate) const fn stage_policy(stage: u32) -> (u32, u32) {
+    match stage {
+        0 => (0, 0),
+        1 => (2048, 0),
+        2 => (1024, 0),
+        3 => (1024, 1),
+        _ => (512, 2),
+    }
+}
+
+/// 4-stage graduated hysteresis state machine driving [`AUTO_MAX_TEX_DIM`] and
+/// [`AUTO_TEXTURE_DROP`] from live DXGI VRAM pressure without stepping the
+/// title's stream pool budget mid-world.
 #[derive(Debug, Clone, Copy)]
 struct DynamicGovernor {
-    level: u32,
+    stage: u32,
     over_budget_since: Option<Instant>,
     over_target_since: Option<Instant>,
     under_recovery_since: Option<Instant>,
@@ -305,7 +352,7 @@ struct DynamicGovernor {
 impl DynamicGovernor {
     const fn new() -> Self {
         Self {
-            level: 0,
+            stage: 0,
             over_budget_since: None,
             over_target_since: None,
             under_recovery_since: None,
@@ -339,15 +386,15 @@ impl DynamicGovernor {
             self.under_recovery_since = None;
             self.over_target_since.get_or_insert(now);
             let since = *self.over_budget_since.get_or_insert(now);
-            if self.level < MOST_TEXTURE_DROP
+            if self.stage < MAX_DYNAMIC_STAGE
                 && now.saturating_duration_since(since) >= HARD_OVER_BUDGET_HOLD
                 && self.cooldown_elapsed(now, HARD_OVER_BUDGET_COOLDOWN)
             {
-                let old = self.level;
-                self.level += 1;
+                let old = self.stage;
+                self.stage += 1;
                 self.reset_sustained();
                 self.last_change = Some(now);
-                return Some((old, self.level, "over DXGI budget"));
+                return Some((old, self.stage, "over DXGI budget"));
             }
             return None;
         }
@@ -356,15 +403,15 @@ impl DynamicGovernor {
             self.over_budget_since = None;
             self.under_recovery_since = None;
             let since = *self.over_target_since.get_or_insert(now);
-            if self.level < MOST_TEXTURE_DROP
+            if self.stage < MAX_DYNAMIC_STAGE
                 && now.saturating_duration_since(since) >= SOFT_OVER_TARGET_HOLD
                 && self.cooldown_elapsed(now, SOFT_OVER_TARGET_COOLDOWN)
             {
-                let old = self.level;
-                self.level += 1;
+                let old = self.stage;
+                self.stage += 1;
                 self.reset_sustained();
                 self.last_change = Some(now);
-                return Some((old, self.level, "sustained over VRAM target"));
+                return Some((old, self.stage, "sustained over VRAM target"));
             }
             return None;
         }
@@ -373,16 +420,16 @@ impl DynamicGovernor {
         self.over_target_since = None;
         let recovery_margin = (f.budget / 6).clamp(RECOVERY_MARGIN_MIN, RECOVERY_MARGIN_MAX);
         if f.used.saturating_add(recovery_margin) <= f.budget {
-            if self.level > 0 {
+            if self.stage > 0 {
                 let since = *self.under_recovery_since.get_or_insert(now);
                 if now.saturating_duration_since(since) >= RECOVERY_HOLD
                     && self.cooldown_elapsed(now, RECOVERY_COOLDOWN)
                 {
-                    let old = self.level;
-                    self.level -= 1;
+                    let old = self.stage;
+                    self.stage -= 1;
                     self.under_recovery_since = None;
                     self.last_change = Some(now);
-                    return Some((old, self.level, "VRAM headroom recovered"));
+                    return Some((old, self.stage, "VRAM headroom recovered"));
                 }
             } else {
                 self.under_recovery_since = None;
@@ -433,6 +480,17 @@ pub fn auto_texture_drop() -> u32 {
         .min(u64::from(MOST_TEXTURE_DROP)) as u32
 }
 
+/// Active stage (`0..=4`) of the real-time dynamic VRAM pressure governor.
+pub fn dynamic_stage() -> u32 {
+    DYNAMIC_STAGE.load(Relaxed).min(MAX_DYNAMIC_STAGE)
+}
+
+/// Dynamic mip dimension cap (`0` when uncapped, else `2048`/`1024`/`512`)
+/// currently requested by the 4-stage VRAM pressure governor.
+pub fn auto_max_tex_dim() -> u32 {
+    AUTO_MAX_TEX_DIM.load(Relaxed)
+}
+
 /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
 pub fn texture_drop_placed() {
     TEXTURE_DROP_PLACED.store(true, Relaxed);
@@ -456,15 +514,33 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
     f.used + grown + bytes <= f.target()
 }
 
+/// Card budget threshold under which [`may_place`] tightens card copy
+/// placement from `80%` to `72%` of budget so real streamed textures keep room.
+const PLACE_TIGHT_UNDER: u64 = 9 << 30;
+
+/// Maximum card-memory ceiling for [`may_place`] given live `budget` (`72%`
+/// when `0 < budget < 9 GiB`, else `80%`).
+pub(crate) fn may_place_cap(budget: u64) -> u64 {
+    if budget > 0 && budget < PLACE_TIGHT_UNDER {
+        ((u128::from(budget) * 72) / 100) as u64
+    } else {
+        (budget / 10) * 8
+    }
+}
+
 /// Whether a copy of title memory of `bytes` may be made in the card's
 /// memory instead of the PC's (`crate::shadow`): with it the use stays
-/// under four fifths of the budget. Copies are made as the world loads,
-/// before its textures and targets are on the card: the fifth is theirs.
-/// With no figures, it may. What was allowed since the frame's look is
+/// under `72%` of budget on `< 9 GiB` budgets (`80%` on `>= 9 GiB`). Copies
+/// are made as the world loads, before its textures and targets are on the
+/// card. With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
+    let may = f
+        .used
+        .saturating_add(PLACED_SINCE.load(Relaxed))
+        .saturating_add(bytes)
+        <= may_place_cap(f.budget);
     if may {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
     }
@@ -554,13 +630,17 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all, spare]| {
         format!(
             "; the streamed textures' heaps: {blocks} of {} MB, {spare} of them empty and kept, {} MB in heaps of one texture",
-            mb(crate::texheap::BLOCK),
+            mb(crate::texheap::block_size()),
             mb(all.saturating_sub(pooled))
         )
     });
-    let dyn_note = match auto_texture_drop() {
+    let dyn_note = match dynamic_stage() {
         0 => String::new(),
-        n => format!("; dynamic VRAM texture drop -{n}"),
+        stage => format!(
+            "; dynamic VRAM stage {stage} (auto_max_tex_dim={}, auto_texture_drop={})",
+            auto_max_tex_dim(),
+            auto_texture_drop()
+        ),
     };
     format!(
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
@@ -587,10 +667,11 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        AUTO_TEXTURE_DROP, DynamicGovernor, Figures, MOST_TEXTURE_DROP, SHARE_UNDER, SPARES_ROOM,
-        SPARES_TIGHT, USER_TEXTURE_DROP, ask_texture_drop, auto_texture_drop,
-        combine_texture_drop, should_share_for_budget, spare_blocks, spare_blocks_with_hysteresis,
-        texture_drop,
+        AUTO_TEXTURE_DROP, DynamicGovernor, Figures, MAX_DYNAMIC_STAGE, MOST_TEXTURE_DROP,
+        SHARE_UNDER, SPARES_ROOM, SPARES_TIGHT, USER_TEXTURE_DROP, ask_texture_drop,
+        auto_texture_drop, combine_texture_drop, may_place_cap, should_share_for_budget,
+        spare_blocks, spare_blocks_for_block, spare_blocks_with_hysteresis,
+        spare_blocks_with_hysteresis_for_block, stage_policy, texture_drop,
     };
     use std::sync::atomic::Ordering::Relaxed;
     use std::time::{Duration, Instant};
@@ -648,6 +729,38 @@ mod tests {
     }
 
     #[test]
+    fn tight_32mib_block_spares_and_72pct_may_place_cap_reclaim_vram() {
+        let tight_block = 32 * MB;
+        let budget = 8 * GB;
+        let target = figures(budget, 0).unwrap().target();
+        assert_eq!(spare_blocks_for_block(figures(budget, target - 512 * MB), tight_block), 8);
+        assert_eq!(spare_blocks_for_block(figures(budget, target - 2048 * MB), tight_block), SPARES_ROOM);
+        let cur = spare_blocks_with_hysteresis_for_block(
+            figures(budget, target - 512 * MB),
+            SPARES_ROOM,
+            tight_block,
+        );
+        assert_eq!(cur, 12);
+
+        // `may_place_cap`: 72% under 9 GiB, 80% at and above 9 GiB.
+        assert_eq!(may_place_cap(0), 0);
+        assert_eq!(may_place_cap(6 * GB), ((6 * GB as u128 * 72) / 100) as u64);
+        assert_eq!(may_place_cap(8 * GB), ((8 * GB as u128 * 72) / 100) as u64);
+        assert_eq!(may_place_cap((9 * GB) - 1), (((9 * GB - 1) as u128 * 72) / 100) as u64);
+        assert_eq!(may_place_cap(9 * GB), (9 * GB / 10) * 8);
+        assert_eq!(may_place_cap(12 * GB), (12 * GB / 10) * 8);
+    }
+
+    #[test]
+    fn stage_policy_maps_all_four_graduated_pressure_stages() {
+        assert_eq!(stage_policy(0), (0, 0));
+        assert_eq!(stage_policy(1), (2048, 0));
+        assert_eq!(stage_policy(2), (1024, 0));
+        assert_eq!(stage_policy(3), (1024, 1));
+        assert_eq!(stage_policy(4), (512, 2));
+    }
+
+    #[test]
     fn alias_share_threshold_covers_12gb_cards_only() {
         assert_eq!(SHARE_UNDER, 12 * GB);
         assert!(should_share_for_budget(10 * GB + 512 * MB));
@@ -695,19 +808,31 @@ mod tests {
             Some((0, 1, "over DXGI budget"))
         );
 
-        // Hard over-budget cooldown (4s) prevents stepping again at 2s+3s.
-        let t1 = t0 + Duration::from_secs(2);
-        assert_eq!(gov.step(over_budget, t1 + Duration::from_millis(500)), None);
-        assert_eq!(gov.step(over_budget, t1 + Duration::from_secs(3)), None);
+        // Hard over-budget cooldown (4s) prevents stepping again at 2s+3s, then escalates 1 -> 2 -> 3 -> 4.
+        let mut cur_t = t0 + Duration::from_secs(2);
+        assert_eq!(gov.step(over_budget, cur_t + Duration::from_millis(500)), None);
+        assert_eq!(gov.step(over_budget, cur_t + Duration::from_secs(3)), None);
         assert_eq!(
-            gov.step(over_budget, t1 + Duration::from_secs(4)),
+            gov.step(over_budget, cur_t + Duration::from_secs(4)),
             Some((1, 2, "over DXGI budget"))
         );
+        cur_t += Duration::from_secs(4);
+        assert_eq!(gov.step(over_budget, cur_t + Duration::from_secs(1)), None);
+        assert_eq!(
+            gov.step(over_budget, cur_t + Duration::from_secs(4)),
+            Some((2, 3, "over DXGI budget"))
+        );
+        cur_t += Duration::from_secs(4);
+        assert_eq!(gov.step(over_budget, cur_t + Duration::from_secs(1)), None);
+        assert_eq!(
+            gov.step(over_budget, cur_t + Duration::from_secs(4)),
+            Some((3, 4, "over DXGI budget"))
+        );
 
-        // Capped at MOST_TEXTURE_DROP (2).
-        let t2 = t1 + Duration::from_secs(4);
-        assert_eq!(gov.step(over_budget, t2 + Duration::from_secs(10)), None);
-        assert_eq!(gov.level, MOST_TEXTURE_DROP);
+        // Capped at MAX_DYNAMIC_STAGE (4).
+        let t_end = cur_t + Duration::from_secs(4);
+        assert_eq!(gov.step(over_budget, t_end + Duration::from_secs(10)), None);
+        assert_eq!(gov.stage, MAX_DYNAMIC_STAGE);
     }
 
     #[test]
@@ -732,14 +857,18 @@ mod tests {
             Some((0, 1, "sustained over VRAM target"))
         );
 
-        // Soft over-target cooldown is 6s before stepping 1 -> 2.
-        let t2 = t1 + Duration::from_secs(5);
-        assert_eq!(gov.step(over_target, t2 + Duration::from_secs(1)), None);
-        assert_eq!(gov.step(over_target, t2 + Duration::from_millis(5999)), None);
-        assert_eq!(
-            gov.step(over_target, t2 + Duration::from_secs(6)),
-            Some((1, 2, "sustained over VRAM target"))
-        );
+        // Soft over-target cooldown is 6s before stepping 1 -> 2 -> 3 -> 4.
+        let mut cur_t = t1 + Duration::from_secs(5);
+        for expected in [(1, 2), (2, 3), (3, 4)] {
+            assert_eq!(gov.step(over_target, cur_t + Duration::from_secs(1)), None);
+            assert_eq!(gov.step(over_target, cur_t + Duration::from_millis(5999)), None);
+            assert_eq!(
+                gov.step(over_target, cur_t + Duration::from_secs(6)),
+                Some((expected.0, expected.1, "sustained over VRAM target"))
+            );
+            cur_t += Duration::from_secs(6);
+        }
+        assert_eq!(gov.stage, MAX_DYNAMIC_STAGE);
     }
 
     #[test]
@@ -752,23 +881,22 @@ mod tests {
         let neutral = figures(budget, target - 128 * MB);
         let recovered = figures(budget, budget - 1100 * MB);
 
-        // Drive governor to level 2.
-        assert_eq!(gov.step(figures(budget, budget + MB), t0), None);
-        assert_eq!(
-            gov.step(figures(budget, budget + MB), t0 + Duration::from_secs(2)),
-            Some((0, 1, "over DXGI budget"))
-        );
-        assert_eq!(gov.step(figures(budget, budget + MB), t0 + Duration::from_secs(3)), None);
-        assert_eq!(
-            gov.step(figures(budget, budget + MB), t0 + Duration::from_secs(6)),
-            Some((1, 2, "over DXGI budget"))
-        );
+        // Drive governor to stage 4.
+        let mut t = t0;
+        for expected in [(0, 1), (1, 2), (2, 3), (3, 4)] {
+            assert_eq!(gov.step(figures(budget, budget + MB), t), None);
+            t += Duration::from_secs(4);
+            assert_eq!(
+                gov.step(figures(budget, budget + MB), t),
+                Some((expected.0, expected.1, "over DXGI budget"))
+            );
+        }
 
         // Neutral band holds steady with zero oscillation even over 60 seconds.
-        let t1 = t0 + Duration::from_secs(7);
+        let t1 = t + Duration::from_secs(1);
         assert_eq!(gov.step(neutral, t1), None);
         assert_eq!(gov.step(neutral, t1 + Duration::from_secs(60)), None);
-        assert_eq!(gov.level, 2);
+        assert_eq!(gov.stage, 4);
 
         // Interruption by neutral band resets the 15s recovery timer.
         let t2 = t1 + Duration::from_secs(61);
@@ -776,25 +904,21 @@ mod tests {
         assert_eq!(gov.step(recovered, t2 + Duration::from_secs(14)), None);
         assert_eq!(gov.step(neutral, t2 + Duration::from_secs(14) + Duration::from_millis(500)), None);
 
-        // Continuous 15s recovery steps 2 -> 1, then another continuous 15s steps 1 -> 0.
-        let t3 = t2 + Duration::from_secs(15);
-        assert_eq!(gov.step(recovered, t3), None);
-        assert_eq!(gov.step(recovered, t3 + Duration::from_secs(14)), None);
-        assert_eq!(
-            gov.step(recovered, t3 + Duration::from_secs(15)),
-            Some((2, 1, "VRAM headroom recovered"))
-        );
-
-        let t4 = t3 + Duration::from_secs(30);
-        assert_eq!(gov.step(recovered, t4), None);
-        assert_eq!(
-            gov.step(recovered, t4 + Duration::from_secs(15)),
-            Some((1, 0, "VRAM headroom recovered"))
-        );
-        assert_eq!(gov.level, 0);
+        // Continuous 15s recovery steps 4 -> 3 -> 2 -> 1 -> 0 cleanly.
+        let mut rec_t = t2 + Duration::from_secs(15);
+        for expected in [(4, 3), (3, 2), (2, 1), (1, 0)] {
+            assert_eq!(gov.step(recovered, rec_t), None);
+            assert_eq!(gov.step(recovered, rec_t + Duration::from_secs(14)), None);
+            assert_eq!(
+                gov.step(recovered, rec_t + Duration::from_secs(15)),
+                Some((expected.0, expected.1, "VRAM headroom recovered"))
+            );
+            rec_t += Duration::from_secs(15);
+        }
+        assert_eq!(gov.stage, 0);
 
         // Zero or missing figures clear sustained timers and do nothing.
-        assert_eq!(gov.step(None, t4 + Duration::from_secs(16)), None);
-        assert_eq!(gov.step(figures(0, 0), t4 + Duration::from_secs(17)), None);
+        assert_eq!(gov.step(None, rec_t + Duration::from_secs(1)), None);
+        assert_eq!(gov.step(figures(0, 0), rec_t + Duration::from_secs(2)), None);
     }
 }

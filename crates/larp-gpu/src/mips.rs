@@ -254,10 +254,8 @@ fn parse_max_tex_dim(raw: &str) -> u32 {
         .map_or(0, |v| v.max(MIN_MAX_TEX_DIM))
 }
 
-/// Optional streamed mip dimension ceiling (`LARP_MAX_TEX_DIM`, off by default).
-/// When enabled, requests that would load mips larger than this edge in pixels
-/// are clamped down the mip chain while skipping finer mip detiling.
-fn max_tex_dim() -> u32 {
+/// Optional explicit streamed mip dimension ceiling (`LARP_MAX_TEX_DIM`, off by default).
+fn env_max_tex_dim() -> u32 {
     static MAX: OnceLock<u32> = OnceLock::new();
     *MAX.get_or_init(|| {
         let cap = std::env::var("LARP_MAX_TEX_DIM")
@@ -271,6 +269,23 @@ fn max_tex_dim() -> u32 {
         }
         cap
     })
+}
+
+/// Returns the tighter non-zero cap of explicit `LARP_MAX_TEX_DIM` and the
+/// dynamic VRAM pressure governor's `auto_max_tex_dim()`.
+fn combine_max_tex_dim(env_cap: u32, auto_cap: u32) -> u32 {
+    match (env_cap, auto_cap) {
+        (0, 0) => 0,
+        (0, auto_cap) => auto_cap,
+        (env_cap, 0) => env_cap,
+        (env_cap, auto_cap) => env_cap.min(auto_cap),
+    }
+}
+
+/// Active streamed mip dimension ceiling combining `LARP_MAX_TEX_DIM` and
+/// the dynamic VRAM pressure governor.
+fn max_tex_dim() -> u32 {
+    combine_max_tex_dim(env_max_tex_dim(), crate::cardmem::auto_max_tex_dim())
 }
 
 /// Computes the clamped starting mip level for a texture when `max_dim > 0`.
@@ -438,6 +453,10 @@ struct Change {
     /// The title levels it brings, `[from, to)`: those the handle did not
     /// hold before it (none for a drop).
     new: (u32, u32),
+    /// Whether `first` was clamped down the mip chain (`first > requested_first`)
+    /// when opening this change, kept on the change so dynamic cap recovery
+    /// during an in-flight read never trips a false misplaced warning.
+    capped: bool,
     /// The texture of its levels; none where the layout library does not
     /// know the description, or the host makes no such texture.
     shape: Option<Arc<Shape>>,
@@ -571,6 +590,7 @@ struct Check {
     shifted: bool,
     first: u32,
     new: (u32, u32),
+    capped: bool,
     shape: Arc<Shape>,
     hosted: Arc<Hosted>,
     expected: Option<Arc<Hashes>>,
@@ -652,7 +672,7 @@ fn record_in(slots: &mut [Slot], handle: u64) -> Result<&mut Record, usize> {
 /// Opens a change of `r` to the levels from `first` on, bringing `new`:
 /// with the store's texture of its name if it has one (no read), else a
 /// texture of its own.
-fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
+fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32), capped: bool) {
     let shape = crate::texevents::handle_shape(&r.key, first);
     let name = r.range.content.filter(|_| !r.range.cpu_read).map(|c| Name { path: c.path, index: c.index, first });
     let found = match (&shape, name) {
@@ -679,6 +699,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         id,
         first,
         new,
+        capped,
         shape,
         hosted,
         open: 0,
@@ -720,10 +741,11 @@ pub fn hand_out(range: &Range) -> u64 {
         loaded: None,
     };
     let first = effective_first(&record, range.first);
+    let capped = first > range.first;
     record.target = first;
     let mips = levels_of(&record);
     with_mips(|m| {
-        open_change(&mut m.store, &mut record, first, (first, mips.max(first)));
+        open_change(&mut m.store, &mut record, first, (first, mips.max(first)), capped);
         insert(m, record)
     })
 }
@@ -780,10 +802,12 @@ pub fn set_levels(handle: u64, first: u32) {
             return premise(kind, || format!("set_levels({handle:#x}, {first})"));
         }
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
-        let first = effective_first(r, first);
+        let requested = first;
+        let first = effective_first(r, requested);
+        let capped = first > requested;
         let before = r.target;
         add(if first < before { GROWN } else { SHRUNK }, 1);
-        open_change(&mut m.store, r, first, (first, before.max(first)));
+        open_change(&mut m.store, r, first, (first, before.max(first)), capped);
     });
 }
 
@@ -854,6 +878,7 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                                 shifted,
                                 first: c.first,
                                 new: c.new,
+                                capped: c.capped,
                                 shape,
                                 hosted,
                                 expected: c.found_hashes.clone(),
@@ -1081,7 +1106,7 @@ pub fn landed(into: Destination, ok: bool) {
     // The buffer, once all its bytes have landed, with what its change
     // needs for the detiling (or, a read for the check, the found texture).
     enum Work {
-        Change { id: u64, shape: Arc<Shape>, hosted: Arc<Hosted>, new: (u32, u32), cpu: bool, image: Image, origin: (Kind, bool) },
+        Change { id: u64, shape: Arc<Shape>, hosted: Arc<Hosted>, new: (u32, u32), cpu: bool, capped: bool, image: Image, origin: (Kind, bool) },
         Check(Box<Check>, Image),
     }
     type Image = Option<(Option<larp_formats::texture::Layout>, u32)>;
@@ -1146,7 +1171,7 @@ pub fn landed(into: Destination, ok: bool) {
             && c.new.0 < c.new.1
         {
             let image = (r.range.shifted && c.first > 0).then(|| (shifted_layout(&r.key, c.first), c.first));
-            return Some((b, Work::Change { id, shape, hosted, new: c.new, cpu, image, origin }));
+            return Some((b, Work::Change { id, shape, hosted, new: c.new, cpu, capped: c.capped, image, origin }));
         }
         // (Nothing to detile: the change goes on without it.)
         c.open -= 1;
@@ -1173,14 +1198,14 @@ pub fn landed(into: Destination, ok: bool) {
     let (id, d, shape, new, origin) = match work {
         Work::Check(check, image) => {
             let image = shifted_image(image);
-            let d = detile(&check.shape, &check.hosted, check.new, b.offset, bytes, false, image.as_ref(), DETILED_BYTES, true);
+            let d = detile(&check.shape, &check.hosted, check.new, b.offset, bytes, false, check.capped, image.as_ref(), DETILED_BYTES, true);
             // (Its upload is not queued: the found texture stays as it is.)
             compare(&check, handle, &d.hashes);
             return;
         }
-        Work::Change { id, shape, hosted, new, cpu, image, origin } => {
+        Work::Change { id, shape, hosted, new, cpu, capped, image, origin } => {
             let image = shifted_image(image);
-            let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
+            let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, capped, image.as_ref(), DETILED_BYTES, kept_check());
             (id, d, shape, new, origin)
         }
     };
@@ -1359,6 +1384,43 @@ fn relocated(
 /// level 0 is, where that is not the texture's own ([`Range::shifted`]).
 /// The bytes detiled are counted in `count`. With `hashes`, each piece
 /// detiled is hashed ([`Detiled::hashes`]).
+fn select_detile_pieces(
+    layout: &larp_formats::texture::Layout,
+    shift: u32,
+    new: (u32, u32),
+    offset: u64,
+    len: u64,
+    capped: bool,
+) -> (Vec<(u32, u32)>, bool) {
+    let three_d = layout.desc.dimension == larp_formats::texture::Dimension::Tex3d;
+    let end = offset + len;
+    let whole = offset == 0 && len >= layout.size;
+    if !whole && (layout.thick || three_d || layout.desc.samples != 1) {
+        return (Vec::new(), true);
+    }
+    let slices = if three_d { 1 } else { layout.slices };
+    let mut pieces = Vec::new();
+    let mut misplaced = false;
+    for level in new.0.max(shift)..new.1.min(layout.desc.mips + shift) {
+        for slice in 0..slices {
+            if whole {
+                pieces.push((level, slice));
+                continue;
+            }
+            let (a, b) = place(layout, level - shift, slice);
+            if a >= offset && b <= end {
+                pieces.push((level, slice));
+            } else if a < end && b > offset {
+                misplaced = true;
+            }
+        }
+    }
+    if pieces.is_empty() && !(capped && new.0 > shift) {
+        misplaced = true;
+    }
+    (pieces, misplaced)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn detile(
     shape: &Shape,
@@ -1367,6 +1429,7 @@ fn detile(
     offset: u64,
     bytes: &[u8],
     cpu: bool,
+    capped: bool,
     image: Option<&(larp_formats::texture::Layout, u32)>,
     count: usize,
     hashes: bool,
@@ -1384,34 +1447,11 @@ fn detile(
         Some((layout, shift)) => (layout, *shift),
         None => (shape.layout(), 0),
     };
-    let three_d = layout.desc.dimension == larp_formats::texture::Dimension::Tex3d;
     let len = bytes.len() as u64;
-    let end = offset + len;
     let whole = offset == 0 && len >= layout.size;
-    if !whole && (layout.thick || three_d || layout.desc.samples != 1) {
-        d.misplaced = true;
-        return d;
-    }
-    let slices = if three_d { 1 } else { layout.slices };
-    let mut pieces = Vec::new();
-    for level in new.0.max(shift)..new.1.min(layout.desc.mips + shift) {
-        for slice in 0..slices {
-            if whole {
-                pieces.push((level, slice));
-                continue;
-            }
-            let (a, b) = place(layout, level - shift, slice);
-            if a >= offset && b <= end {
-                pieces.push((level, slice));
-            } else if a < end && b > offset {
-                d.misplaced = true;
-            }
-        }
-    }
+    let (pieces, misplaced) = select_detile_pieces(layout, shift, new, offset, len, capped);
+    d.misplaced = misplaced;
     if pieces.is_empty() {
-        if !(max_tex_dim() > 0 && new.0 > shift) {
-            d.misplaced = true;
-        }
         return d;
     }
     // Each piece's footprint in the upload memory, from its start.
@@ -2141,7 +2181,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     match (&shape, &hosted) {
         (Some(shape), Some(hosted)) if !bytes.is_empty() => {
             let mips = shape.layout().desc.mips;
-            let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
+            let d = detile(shape, hosted, (0, mips), 0, bytes, false, false, None, LOADED_BYTES, false);
             let layout = shape.layout();
             let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
             let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
@@ -3014,5 +3054,89 @@ mod max_tex_dim_tests {
         assert_eq!(clamped_first_mip(4096, 4096, 13, 0, 1024, true, false, false), 0);
         assert_eq!(clamped_first_mip(4096, 4096, 13, 0, 1024, false, true, false), 0);
         assert_eq!(clamped_first_mip(4096, 4096, 13, 0, 1024, false, false, true), 0);
+    }
+
+    #[test]
+    fn combine_max_tex_dim_picks_tighter_non_zero_cap() {
+        assert_eq!(combine_max_tex_dim(0, 0), 0);
+        assert_eq!(combine_max_tex_dim(0, 2048), 2048);
+        assert_eq!(combine_max_tex_dim(1024, 0), 1024);
+        assert_eq!(combine_max_tex_dim(1024, 2048), 1024);
+        assert_eq!(combine_max_tex_dim(2048, 1024), 1024);
+        assert_eq!(combine_max_tex_dim(2048, 512), 512);
+    }
+
+    #[test]
+    fn dynamic_cap_recovery_during_inflight_read_does_not_mark_misplaced() {
+        use larp_formats::texture::{Desc, Dimension, Layout, Swizzle};
+
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 4096,
+            height: 4096,
+            depth: 1,
+            mips: 13,
+            element_bytes: 16,
+            block: 4,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_S,
+        })
+        .expect("4096x4096 BC7 13-mip layout");
+        let (mip0_start, mip0_end) = place(&layout, 0, 0);
+        let mip0_len = mip0_end - mip0_start;
+
+        // Open change while Stage 1 dynamic cap (`2048`) clamps 4096px mip 0 -> mip 1.
+        let requested_first = 0u32;
+        let max_dim_at_open = combine_max_tex_dim(0, 2048);
+        assert_eq!(max_dim_at_open, 2048);
+        let first = clamped_first_mip(4096, 4096, 13, requested_first, max_dim_at_open, false, false, false);
+        assert_eq!(first, 1);
+        let capped = first > requested_first;
+        assert!(capped);
+
+        let mut store = Store::default();
+        let mut rec = Record {
+            range: Range {
+                texinfo: 0,
+                class: 0,
+                kind: Kind::InPlace,
+                first: requested_first,
+                size: layout.size,
+                desc: [0; 14],
+                cpu_read: false,
+                shifted: false,
+                content: None,
+            },
+            key: [0; 14],
+            shown: None,
+            shown_name: None,
+            shown_whole: false,
+            shown_hashes: None,
+            target: requested_first,
+            changes: VecDeque::new(),
+            next_change: 0,
+            cpu_slices: BTreeMap::new(),
+            cpu_image: None,
+            loaded: None,
+        };
+        open_change(&mut store, &mut rec, first, (first, 13), capped);
+        let change = rec.changes.back().expect("opened change");
+        assert!(change.capped);
+        assert_eq!(change.new, (1, 13));
+
+        // While the read for mip 0 is in flight, dynamic cap recovers to 0.
+        assert_eq!(combine_max_tex_dim(0, 0), 0);
+
+        // Read lands covering only mip 0 -> `pieces` empty, but `change.capped == true`
+        // suppresses false `misplaced = true`.
+        let (pieces, misplaced) = select_detile_pieces(&layout, 0, change.new, mip0_start, mip0_len, change.capped);
+        assert!(pieces.is_empty());
+        assert!(!misplaced);
+
+        // When `capped == false`, an empty piece set still legitimately flags `misplaced = true`.
+        let (uncapped_pieces, uncapped_misplaced) =
+            select_detile_pieces(&layout, 0, (1, 13), mip0_start, mip0_len, false);
+        assert!(uncapped_pieces.is_empty());
+        assert!(uncapped_misplaced);
     }
 }
