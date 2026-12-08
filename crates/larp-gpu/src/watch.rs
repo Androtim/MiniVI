@@ -3128,7 +3128,9 @@ pub(crate) mod calls {
                 continue;
             }
             let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-            if let Some(&(a, b)) = ahead.iter().find(|&&(a, b)| a <= first && last <= b) {
+            let idx = ahead.partition_point(|&(a, _)| a <= first);
+            if idx > 0 && last <= ahead[idx - 1].1 {
+                let (a, b) = ahead[idx - 1];
                 covered(a, b, start, end);
             }
         }
