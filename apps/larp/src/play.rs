@@ -1,10 +1,10 @@
-//! Compatibility layer for `MiniXS.exe play` (`MiniVI-Launcher` and `GTAVI-Bench`).
+//! Compatibility layer for `MiniXS.exe play` (`MiniXS-Launcher` and `GTAVI-Bench`).
 //!
 //! Translates MiniVI v1 / MiniXS flags (`--series-s`, `--res`, `--dlss`, `--framegen`,
 //! `--framegen-ready`, `--fg-type`, `--fps`, `--preload`, `--stream-budget`,
 //! repeatable `--set KEY=VAL`) and `VICTORY_*` environment variables into native
 //! `LARP_*` settings when explicit `LARP_*` overrides are unset, opens a
-//! `minivi-play-YYYYMMDD-HHMMSS.log` session log, and stamps `MiniXS v2.1.0 (<sha>)`.
+//! `minixs-play-YYYYMMDD-HHMMSS.log` session log, and stamps `MiniXS v2.1.x (<sha>)`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -1055,10 +1055,10 @@ fn resolve_log_dir(updates: &BTreeMap<String, String>, base: &BTreeMap<String, S
     PathBuf::from("logs")
 }
 
-/// Formats `minivi-play-YYYYMMDD-HHMMSS.log`.
+/// Formats `minixs-play-YYYYMMDD-HHMMSS.log`.
 pub fn format_play_log_filename(ts: LocalTimestamp) -> String {
     format!(
-        "minivi-play-{:04}{:02}{:02}-{:02}{:02}{:02}.log",
+        "minixs-play-{:04}{:02}{:02}-{:02}{:02}{:02}.log",
         ts.year, ts.month, ts.day, ts.hour, ts.minute, ts.second
     )
 }
@@ -1701,7 +1701,7 @@ mod tests {
             minute: 45,
             second: 7,
         });
-        assert_eq!(name, "minivi-play-20261205-234507.log");
+        assert_eq!(name, "minixs-play-20261205-234507.log");
     }
 
     #[test]

@@ -13,35 +13,33 @@
     // deciding the extra depth samples, the flag-word epilogue at 0x54b4-0x555c) are the
     // whole console wave's with no exchange.
     (0x804b342cb4b9d1e9, Rule::LanePairs),
-    // The tiled shadow programs of see-through casters: CascadesAlpha (the twin of
-    // CS_ShadowRenderTiledCascades, 191ecaed66eea3b1, whose replacement names the wave-wide
-    // values of this family), MiscAlpha and MiscHairAlpha. 16 x 16 threads: one tile per group,
-    // four console waves. With the title's tinted see-through shadows on (the default), their
-    // stripped form (deep `without_skips`, the host waves exchanging) stands on an RTX 4070
-    // SUPER (Proton) as 16 x 16-pixel stair steps where their tiles meet the others' (an arm
-    // against a deck, the edge of a head); with those shadows off, or CascadesAlpha left out
-    // (LARP_LEAVE_OUT), the ones on the arm are gone. In lane pairs, all of them are gone.
-    (0xab5455fc6abb804f, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlpha
-    (0x31d703207b51549a, Rule::LanePairs), // CS_ShadowRenderTiledMiscAlpha
-    (0x1d44a723bdebbf27, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlpha
-    // Remaining 13 tiled shadow programs (+ fallback for CS_ShadowRenderTiledCascades when its
-    // HLSL replacement is skipped): same 16 x 16 / 8 x 16 tiled shadow family as the four above.
-    // Packing two console lanes per 32-lane host thread eliminates ~775 wave-exchange barriers
-    // per dispatch (~2.2x faster on NVIDIA) while keeping exact 64-lane wave semantics.
-    (0x191ecaed66eea3b1, Rule::LanePairs), // CS_ShadowRenderTiledCascades (fallback path)
-    (0xf133e35efed2a48a, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaCBPPPC
-    (0x20b78ee12ecdb57d, Rule::LanePairs), // CS_ShadowRenderTiledCascadesCBPPPC
-    (0xce79e9eba7ae0348, Rule::LanePairs), // CS_ShadowRenderTiledCascadesPPPC
-    (0xfa0bd10a35bfef3c, Rule::LanePairs), // CS_ShadowRenderTiledMiscAlphaPPPC
-    (0x922e1d0ee1e19a85, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaCB
-    (0xbe6ce5d849d51127, Rule::LanePairs), // CS_ShadowRenderTiledCascadesCB
-    (0xd7db57731ada919b, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaPPPC
-    (0x56f3bf2d9388e5a7, Rule::LanePairs), // CS_ShadowRenderTiledMiscCBPPPC
-    (0xabd7a22106898c66, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlphaPPPC
-    (0xb4b0427232707598, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairPPPC
-    (0x240cb516c1af0bc3, Rule::LanePairs), // CS_ShadowRenderTiledMiscHair
-    (0x466ec41d3f9d24c0, Rule::LanePairs), // CS_ShadowRenderTiledMiscPPPC
+    // Ten more tiled shadow variants of MiscCB's kind (`CS_ShadowRenderTiledMisc*` and
+    // `CS_ShadowRenderTiledCascadesAlpha*`): two or four console waves to a group, no LDS, no
+    // `s_barrier`, and like MiscCB no code that moves values between lanes (no DPP rows, no
+    // `v_permlanex16_b32`, `v_readlane_b32` or `v_writelane_b32`). Their wave-wide values are
+    // MiscCB's kinds: the first lane's tile word, and `s_bcnt1_i32_b64` counts of the wave's
+    // lanes: "some lane's sample is below 0" before the extra depth samples (`65de` 0x2aac /
+    // 0x4cc0, `31d7` 0x40b4 / 0x788c, `ab54` 0x4ec4, `b4b0` 0x4214 / 0x7fc8 / 0xb840 /
+    // 0xf5e0, `d7db` 0x4f84), "every lane's weights are 1.0" in the see-through ones (`31d7`
+    // 0x16bc / 0x4e94, `ab54` 0x17d0, `d7db` 0x1860), and "some lane has it set" before the
+    // first lane sets bit 14 of the tile's word (`ab54` 0x9c08, `d7db` 0x13308). Without the
+    // rule three of them (`b4b0`, `abd7`, `d7db`) come out as approximate local waves, each
+    // half-wave counting its own 32 lanes, and the other seven in MiscCB's stripped form.
+    // For the three of see-through casters without PPPC (`ab54`, `31d7`, `1d44`) that form
+    // stands on an RTX 4070 SUPER (Proton) as 16 x 16-pixel stair steps where their tiles
+    // meet the others' (an arm against a deck, the edge of a head), gone in lane pairs
+    // (#2549). All ten stay in `STRIPPED_GONE`, as MiscCB does: should lane pairs ever refuse
+    // one, its stripped form keeps its marks.
     (0x65de113e23fa4fdd, Rule::LanePairs), // CS_ShadowRenderTiledMisc
+    (0x466ec41d3f9d24c0, Rule::LanePairs), // CS_ShadowRenderTiledMiscPPPC
+    (0x56f3bf2d9388e5a7, Rule::LanePairs), // CS_ShadowRenderTiledMiscCBPPPC
+    (0x31d703207b51549a, Rule::LanePairs), // CS_ShadowRenderTiledMiscAlpha
+    (0x240cb516c1af0bc3, Rule::LanePairs), // CS_ShadowRenderTiledMiscHair
+    (0x1d44a723bdebbf27, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlpha
+    (0xb4b0427232707598, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairPPPC
+    (0xabd7a22106898c66, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlphaPPPC
+    (0xab5455fc6abb804f, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlpha
+    (0xd7db57731ada919b, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaPPPC
 
     // CS_GenerateShadowMasks_HairOnly (8 x 8 threads: one 8 x 8-pixel tile per console wave).
     // The wave is the tile, and its 64 lanes are also 64 workers on a list:

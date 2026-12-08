@@ -525,9 +525,9 @@ fn write_screenshot_to_dir(
     std::fs::create_dir_all(dir)?;
     for suffix in 0..10_000u32 {
         let stem = if suffix == 0 {
-            format!("minivi-{stamp}")
+            format!("minixs-{stamp}")
         } else {
-            format!("minivi-{stamp}-{suffix}")
+            format!("minixs-{stamp}-{suffix}")
         };
         let final_path = dir.join(format!("{stem}.png"));
         let part_path = dir.join(format!("{stem}.png.part"));
@@ -568,7 +568,7 @@ fn write_screenshot_to_dir(
 }
 
 /// Encodes full-resolution backbuffer `rows` (`pitch` bytes apart, `format`)
-/// and writes `minivi-YYYYMMDD-HHMMSS.png` atomically on a bounded background
+/// and writes `minixs-YYYYMMDD-HHMMSS.png` atomically on a bounded background
 /// worker thread.
 pub(crate) fn save_screenshot(
     width: u32,
@@ -2154,12 +2154,12 @@ mod screenshot_tests {
         let p1 = write_screenshot_to_dir(&dir, "20261208-010203", 2, 2, &png).unwrap();
         let p2 = write_screenshot_to_dir(&dir, "20261208-010203", 2, 2, &png).unwrap();
 
-        assert_eq!(p0.file_name().unwrap(), "minivi-20261208-010203.png");
-        assert_eq!(p1.file_name().unwrap(), "minivi-20261208-010203-1.png");
-        assert_eq!(p2.file_name().unwrap(), "minivi-20261208-010203-2.png");
+        assert_eq!(p0.file_name().unwrap(), "minixs-20261208-010203.png");
+        assert_eq!(p1.file_name().unwrap(), "minixs-20261208-010203-1.png");
+        assert_eq!(p2.file_name().unwrap(), "minixs-20261208-010203-2.png");
         assert!(p0.exists() && p1.exists() && p2.exists());
-        assert!(!dir.join("minivi-20261208-010203.png.part").exists());
-        assert!(!dir.join("minivi-20261208-010203-1.png.part").exists());
+        assert!(!dir.join("minixs-20261208-010203.png.part").exists());
+        assert!(!dir.join("minixs-20261208-010203-1.png.part").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

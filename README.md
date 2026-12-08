@@ -14,7 +14,7 @@
 - **Resilient texture & swapchain pipeline:** Clean descriptor slot remakes on mip promotions/drains, keeping the last complete texture mip visible on transient upload failures, swapchain recreation when the window handle changes, queue suspend/resume support, and panic-isolated pipeline worker threads.
 - **86 embedded replacement shaders:** Ships 86 clean-room HLSL replacement shaders in `shaders/replace/` compiled directly into `MiniXS.exe` (including wave-intrinsic lighting, water/volumetric mosaic fixes, RT denoising/reflections, and GPU-specific shader tuning).
 - **Upscaling & frame generation:** Built-in title upscaler plus DLSS Super Resolution, DLSS Frame Generation (`ngx` / `streamline` + 2x–6x multi-frame gen), FSR 3 Frame Generation (`2x`), dynamic resolution (`LARP_DYNRES`), and console profile selection (`series-s` / `series-x`).
-- **Full `MiniXS-Launcher` & `VICTORY_*` compatibility:** Supports all `play` CLI flags, automatic `VICTORY_*` fallback for environment variables, sanitized session logs (`minivi-play-*.log`), `F3` perf / `F1`–`F10` overlays, and DualSense / DS4 / Xbox + Mouse & Keyboard input.
+- **Full `MiniXS-Launcher` & `VICTORY_*` compatibility:** Supports all `play` CLI flags, automatic `VICTORY_*` fallback for environment variables, sanitized session logs (`minixs-play-*.log`), `F3` perf / `F1`–`F10` overlays, and DualSense / DS4 / Xbox + Mouse & Keyboard input.
 
 ---
 
@@ -110,4 +110,4 @@ Licensed under **GPL-3.0-or-later** — see [`LICENSE`](LICENSE) and [`NOTICE`](
 - **Bundled third-party libraries:** AMD Direct3D 12 Memory Allocator (`D3D12MA`, MIT) and Microsoft `mimalloc` (MIT).
 ---
 
-MiniXS is a strictly non-commercial, clean-room educational and interoperability research project (no donations, ads, or paid access) containing zero proprietary files, binaries, assets, or decryption keys. If any rights holder has concerns or requests removal of any material, please contact `minivi.landmine288@passmail.com` and we will comply promptly and without dispute.
+MiniXS is a strictly non-commercial, clean-room educational and interoperability research project (no donations, ads, or paid access) containing zero proprietary files, binaries, assets, or decryption keys. If any rights holder has concerns or requests removal of any material, please contact `minixs.sports975@passmail.net` and we will comply promptly and without dispute.

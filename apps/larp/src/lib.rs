@@ -141,7 +141,7 @@ enum Command {
         #[arg(last = true)]
         title_args: Vec<String>,
     },
-    /// Launch a title with MiniVI-Launcher / GTAVI-Bench CLI flags and `VICTORY_*` compatibility.
+    /// Launch a title with MiniXS-Launcher / GTAVI-Bench CLI flags and `VICTORY_*` compatibility.
     Play(play::PlayArgs),
     /// Download and install Microsoft Direct3D 12 Agility SDK 1.620.2 (`D3D12Core.dll` and
     /// `d3d12SDKLayers.dll`) into `D3D12\` beside `MiniXS.exe`.
@@ -150,32 +150,32 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         dir: Option<PathBuf>,
     },
-    /// Download NVIDIA Streamline + DLSS / DLSS-G DLLs for `MiniVI-Launcher` setup compatibility.
+    /// Download NVIDIA Streamline + DLSS / DLSS-G DLLs for `MiniXS-Launcher` setup compatibility.
     GetDlss {
         /// Optional destination folder override.
         #[arg(long, value_name = "PATH")]
         dir: Option<PathBuf>,
     },
-    /// Download AMD FidelityFX SDK DX12 DLLs for `MiniVI-Launcher` setup compatibility.
+    /// Download AMD FidelityFX SDK DX12 DLLs for `MiniXS-Launcher` setup compatibility.
     GetFsr {
         /// Optional destination folder override.
         #[arg(long, value_name = "PATH")]
         dir: Option<PathBuf>,
     },
-    /// Download MFG Unlocker v1.7.2 for `MiniVI-Launcher` setup compatibility.
+    /// Download MFG Unlocker v1.7.2 for `MiniXS-Launcher` setup compatibility.
     GetMfg {
         /// Optional destination folder override.
         #[arg(long, value_name = "PATH")]
         dir: Option<PathBuf>,
     },
-    /// Translate shaders across title files (`MiniVI-Launcher` preload compatibility).
+    /// Translate shaders across title files (`MiniXS-Launcher` preload compatibility).
     Preload {
         paths: Vec<PathBuf>,
         /// Worker threads (default: every logical core).
         #[arg(long)]
         jobs: Option<NonZeroUsize>,
     },
-    /// Compatibility entry point for `MiniVI-Launcher` v1 pipeline warming (`warm --used`).
+    /// Compatibility entry point for `MiniXS-Launcher` v1 pipeline warming (`warm --used`).
     Warm {
         #[arg(long)]
         jobs: Option<NonZeroUsize>,
