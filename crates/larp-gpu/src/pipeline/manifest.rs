@@ -50,7 +50,7 @@ const MAX_MANIFEST_BYTES: u64 = 64 << 20;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 14] = [
+const RUNTIME_ONLY: [&str; 17] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -64,6 +64,9 @@ const RUNTIME_ONLY: [&str; 14] = [
     "LARP_LOG",
     "LARP_CARD_TIMES",
     "LARP_CAPTURE",
+    "LARP_SCREENSHOT_DIR",
+    "LARP_TRACY_FINE",
+    "LARP_TRACY_WAIT",
     "LARP_WARM_MANIFEST",
 ];
 /// Nor do those with these prefixes.
@@ -687,6 +690,7 @@ mod tests {
             "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_DRAWN_PIPELINE_LIMIT",
             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
             "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_CAPTURE", "LARP_CAPTURE_FRAMES", "LARP_CAPTURE_WORLD",
+            "LARP_SCREENSHOT_DIR", "LARP_TRACY_FINE", "LARP_TRACY_WAIT",
             "LARP_WARM_MANIFEST", "larp_log", "PATH", "LARPX", "LARP_SHADER_REPLACE",
             "LARP_NVIDIA_SHADOW_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "LARP_CAPTUREX",
             "Larp_Pipeline_Blobs",
@@ -704,6 +708,25 @@ mod tests {
                 b"VKD3D_CONFIG",
             ]
         );
+    }
+
+    #[test]
+    fn changing_tracy_or_screenshot_settings_reuses_the_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for (key, value) in [
+            ("LARP_TRACY_FINE", "1"),
+            ("LARP_TRACY_WAIT", "10"),
+            ("LARP_SCREENSHOT_DIR", "D:\\Shots"),
+        ] {
+            let mut recording = base.clone();
+            recording
+                .env
+                .extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+            let entries = decode(&bytes, &recording.identity())
+                .unwrap_or_else(|| panic!("{key} invalidated the manifest"));
+            assert_eq!(entries.get(&name(1)), Some(&name(2)));
+        }
     }
 
     /// No runtime knob, by name or prefix, leaves out of the identity a

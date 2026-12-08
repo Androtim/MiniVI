@@ -2952,7 +2952,14 @@ fn create() -> windows::core::Result<Host> {
         }
         let rdna4 = card.is_some_and(|(vendor, id)| vendor == 0x1002 && id & 0xff00 == 0x7500);
         larp_shader::emit::set_host_rdna4(rdna4);
-        let rdna2 = is_amd && !rdna4 && !crate::byteviews::offered(&device);
+        // RX 6000 by PCI id, or by the byte-offset buffer views (`D3D12_OPTIONS22`) the Windows
+        // drivers do not offer on RDNA 2. vkd3d-proton offers them on RDNA 2 too, so under
+        // Proton only the id tells (an RX 6600 logged `rdna2=false`, leaving
+        // `RDNA2_NONUNIFORM` off).
+        let rdna2 = is_amd
+            && !rdna4
+            && (card.is_some_and(|(vendor, id)| is_amd_rdna2_adapter(vendor, id))
+                || !crate::byteviews::offered(&device));
         larp_shader::emit::set_host_rdna2(rdna2);
         if is_amd {
             tracing::info!(
@@ -11284,9 +11291,17 @@ impl Host {
             if let Ok(fault) = dred.GetPageFaultAllocationOutput1()
                 && fault.PageFaultVA != 0
             {
-                let va = fault.PageFaultVA;
+                let raw = fault.PageFaultVA;
+                // What we name is matched against the address the GPU used:
+                // Intel's runtime hands it back cut to 48 bits.
+                let va = sign_extended_fault(raw).unwrap_or(raw);
                 fault_va = Some(va);
-                text.push_str(&format!("; page fault at {va:#x}"));
+                text.push_str(&format!("; page fault at {raw:#x}"));
+                if va != raw {
+                    text.push_str(&format!(
+                        " (read as {va:#x}: the runtime gave the address without its sign-extended top 16 bits)"
+                    ));
+                }
                 for (what, head) in [
                     ("inside", fault.pHeadExistingAllocationNode),
                     ("inside freed", fault.pHeadRecentFreedAllocationNode),
@@ -14691,6 +14706,7 @@ impl Meter {
 /// `back` into `COPY_DEST` only when `overlay_shown` is true, and
 /// `to_present` returns `back` to `PRESENT` from `COPY_DEST` (when the
 /// overlay ran) or directly from `state` (otherwise).
+#[cfg(test)]
 fn present_back_end_transitions(
     state: D3D12_RESOURCE_STATES,
     overlay_shown: bool,
@@ -14698,17 +14714,49 @@ fn present_back_end_transitions(
     Option<(D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>,
     Option<(D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>,
 ) {
-    if overlay_shown {
-        let to_overlay =
-            (state != D3D12_RESOURCE_STATE_COPY_DEST).then_some((state, D3D12_RESOURCE_STATE_COPY_DEST));
-        // `overlay::record` expects `back` in `COPY_DEST` and leaves it there.
-        let to_present = Some((D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT));
-        (to_overlay, to_present)
+    let (to_overlay, to_screenshot, to_present) =
+        present_back_end_transitions_with_screenshot(state, overlay_shown, false);
+    debug_assert!(to_screenshot.is_none());
+    (to_overlay, to_present)
+}
+
+/// Computes the swap-chain back buffer's end-of-present transitions around
+/// `overlay::record` and optional full-res screenshot readback:
+/// `(to_overlay, to_screenshot, to_present)`.
+fn present_back_end_transitions_with_screenshot(
+    state: D3D12_RESOURCE_STATES,
+    overlay_shown: bool,
+    screenshot: bool,
+) -> (
+    Option<(D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>,
+    Option<(D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>,
+    Option<(D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>,
+) {
+    let to_overlay = if overlay_shown {
+        (state != D3D12_RESOURCE_STATE_COPY_DEST).then_some((state, D3D12_RESOURCE_STATE_COPY_DEST))
     } else {
-        let to_present =
-            (state != D3D12_RESOURCE_STATE_PRESENT).then_some((state, D3D12_RESOURCE_STATE_PRESENT));
-        (None, to_present)
-    }
+        None
+    };
+    // `overlay::record` expects `back` in `COPY_DEST` and leaves it there.
+    let after_overlay = if overlay_shown {
+        D3D12_RESOURCE_STATE_COPY_DEST
+    } else {
+        state
+    };
+    let to_screenshot = if screenshot {
+        (after_overlay != D3D12_RESOURCE_STATE_COPY_SOURCE)
+            .then_some((after_overlay, D3D12_RESOURCE_STATE_COPY_SOURCE))
+    } else {
+        None
+    };
+    let after_screenshot = if screenshot {
+        D3D12_RESOURCE_STATE_COPY_SOURCE
+    } else {
+        after_overlay
+    };
+    let to_present =
+        (after_screenshot != D3D12_RESOURCE_STATE_PRESENT).then_some((after_screenshot, D3D12_RESOURCE_STATE_PRESENT));
+    (to_overlay, to_screenshot, to_present)
 }
 
 #[cfg(test)]
@@ -14759,6 +14807,48 @@ mod present_back_transitions_tests {
                         _ => assert_eq!(shown.0, Some((state, D3D12_RESOURCE_STATE_COPY_DEST))),
                     }
                     assert_eq!(shown.1, Some((D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn screenshot_transitions_capture_after_overlay_and_return_to_present() {
+        for whole in [false, true] {
+            for drawn in [false, true] {
+                for capture in [false, true] {
+                    let state = post_frame_back_state(whole, drawn, capture);
+
+                    // Overlay hidden: move directly from post-frame state to COPY_SOURCE (if needed), then PRESENT.
+                    let (to_overlay, to_shot, to_present) =
+                        present_back_end_transitions_with_screenshot(state, false, true);
+                    assert_eq!(to_overlay, None);
+                    if state == D3D12_RESOURCE_STATE_COPY_SOURCE {
+                        assert_eq!(to_shot, None);
+                    } else {
+                        assert_eq!(to_shot, Some((state, D3D12_RESOURCE_STATE_COPY_SOURCE)));
+                    }
+                    assert_eq!(
+                        to_present,
+                        Some((D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT))
+                    );
+
+                    // Overlay shown: move to COPY_DEST, composite overlay, move COPY_DEST -> COPY_SOURCE, then PRESENT.
+                    let (to_overlay, to_shot, to_present) =
+                        present_back_end_transitions_with_screenshot(state, true, true);
+                    if state == D3D12_RESOURCE_STATE_COPY_DEST {
+                        assert_eq!(to_overlay, None);
+                    } else {
+                        assert_eq!(to_overlay, Some((state, D3D12_RESOURCE_STATE_COPY_DEST)));
+                    }
+                    assert_eq!(
+                        to_shot,
+                        Some((D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE))
+                    );
+                    assert_eq!(
+                        to_present,
+                        Some((D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT))
+                    );
                 }
             }
         }
@@ -14914,7 +15004,8 @@ impl Host {
         }
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
-        let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
+        let screenshot = crate::capture::take_screenshot_request();
+        let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame) || screenshot;
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; larp's own stays out.
@@ -14996,7 +15087,8 @@ impl Host {
                 })
                 .flatten();
             let overlay_shown = crate::overlay::shown();
-            let (to_overlay, to_present) = present_back_end_transitions(state, overlay_shown);
+            let (to_overlay, to_screenshot, to_present) =
+                present_back_end_transitions_with_screenshot(state, overlay_shown, screenshot);
             if let Some((before, after)) = to_overlay {
                 debug_assert_eq!(before, state);
                 list.ResourceBarrier(&[transition(&back, before, after)]);
@@ -15004,6 +15096,15 @@ impl Host {
             // The layer's panel over the frame, if one shows.
             let overlay =
                 if overlay_shown { crate::overlay::record(self, list, &back, format, width, height) } else { None };
+            // Full-resolution F12 screenshot of `back` after any overlay composite.
+            let screenshot_capture = if screenshot {
+                if let Some((before, after)) = to_screenshot {
+                    list.ResourceBarrier(&[transition(&back, before, after)]);
+                }
+                crate::capture::read_back_screenshot(&self.device, list, &back)
+            } else {
+                None
+            };
             #[cfg(feature = "diagnostics")]
             let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
             // Diagnostics: rows for the pass recorder's flash detector.
@@ -15036,6 +15137,9 @@ impl Host {
             }
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
+            }
+            if let Some((buffer, footprint)) = screenshot_capture {
+                crate::capture::save_screenshot_read_back(&buffer, &footprint);
             }
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
@@ -15942,6 +16046,16 @@ fn last_notes(runs: &[&HostList]) -> String {
     text
 }
 
+/// The address a device-removed page fault really was at, when the
+/// runtime reports it cut to 48 bits: bit 47 set and nothing above it.
+/// Intel's runtime gives `0xb80210040000` for an allocation it lists at
+/// `0xffffb80210040000` (#2246). No host hands out GPU addresses past
+/// 128 TiB without the sign-extended top bits, so such a value is always the
+/// cut form; anything else is the address as it is (`None`).
+fn sign_extended_fault(va: u64) -> Option<u64> {
+    (va >> 47 == 1).then_some(va | 0xffff_0000_0000_0000)
+}
+
 /// Where the faulting address `va` lies against a range `(start, bytes)` a
 /// command reads.
 fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
@@ -16080,6 +16194,10 @@ fn handle_presenter_window_proc(
     }
     if alt_enter(hwnd, message, wparam, lparam) {
         return true;
+    }
+    // Edge-triggered F12 full-res backbuffer screenshot; keep forwarding so menus/handlers stay intact.
+    if message == WM_KEYDOWN && wparam == 0x7B && (lparam & (1 << 30)) == 0 {
+        crate::capture::request_screenshot();
     }
     dispatch_presenter_message(hwnd, message, wparam, lparam)
 }
@@ -16434,6 +16552,13 @@ mod presenter_window_proc_tests {
         RECORDED.lock().unwrap_or_else(|e| e.into_inner()).clear();
         assert!(!dispatch_presenter_message(fake_hwnd, WM_LBUTTONDOWN, 1, 2));
         assert!(RECORDED.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+
+        // Non-repeat F12 WM_KEYDOWN queues a screenshot without consuming the message.
+        let _ = crate::capture::take_screenshot_request();
+        assert!(!handle_presenter_window_proc(fake_hwnd, super::WM_KEYDOWN, 0x7B, 0));
+        assert!(crate::capture::take_screenshot_request());
+        assert!(!handle_presenter_window_proc(fake_hwnd, super::WM_KEYDOWN, 0x7B, 1 << 30));
+        assert!(!crate::capture::take_screenshot_request());
     }
 }
 
@@ -16510,6 +16635,12 @@ pub(crate) fn is_pre_ada_nvidia_adapter(vendor_id: u32, device_id: u32, descript
             .any(|(i, m)| upper.as_bytes().get(i + m.len()).is_some_and(u8::is_ascii_digit))
 }
 
+/// Whether `(vendor_id, device_id)` identifies an AMD RDNA 2 GPU by PCI id (RX 6000:
+/// Navi 21/22/23 `0x1002:0x73a0..=0x73ef | 0x73ff`, Navi 24 `0x1002:0x7420..=0x743f`).
+pub(crate) fn is_amd_rdna2_adapter(vendor_id: u32, device_id: u32) -> bool {
+    vendor_id == 0x1002 && matches!(device_id, 0x73a0..=0x73ef | 0x73ff | 0x7420..=0x743f)
+}
+
 /// Whether `(vendor_id, device_id, description)` identifies an AMD RDNA 4 GPU
 /// (RX 9000 / Radeon AI PRO R9000, PCI `0x1002:0x75xx` or adapter name).
 pub(crate) fn is_amd_rdna4_adapter(vendor_id: u32, device_id: u32, description: &str) -> bool {
@@ -16556,5 +16687,70 @@ mod rdna4_detect_tests {
         assert!(!is_amd_rdna4_adapter(0x1002, 0x164e, "AMD Radeon(TM) Graphics"));
         // Non-AMD vendors never match.
         assert!(!is_amd_rdna4_adapter(0x10de, 0x7550, "NVIDIA GeForce RTX 4090"));
+    }
+}
+
+#[cfg(test)]
+mod rdna2_detect_tests {
+    use super::is_amd_rdna2_adapter;
+
+    #[test]
+    fn detects_rdna2_by_pci_id() {
+        // Navi 21 / 22 / 23 / 24 (RX 6900 XT, RX 6700 XT, RX 6600, RX 6500 XT).
+        assert!(is_amd_rdna2_adapter(0x1002, 0x73bf));
+        assert!(is_amd_rdna2_adapter(0x1002, 0x73df));
+        assert!(is_amd_rdna2_adapter(0x1002, 0x73ff));
+        assert!(is_amd_rdna2_adapter(0x1002, 0x743f));
+        // RDNA 1, RDNA 3, RDNA 4 and older AMD GPUs do not match.
+        assert!(!is_amd_rdna2_adapter(0x1002, 0x731f)); // RX 5700 XT
+        assert!(!is_amd_rdna2_adapter(0x1002, 0x73f0)); // RX 7600M XT (Navi 33 / RDNA 3)
+        assert!(!is_amd_rdna2_adapter(0x1002, 0x744c)); // RX 7900 XTX
+        assert!(!is_amd_rdna2_adapter(0x1002, 0x7550)); // RX 9070 XT
+        assert!(!is_amd_rdna2_adapter(0x1002, 0x67df)); // RX 580
+        // Non-AMD vendors never match.
+        assert!(!is_amd_rdna2_adapter(0x10de, 0x73ff));
+    }
+}
+
+#[cfg(test)]
+mod fault_address_tests {
+    use super::*;
+
+    #[test]
+    fn a_fault_cut_to_48_bits_reads_as_the_sign_extended_address() {
+        // The B580 report in #2246: DRED lists the allocation at the full
+        // address and gives the fault without its top 16 bits.
+        assert_eq!(
+            sign_extended_fault(0xb802_1004_0000),
+            Some(0xffff_b802_1004_0000)
+        );
+        assert_eq!(
+            sign_extended_fault(0x8000_0000_0000),
+            Some(0xffff_8000_0000_0000)
+        );
+        assert_eq!(sign_extended_fault(0xffff_ffff_ffff), Some(u64::MAX));
+    }
+
+    #[test]
+    fn other_faults_are_taken_as_they_are() {
+        // Below bit 47 (NVIDIA, AMD), already sign-extended, or past
+        // 48 bits without the extension: nothing to undo.
+        for va in [
+            0x1_2345_6000,
+            0x7fff_ffff_ffff,
+            0xffff_b802_1004_0000,
+            0x1_8000_0000_0000,
+        ] {
+            assert_eq!(sign_extended_fault(va), None, "{va:#x}");
+        }
+    }
+
+    #[test]
+    fn the_extended_fault_lands_inside_the_source_it_was_cut_from() {
+        let source = (0xffff_b802_1000_0000, 0x10_0000);
+        let raw = 0xb802_1004_0000;
+        assert!(fault_in(raw, source).ends_with("below its source)"));
+        let va = sign_extended_fault(raw).unwrap_or(raw);
+        assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
     }
 }

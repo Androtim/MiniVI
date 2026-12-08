@@ -256,6 +256,23 @@ pub(crate) fn wanted(n: u64) -> bool {
     folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world)
 }
 
+fn encode_rgb24_png(width: u32, height: u32, raw: &[u8]) -> Option<Vec<u8>> {
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut header = Vec::with_capacity(13);
+    header.extend(width.to_be_bytes());
+    header.extend(height.to_be_bytes());
+    header.extend([8, 2, 0, 0, 0]); // 8-bit RGB
+    chunk(&mut png, b"IHDR", &header);
+    let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
+    let (idat, rc) = zlib_rs::compress_slice(&mut compressed, raw, zlib_rs::DeflateConfig::new(3));
+    if rc != zlib_rs::ReturnCode::Ok {
+        return None;
+    }
+    chunk(&mut png, b"IDAT", idat);
+    chunk(&mut png, b"IEND", &[]);
+    Some(png)
+}
+
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
 pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
     save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
@@ -284,17 +301,10 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
     }
     let path = folder.join(format!("{name}.png"));
     let write = move || {
-        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-        let mut header = Vec::new();
-        header.extend(w.to_be_bytes());
-        header.extend(h.to_be_bytes());
-        header.extend([8, 2, 0, 0, 0]); // 8-bit RGB
-        chunk(&mut png, b"IHDR", &header);
-        let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
-        let (idat, rc) = zlib_rs::compress_slice(&mut compressed, &raw, zlib_rs::DeflateConfig::new(3));
-        debug_assert_eq!(rc, zlib_rs::ReturnCode::Ok);
-        chunk(&mut png, b"IDAT", idat);
-        chunk(&mut png, b"IEND", &[]);
+        let Some(png) = encode_rgb24_png(w, h, &raw) else {
+            tracing::warn!(path = %path.display(), "capture: PNG compression failed");
+            return;
+        };
         match std::fs::write(&path, png) {
             Ok(()) => tracing::trace!(path = %path.display(), "capture: picture saved"),
             Err(e) => tracing::warn!(error = %e, path = %path.display(), "capture: picture not saved"),
@@ -302,6 +312,310 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
     };
     if let Err(e) = std::thread::Builder::new().name("capture".into()).spawn(write) {
         tracing::warn!(error = %e, "capture: picture not saved; no thread for it");
+    }
+}
+
+/// Pending full-resolution F12 screenshot request (`take_screenshot_request` clears it).
+static SCREENSHOT_REQUESTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// Monotonic timestamp (ms since `SCREENSHOT_EPOCH`) of the last accepted F12 request.
+static SCREENSHOT_LAST_REQUEST_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
+static SCREENSHOT_EPOCH: std::sync::OnceLock<std::time::Instant> =
+    std::sync::OnceLock::new();
+const SCREENSHOT_COOLDOWN_MS: u64 = 250;
+const MAX_SCREENSHOT_WORKERS: usize = 2;
+static SCREENSHOT_WORKERS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static SCREENSHOT_FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct ScreenshotWorkerGuard;
+impl Drop for ScreenshotWorkerGuard {
+    fn drop(&mut self) {
+        SCREENSHOT_WORKERS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_screenshot_slot() -> Option<ScreenshotWorkerGuard> {
+    SCREENSHOT_WORKERS
+        .fetch_update(
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+            |cur| (cur < MAX_SCREENSHOT_WORKERS).then_some(cur + 1),
+        )
+        .ok()
+        .map(|_| ScreenshotWorkerGuard)
+}
+
+fn try_request_screenshot_at(
+    requested: &std::sync::atomic::AtomicBool,
+    last_ms: &std::sync::atomic::AtomicU64,
+    now_ms: u64,
+    cooldown_ms: u64,
+) -> bool {
+    use std::sync::atomic::Ordering;
+    if requested.load(Ordering::Acquire) {
+        return false;
+    }
+    loop {
+        let prev = last_ms.load(Ordering::Acquire);
+        if prev != u64::MAX && now_ms.saturating_sub(prev) < cooldown_ms {
+            return false;
+        }
+        if last_ms
+            .compare_exchange_weak(prev, now_ms, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return !requested.swap(true, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Queues a full-resolution swap-chain backbuffer screenshot (coalesced if one
+/// is already pending or within the 250 ms cooldown).
+pub fn request_screenshot() -> bool {
+    let epoch = SCREENSHOT_EPOCH.get_or_init(std::time::Instant::now);
+    let now_ms = epoch.elapsed().as_millis() as u64;
+    try_request_screenshot_at(
+        &SCREENSHOT_REQUESTED,
+        &SCREENSHOT_LAST_REQUEST_MS,
+        now_ms,
+        SCREENSHOT_COOLDOWN_MS,
+    )
+}
+
+/// Consumes a queued full-resolution screenshot request, if any.
+pub(crate) fn take_screenshot_request() -> bool {
+    SCREENSHOT_REQUESTED.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
+
+fn non_empty_path(val: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    val.and_then(|v| {
+        let s = v.to_string_lossy();
+        (!s.trim().is_empty()).then(|| PathBuf::from(v))
+    })
+}
+
+fn resolve_screenshot_dir(
+    env_dir: Option<std::ffi::OsString>,
+    local_appdata: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    if let Some(dir) = non_empty_path(env_dir) {
+        return Some(dir);
+    }
+    non_empty_path(local_appdata).map(|base| base.join("victory").join("screenshots"))
+}
+
+fn screenshot_dir() -> Option<PathBuf> {
+    resolve_screenshot_dir(
+        std::env::var_os("LARP_SCREENSHOT_DIR"),
+        std::env::var_os("LOCALAPPDATA"),
+    )
+}
+
+fn screenshot_bpp(format: DXGI_FORMAT) -> Option<usize> {
+    match format {
+        DXGI_FORMAT_R8G8B8A8_UNORM
+        | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+        | DXGI_FORMAT_B8G8R8A8_UNORM
+        | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+        | DXGI_FORMAT_R10G10B10A2_UNORM => Some(4),
+        DXGI_FORMAT_R16G16B16A16_FLOAT => Some(8),
+        _ => None,
+    }
+}
+
+fn linear_to_srgb_u8(v: f32) -> u8 {
+    let c = if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
+    let s = if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+fn encode_screenshot_png(
+    width: u32,
+    height: u32,
+    pitch: usize,
+    format: DXGI_FORMAT,
+    rows: &[u8],
+) -> Option<Vec<u8>> {
+    let bpp = screenshot_bpp(format)?;
+    let row_bytes = (width as usize).checked_mul(bpp)?;
+    if width == 0 || height == 0 || pitch < row_bytes {
+        return None;
+    }
+    let needed = (height as usize - 1)
+        .checked_mul(pitch)?
+        .checked_add(row_bytes)?;
+    if rows.len() < needed {
+        return None;
+    }
+    let scanline_bytes = (width as usize).checked_mul(3)?.checked_add(1)?;
+    let mut raw = Vec::with_capacity(scanline_bytes.checked_mul(height as usize)?);
+    for y in 0..height as usize {
+        raw.push(0);
+        let row = &rows[y * pitch..y * pitch + row_bytes];
+        match format {
+            DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => {
+                for p in row.chunks_exact(4) {
+                    raw.extend_from_slice(&p[..3]);
+                }
+            }
+            DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => {
+                for p in row.chunks_exact(4) {
+                    raw.extend_from_slice(&[p[2], p[1], p[0]]);
+                }
+            }
+            DXGI_FORMAT_R10G10B10A2_UNORM => {
+                for p in row.chunks_exact(4) {
+                    let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                    let c = |shift: u32| ((((v >> shift) & 0x3ff) * 255 + 511) / 1023) as u8;
+                    raw.extend_from_slice(&[c(0), c(10), c(20)]);
+                }
+            }
+            DXGI_FORMAT_R16G16B16A16_FLOAT => {
+                for p in row.chunks_exact(8) {
+                    let r = linear_to_srgb_u8(half(u16::from_le_bytes([p[0], p[1]])));
+                    let g = linear_to_srgb_u8(half(u16::from_le_bytes([p[2], p[3]])));
+                    let b = linear_to_srgb_u8(half(u16::from_le_bytes([p[4], p[5]])));
+                    raw.extend_from_slice(&[r, g, b]);
+                }
+            }
+            _ => return None,
+        }
+    }
+    encode_rgb24_png(width, height, &raw)
+}
+
+fn format_screenshot_stamp() -> String {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::SYSTEMTIME;
+        use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+        let mut st = SYSTEMTIME::default();
+        // SAFETY: valid mutable pointer to stack SYSTEMTIME struct.
+        unsafe { GetLocalTime(&mut st) };
+        format!(
+            "{:04}{:02}{:02}-{:02}{:02}{:02}",
+            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        format!("{secs}")
+    }
+}
+
+fn write_screenshot_to_dir(
+    dir: &std::path::Path,
+    stamp: &str,
+    width: u32,
+    height: u32,
+    png: &[u8],
+) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    let _lock = SCREENSHOT_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::fs::create_dir_all(dir)?;
+    for suffix in 0..10_000u32 {
+        let stem = if suffix == 0 {
+            format!("minivi-{stamp}")
+        } else {
+            format!("minivi-{stamp}-{suffix}")
+        };
+        let final_path = dir.join(format!("{stem}.png"));
+        let part_path = dir.join(format!("{stem}.png.part"));
+        if final_path.exists() || part_path.exists() {
+            continue;
+        }
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&part_path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        let write_res = file.write_all(png).and_then(|()| file.flush());
+        drop(file);
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&part_path);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&part_path, &final_path) {
+            let _ = std::fs::remove_file(&part_path);
+            return Err(e);
+        }
+        tracing::info!(
+            path = %final_path.display(),
+            width,
+            height,
+            "screenshot: saved full-res backbuffer PNG"
+        );
+        return Ok(final_path);
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "too many screenshots within the same second",
+    ))
+}
+
+/// Encodes full-resolution backbuffer `rows` (`pitch` bytes apart, `format`)
+/// and writes `minivi-YYYYMMDD-HHMMSS.png` atomically on a bounded background
+/// worker thread.
+pub(crate) fn save_screenshot(
+    width: u32,
+    height: u32,
+    pitch: usize,
+    format: DXGI_FORMAT,
+    rows: impl Into<Vec<u8>>,
+) {
+    let Some(bpp) = screenshot_bpp(format) else {
+        tracing::warn!(format = format.0, "screenshot: unsupported backbuffer format");
+        return;
+    };
+    let Some(row_bytes) = (width as usize).checked_mul(bpp) else { return };
+    if width == 0 || height == 0 || pitch < row_bytes {
+        return;
+    }
+    let rows = rows.into();
+    let Some(needed) = (height as usize - 1)
+        .checked_mul(pitch)
+        .and_then(|o| o.checked_add(row_bytes))
+    else {
+        return;
+    };
+    if rows.len() < needed {
+        return;
+    }
+    let Some(dir) = screenshot_dir() else {
+        tracing::warn!("screenshot: neither LARP_SCREENSHOT_DIR nor LOCALAPPDATA is set");
+        return;
+    };
+    let Some(guard) = try_acquire_screenshot_slot() else {
+        tracing::warn!("screenshot: encoder busy, dropping capture");
+        return;
+    };
+    let stamp = format_screenshot_stamp();
+    let write = move || {
+        let _guard = guard;
+        let Some(png) = encode_screenshot_png(width, height, pitch, format, &rows) else {
+            tracing::warn!(format = format.0, width, height, "screenshot: PNG encoding failed");
+            return;
+        };
+        if let Err(e) = write_screenshot_to_dir(&dir, &stamp, width, height, &png) {
+            tracing::warn!(error = %e, dir = %dir.display(), "screenshot: failed to write PNG");
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("screenshot".into()).spawn(write) {
+        tracing::warn!(error = %e, "screenshot: failed to spawn worker thread");
     }
 }
 
@@ -343,6 +657,26 @@ fn read_back_of(
     texture: &ID3D12Resource,
     sub: u32,
 ) -> Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> {
+    read_back_in(device, list, texture, sub, crate::hostmem::Pool::Diagnostics)
+}
+
+/// Records a full-resolution copy of `texture` (in `COPY_SOURCE` state) into
+/// a `Pool::ReadBack` buffer for on-demand F12 screenshots.
+pub(crate) fn read_back_screenshot(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    texture: &ID3D12Resource,
+) -> Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> {
+    read_back_in(device, list, texture, 0, crate::hostmem::Pool::ReadBack)
+}
+
+fn read_back_in(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    texture: &ID3D12Resource,
+    sub: u32,
+    pool: crate::hostmem::Pool,
+) -> Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> {
     let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
     let mut total = 0;
     // SAFETY: a live texture; outputs for one subresource.
@@ -358,6 +692,9 @@ fn read_back_of(
             None,
             Some(&mut total),
         );
+    }
+    if total == 0 {
+        return None;
     }
     let heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_READBACK,
@@ -390,7 +727,7 @@ fn read_back_of(
             )
             .ok()?;
         let buffer = buffer?;
-        crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &heap, &buffer);
+        crate::hostmem::committed(pool, &heap, &buffer);
         let to = D3D12_TEXTURE_COPY_LOCATION {
             pResource: std::mem::transmute_copy(&buffer),
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
@@ -408,6 +745,57 @@ fn read_back_of(
         list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
         Some((buffer, footprint))
     }
+}
+
+/// Copies packed rows out of a completed screenshot readback buffer, unmaps
+/// immediately, and dispatches full-res PNG encoding to a background worker.
+pub(crate) fn save_screenshot_read_back(
+    buffer: &ID3D12Resource,
+    footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+) {
+    let f = footprint.Footprint;
+    let Some(bpp) = screenshot_bpp(f.Format) else {
+        tracing::warn!(format = f.Format.0, "screenshot: unsupported backbuffer format");
+        return;
+    };
+    let Some(row_bytes) = (f.Width as usize).checked_mul(bpp) else { return };
+    let pitch = f.RowPitch as usize;
+    if f.Width == 0 || f.Height == 0 || pitch < row_bytes {
+        return;
+    }
+    if SCREENSHOT_WORKERS.load(std::sync::atomic::Ordering::Acquire) >= MAX_SCREENSHOT_WORKERS {
+        tracing::warn!("screenshot: encoder busy, dropping capture");
+        return;
+    }
+    let Some(packed_len) = row_bytes.checked_mul(f.Height as usize) else { return };
+    let Some(span) = (f.Height as usize - 1)
+        .checked_mul(pitch)
+        .and_then(|o| o.checked_add(row_bytes))
+    else {
+        return;
+    };
+    let base = footprint.Offset as usize;
+    let Some(end) = base.checked_add(span) else { return };
+    let range = D3D12_RANGE { Begin: base, End: end };
+    let empty = D3D12_RANGE { Begin: 0, End: 0 };
+    let mut data = std::ptr::null_mut();
+    // SAFETY: the synchronous copy submission finished before this call; `end`
+    // stays inside the allocation returned by `GetCopyableFootprints`.
+    let packed = unsafe {
+        if buffer.Map(0, Some(&range), Some(&mut data)).is_err() || data.is_null() {
+            tracing::warn!("screenshot: could not map readback buffer");
+            return;
+        }
+        let src = std::slice::from_raw_parts(data.cast::<u8>(), end);
+        let mut packed = Vec::with_capacity(packed_len);
+        for y in 0..f.Height as usize {
+            let start = base + y * pitch;
+            packed.extend_from_slice(&src[start..start + row_bytes]);
+        }
+        buffer.Unmap(0, Some(&empty));
+        packed
+    };
+    save_screenshot(f.Width, f.Height, row_bytes, f.Format, packed);
 }
 
 /// Saves a frame read back by [`read_back`] (8-bit color only).
@@ -1272,7 +1660,6 @@ fn stencil_values(
     }
 }
 
-#[cfg(feature = "diagnostics")]
 fn half(h: u16) -> f32 {
     let (sign, exp, man) = ((h >> 15) as u32, ((h >> 10) & 0x1f) as i32, (h & 0x3ff) as f32);
     let v = match exp {
@@ -1655,5 +2042,185 @@ mod probe_shape_tests {
             assert!(probeable(format, 1, TEXTURE2D, 1920, 1080), "format {format}");
             assert!(probeable(format, 1, TEXTURE2D, 64, 64), "format {format} at 64x64");
         }
+    }
+}
+
+#[cfg(test)]
+mod screenshot_tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    fn parse_rgb24_png(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+        let mut cursor = 8usize;
+        let mut width = 0u32;
+        let mut height = 0u32;
+        let mut idat = Vec::new();
+        let mut saw_ihdr = false;
+        let mut saw_iend = false;
+        while cursor < bytes.len() {
+            let len = u32::from_be_bytes(bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
+            let kind = &bytes[cursor + 4..cursor + 8];
+            let data = &bytes[cursor + 8..cursor + 8 + len];
+            let crc = u32::from_be_bytes(bytes[cursor + 8 + len..cursor + 12 + len].try_into().unwrap());
+            assert_eq!(crc32(&bytes[cursor + 4..cursor + 8 + len]), crc);
+            match kind {
+                b"IHDR" => {
+                    assert_eq!(len, 13);
+                    width = u32::from_be_bytes(data[0..4].try_into().unwrap());
+                    height = u32::from_be_bytes(data[4..8].try_into().unwrap());
+                    assert_eq!(&data[8..13], &[8, 2, 0, 0, 0]); // 8-bit RGB, deflate, filter 0, non-interlaced
+                    saw_ihdr = true;
+                }
+                b"IDAT" => idat.extend_from_slice(data),
+                b"IEND" => {
+                    assert_eq!(len, 0);
+                    saw_iend = true;
+                    break;
+                }
+                _ => {}
+            }
+            cursor += 12 + len;
+        }
+        assert!(saw_ihdr && saw_iend);
+        let expected_raw = (width as usize * 3 + 1) * height as usize;
+        let mut raw = vec![0u8; expected_raw];
+        let (decompressed, rc) =
+            zlib_rs::decompress_slice(&mut raw, &idat, zlib_rs::InflateConfig::default());
+        assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+        assert_eq!(decompressed.len(), expected_raw);
+        let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
+        let row_stride = width as usize * 3 + 1;
+        for y in 0..height as usize {
+            let line = &decompressed[y * row_stride..(y + 1) * row_stride];
+            assert_eq!(line[0], 0);
+            rgb.extend_from_slice(&line[1..]);
+        }
+        (width, height, rgb)
+    }
+
+    #[test]
+    fn request_coalesces_and_enforces_250ms_cooldown() {
+        let req = AtomicBool::new(false);
+        let last = AtomicU64::new(u64::MAX);
+
+        assert!(try_request_screenshot_at(&req, &last, 100, 250));
+        assert!(req.load(Ordering::Acquire));
+        // Second press while still pending coalesces even past 250 ms.
+        assert!(!try_request_screenshot_at(&req, &last, 500, 250));
+        // Once consumed by Host::present, another call inside 250 ms is debounced.
+        assert!(req.swap(false, Ordering::AcqRel));
+        assert!(!try_request_screenshot_at(&req, &last, 200, 250));
+        assert!(!try_request_screenshot_at(&req, &last, 349, 250));
+        // At >= 250 ms elapsed, the next press is accepted.
+        assert!(try_request_screenshot_at(&req, &last, 350, 250));
+    }
+
+    #[test]
+    fn screenshot_dir_prefers_env_else_localappdata_victory_screenshots() {
+        assert_eq!(
+            resolve_screenshot_dir(
+                Some(OsString::from("D:\\Captures\\MiniXS")),
+                Some(OsString::from("C:\\Users\\Test\\AppData\\Local")),
+            ),
+            Some(PathBuf::from("D:\\Captures\\MiniXS"))
+        );
+        assert_eq!(
+            resolve_screenshot_dir(
+                Some(OsString::from("   ")),
+                Some(OsString::from("C:\\Users\\Test\\AppData\\Local")),
+            ),
+            Some(PathBuf::from("C:\\Users\\Test\\AppData\\Local\\victory\\screenshots"))
+        );
+        assert_eq!(
+            resolve_screenshot_dir(None, Some(OsString::from("C:\\AppData"))),
+            Some(PathBuf::from("C:\\AppData\\victory\\screenshots"))
+        );
+        assert_eq!(resolve_screenshot_dir(None, None), None);
+    }
+
+    #[test]
+    fn same_second_screenshots_suffix_increment_and_leave_no_part_file() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("minixs-shot-test-{}-{nonce}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let png = encode_screenshot_png(2, 2, 8, DXGI_FORMAT_R8G8B8A8_UNORM, &[255; 16]).unwrap();
+        let p0 = write_screenshot_to_dir(&dir, "20261208-010203", 2, 2, &png).unwrap();
+        let p1 = write_screenshot_to_dir(&dir, "20261208-010203", 2, 2, &png).unwrap();
+        let p2 = write_screenshot_to_dir(&dir, "20261208-010203", 2, 2, &png).unwrap();
+
+        assert_eq!(p0.file_name().unwrap(), "minivi-20261208-010203.png");
+        assert_eq!(p1.file_name().unwrap(), "minivi-20261208-010203-1.png");
+        assert_eq!(p2.file_name().unwrap(), "minivi-20261208-010203-2.png");
+        assert!(p0.exists() && p1.exists() && p2.exists());
+        assert!(!dir.join("minivi-20261208-010203.png.part").exists());
+        assert!(!dir.join("minivi-20261208-010203-1.png.part").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encodes_full_res_png_for_rgba8_bgra8_rgb10a2_and_rgba16f() {
+        // RGBA8 / RGBA8_SRGB with padded row pitch (256 bytes).
+        let pitch = 256usize;
+        let mut rgba = vec![0u8; pitch * 2];
+        rgba[0..8].copy_from_slice(&[10, 20, 30, 255, 200, 100, 50, 128]);
+        rgba[pitch..pitch + 8].copy_from_slice(&[1, 2, 3, 255, 250, 251, 252, 0]);
+        for fmt in [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB] {
+            let png = encode_screenshot_png(2, 2, pitch, fmt, &rgba).unwrap();
+            let (w, h, rgb) = parse_rgb24_png(&png);
+            assert_eq!((w, h), (2, 2));
+            assert_eq!(rgb, vec![10, 20, 30, 200, 100, 50, 1, 2, 3, 250, 251, 252]);
+        }
+
+        // BGRA8 / BGRA8_SRGB swizzles B and R back to RGB.
+        let mut bgra = vec![0u8; 2 * 4];
+        bgra.copy_from_slice(&[30, 20, 10, 255, 50, 100, 200, 255]);
+        for fmt in [DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB] {
+            let png = encode_screenshot_png(2, 1, 8, fmt, &bgra).unwrap();
+            let (w, h, rgb) = parse_rgb24_png(&png);
+            assert_eq!((w, h), (2, 1));
+            assert_eq!(rgb, vec![10, 20, 30, 200, 100, 50]);
+        }
+
+        // R10G10B10A2_UNORM unpacks 10-bit RGB accurately (B=0 on p0, R=0 on p1).
+        let p0: u32 = 1023 | (512 << 10) | (3 << 30);
+        let p1: u32 = (1023 << 10) | (256 << 20) | (3 << 30);
+        let mut rgb10 = Vec::new();
+        rgb10.extend_from_slice(&p0.to_le_bytes());
+        rgb10.extend_from_slice(&p1.to_le_bytes());
+        let png = encode_screenshot_png(2, 1, 8, DXGI_FORMAT_R10G10B10A2_UNORM, &rgb10).unwrap();
+        let (w, h, rgb) = parse_rgb24_png(&png);
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(rgb, vec![255, 128, 0, 0, 255, 64]);
+
+        // R16G16B16A16_FLOAT converts linear half-float [0..1] (and >1 clamped) to sRGB.
+        let mut f16 = Vec::new();
+        for h_bits in [0x3c00u16, 0x0000u16, 0x4000u16, 0x3c00u16] {
+            // 1.0, 0.0, 2.0 (clamped -> 255), alpha 1.0
+            f16.extend_from_slice(&h_bits.to_le_bytes());
+        }
+        let png = encode_screenshot_png(1, 1, 8, DXGI_FORMAT_R16G16B16A16_FLOAT, &f16).unwrap();
+        let (w, h, rgb) = parse_rgb24_png(&png);
+        assert_eq!((w, h), (1, 1));
+        assert_eq!(rgb, vec![255, 0, 255]);
+
+        // Verify full 4K (3840x2160) resolution is preserved without downscaling.
+        let full_4k = vec![0x42u8; 3840 * 2160 * 4];
+        let png_4k = encode_screenshot_png(
+            3840,
+            2160,
+            3840 * 4,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            &full_4k,
+        )
+        .unwrap();
+        let (w4k, h4k, _) = parse_rgb24_png(&png_4k);
+        assert_eq!((w4k, h4k), (3840, 2160));
     }
 }

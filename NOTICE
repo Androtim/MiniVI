@@ -664,6 +664,37 @@ Upstream Foundations & Attributions
         and validate `rel32` reach with `i32::try_from` in static-TLS patching
         (`crates/larp-loader/src/tls.rs`).
 
+30. arthurvanl (PR #498) & larpcity/larp (`371c2af`, `bf4bcef`, `0e5d599`, `4c16968`, `c023d6e`)
+    - License: GPL-3.0-or-later
+    - Repositories:
+      * https://github.com/Androtim/MiniXS
+      * https://github.com/larpcity/larp
+    - Contributions (`v2.1.0-rc.2` native full-res F12 D3D12 backbuffer
+      screenshots, Proton RDNA 2 PCI detection, and upstream zero-cache
+      hardening):
+      * `arthurvanl` (PR #498, adapted with Navi 33 `0x73f0` exclusion): Detect
+        AMD RDNA 2 GPUs by PCI device ID (`0x73a0..=0x73ef | 0x73ff |
+        0x7420..=0x743f` via `is_amd_rdna2_adapter`) alongside the byte-offset
+        buffer views fallback so RDNA 2 defaults apply under vkd3d-proton
+        without misclassifying RDNA 3 Navi 33 (`0x73f0`)
+        (`crates/larp-gpu/src/host.rs`, `docs/environment-variables.md`).
+      * `larpcity/larp@371c2af` (#2248): Stop and join the quiet title watchdog
+        worker (`QuietTitleWatchdog`) before releasing the mapped image
+        (`apps/larp/src/run.rs`).
+      * `larpcity/larp@bf4bcef` (#2667): Exclude `LARP_TRACY_FINE` and
+        `LARP_TRACY_WAIT` (plus `LARP_SCREENSHOT_DIR`) from the warm manifest
+        identity so changing Tracy or screenshot settings reuses
+        `warm-manifest-v1.bin` (`crates/larp-gpu/src/pipeline/manifest.rs`).
+      * `larpcity/larp@0e5d599` (#2484): Sign-extend 48-bit truncated DRED page
+        fault addresses (`sign_extended_fault`) before matching allocations
+        (`crates/larp-gpu/src/host.rs`).
+      * `larpcity/larp@4c16968` (#2493): Leave empty title buffer SRVs/UAVs
+        null with `once_debug!` instead of logging a warning
+        (`crates/larp-gpu/src/descriptor/host.rs`).
+      * `larpcity/larp@c023d6e` (#3180): Validate PE section mapped ranges
+        against `SizeOfImage` with overflow checking
+        (`crates/larp-pe/src/image.rs`).
+
 Third-Party Code Included in Source Tree
 ----------------------------------------
 
