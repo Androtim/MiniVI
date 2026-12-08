@@ -5620,8 +5620,8 @@ enum Late {
     /// bytes, and the value of the flight's host queue fence from which the
     /// card has run everything before the write ([`Sent`]'s `writes`).
     Write(usize, crate::queue::Written, usize, u64),
-    /// A fence (its address) signalled behind the flights before it.
-    Signal(usize, u64),
+    /// A fence signalled behind the flights before it.
+    Signal(crate::fence::FenceRef, u64),
 }
 
 struct Line {
@@ -5660,16 +5660,35 @@ struct Line {
 // into; touched under the lock.
 unsafe impl Send for Line {}
 
-static LINE: Mutex<Line> = Mutex::new(Line {
-    line: Vec::new(),
-    written: Vec::new(),
-    by_copy: Vec::new(),
-    lists: 0,
-    settling: false,
-    poke: false,
-    landed: Vec::new(),
-    in_hand: Vec::new(),
-});
+impl Line {
+    const fn new() -> Self {
+        Self {
+            line: Vec::new(),
+            written: Vec::new(),
+            by_copy: Vec::new(),
+            lists: 0,
+            settling: false,
+            poke: false,
+            landed: Vec::new(),
+            in_hand: Vec::new(),
+        }
+    }
+
+    fn push_signal(&mut self, fence: crate::object::This, value: u64) -> bool {
+        if self.line.is_empty() && !self.settling {
+            return false;
+        }
+        self.line
+            .push(Late::Signal(crate::fence::FenceRef::retain(fence), value));
+        true
+    }
+}
+
+fn settle_late_signal(fence: crate::fence::FenceRef, value: u64) {
+    crate::fence::set(fence.as_this(), value);
+}
+
+static LINE: Mutex<Line> = Mutex::new(Line::new());
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 
@@ -6651,15 +6670,14 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
 /// A fence signal on a queue ([`late`]): goes behind the flights in the
 /// air, if there are any, and is set when they are settled. Whether it
 /// did; if not the caller sets the fence now.
-pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
+pub(crate) fn late_signal(fence: crate::object::This, value: u64) -> bool {
     if !late() {
         return false;
     }
     let mut line = line();
-    if line.line.is_empty() && !line.settling {
+    if !line.push_signal(fence, value) {
         return false;
     }
-    line.line.push(Late::Signal(fence, value));
     LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
     drop(line);
     // A signal alone (behind a settle under way) has no flight to wake
@@ -6667,6 +6685,77 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     LINE_MOVED.notify_one();
     RELAY_MOVED.notify_one();
     true
+}
+
+#[cfg(test)]
+mod late_signal_tests {
+    use super::{Late, Line, settle_late_signal};
+    use crate::object::{self, S_OK, This};
+
+    #[test]
+    fn late_signal_retains_fence_until_settled_or_dropped() {
+        let make_fence = |initial: u64| -> This {
+            let mut out: This = std::ptr::null();
+            assert_eq!(
+                crate::fence::create(
+                    std::ptr::null(),
+                    initial,
+                    0,
+                    &crate::fence::FENCE_IIDS[0],
+                    &mut out,
+                ),
+                S_OK
+            );
+            out
+        };
+        let release_com = |obj: This| -> u32 {
+            let rel: extern "system" fn(This) -> u32 =
+                unsafe { std::mem::transmute(*(*obj).table().add(2)) };
+            rel(obj)
+        };
+        let refs = |obj: This| -> u32 {
+            object::add_ref(obj);
+            release_com(obj)
+        };
+
+        let mut line = Line::new();
+        let f1 = make_fence(0);
+        let f2 = make_fence(0);
+        let f3 = make_fence(0);
+
+        // Idle line does not enqueue or retain.
+        assert!(!line.push_signal(f1, 7));
+        assert_eq!(refs(f1), 1);
+
+        // While a flight is settling, late signals retain their fence.
+        line.settling = true;
+        assert!(line.push_signal(f1, 7));
+        assert_eq!(refs(f1), 2);
+        assert!(line.push_signal(f2, 9));
+        assert_eq!(refs(f2), 2);
+
+        // Title releases f1 before settle: the deferred Late::Signal keeps it alive.
+        assert_eq!(release_com(f1), 1);
+        assert_eq!(crate::fence::value(f1), 0);
+
+        // Settle both signals: f1 is written safely then freed on drop; f2 reaches 9 and drops to 1.
+        for item in line.line.drain(..) {
+            match item {
+                Late::Signal(fence, value) => settle_late_signal(fence, value),
+                _ => unreachable!("only Late::Signal items queued"),
+            }
+        }
+        assert_eq!(crate::fence::value(f2), 9);
+        assert_eq!(refs(f2), 1);
+        assert_eq!(release_com(f2), 0);
+
+        // Dropping an unsettled Late::Signal also releases its fence reference.
+        assert!(line.push_signal(f3, 11));
+        assert_eq!(refs(f3), 2);
+        line.line.clear();
+        assert_eq!(refs(f3), 1);
+        assert_eq!(release_com(f3), 0);
+    }
 }
 
 /// A queue stands at `wait`, which memory does not meet now ([`late`]):
@@ -6784,85 +6873,11 @@ static LAND_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomi
 /// once; it is the only thread that takes from it, so nothing is given
 /// back twice. No one waits for the list to drain: the count of lists in
 /// the air ([`LATE_MOST`]) leaves landed lists out. It never ends; the
-/// process ends it.
-type AvSetMmThreadCharacteristicsWFn =
-    unsafe extern "system" fn(*const u16, *mut u32) -> *mut std::ffi::c_void;
-type AvRevertMmThreadCharacteristicsFn =
-    unsafe extern "system" fn(*mut std::ffi::c_void) -> i32;
-
-struct AvrtFns {
-    set: AvSetMmThreadCharacteristicsWFn,
-    revert: AvRevertMmThreadCharacteristicsFn,
-}
-
-/// Dynamically resolves `avrt.dll` MMCSS entry points (`LoadLibraryW` +
-/// `GetProcAddress`) so `avrt.dll` never becomes a static PE import.
-fn avrt_fns() -> Option<&'static AvrtFns> {
-    static FNS: OnceLock<Option<AvrtFns>> = OnceLock::new();
-    FNS.get_or_init(|| {
-        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-        use windows::core::s;
-        // SAFETY: `avrt.dll` stays loaded for process lifetime; both symbol
-        // signatures match Win32 MMCSS (`AvSetMmThreadCharacteristicsW` /
-        // `AvRevertMmThreadCharacteristics`).
-        unsafe {
-            let module = LoadLibraryW(w!("avrt.dll")).ok()?;
-            let set_sym = GetProcAddress(module, s!("AvSetMmThreadCharacteristicsW"))?;
-            let revert_sym = GetProcAddress(module, s!("AvRevertMmThreadCharacteristics"))?;
-            Some(AvrtFns {
-                set: std::mem::transmute::<_, AvSetMmThreadCharacteristicsWFn>(set_sym),
-                revert: std::mem::transmute::<_, AvRevertMmThreadCharacteristicsFn>(revert_sym),
-            })
-        }
-    })
-    .as_ref()
-}
-
-/// RAII guard reverting dynamic `"Games"` MMCSS thread registration on drop.
-#[must_use]
-struct MmcssGuard {
-    task_handle: Option<*mut std::ffi::c_void>,
-}
-
-impl Drop for MmcssGuard {
-    fn drop(&mut self) {
-        if let (Some(handle), Some(fns)) = (self.task_handle.take(), avrt_fns()) {
-            // SAFETY: `handle` came from `AvSetMmThreadCharacteristicsW` on this thread.
-            unsafe {
-                let _ = (fns.revert)(handle);
-            }
-        }
-    }
-}
-
-/// Elevates the current worker thread via dynamic `avrt.dll` MMCSS `"Games"`
-/// when natively available, falling back to `THREAD_PRIORITY_ABOVE_NORMAL`.
-fn boost_mmcss_games() -> MmcssGuard {
-    use windows::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
-    };
-    if !on_wine()
-        && let Some(fns) = avrt_fns()
-    {
-        let mut task_index = 0u32;
-        // SAFETY: `w!("Games")` is null-terminated UTF-16 and `task_index` is valid.
-        let handle = unsafe { (fns.set)(w!("Games").as_ptr(), &mut task_index) };
-        if !handle.is_null() {
-            return MmcssGuard {
-                task_handle: Some(handle),
-            };
-        }
-    }
-    // SAFETY: valid pseudo-handle to the current thread.
-    unsafe {
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-    }
-    MmcssGuard { task_handle: None }
-}
-
+/// process ends it. Stays at default normal priority so it never causes
+/// priority-inversion stalls against title or storage threads holding
+/// shared locks.
 fn lander() {
     frame_thread();
-    let _mmcss = boost_mmcss_games();
     loop {
         let landed = {
             let mut line = line();
@@ -6973,7 +6988,6 @@ struct RelayFetch {
 /// [`late_helper`].
 fn relay_worker() {
     frame_thread();
-    let _mmcss = boost_mmcss_games();
     let Some(host) = host() else {
         return;
     };
@@ -9845,7 +9859,7 @@ impl Host {
                     landed.push((flight.lists, flight.order));
                 }
                 Late::Write(at, what, bytes, _) => what.write(at as *mut u8, bytes),
-                Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
+                Late::Signal(fence, value) => settle_late_signal(fence, value),
             }
         }
         if last > 0 {

@@ -3105,7 +3105,7 @@ fn eval_flight_buttons(cfg: &Bindings, keys: &[KeyState], mb: u32, direct_active
 /// The pilot's-seat keys on the pad the title's aircraft read (RT / LT
 /// throttle or climb / descend, X / B yaw, the left stick pitch and roll, RB
 /// fire, L3 the landing gear). Move keys that are not flight keys still move
-/// the left stick; LMB / RMB stay RT / LT.
+/// the left stick; LMB / RMB stay RT / LT unless claimed by a flight binding.
 #[allow(clippy::too_many_arguments)]
 fn apply_flight_overrides(
     cfg: &Bindings,
@@ -3144,6 +3144,40 @@ fn apply_flight_overrides(
 /// Of a key axis and a mouse axis, the one pushed further.
 fn stronger(key: f32, mouse: f32) -> f32 {
     if mouse.abs() > key.abs() { mouse } else { key }
+}
+
+/// Evaluates a trigger (`LT` or `RT`) from its configured bind and its hard
+/// mouse-button fallback (`MB_RIGHT` / `MB_LEFT`). Rebinding the trigger to a
+/// mouse button frees the hard mouse button; in the pilot's seat, any key or
+/// mouse button claimed by `flight` (e.g. `flight_fire = Mouse1`) is suppressed
+/// here so it does not bleed into throttle/brake.
+fn trigger_for_seat(
+    keys: &[KeyState],
+    mb: u32,
+    vk: u8,
+    hard_bit: u32,
+    hard_vk: u8,
+    flying: bool,
+    flight: &FlightBinds,
+) -> f32 {
+    let bound = !(flying && flight.claims(vk)) && bound_vk_held(keys, mb, vk);
+    let hard = !is_mouse_vk(vk) && !(flying && flight.claims(hard_vk)) && mb & hard_bit != 0;
+    if bound || hard { 1.0 } else { 0.0 }
+}
+
+/// Keyboard arrow-style fallback for the right stick (`I/J/K/L`), normalized
+/// to the unit circle. While flying, any of `I/J/K/L` claimed by a pilot-seat
+/// flight bind (e.g. `flight_pitch_down = I`) is excluded so aircraft controls
+/// do not spin the camera.
+fn ijkl_right_stick(keys: &[KeyState], flying: bool, flight: &FlightBinds) -> (f32, f32) {
+    let axis = |vk: u8| -> f32 {
+        if !(flying && flight.claims(vk)) && key_held(keys, vk) {
+            1.0
+        } else {
+            0.0
+        }
+    };
+    normalize_unit_circle(axis(b'L') - axis(b'J'), axis(b'I') - axis(b'K'))
 }
 
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
@@ -3218,17 +3252,12 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 
     // Triggers: a mouse-button bind (e.g. `rt = Mouse4`) is read from the
     // mouse buttons; the hard LMB/RMB claims only stand while that trigger
-    // is not itself bound to a mouse button, so rebinding a trigger frees
-    // the mouse button it used to own.
-    let bound_trigger = |vk: u8, hard_bit: u32| -> f32 {
-        if bound_vk_held(keys, mb, vk) || (!is_mouse_vk(vk) && mb & hard_bit != 0) {
-            1.0
-        } else {
-            0.0
-        }
-    };
-    let mut left_trigger = bound_trigger(cfg.left_trigger_vk, MB_RIGHT);
-    let mut right_trigger = bound_trigger(cfg.right_trigger_vk, MB_LEFT);
+    // is not itself bound to a mouse button and, in the pilot's seat, while no
+    // flight binding (e.g. `flight_fire = Mouse1`) claims that key or button.
+    let mut left_trigger =
+        trigger_for_seat(keys, mb, cfg.left_trigger_vk, MB_RIGHT, 0x02, flying, &cfg.flight);
+    let mut right_trigger =
+        trigger_for_seat(keys, mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
     let mut left_y = on(cfg.move_up) - on(cfg.move_down);
     let mut left_x = on(cfg.move_right) - on(cfg.move_left);
     if driving {
@@ -3321,7 +3350,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // Keyboard arrow-style fallback for right stick (I/J/K/L) normalized to unit circle
     // so diagonal minigame sweeps stay circular instead of sqrt(2) corners.
     if rx == 0.0 && ry == 0.0 {
-        (rx, ry) = normalize_unit_circle(on(b'L') - on(b'J'), on(b'I') - on(b'K'));
+        (rx, ry) = ijkl_right_stick(keys, flying, &cfg.flight);
     }
 
     if !driving && !flying && cfg.walk_vks.iter().any(|&vk| bound_vk_held(keys, mb, vk)) {
@@ -5032,5 +5061,36 @@ mod tests {
             MockOsGuard::take_ops(),
             vec![MockOsOp::Unclip, MockOsOp::ShowCursor]
         );
+    }
+
+    #[test]
+    fn flight_claimed_mouse_trigger_and_ijkl_do_not_bleed_into_throttle_or_camera() {
+        let map = parse_ini_text(
+            "flight_throttle_up = W\n\
+             flight_pitch_down = I\n\
+             flight_pitch_up = K\n\
+             flight_roll_left = A, J\n\
+             flight_roll_right = D, L\n\
+             flight_yaw_left = X\n\
+             flight_fire = SPACE, MOUSE1\n",
+        );
+        let cfg = build_bindings(&map);
+
+        // On foot: LMB still drives RT via the hard fallback, and shoot_key (X) drives RT.
+        assert_eq!(trigger_for_seat(&[], MB_LEFT, cfg.right_trigger_vk, MB_LEFT, 0x01, false, &cfg.flight), 1.0);
+        assert_eq!(trigger_for_seat(&[ks(b'X')], 0, cfg.right_trigger_vk, MB_LEFT, 0x01, false, &cfg.flight), 1.0);
+
+        // Flying: LMB claimed by flight_fire and X claimed by flight_yaw_left do not bleed into RT,
+        // while unclaimed RMB still drives LT.
+        assert_eq!(trigger_for_seat(&[], MB_LEFT, cfg.right_trigger_vk, MB_LEFT, 0x01, true, &cfg.flight), 0.0);
+        assert_eq!(trigger_for_seat(&[ks(b'X')], 0, cfg.right_trigger_vk, MB_LEFT, 0x01, true, &cfg.flight), 0.0);
+        assert_eq!(trigger_for_seat(&[], MB_RIGHT, cfg.left_trigger_vk, MB_RIGHT, 0x02, true, &cfg.flight), 1.0);
+
+        // I/J/K/L drive the right-stick fallback on foot, but not while claimed by flight keys.
+        assert_eq!(ijkl_right_stick(&[ks(b'I')], false, &cfg.flight), (0.0, 1.0));
+        assert_eq!(ijkl_right_stick(&[ks(b'I')], true, &cfg.flight), (0.0, 0.0));
+        assert_eq!(ijkl_right_stick(&[ks(b'J')], true, &cfg.flight), (0.0, 0.0));
+        assert_eq!(ijkl_right_stick(&[ks(b'K')], true, &cfg.flight), (0.0, 0.0));
+        assert_eq!(ijkl_right_stick(&[ks(b'L')], true, &cfg.flight), (0.0, 0.0));
     }
 }

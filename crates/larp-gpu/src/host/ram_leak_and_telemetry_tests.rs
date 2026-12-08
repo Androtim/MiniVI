@@ -140,20 +140,6 @@ fn parse_present_wait_accepts_opt_in_modes_and_defaults_off() {
 }
 
 #[test]
-fn boost_mmcss_games_runs_cleanly_and_drops_guard_on_worker_thread() {
-    let joined = std::thread::spawn(|| {
-        let guard = super::boost_mmcss_games();
-        if !super::on_wine() {
-            // On desktop Windows, avrt.dll exports resolve dynamically without static PE imports.
-            assert!(super::avrt_fns().is_some());
-        }
-        drop(guard);
-    })
-    .join();
-    assert!(joined.is_ok());
-}
-
-#[test]
 fn is_pre_ada_nvidia_adapter_identifies_turing_and_ampere_only() {
     for (device_id, name) in [
         (0x1e04, "NVIDIA GeForce RTX 2080 Ti"),

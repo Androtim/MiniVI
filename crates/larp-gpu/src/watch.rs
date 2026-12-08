@@ -1061,6 +1061,42 @@ fn block_stripe(block: usize) -> usize {
     (block / STRIPE_BLOCKS) & (BLOCK_STRIPES - 1)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackoffAction {
+    Spin,
+    Yield,
+    Sleep(std::time::Duration),
+}
+
+const BACKOFF_SPIN_LIMIT: u32 = 64;
+const BACKOFF_YIELD_LIMIT: u32 = 256;
+const BACKOFF_SLEEP: std::time::Duration = std::time::Duration::from_micros(50);
+
+/// Picks the next wait backoff action: spin up to 64 steps, yield up to 256
+/// steps, then sleep 50 us per step to prevent CPU-saturation livelock.
+fn backoff_action(step: u32) -> BackoffAction {
+    if step < BACKOFF_SPIN_LIMIT {
+        BackoffAction::Spin
+    } else if step < BACKOFF_SPIN_LIMIT + BACKOFF_YIELD_LIMIT {
+        BackoffAction::Yield
+    } else {
+        BackoffAction::Sleep(BACKOFF_SLEEP)
+    }
+}
+
+/// Waits until `ready()` becomes `true` using [`backoff_action`].
+fn wait_until(mut ready: impl FnMut() -> bool) {
+    let mut step = 0u32;
+    while !ready() {
+        match backoff_action(step) {
+            BackoffAction::Spin => std::hint::spin_loop(),
+            BackoffAction::Yield => std::thread::yield_now(),
+            BackoffAction::Sleep(d) => std::thread::sleep(d),
+        }
+        step = step.saturating_add(1);
+    }
+}
+
 /// Waits until all off-lock `VirtualProtect(PAGE_READWRITE)` calls in flight
 /// on stripes overlapping `[from, to)` blocks have finished.
 fn wait_off_lock_open_range(from: usize, to: usize) {
@@ -1071,17 +1107,13 @@ fn wait_off_lock_open_range(from: usize, to: usize) {
     let s1 = (to - 1) / STRIPE_BLOCKS;
     if s1 - s0 + 1 >= BLOCK_STRIPES {
         for slot in &OFF_LOCK_OPEN {
-            while slot.load(Ordering::Acquire) != 0 {
-                std::hint::spin_loop();
-            }
+            wait_until(|| slot.load(Ordering::Acquire) == 0);
         }
         return;
     }
     for s in s0..=s1 {
         let slot = &OFF_LOCK_OPEN[s & (BLOCK_STRIPES - 1)];
-        while slot.load(Ordering::Acquire) != 0 {
-            std::hint::spin_loop();
-        }
+        wait_until(|| slot.load(Ordering::Acquire) == 0);
     }
 }
 
@@ -1483,9 +1515,7 @@ fn pending_journal_notes_zero(first_page: usize, last_page: usize) -> bool {
 }
 
 fn wait_pending_journal_notes(first_page: usize, last_page: usize) {
-    while !pending_journal_notes_zero(first_page, last_page) {
-        std::hint::spin_loop();
-    }
+    wait_until(|| pending_journal_notes_zero(first_page, last_page));
 }
 
 fn publish_clean(first: usize, last: usize) {
@@ -3658,5 +3688,35 @@ mod watch_tests {
         h_prot.join().expect("protect thread panicked");
         assert!(p_done.load(Ordering::Acquire));
         assert!(!writable(view.base) && accessible(view.base, false));
+    }
+
+    #[test]
+    fn wait_backoff_transitions_from_spin_to_yield_to_sleep() {
+        assert_eq!(backoff_action(0), BackoffAction::Spin);
+        assert_eq!(backoff_action(BACKOFF_SPIN_LIMIT - 1), BackoffAction::Spin);
+        assert_eq!(backoff_action(BACKOFF_SPIN_LIMIT), BackoffAction::Yield);
+        assert_eq!(
+            backoff_action(BACKOFF_SPIN_LIMIT + BACKOFF_YIELD_LIMIT - 1),
+            BackoffAction::Yield
+        );
+        assert_eq!(
+            backoff_action(BACKOFF_SPIN_LIMIT + BACKOFF_YIELD_LIMIT),
+            BackoffAction::Sleep(BACKOFF_SLEEP)
+        );
+        assert_eq!(backoff_action(u32::MAX), BackoffAction::Sleep(BACKOFF_SLEEP));
+
+        let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ready_t = Arc::clone(&ready);
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            ready_t.store(true, Ordering::Release);
+        });
+        let mut polls = 0u32;
+        wait_until(|| {
+            polls += 1;
+            ready.load(Ordering::Acquire)
+        });
+        h.join().expect("backoff helper thread panicked");
+        assert!(polls >= 1);
     }
 }

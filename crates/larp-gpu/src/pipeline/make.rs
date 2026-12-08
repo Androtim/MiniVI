@@ -529,8 +529,9 @@ const USED_MIN_AVAILABLE_RAM: u64 = 2 << 30;
 const QUAD_MIN_COMMIT_HEADROOM: u64 = 4 << 30;
 const QUAD_COMMIT_CHECK_STRIDE: u64 = 64;
 static QUAD_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
-/// Set for the rest of the launch once the card's memory was seen at its
-/// target while used pipelines or quad mask variants were being kept.
+/// Set while the card's memory is at or above its target (with hysteresis
+/// below target before clearing) so used pipelines and quad mask variants pause
+/// during pressure spikes and resume once VRAM headroom recovers.
 static DRAWN_VRAM_LOW: AtomicBool = AtomicBool::new(false);
 
 fn refresh_quad_commit_guard() {
@@ -561,28 +562,55 @@ fn drawn_vram_guard_trips(figures: Option<crate::cardmem::Figures>) -> bool {
     figures.is_some_and(|f| f.budget != 0 && drawn_vram_pressure(f.used, f.target()))
 }
 
+/// Maximum hysteresis band below [`crate::cardmem::Figures::target`] required
+/// before clearing [`DRAWN_VRAM_LOW`] after a transient VRAM spike.
+const DRAWN_VRAM_RECOVERY_MAX: u64 = 256 << 20;
+
+/// Advances [`DRAWN_VRAM_LOW`] from `was_low` given the latest card memory
+/// sample: trips at `target` and recovers cleanly once usage drops at least
+/// `(budget / 32).min(256 MiB)` below `target`.
+fn drawn_vram_guard_next(was_low: bool, figures: Option<crate::cardmem::Figures>) -> bool {
+    if !was_low {
+        return drawn_vram_guard_trips(figures);
+    }
+    let Some(f) = figures.filter(|f| f.budget != 0) else {
+        return true;
+    };
+    let margin = (f.budget / 32).min(DRAWN_VRAM_RECOVERY_MAX);
+    f.used >= f.target().saturating_sub(margin)
+}
+
 /// Samples card memory (`crate::cardmem::figures`, held per frame and at most
 /// 50 ms while none begins): never per pipeline nor under [`QUEUE`], only at
-/// startup, every [`QUAD_COMMIT_CHECK_STRIDE`] kept pipelines, and from the
-/// progress thread while a batch is being made.
+/// startup, every [`QUAD_COMMIT_CHECK_STRIDE`] kept pipelines, during recovery
+/// re-checks under pressure, and from the progress thread while a batch runs.
 fn refresh_drawn_vram_guard() {
     static WARNED: AtomicBool = AtomicBool::new(false);
+    static RECOVERED: AtomicBool = AtomicBool::new(false);
     static UNKNOWN_WARNED: AtomicBool = AtomicBool::new(false);
-    if DRAWN_VRAM_LOW.load(Ordering::Relaxed) {
-        return;
-    }
+    let was_low = DRAWN_VRAM_LOW.load(Ordering::Relaxed);
     let figures = crate::cardmem::figures();
     match figures.filter(|f| f.budget != 0) {
         Some(f) => {
-            if drawn_vram_guard_trips(Some(f)) {
-                DRAWN_VRAM_LOW.store(true, Ordering::Relaxed);
-                if !WARNED.swap(true, Ordering::Relaxed) {
-                    tracing::warn!(
+            let now_low = drawn_vram_guard_next(was_low, Some(f));
+            if now_low != was_low {
+                DRAWN_VRAM_LOW.store(now_low, Ordering::Relaxed);
+                if now_low {
+                    if !WARNED.swap(true, Ordering::Relaxed) {
+                        tracing::warn!(
+                            used_mib = f.used >> 20,
+                            budget_mib = f.budget >> 20,
+                            target_mib = f.target() >> 20,
+                            held = KEPT_USED_RESIDENT.load(Ordering::Relaxed),
+                            "pipelines: the card's memory reached the layer's target; pausing used-pipeline and quad mask variant retention until headroom recovers (those held stay)"
+                        );
+                    }
+                } else if !RECOVERED.swap(true, Ordering::Relaxed) {
+                    tracing::info!(
                         used_mib = f.used >> 20,
                         budget_mib = f.budget >> 20,
                         target_mib = f.target() >> 20,
-                        held = KEPT_USED_RESIDENT.load(Ordering::Relaxed),
-                        "pipelines: the card's memory reached the layer's target; pausing used-pipeline and quad mask variant retention for the rest of this launch (those held stay)"
+                        "pipelines: card memory headroom recovered; resuming used-pipeline and quad mask variant retention"
                     );
                 }
             }
@@ -605,10 +633,17 @@ fn refresh_drawn_guards() {
 }
 
 /// Samples both memory guards once at startup before any residency decision
-/// reads them. Must not be called under [`QUEUE`].
+/// reads them, and periodically re-samples VRAM headroom while paused. Must not
+/// be called under [`QUEUE`].
 fn ensure_drawn_guards_sampled() {
     static SAMPLED: std::sync::Once = std::sync::Once::new();
+    static RECHECK_TICKS: AtomicU64 = AtomicU64::new(0);
     SAMPLED.call_once(refresh_drawn_guards);
+    if DRAWN_VRAM_LOW.load(Ordering::Relaxed)
+        && RECHECK_TICKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(16)
+    {
+        refresh_drawn_vram_guard();
+    }
 }
 
 /// `LARP_DRAWN_PIPELINE_LIMIT`: how many previously-used graphics pipelines
@@ -2414,10 +2449,11 @@ fn worker_counts(logical: usize, total_phys_bytes: Option<u64>, explicit: Option
     worker_counts_for(logical, total_phys_bytes, explicit, false)
 }
 
-/// In-world concurrent compile worker cap (`(logical / 8).clamp(1, 2)`), keeping
-/// background compiles from saturating cores or contending on driver device locks.
+/// In-world concurrent compile worker cap (`(logical / 6).clamp(1, 3)`), keeping
+/// 6-core/12-thread CPUs from bottlenecking on 1 async PSO worker while avoiding
+/// core saturation or driver device-lock contention.
 fn in_world_worker_cap(logical: usize) -> usize {
-    (logical / 8).clamp(1, 2)
+    (logical / 6).clamp(1, 3)
 }
 
 fn worker_count() -> (usize, usize, usize) {
@@ -3026,9 +3062,12 @@ mod tests {
     fn in_world_worker_cap_bounds_concurrent_compiles() {
         assert_eq!(in_world_worker_cap(4), 1);
         assert_eq!(in_world_worker_cap(8), 1);
+        assert_eq!(in_world_worker_cap(11), 1);
+        assert_eq!(in_world_worker_cap(12), 2);
         assert_eq!(in_world_worker_cap(16), 2);
-        assert_eq!(in_world_worker_cap(32), 2);
-        assert_eq!(in_world_worker_cap(64), 2);
+        assert_eq!(in_world_worker_cap(18), 3);
+        assert_eq!(in_world_worker_cap(32), 3);
+        assert_eq!(in_world_worker_cap(64), 3);
     }
 
     #[test]
@@ -3634,6 +3673,24 @@ mod tests {
         assert!(!drawn_vram_guard_trips(Some(crate::cardmem::Figures { budget: 0, system: 0, used: 0 })));
         let small = crate::cardmem::Figures { budget: 2 << 30, system: 2 << 30, used: 0 };
         assert_eq!(small.target(), (2u64 << 30) - (256 << 20));
+    }
+
+    #[test]
+    fn drawn_vram_guard_recovers_with_hysteresis_after_transient_spike() {
+        let f = crate::cardmem::Figures { budget: 8 << 30, system: 8 << 30, used: 0 };
+        let target = f.target();
+        let margin = (f.budget / 32).min(DRAWN_VRAM_RECOVERY_MAX);
+        assert_eq!(margin, 256 << 20);
+
+        // Trips at target.
+        assert!(!drawn_vram_guard_next(false, Some(crate::cardmem::Figures { used: target - 1, ..f })));
+        assert!(drawn_vram_guard_next(false, Some(crate::cardmem::Figures { used: target, ..f })));
+
+        // Stays latched inside the hysteresis band, then clears once headroom returns.
+        assert!(drawn_vram_guard_next(true, Some(crate::cardmem::Figures { used: target - 1, ..f })));
+        assert!(drawn_vram_guard_next(true, Some(crate::cardmem::Figures { used: target - margin, ..f })));
+        assert!(!drawn_vram_guard_next(true, Some(crate::cardmem::Figures { used: target - margin - 1, ..f })));
+        assert!(drawn_vram_guard_next(true, None));
     }
 
     #[test]

@@ -456,14 +456,16 @@ const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_PROC_NOT_FOUND: u32 = 127;
 const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
 
+const DEFAULT_TITLE_PRIORITY_MAX: i32 = 1;
+
 fn parse_title_priority_max(raw: Option<&str>) -> Option<i32> {
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Some(0);
+        return Some(DEFAULT_TITLE_PRIORITY_MAX);
     };
     if matches!(s.to_ascii_lowercase().as_str(), "off" | "none") {
         return None;
     }
-    Some(s.parse::<i32>().unwrap_or(0).clamp(-1, 2))
+    Some(s.parse::<i32>().unwrap_or(DEFAULT_TITLE_PRIORITY_MAX).clamp(-1, 2))
 }
 
 fn title_priority_max() -> Option<i32> {
@@ -482,7 +484,7 @@ fn clamped_title_priority(asked: i32, max: Option<i32>) -> i32 {
 }
 
 /// Clamps title-requested `SetThreadPriority` calls according to
-/// `LARP_TITLE_PRIORITY_MAX` (`-1..=2`, default `0`, `"off"`/`"none"` disables),
+/// `LARP_TITLE_PRIORITY_MAX` (`-1..=2`, default `1`, `"off"`/`"none"` disables),
 /// while explicitly preserving `THREAD_PRIORITY_TIME_CRITICAL` (15).
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     let given = clamped_title_priority(priority, title_priority_max());
@@ -693,28 +695,31 @@ mod tests {
 
     #[test]
     fn title_priority_max_parses_default_clamp_and_escape_hatch() {
-        assert_eq!(parse_title_priority_max(None), Some(0));
-        assert_eq!(parse_title_priority_max(Some("")), Some(0));
+        assert_eq!(parse_title_priority_max(None), Some(1));
+        assert_eq!(parse_title_priority_max(Some("")), Some(1));
         assert_eq!(parse_title_priority_max(Some("-1")), Some(-1));
         assert_eq!(parse_title_priority_max(Some("-5")), Some(-1));
+        assert_eq!(parse_title_priority_max(Some("0")), Some(0));
         assert_eq!(parse_title_priority_max(Some("1")), Some(1));
         assert_eq!(parse_title_priority_max(Some("2")), Some(2));
         assert_eq!(parse_title_priority_max(Some("9")), Some(2));
         assert_eq!(parse_title_priority_max(Some("off")), None);
         assert_eq!(parse_title_priority_max(Some(" NONE ")), None);
-        assert_eq!(parse_title_priority_max(Some("invalid")), Some(0));
+        assert_eq!(parse_title_priority_max(Some("invalid")), Some(1));
     }
 
     #[test]
     fn clamped_title_priority_caps_high_values_but_preserves_time_critical() {
+        assert_eq!(clamped_title_priority(2, Some(1)), 1);
+        assert_eq!(clamped_title_priority(1, Some(1)), 1);
+        assert_eq!(clamped_title_priority(0, Some(1)), 0);
+        assert_eq!(clamped_title_priority(-1, Some(1)), -1);
         assert_eq!(clamped_title_priority(2, Some(0)), 0);
         assert_eq!(clamped_title_priority(1, Some(0)), 0);
-        assert_eq!(clamped_title_priority(0, Some(0)), 0);
-        assert_eq!(clamped_title_priority(-1, Some(0)), -1);
         assert_eq!(clamped_title_priority(2, Some(-1)), -1);
-        assert_eq!(clamped_title_priority(2, Some(1)), 1);
         assert_eq!(clamped_title_priority(THREAD_PRIORITY_TIME_CRITICAL, Some(-1)), 15);
         assert_eq!(clamped_title_priority(THREAD_PRIORITY_TIME_CRITICAL, Some(0)), 15);
+        assert_eq!(clamped_title_priority(THREAD_PRIORITY_TIME_CRITICAL, Some(1)), 15);
         assert_eq!(clamped_title_priority(2, None), 2);
     }
 }
