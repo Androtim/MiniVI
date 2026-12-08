@@ -1,6 +1,6 @@
 # Troubleshooting & Exit Codes
 
-Use this guide to diagnose startup errors, exit codes, and device removals using the session log (`minivi-play-*.log`, printed as `Log: <path>` on startup) and `<data_dir>\<TitleId>\crashes.log`.
+Use this guide to diagnose startup errors, exit codes, and device removals using the session log (`minixs-play-*.log`, printed as `Log: <path>` on startup) and `<data_dir>\<TitleId>\crashes.log`.
 
 ---
 

@@ -15,7 +15,7 @@ jobs:
           REPLY: |
             Please attach both logs from the run that went wrong so we can investigate without guessing. Paste `%LOCALAPPDATA%` into the File Explorer address bar to find them:
 
-            1. **Play log** in `%LOCALAPPDATA%\victory\logs\`: the newest `minivi-play-*.log` from that run (the console prints its path at startup on the `Log: ...` line).
+            1. **Play log** in `%LOCALAPPDATA%\victory\logs\`: the newest `minixs-play-*.log` from that run (the console prints its path at startup on the `Log: ...` line).
             2. **Crash log**: `%LOCALAPPDATA%\victory\data\<TitleId>\crashes.log` (or `LARP_DATA_DIR`), and if present, the newest `.crash.log` in `temp\`.
 
             Please also include:
@@ -28,7 +28,7 @@ jobs:
             const body = context.payload.issue.body || '';
             // An attached file (GitHub's upload links) or pasted log/telemetry lines count as logs.
             const attached = /https:\/\/github\.com\/(user-attachments\/files|[^\/\s]+\/[^\/\s]+\/files)\//.test(body);
-            const pasted = /victory_gpu::|victory_hle::|victory[-_]shader|larp_gpu::|larp_hle::|larp[-_]shader|minivi-play|unhandled exception|crashes\.log:|DXGI_ERROR_DEVICE|\bDRED\b|\bF3\b[^\n]{0,40}\b(FPS|VRAM)\b|\b(INFO|WARN|ERROR)\s+(victory|larp)|\.(dll|exe)\+0x[0-9a-f]+|\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d/i.test(body);
+            const pasted = /victory_gpu::|victory_hle::|victory[-_]shader|larp_gpu::|larp_hle::|larp[-_]shader|minixs-play|minivi-play|unhandled exception|crashes\.log:|DXGI_ERROR_DEVICE|\bDRED\b|\bF3\b[^\n]{0,40}\b(FPS|VRAM)\b|\b(INFO|WARN|ERROR)\s+(victory|larp)|\.(dll|exe)\+0x[0-9a-f]+|\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d/i.test(body);
             if (attached || pasted) return;
             await github.rest.issues.createComment({
               owner: context.repo.owner, repo: context.repo.repo,
