@@ -254,10 +254,11 @@ struct RunOptions<'a> {
     title_args: &'a [String],
 }
 
-fn resolve_run_auto_stream_budget<F>(
+fn resolve_run_auto_stream_budget_res<F>(
     auto_vram: bool,
     execute: bool,
     hw_rt_enabled: bool,
+    pixels: Option<u64>,
     stream_budget: Option<u64>,
     adapter_spec: Option<&str>,
     query_vram: F,
@@ -274,7 +275,7 @@ where
     if vram_bytes > play::VRAM_TIER_12GB_MAX_BYTES {
         return (None, None);
     }
-    let budget = play::auto_stream_budget_for_vram_rt(vram_bytes, hw_rt_enabled);
+    let budget = play::auto_stream_budget_for_vram_rt_res(vram_bytes, hw_rt_enabled, pixels);
     let note = budget.map(|mb| {
         let vram_gib = vram_bytes as f64 / ((1u64 << 30) as f64);
         let rt_label = if hw_rt_enabled { "RT on" } else { "RT off" };
@@ -283,6 +284,29 @@ where
         )
     });
     (budget, note)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn resolve_run_auto_stream_budget<F>(
+    auto_vram: bool,
+    execute: bool,
+    hw_rt_enabled: bool,
+    stream_budget: Option<u64>,
+    adapter_spec: Option<&str>,
+    query_vram: F,
+) -> (Option<u64>, Option<String>)
+where
+    F: FnOnce(Option<&str>) -> Option<(String, u64)>,
+{
+    resolve_run_auto_stream_budget_res(
+        auto_vram,
+        execute,
+        hw_rt_enabled,
+        None,
+        stream_budget,
+        adapter_spec,
+        query_vram,
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -367,10 +391,11 @@ fn execute_run(opts: RunOptions<'_>) -> Result<()> {
         .as_deref()
         .map(str::trim)
         != Some("0");
-    let (stream_budget, auto_budget_note) = resolve_run_auto_stream_budget(
+    let (stream_budget, auto_budget_note) = resolve_run_auto_stream_budget_res(
         opts.auto_vram_stream_budget,
         opts.execute,
         hw_rt_enabled,
+        play::env_resolution_pixels(),
         stream_budget,
         adapter_spec,
         play::query_adapter_dedicated_vram,
@@ -715,6 +740,34 @@ mod tests {
             Some(ShaderHeapLog::InfoSet(
                 "NVIDIA shader heap for MiniXS.exe: 2048 MiB".to_owned()
             ))
+        );
+    }
+
+    #[test]
+    fn run_auto_stream_budget_res_scales_4k_and_1440p() {
+        let vram_8gb = |_: Option<&str>| Some(("RTX 4060 Ti 8GB".to_owned(), 8u64 << 30));
+        assert_eq!(
+            resolve_run_auto_stream_budget_res(true, true, true, Some(3840 * 2160), None, None, vram_8gb)
+                .0,
+            Some(1536)
+        );
+        assert_eq!(
+            resolve_run_auto_stream_budget_res(true, true, true, Some(2560 * 1440), None, None, vram_8gb)
+                .0,
+            Some(2048)
+        );
+        assert_eq!(
+            resolve_run_auto_stream_budget_res(true, true, true, Some(1920 * 1080), None, None, vram_8gb)
+                .0,
+            Some(2500)
+        );
+        // Explicit overrides remain untouched even at 4K.
+        assert_eq!(
+            resolve_run_auto_stream_budget_res(true, true, true, Some(3840 * 2160), Some(0), None, |_| {
+                panic!("must preserve explicit uncapped")
+            })
+            .0,
+            Some(0)
         );
     }
 }
