@@ -1403,13 +1403,27 @@ mod tests {
         assert!(!plan.updates.contains_key("LARP_RESOLUTION"));
         assert!(plan.display_res_note.is_none());
 
-        // 8 GB: 2560x1440 plans 2048 MB, 5120x1440 the 1536 MB of `LARP_RESOLUTION=5120x1440`.
-        let vram_8gb = |_: Option<&str>| Some(("Test 8GB".to_owned(), 8 * 1024 * 1024 * 1024));
+        // The automatic budget is the one `LARP_RESOLUTION=5120x1440` gets, not the 16:9 preset's.
+        let vram_8gb = |_: Option<&str>| Some(("Test 8GB".to_owned(), 8u64 << 30));
         let wide =
             build_play_plan_with_probes(&args, &BTreeMap::new(), vram_8gb, || Some((5120, 1440)))
                 .expect("plan");
-        assert_eq!(wide.stream_budget, Some(1536));
+        let TestCmd::Play(set_args) = TestCli::parse_from([
+            "MiniXS",
+            "play",
+            "title.exe",
+            "--set",
+            "LARP_RESOLUTION=5120x1440",
+        ])
+        .cmd;
+        let set = build_play_plan_with_probes(&set_args, &BTreeMap::new(), vram_8gb, || None)
+            .expect("plan");
         assert!(wide.auto_stream_budget);
+        assert_eq!(wide.stream_budget, set.stream_budget);
+        assert_eq!(
+            wide.stream_budget,
+            auto_stream_budget_for_vram_rt_res(8u64 << 30, true, Some(5120 * 1440))
+        );
     }
 
     #[test]
