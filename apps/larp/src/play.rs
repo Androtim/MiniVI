@@ -673,19 +673,38 @@ where
         .map(str::to_owned);
     let res_pixels = resolved_res.as_deref().and_then(parse_resolution_pixels);
 
+    let adapter_spec = updates
+        .get("LARP_ADAPTER")
+        .or_else(|| base_env.get("LARP_ADAPTER"))
+        .cloned();
+    // An explicit budget is kept as given; the card is asked only to say when it is above
+    // the automatic estimate for it (`auto_stream_budget_for_vram_rt_res`).
+    let over_tier_note = |mb: u64, query_vram: F| {
+        let (adapter_name, vram_bytes) = query_vram(adapter_spec.as_deref())?;
+        let est_mb = auto_stream_budget_for_vram_rt_res(vram_bytes, hw_rt_enabled, res_pixels)?;
+        (mb > est_mb).then(|| {
+            let vram_gib = vram_bytes as f64 / ((1u64 << 30) as f64);
+            let rt_label = if hw_rt_enabled { "RT on" } else { "RT off" };
+            format!(
+                "play: explicit stream budget {mb} MB is above the auto estimate ~{est_mb} MB for '{adapter_name}' ({vram_gib:.2} GiB VRAM, {rt_label}): the card's memory may run full; leave the budget unset for the automatic one"
+            )
+        })
+    };
+
     let (stream_budget, auto_stream_budget, vram_preset_note) = if let Some(mb) = args.stream_budget {
         let resolved = (mb > 0).then_some(mb);
         if resolved.is_none() {
             updates.insert("LARP_STREAM_BUDGET".to_owned(), "0".to_owned());
+            (resolved, false, None)
         } else {
             updates.insert("LARP_STREAM_BUDGET".to_owned(), mb.to_string());
+            (resolved, false, over_tier_note(mb, query_vram))
         }
-        (resolved, false, None)
     } else if let Some(raw) = explicit_env_budget {
         match parse_explicit_stream_budget(raw, "LARP_STREAM_BUDGET")? {
             ExplicitStreamBudget::Mb(mb) => {
                 updates.insert("LARP_STREAM_BUDGET".to_owned(), mb.to_string());
-                (Some(mb), false, None)
+                (Some(mb), false, over_tier_note(mb, query_vram))
             }
             ExplicitStreamBudget::Uncapped => {
                 updates.insert("LARP_STREAM_BUDGET".to_owned(), "0".to_owned());
@@ -693,11 +712,7 @@ where
             }
         }
     } else {
-        let adapter_spec = updates
-            .get("LARP_ADAPTER")
-            .or_else(|| base_env.get("LARP_ADAPTER"))
-            .map(String::as_str);
-        match query_vram(adapter_spec) {
+        match query_vram(adapter_spec.as_deref()) {
             Some((adapter_name, vram_bytes)) => {
                 let est_mb = auto_stream_budget_for_vram_rt_res(vram_bytes, hw_rt_enabled, res_pixels);
                 let vram_gib = vram_bytes as f64 / ((1u64 << 30) as f64);
@@ -1839,26 +1854,48 @@ mod tests {
 
     #[test]
     fn explicit_stream_budget_cli_and_env_override_vram_auto_preset() {
-        // Explicit `--stream-budget` wins over a 6 GB GPU and skips VRAM probing.
+        let vram_6gb = |_: Option<&str>| Some(("RTX 2060 6GB".to_owned(), 6u64 << 30));
+        // What the automatic budget would be, as text for the note (RT on, as with no `LARP_HW_RT`).
+        let preset = |vram: u64, pixels: Option<u64>| auto_stream_budget_for_vram_rt_res(vram, true, pixels);
+        let preset_6gb = preset(6u64 << 30, None).expect("6 GB has an automatic budget");
+        let above = preset_6gb + 1000;
+
+        // Explicit `--stream-budget` wins over a 6 GB GPU's preset, with a note that it is above it.
         let mut cli_args = base_args();
-        cli_args.stream_budget = Some(3200);
-        let plan_cli = build_play_plan_with_vram(&cli_args, &BTreeMap::new(), |_| {
-            panic!("query_vram must not suppress explicit --stream-budget");
-        })
-        .expect("cli override plan");
-        assert_eq!(plan_cli.stream_budget, Some(3200));
+        cli_args.stream_budget = Some(above);
+        let plan_cli = build_play_plan_with_vram(&cli_args, &BTreeMap::new(), vram_6gb).expect("cli override plan");
+        assert_eq!(plan_cli.stream_budget, Some(above));
+        assert_eq!(plan_cli.updates.get("LARP_STREAM_BUDGET"), Some(&above.to_string()));
         assert!(!plan_cli.auto_stream_budget);
-        assert!(plan_cli.vram_preset_note.is_none());
+        assert!(plan_cli.vram_preset_note.as_deref().is_some_and(|n| {
+            n.contains(&above.to_string()) && n.contains(&preset_6gb.to_string()) && n.contains("RTX 2060 6GB")
+        }));
 
         // Explicit `LARP_STREAM_BUDGET` wins over auto-preset.
         let mut env = BTreeMap::new();
-        env.insert("LARP_STREAM_BUDGET".to_owned(), "2200".to_owned());
-        let plan_env = build_play_plan_with_vram(&base_args(), &env, |_| {
-            panic!("query_vram must not override LARP_STREAM_BUDGET");
-        })
-        .expect("env override plan");
-        assert_eq!(plan_env.stream_budget, Some(2200));
+        env.insert("LARP_STREAM_BUDGET".to_owned(), above.to_string());
+        let plan_env = build_play_plan_with_vram(&base_args(), &env, vram_6gb).expect("env override plan");
+        assert_eq!(plan_env.stream_budget, Some(above));
         assert!(!plan_env.auto_stream_budget);
+        assert!(plan_env.vram_preset_note.as_deref().is_some_and(|n| n.contains(&preset_6gb.to_string())));
+
+        // At or under the preset, or with no card found: the budget is kept and there is no note.
+        for (mb, vram) in [(preset_6gb, Some(6u64 << 30)), (preset_6gb - 1, Some(6u64 << 30)), (above, None)] {
+            let mut args = base_args();
+            args.stream_budget = Some(mb);
+            let plan = build_play_plan_with_vram(&args, &BTreeMap::new(), |_| vram.map(|v| ("Card".to_owned(), v)))
+                .expect("explicit plan");
+            assert_eq!(plan.stream_budget, Some(mb));
+            assert!(plan.vram_preset_note.is_none(), "{mb} MiB on {vram:?}");
+        }
+
+        // The preset compared against follows the output size: the note names the 4K one.
+        let preset_6gb_4k = preset(6u64 << 30, Some(3840 * 2160)).expect("6 GB at 4K has an automatic budget");
+        let mut args_4k = base_args();
+        args_4k.res = Some("4k".to_owned());
+        args_4k.stream_budget = Some(preset_6gb_4k + 1);
+        let plan_4k = build_play_plan_with_vram(&args_4k, &BTreeMap::new(), vram_6gb).expect("4K explicit plan");
+        assert!(plan_4k.vram_preset_note.as_deref().is_some_and(|n| n.contains(&preset_6gb_4k.to_string())));
 
         // Explicit `LARP_STREAM_BUDGET=0` / `off` / `title` uncaps even on a 6 GB GPU.
         for val in ["off", "title", " Title "] {
@@ -2090,12 +2127,12 @@ mod tests {
             "2500",
         ])
         .cmd;
-        let plan_explicit = build_play_plan_with_vram(&args_explicit, &base, |_| {
-            panic!("explicit --stream-budget must skip VRAM probe")
-        })
-        .expect("explicit plan");
+        // The card is asked only for a note, should 2500 be above its 4K preset.
+        let plan_explicit = build_play_plan_with_vram(&args_explicit, &base, vram_8gb).expect("explicit plan");
         assert_eq!(plan_explicit.stream_budget, Some(2500));
         assert!(!plan_explicit.auto_stream_budget);
+        let preset_8gb_4k = auto_stream_budget_for_vram_rt_res(8u64 << 30, true, Some(3840 * 2160));
+        assert_eq!(plan_explicit.vram_preset_note.is_some(), preset_8gb_4k.is_some_and(|p| 2500 > p));
 
         // Explicit --stream-budget title / LARP_STREAM_BUDGET=0 on 4K -> uncapped (auto=false)
         let TestCmd::Play(args_title) = TestCli::parse_from([
