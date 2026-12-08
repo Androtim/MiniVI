@@ -97,8 +97,9 @@ pub(crate) extern "system" fn set_interval(
         .map(|t| t.load(Ordering::Relaxed))
         .max()
         .unwrap_or(0);
+    let mut guard = clock();
     INTERVAL_US.store(interval.as_micros().max(1) as u64, Ordering::Relaxed);
-    *clock() = Some(Clock {
+    *guard = Some(Clock {
         start: Instant::now(),
         interval,
         first,
