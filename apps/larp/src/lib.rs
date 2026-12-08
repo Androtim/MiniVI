@@ -692,26 +692,26 @@ mod tests {
             .0,
             Some(3000)
         );
-        // `<= 12.5 GiB` selects 3000 (RT on) / 3500 (RT off).
+        // `<= 12.5 GiB` (< 5M px) selects 4096 (RT on) / 4500 (RT off).
         let (budget_12_on, note_12_on) =
             resolve_run_auto_stream_budget(true, true, true, None, None, |_| {
                 Some(("RTX 3080 Ti 12GB".to_owned(), 12u64 << 30))
             });
-        assert_eq!(budget_12_on, Some(3000));
+        assert_eq!(budget_12_on, Some(4096));
         assert!(
             note_12_on
                 .as_deref()
-                .is_some_and(|s| s.contains("--stream-budget 3000") && s.contains("RT on"))
+                .is_some_and(|s| s.contains("--stream-budget 4096") && s.contains("RT on"))
         );
         let (budget_12_off, note_12_off) =
             resolve_run_auto_stream_budget(true, true, false, None, None, |_| {
                 Some(("RTX 3080 Ti 12GB".to_owned(), 12u64 << 30))
             });
-        assert_eq!(budget_12_off, Some(3500));
+        assert_eq!(budget_12_off, Some(4500));
         assert!(
             note_12_off
                 .as_deref()
-                .is_some_and(|s| s.contains("--stream-budget 3500") && s.contains("RT off"))
+                .is_some_and(|s| s.contains("--stream-budget 4500") && s.contains("RT off"))
         );
         // `> 12.5 GiB` leaves `stream_budget` uncapped (`None`).
         assert_eq!(
@@ -746,6 +746,7 @@ mod tests {
     #[test]
     fn run_auto_stream_budget_res_scales_4k_and_1440p() {
         let vram_8gb = |_: Option<&str>| Some(("RTX 4060 Ti 8GB".to_owned(), 8u64 << 30));
+        let vram_12gb = |_: Option<&str>| Some(("RTX 3080 Ti 12GB".to_owned(), 12u64 << 30));
         assert_eq!(
             resolve_run_auto_stream_budget_res(true, true, true, Some(3840 * 2160), None, None, vram_8gb)
                 .0,
@@ -760,6 +761,26 @@ mod tests {
             resolve_run_auto_stream_budget_res(true, true, true, Some(1920 * 1080), None, None, vram_8gb)
                 .0,
             Some(2500)
+        );
+        assert_eq!(
+            resolve_run_auto_stream_budget_res(true, true, true, Some(3840 * 2160), None, None, vram_12gb)
+                .0,
+            Some(3800)
+        );
+        assert_eq!(
+            resolve_run_auto_stream_budget_res(true, true, false, Some(3840 * 2160), None, None, vram_12gb)
+                .0,
+            Some(4096)
+        );
+        assert_eq!(
+            resolve_run_auto_stream_budget_res(true, true, true, Some(2560 * 1440), None, None, vram_12gb)
+                .0,
+            Some(4096)
+        );
+        assert_eq!(
+            resolve_run_auto_stream_budget_res(true, true, false, Some(2560 * 1440), None, None, vram_12gb)
+                .0,
+            Some(4500)
         );
         // Explicit overrides remain untouched even at 4K.
         assert_eq!(
