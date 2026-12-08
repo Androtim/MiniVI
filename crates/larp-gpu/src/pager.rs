@@ -359,6 +359,29 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
 /// multiple of 64 KiB, as the title counts its use (a small page is
 /// refused where the use equals the budget). Only lower: one at or above
 /// the title's leaves the title's.
+/// Upper DXGI cap for an auto-selected stream budget (`2/5` of live DXGI
+/// `process_budget`, 64 KiB-aligned, floored at `1024 MiB`).
+fn dxgi_auto_cap(process_budget: u64) -> u64 {
+    ((process_budget.saturating_mul(2) / 5) & !0xFFFF).max(1024 << 20)
+}
+
+fn resolve_auto_or_asked_target(
+    asked: u64,
+    auto_marked: bool,
+    process_budget: u64,
+    physical: u64,
+) -> u64 {
+    if asked != 0 {
+        if auto_marked && process_budget > 0 {
+            asked.min(dxgi_auto_cap(process_budget))
+        } else {
+            asked
+        }
+    } else {
+        auto_stream_budget(0, process_budget, physical)
+    }
+}
+
 /// Resolves the effective pool budget and source from launch settings, host VRAM,
 /// and the title's own pool budget. Only lowers below `title_own`.
 fn resolve_effective_budget(
@@ -376,7 +399,7 @@ fn resolve_effective_budget(
     if asked == 0 && explicit_uncapped {
         return Some((title_own, BudgetSource::Title));
     }
-    let target = auto_stream_budget(asked, process_budget, physical);
+    let target = resolve_auto_or_asked_target(asked, auto_marked, process_budget, physical);
     if target == 0 || target >= title_own {
         return Some((title_own, BudgetSource::Title));
     }
@@ -432,7 +455,7 @@ fn lower_budget() {
             }
         }
     }
-    let target = auto_stream_budget(asked_raw, process, physical);
+    let target = resolve_auto_or_asked_target(asked_raw, auto_marked, process, physical);
     let is_auto = asked_raw == 0 || auto_marked;
     let source_label = if is_auto { "auto for this card's memory" } else { "--stream-budget" };
     if own == 0 || target == 0 || target >= own {
@@ -456,6 +479,17 @@ fn lower_budget() {
     else {
         return;
     };
+    if auto_marked && asked_raw != 0 && effective < asked_raw {
+        tracing::info!(
+            preset_mb = asked_raw >> 20,
+            clamped_mb = effective >> 20,
+            process_budget_mb = process >> 20,
+            "streamed memory: auto stream budget clamped from {} MB to {} MB for live DXGI process budget ({} MB)",
+            asked_raw >> 20,
+            effective >> 20,
+            process >> 20,
+        );
+    }
     let mut categories = [[0u64; 2]; CATEGORIES];
     for (i, c) in categories.iter_mut().enumerate() {
         let at = (t.categories + i * 8) as *mut u64;
@@ -1502,6 +1536,48 @@ mod tests {
         assert_eq!(
             resolve_effective_budget(0, false, false, 8 * GIB, 8 * GIB, 0),
             None
+        );
+    }
+
+    #[test]
+    fn auto_budget_clamps_to_live_dxgi_process_budget_while_explicit_stays_exact() {
+        const GIB: u64 = 1 << 30;
+        let title_own = 4800 * MIB;
+
+        // 8 GB card, 1080p auto tier (2500 MiB) with 6535 MiB DXGI budget: 6535 * 2/5 = 2614 MiB -> keeps full 2500 MiB.
+        assert_eq!(
+            resolve_effective_budget(2500 * MIB, false, true, 6535 * MIB, 8 * GIB, title_own),
+            Some((2500 * MIB, BudgetSource::Auto))
+        );
+
+        // 8 GB card, 4K auto tier (1536 MiB) with 6535 MiB DXGI budget -> stays 1536 MiB (auto).
+        assert_eq!(
+            resolve_effective_budget(1536 * MIB, false, true, 6535 * MIB, 8 * GIB, title_own),
+            Some((1536 * MIB, BudgetSource::Auto))
+        );
+
+        // Heavily-shared 8 GB card with 5000 MiB DXGI budget: 5000 * 2/5 = 2000 MiB -> clamps 2500 MiB down to 2000 MiB.
+        assert_eq!(
+            resolve_effective_budget(2500 * MIB, false, true, 5000 * MIB, 8 * GIB, title_own),
+            Some((2000 * MIB, BudgetSource::Auto))
+        );
+
+        // Extreme DXGI sharing floors auto cap at 1024 MiB (`>= 1024 MiB`).
+        assert_eq!(
+            resolve_effective_budget(1536 * MIB, false, true, 2000 * MIB, 8 * GIB, title_own),
+            Some((1024 * MIB, BudgetSource::Auto))
+        );
+
+        // Zero/unknown DXGI process_budget preserves the supplied auto tier untouched.
+        assert_eq!(
+            resolve_effective_budget(2500 * MIB, false, true, 0, 8 * GIB, title_own),
+            Some((2500 * MIB, BudgetSource::Auto))
+        );
+
+        // Explicit `--stream-budget` (`auto_marked = false`) is NEVER clamped by DXGI `process_budget`.
+        assert_eq!(
+            resolve_effective_budget(2500 * MIB, false, false, 5000 * MIB, 8 * GIB, title_own),
+            Some((2500 * MIB, BudgetSource::Set))
         );
     }
 

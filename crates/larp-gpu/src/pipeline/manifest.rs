@@ -50,7 +50,7 @@ const MAX_MANIFEST_BYTES: u64 = 64 << 20;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 17] = [
+const RUNTIME_ONLY: [&str; 18] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -67,6 +67,7 @@ const RUNTIME_ONLY: [&str; 17] = [
     "LARP_SCREENSHOT_DIR",
     "LARP_TRACY_FINE",
     "LARP_TRACY_WAIT",
+    "LARP_DYNAMIC_VRAM",
     "LARP_WARM_MANIFEST",
 ];
 /// Nor do those with these prefixes.
@@ -690,7 +691,7 @@ mod tests {
             "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_DRAWN_PIPELINE_LIMIT",
             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
             "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_CAPTURE", "LARP_CAPTURE_FRAMES", "LARP_CAPTURE_WORLD",
-            "LARP_SCREENSHOT_DIR", "LARP_TRACY_FINE", "LARP_TRACY_WAIT",
+            "LARP_SCREENSHOT_DIR", "LARP_TRACY_FINE", "LARP_TRACY_WAIT", "LARP_DYNAMIC_VRAM",
             "LARP_WARM_MANIFEST", "larp_log", "PATH", "LARPX", "LARP_SHADER_REPLACE",
             "LARP_NVIDIA_SHADOW_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "LARP_CAPTUREX",
             "Larp_Pipeline_Blobs",
@@ -718,6 +719,7 @@ mod tests {
             ("LARP_TRACY_FINE", "1"),
             ("LARP_TRACY_WAIT", "10"),
             ("LARP_SCREENSHOT_DIR", "D:\\Shots"),
+            ("LARP_DYNAMIC_VRAM", "0"),
         ] {
             let mut recording = base.clone();
             recording

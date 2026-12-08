@@ -70,30 +70,77 @@ pub const VRAM_TIER_8GB_MAX_BYTES: u64 = (8 * 1024 + 512) << 20;
 pub const VRAM_TIER_10GB_MAX_BYTES: u64 = (10 * 1024 + 512) << 20;
 /// 12.5 GiB threshold covering 12 GB VRAM GPUs.
 pub const VRAM_TIER_12GB_MAX_BYTES: u64 = (12 * 1024 + 512) << 20;
+const RES_PIXELS_4K: u64 = 5_000_000;
+const RES_PIXELS_1440P: u64 = 3_000_000;
+const STREAM_BUDGET_6GB_4K_MB: u64 = 1024;
+const STREAM_BUDGET_6GB_1440P_MB: u64 = 1280;
 const STREAM_BUDGET_6GB_MB: u64 = 1536;
+const STREAM_BUDGET_8GB_4K_MB: u64 = 1536;
+const STREAM_BUDGET_8GB_1440P_MB: u64 = 2048;
 const STREAM_BUDGET_8GB_MB: u64 = 2500;
+const STREAM_BUDGET_10GB_4K_MB: u64 = 2304;
 const STREAM_BUDGET_10GB_RT_ON_MB: u64 = 2600;
 const STREAM_BUDGET_10GB_RT_OFF_MB: u64 = 3000;
 const STREAM_BUDGET_12GB_RT_ON_MB: u64 = 3000;
 const STREAM_BUDGET_12GB_RT_OFF_MB: u64 = 3500;
 
-/// Selects the automatic stream-budget cap (in MiB) from dedicated adapter VRAM
-/// and whether hardware ray tracing (`LARP_HW_RT != 0`) is enabled:
-/// - `<= 6.5 GiB`: `Some(1536)` (RT On & Off — safe streaming floor)
-/// - `<= 8.5 GiB`: `Some(2500)` (RT On & Off)
-/// - `<= 10.5 GiB`: `Some(2600)` (RT On) / `Some(3000)` (RT Off)
-/// - `<= 12.5 GiB`: `Some(3000)` (RT On) / `Some(3500)` (RT Off)
+/// Parses a `<W>x<H>` resolution string (case-insensitive) into output pixel count.
+pub(crate) fn parse_resolution_pixels(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    let sep = trimmed.find(['x', 'X'])?;
+    let w = trimmed[..sep].trim().parse::<u64>().ok()?;
+    let h = trimmed[sep + 1..].trim().parse::<u64>().ok()?;
+    (w > 0 && h > 0).then(|| w.saturating_mul(h))
+}
+
+/// Reads output pixel count from `LARP_NATIVE_OUTPUT`, `LARP_NATIVE_SIZE`, or
+/// `LARP_RESOLUTION` in the current process environment.
+pub(crate) fn env_resolution_pixels() -> Option<u64> {
+    ["LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE", "LARP_RESOLUTION"]
+        .into_iter()
+        .find_map(|key| {
+            std::env::var(key)
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .and_then(|res| parse_resolution_pixels(&res))
+}
+
+/// Selects the automatic stream-budget cap (in MiB) from dedicated adapter VRAM,
+/// hardware ray tracing state (`LARP_HW_RT != 0`), and resolved output pixel count
+/// (`None` treated as `<= 1080p`):
+/// - `<= 6.5 GiB`: `1024` (`>= 5M` px), `1280` (`>= 3M` px), `1536` (`<= 1080p`)
+/// - `<= 8.5 GiB`: `1536` (`>= 5M` px), `2048` (`>= 3M` px), `2500` (`<= 1080p`)
+/// - `<= 10.5 GiB`: `2304` (`>= 5M` px), else `2600` (RT On) / `3000` (RT Off)
+/// - `<= 12.5 GiB`: `3000` (RT On) / `3500` (RT Off)
 /// - `> 12.5 GiB`: `None` (uncapped)
-pub fn auto_stream_budget_for_vram_rt(
+pub fn auto_stream_budget_for_vram_rt_res(
     dedicated_vram_bytes: u64,
     hw_rt_enabled: bool,
+    pixels: Option<u64>,
 ) -> Option<u64> {
+    let px = pixels.unwrap_or(0);
     if dedicated_vram_bytes <= VRAM_TIER_6GB_MAX_BYTES {
-        Some(STREAM_BUDGET_6GB_MB)
+        Some(if px >= RES_PIXELS_4K {
+            STREAM_BUDGET_6GB_4K_MB
+        } else if px >= RES_PIXELS_1440P {
+            STREAM_BUDGET_6GB_1440P_MB
+        } else {
+            STREAM_BUDGET_6GB_MB
+        })
     } else if dedicated_vram_bytes <= VRAM_TIER_8GB_MAX_BYTES {
-        Some(STREAM_BUDGET_8GB_MB)
+        Some(if px >= RES_PIXELS_4K {
+            STREAM_BUDGET_8GB_4K_MB
+        } else if px >= RES_PIXELS_1440P {
+            STREAM_BUDGET_8GB_1440P_MB
+        } else {
+            STREAM_BUDGET_8GB_MB
+        })
     } else if dedicated_vram_bytes <= VRAM_TIER_10GB_MAX_BYTES {
-        Some(if hw_rt_enabled {
+        Some(if px >= RES_PIXELS_4K {
+            STREAM_BUDGET_10GB_4K_MB
+        } else if hw_rt_enabled {
             STREAM_BUDGET_10GB_RT_ON_MB
         } else {
             STREAM_BUDGET_10GB_RT_OFF_MB
@@ -109,10 +156,30 @@ pub fn auto_stream_budget_for_vram_rt(
     }
 }
 
+/// Selects the automatic stream-budget cap (in MiB) from dedicated adapter VRAM and
+/// resolved output pixel count, assuming hardware RT is enabled.
+#[allow(dead_code)]
+pub fn auto_stream_budget_for_vram_res(
+    dedicated_vram_bytes: u64,
+    pixels: Option<u64>,
+) -> Option<u64> {
+    auto_stream_budget_for_vram_rt_res(dedicated_vram_bytes, true, pixels)
+}
+
+/// Selects the automatic stream-budget cap (in MiB) from dedicated adapter VRAM
+/// and whether hardware ray tracing (`LARP_HW_RT != 0`) is enabled.
+#[allow(dead_code)]
+pub fn auto_stream_budget_for_vram_rt(
+    dedicated_vram_bytes: u64,
+    hw_rt_enabled: bool,
+) -> Option<u64> {
+    auto_stream_budget_for_vram_rt_res(dedicated_vram_bytes, hw_rt_enabled, None)
+}
+
 /// Selects the automatic stream-budget cap (in MiB) assuming hardware RT is enabled.
 #[allow(dead_code)]
 pub fn auto_stream_budget_for_vram(dedicated_vram_bytes: u64) -> Option<u64> {
-    auto_stream_budget_for_vram_rt(dedicated_vram_bytes, true)
+    auto_stream_budget_for_vram_rt_res(dedicated_vram_bytes, true, None)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -546,6 +613,18 @@ where
         .map(str::trim)
         != Some("0");
 
+    let resolved_res = ["LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE", "LARP_RESOLUTION"]
+        .into_iter()
+        .find_map(|key| {
+            updates
+                .get(key)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .or_else(|| base_env.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()))
+        })
+        .map(str::to_owned);
+    let res_pixels = resolved_res.as_deref().and_then(parse_resolution_pixels);
+
     let (stream_budget, auto_stream_budget, vram_preset_note) = if let Some(mb) = args.stream_budget {
         let resolved = (mb > 0).then_some(mb);
         if resolved.is_none() {
@@ -572,12 +651,16 @@ where
             .map(String::as_str);
         match query_vram(adapter_spec) {
             Some((adapter_name, vram_bytes)) => {
-                let tier = auto_stream_budget_for_vram_rt(vram_bytes, hw_rt_enabled);
+                let tier = auto_stream_budget_for_vram_rt_res(vram_bytes, hw_rt_enabled, res_pixels);
                 let vram_gib = vram_bytes as f64 / ((1u64 << 30) as f64);
                 let rt_label = if hw_rt_enabled { "RT on" } else { "RT off" };
+                let res_suffix = resolved_res
+                    .as_deref()
+                    .filter(|r| parse_resolution_pixels(r).is_some())
+                    .map_or_else(String::new, |r| format!(", {r}"));
                 let note = match tier {
                     Some(mb) => Some(format!(
-                        "play: auto-selected --stream-budget {mb} for '{adapter_name}' ({vram_gib:.2} GiB VRAM, {rt_label})"
+                        "play: auto-selected --stream-budget {mb} for '{adapter_name}' ({vram_gib:.2} GiB VRAM{res_suffix}, {rt_label})"
                     )),
                     None => Some(format!(
                         "play: leaving stream budget uncapped for '{adapter_name}' ({vram_gib:.2} GiB VRAM)"
@@ -1639,5 +1722,125 @@ mod tests {
             plan.updates.get("LARP_UPSCALER_SCALE").map(String::as_str),
             Some("0.6667")
         );
+    }
+
+    #[test]
+    fn resolution_pixels_and_vram_tiers_scale_4k_and_1440p_budgets() {
+        assert_eq!(parse_resolution_pixels("3840x2160"), Some(8_294_400));
+        assert_eq!(parse_resolution_pixels(" 5120X1440 "), Some(7_372_800));
+        assert_eq!(parse_resolution_pixels("2560x1440"), Some(3_686_400));
+        assert_eq!(parse_resolution_pixels("3440x1440"), Some(4_953_600));
+        assert_eq!(parse_resolution_pixels("1920x1080"), Some(2_073_600));
+        assert_eq!(parse_resolution_pixels("0x1080"), None);
+        assert_eq!(parse_resolution_pixels("4k"), None);
+
+        let px_4k = Some(3840 * 2160);
+        let px_5120x1440 = Some(5120 * 1440);
+        let px_1440p = Some(2560 * 1440);
+        let px_3440x1440 = Some(3440 * 1440);
+        let px_1080p = Some(1920 * 1080);
+
+        // <= 6.5 GiB
+        assert_eq!(auto_stream_budget_for_vram_res(6u64 << 30, px_4k), Some(1024));
+        assert_eq!(auto_stream_budget_for_vram_res(6u64 << 30, px_5120x1440), Some(1024));
+        assert_eq!(auto_stream_budget_for_vram_res(6u64 << 30, px_1440p), Some(1280));
+        assert_eq!(auto_stream_budget_for_vram_res(6u64 << 30, px_1080p), Some(1536));
+        assert_eq!(auto_stream_budget_for_vram_res(6u64 << 30, None), Some(1536));
+
+        // <= 8.5 GiB (RTX 4060 Ti / 3070 / RX 6600 / RX 7600)
+        assert_eq!(auto_stream_budget_for_vram_res(8u64 << 30, px_4k), Some(1536));
+        assert_eq!(auto_stream_budget_for_vram_res(8u64 << 30, px_5120x1440), Some(1536));
+        assert_eq!(auto_stream_budget_for_vram_res(8u64 << 30, px_1440p), Some(2048));
+        assert_eq!(auto_stream_budget_for_vram_res(8u64 << 30, px_3440x1440), Some(2048));
+        assert_eq!(auto_stream_budget_for_vram_res(8u64 << 30, px_1080p), Some(2500));
+        assert_eq!(auto_stream_budget_for_vram_res(8u64 << 30, None), Some(2500));
+
+        // <= 10.5 GiB (RTX 3080 10 GB)
+        assert_eq!(auto_stream_budget_for_vram_res(10u64 << 30, px_4k), Some(2304));
+        assert_eq!(auto_stream_budget_for_vram_res(10u64 << 30, px_1440p), Some(2600));
+        assert_eq!(
+            auto_stream_budget_for_vram_rt_res(10u64 << 30, false, px_1440p),
+            Some(3000)
+        );
+
+        // <= 12.5 GiB preserves RT-aware 3000/3500; >= 16 GiB stays uncapped.
+        assert_eq!(auto_stream_budget_for_vram_res(12u64 << 30, px_4k), Some(3000));
+        assert_eq!(auto_stream_budget_for_vram_res(16u64 << 30, px_4k), None);
+    }
+
+    #[test]
+    fn play_plan_resolves_4k_and_1440p_auto_stream_budget_without_overriding_explicit() {
+        let vram_8gb = |_: Option<&str>| Some(("RTX 4060 Ti 8GB".to_owned(), 8u64 << 30));
+        let base = BTreeMap::new();
+
+        // Stock zero-flag 4K play run on 8 GB GPU -> 1536 MB (auto)
+        let TestCmd::Play(args_4k) =
+            TestCli::parse_from(["MiniXS", "play", "title.exe", "--res", "4k", "--dlss", "quality"])
+                .cmd;
+        let plan_4k = build_play_plan_with_vram(&args_4k, &base, vram_8gb).expect("4K plan");
+        assert_eq!(plan_4k.stream_budget, Some(1536));
+        assert!(plan_4k.auto_stream_budget);
+        assert!(
+            plan_4k
+                .vram_preset_note
+                .as_deref()
+                .is_some_and(|n| n.contains("--stream-budget 1536") && n.contains("3840x2160"))
+        );
+
+        // 1440p / 1080to1440 -> 2048 MB (auto)
+        let TestCmd::Play(args_1440) =
+            TestCli::parse_from(["MiniXS", "play", "title.exe", "--res", "1440p"]).cmd;
+        let plan_1440 = build_play_plan_with_vram(&args_1440, &base, vram_8gb).expect("1440p plan");
+        assert_eq!(plan_1440.stream_budget, Some(2048));
+        assert!(plan_1440.auto_stream_budget);
+
+        // --set LARP_RESOLUTION=5120x1440 without --res -> 1536 MB (auto)
+        let TestCmd::Play(args_uw) = TestCli::parse_from([
+            "MiniXS",
+            "play",
+            "title.exe",
+            "--set",
+            "LARP_RESOLUTION=5120x1440",
+        ])
+        .cmd;
+        let plan_uw = build_play_plan_with_vram(&args_uw, &base, vram_8gb).expect("5120x1440 plan");
+        assert_eq!(plan_uw.stream_budget, Some(1536));
+        assert!(plan_uw.auto_stream_budget);
+
+        // Explicit --stream-budget 2500 on 4K -> preserved (auto=false)
+        let TestCmd::Play(args_explicit) = TestCli::parse_from([
+            "MiniXS",
+            "play",
+            "title.exe",
+            "--res",
+            "4k",
+            "--stream-budget",
+            "2500",
+        ])
+        .cmd;
+        let plan_explicit = build_play_plan_with_vram(&args_explicit, &base, |_| {
+            panic!("explicit --stream-budget must skip VRAM probe")
+        })
+        .expect("explicit plan");
+        assert_eq!(plan_explicit.stream_budget, Some(2500));
+        assert!(!plan_explicit.auto_stream_budget);
+
+        // Explicit --stream-budget title / LARP_STREAM_BUDGET=0 on 4K -> uncapped (auto=false)
+        let TestCmd::Play(args_title) = TestCli::parse_from([
+            "MiniXS",
+            "play",
+            "title.exe",
+            "--res",
+            "4k",
+            "--stream-budget",
+            "title",
+        ])
+        .cmd;
+        let plan_title = build_play_plan_with_vram(&args_title, &base, |_| {
+            panic!("explicit --stream-budget title must skip VRAM probe")
+        })
+        .expect("title plan");
+        assert_eq!(plan_title.stream_budget, None);
+        assert!(!plan_title.auto_stream_budget);
     }
 }

@@ -14468,6 +14468,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::nullviews::line(frames);
         crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb);
+        let _ = crate::cardmem::figures();
         crate::hostmem::second();
         crate::drivercache::second();
         crate::heapfeed::line(frames);

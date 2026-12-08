@@ -219,8 +219,31 @@ mod sampler {
     }
 
     fn append_stream_row(rows: &mut Vec<Row>, budget: Option<(u64, crate::pager::BudgetSource)>) {
-        if let Some((bytes, source)) = budget {
-            rows.push(line("Stream", crate::pager::format_stream_budget(bytes, source), Tone::Value));
+        append_stream_row_with_drop(rows, budget, crate::cardmem::auto_texture_drop());
+    }
+
+    fn append_stream_row_with_drop(
+        rows: &mut Vec<Row>,
+        budget: Option<(u64, crate::pager::BudgetSource)>,
+        dyn_drop: u32,
+    ) {
+        match (budget, dyn_drop) {
+            (Some((bytes, source)), 0) => {
+                rows.push(line("Stream", crate::pager::format_stream_budget(bytes, source), Tone::Value));
+            }
+            (Some((bytes, source)), drop) => {
+                let base = crate::pager::format_stream_budget(bytes, source);
+                let text = if base.len() + 9 < usize::from(COLUMNS) - "Stream".len() {
+                    format!("{base} [dyn -{drop}]")
+                } else {
+                    format!("{base} [dyn-{drop}]")
+                };
+                rows.push(line("Stream", text, Tone::Fixed));
+            }
+            (None, 0) => {}
+            (None, drop) => {
+                rows.push(line("Stream", format!("[dyn -{drop}]"), Tone::Fixed));
+            }
         }
     }
 
@@ -458,12 +481,32 @@ mod sampler {
                 (12 << 30, BudgetSource::Title),
             ] {
                 rows.clear();
-                append_stream_row(&mut rows, Some(sample));
+                append_stream_row_with_drop(&mut rows, Some(sample), 0);
                 assert_eq!(rows.len(), 1);
                 let spans = &rows[0].spans;
                 assert_eq!(spans.len(), 2);
                 assert_eq!(spans[0].column, 0);
                 assert_eq!(spans[0].text, "Stream");
+                assert!(spans[1].column > spans[0].text.len() as u16);
+                assert_eq!(spans[1].column as usize + spans[1].text.len(), COLUMNS as usize);
+            }
+
+            // Dynamic VRAM drop badge keeps alignment crisp without colliding with `"Stream"`.
+            for (sample, drop, expected) in [
+                (Some((1536 << 20, BudgetSource::Auto)), 1, "1.5 GB (auto) [dyn -1]"),
+                (Some((2500 << 20, BudgetSource::Set)), 2, "2.4 GB (set) [dyn -2]"),
+                (Some((5 << 30, BudgetSource::Title)), 1, "5.0 GB (title) [dyn -1]"),
+                (Some((12 << 30, BudgetSource::Title)), 1, "12.0 GB (title) [dyn-1]"),
+                (None, 1, "[dyn -1]"),
+            ] {
+                rows.clear();
+                append_stream_row_with_drop(&mut rows, sample, drop);
+                assert_eq!(rows.len(), 1);
+                let spans = &rows[0].spans;
+                assert_eq!(spans.len(), 2);
+                assert_eq!(spans[0].column, 0);
+                assert_eq!(spans[0].text, "Stream");
+                assert_eq!(spans[1].text, expected);
                 assert!(spans[1].column > spans[0].text.len() as u16);
                 assert_eq!(spans[1].column as usize + spans[1].text.len(), COLUMNS as usize);
             }
