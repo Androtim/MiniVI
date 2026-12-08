@@ -799,26 +799,55 @@ enum ReadyWait {
     LegacyMenuWait,
 }
 
-fn parse_wait_mode(compile_async: bool, raw_wait_ms: Option<&str>) -> WaitMode {
-    if !compile_async {
+/// Parses `LARP_COMPILE_ASYNC`: opt-in (`1`, `on`, `true`, `yes`) returns
+/// `Some(true)`, explicit disable (`0`, `off`, `false`, `no`) returns
+/// `Some(false)`, and unset or empty returns `None` (defaulting to
+/// synchronous waits unless an explicit `LARP_PIPELINE_WAIT_MS=<ms>` budget is
+/// given).
+fn parse_compile_async(raw: Option<&str>) -> Option<bool> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => {
+            tracing::warn!(
+                value = trimmed,
+                "pipelines: LARP_COMPILE_ASYNC is not a switch word; keeping default synchronous waits (use 1 or 0)"
+            );
+            None
+        }
+    }
+}
+
+fn parse_wait_mode(compile_async: Option<bool>, raw_wait_ms: Option<&str>) -> WaitMode {
+    if compile_async == Some(false) {
         return WaitMode::Sync;
     }
     let Some(raw) = raw_wait_ms.map(str::trim).filter(|s| !s.is_empty()) else {
-        return WaitMode::Async;
+        return if compile_async == Some(true) {
+            WaitMode::Async
+        } else {
+            WaitMode::Sync
+        };
     };
     if raw.eq_ignore_ascii_case("sync") {
         return WaitMode::Sync;
     }
     match raw.parse::<u64>() {
         Ok(ms) if ms > 0 => WaitMode::Budget(Duration::from_millis(ms)),
-        _ => WaitMode::Async,
+        _ if compile_async == Some(true) => WaitMode::Async,
+        _ => WaitMode::Sync,
     }
 }
 
 fn wait_mode() -> WaitMode {
     static MODE: OnceLock<WaitMode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let compile_async = crate::switch_on("LARP_COMPILE_ASYNC");
+        let raw_async = std::env::var("LARP_COMPILE_ASYNC").ok();
+        let compile_async = parse_compile_async(raw_async.as_deref());
         let raw = std::env::var("LARP_PIPELINE_WAIT_MS").ok();
         let mode = parse_wait_mode(compile_async, raw.as_deref());
         match mode {
@@ -835,7 +864,7 @@ fn wait_mode() -> WaitMode {
             }
             WaitMode::Sync => {
                 tracing::info!(
-                    compile_async,
+                    compile_async = compile_async.unwrap_or(false),
                     "pipelines: synchronous pipeline waits enabled for all draws (LARP_COMPILE_ASYNC / LARP_PIPELINE_WAIT_MS=sync)"
                 );
             }
@@ -3012,19 +3041,46 @@ mod tests {
     }
 
     #[test]
+    fn parse_compile_async_defaults_off_and_accepts_opt_in_words() {
+        assert_eq!(parse_compile_async(None), None);
+        assert_eq!(parse_compile_async(Some("")), None);
+        assert_eq!(parse_compile_async(Some("   ")), None);
+        assert_eq!(parse_compile_async(Some("invalid")), None);
+        for on in ["1", " 1 ", "true", "TRUE", "on", " On ", "yes"] {
+            assert_eq!(parse_compile_async(Some(on)), Some(true), "{on:?}");
+        }
+        for off in ["0", " 0 ", "false", "FALSE", "off", " OFF ", "no"] {
+            assert_eq!(parse_compile_async(Some(off)), Some(false), "{off:?}");
+        }
+    }
+
+    #[test]
     fn parse_wait_budget_handles_opt_in_values() {
-        assert_eq!(parse_wait_mode(true, None), WaitMode::Async);
-        assert_eq!(parse_wait_mode(true, Some("")), WaitMode::Async);
-        assert_eq!(parse_wait_mode(true, Some("0")), WaitMode::Async);
-        assert_eq!(parse_wait_mode(true, Some(" 0 ")), WaitMode::Async);
-        assert_eq!(parse_wait_mode(true, Some("-5")), WaitMode::Async);
-        assert_eq!(parse_wait_mode(true, Some("invalid")), WaitMode::Async);
-        assert_eq!(parse_wait_mode(true, Some("sync")), WaitMode::Sync);
-        assert_eq!(parse_wait_mode(true, Some(" SYNC ")), WaitMode::Sync);
-        assert_eq!(parse_wait_mode(false, None), WaitMode::Sync);
-        assert_eq!(parse_wait_mode(false, Some("8")), WaitMode::Sync);
-        assert_eq!(parse_wait_mode(true, Some("8")), WaitMode::Budget(Duration::from_millis(8)));
-        assert_eq!(parse_wait_mode(true, Some(" 12 ")), WaitMode::Budget(Duration::from_millis(12)));
+        // Default (`LARP_COMPILE_ASYNC` unset): synchronous unless explicit `LARP_PIPELINE_WAIT_MS=<ms>`.
+        assert_eq!(parse_wait_mode(None, None), WaitMode::Sync);
+        assert_eq!(parse_wait_mode(None, Some("")), WaitMode::Sync);
+        assert_eq!(parse_wait_mode(None, Some("0")), WaitMode::Sync);
+        assert_eq!(parse_wait_mode(None, Some("-5")), WaitMode::Sync);
+        assert_eq!(parse_wait_mode(None, Some("invalid")), WaitMode::Sync);
+        assert_eq!(parse_wait_mode(None, Some("sync")), WaitMode::Sync);
+        assert_eq!(parse_wait_mode(None, Some("8")), WaitMode::Budget(Duration::from_millis(8)));
+        assert_eq!(parse_wait_mode(None, Some(" 12 ")), WaitMode::Budget(Duration::from_millis(12)));
+
+        // Explicit `LARP_COMPILE_ASYNC=1` (`Some(true)`) enables async and respects `LARP_PIPELINE_WAIT_MS`.
+        assert_eq!(parse_wait_mode(Some(true), None), WaitMode::Async);
+        assert_eq!(parse_wait_mode(Some(true), Some("")), WaitMode::Async);
+        assert_eq!(parse_wait_mode(Some(true), Some("0")), WaitMode::Async);
+        assert_eq!(parse_wait_mode(Some(true), Some(" 0 ")), WaitMode::Async);
+        assert_eq!(parse_wait_mode(Some(true), Some("-5")), WaitMode::Async);
+        assert_eq!(parse_wait_mode(Some(true), Some("invalid")), WaitMode::Async);
+        assert_eq!(parse_wait_mode(Some(true), Some("sync")), WaitMode::Sync);
+        assert_eq!(parse_wait_mode(Some(true), Some(" SYNC ")), WaitMode::Sync);
+        assert_eq!(parse_wait_mode(Some(true), Some("8")), WaitMode::Budget(Duration::from_millis(8)));
+        assert_eq!(parse_wait_mode(Some(true), Some(" 12 ")), WaitMode::Budget(Duration::from_millis(12)));
+
+        // Explicit `LARP_COMPILE_ASYNC=0` (`Some(false)`) forces sync even with `LARP_PIPELINE_WAIT_MS=<ms>`.
+        assert_eq!(parse_wait_mode(Some(false), None), WaitMode::Sync);
+        assert_eq!(parse_wait_mode(Some(false), Some("8")), WaitMode::Sync);
     }
 
     #[test]

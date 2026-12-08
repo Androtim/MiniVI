@@ -158,11 +158,6 @@ pub const STREAMING_PAUSE: u8 = 1 << 1;
 /// the budget) without a loan each.
 const LOAN_STEP: u64 = 64 << 20;
 
-/// Minimum automatic stream budget for `< 10 GiB` cards (`1536 MiB`): below
-/// this floor, low DXGI process budgets (e.g. 6 GB cards shared with other
-/// apps) can starve texture and model streaming.
-const AUTO_LEAST: u64 = 1536 << 20;
-
 /// The title's streaming categories, each with a budget of its own.
 const CATEGORIES: usize = 10;
 
@@ -181,13 +176,13 @@ static CEILING: AtomicU64 = AtomicU64::new(0);
 /// Loans made since the start ([`Locked::lend`]).
 static LOANS: AtomicU64 = AtomicU64::new(0);
 /// Whether the launch explicitly asked for an uncapped pool (`budget == Some(0)`),
-/// suppressing auto-lowering on adapters under 10 GiB.
+/// suppressing auto-lowering.
 static EXPLICIT_UNCAPPED: AtomicBool = AtomicBool::new(false);
 /// Effective stream pool budget (bytes) and source recorded in [`lower_budget`];
 /// 0 before [`open`].
 static EFFECTIVE_BUDGET: AtomicU64 = AtomicU64::new(0);
 static EFFECTIVE_SOURCE: AtomicU8 = AtomicU8::new(0);
-/// Set by the front end when an auto VRAM tier (`1500`/`2500`/`3500 MB`) was selected.
+/// Set by the front end when the launch stream budget was chosen automatically.
 static BUDGET_AUTO_MARKED: AtomicBool = AtomicBool::new(false);
 
 /// Origin of the active streamed-memory pool budget shown in diagnostic overlays.
@@ -296,51 +291,123 @@ fn explicit_uncapped_env() -> bool {
         .is_some_and(|raw| is_explicit_uncap_str(&raw))
 }
 
-/// Unclamped one-third share on a card under 10 GiB (0 when at/above 10 GiB
-/// or `physical == 0`). When `process_budget == 0`, falls back to `physical`.
-fn auto_third_budget(process_budget: u64, physical: u64) -> u64 {
-    if physical == 0 || physical >= (10 << 30) {
-        return 0;
-    }
-    let effective = if process_budget == 0 {
-        physical
+/// Computes the continuous automatic stream pool budget (in bytes, 64 KiB aligned)
+/// from available VRAM (`available_vram_bytes`: live DXGI `process_budget`, or
+/// `dedicated * 85%` as startup estimate), hardware ray-tracing state, and output
+/// pixel count (`0` treated as `1920x1080`).
+pub fn compute_auto_stream_budget_bytes(
+    available_vram_bytes: u64,
+    hw_rt_enabled: bool,
+    pixels: u64,
+) -> u64 {
+    const MIB: u128 = 1 << 20;
+    const BASE_FIXED: u128 = 2200 * MIB;
+    const RT_OVERHEAD: u128 = 450 * MIB;
+    const SAFETY_MARGIN: u128 = 512 * MIB;
+    const MIN_POOL: u128 = 1024 * MIB;
+    const DEFAULT_PIXELS: u128 = 1920 * 1080;
+
+    let eff_pixels = if pixels == 0 {
+        DEFAULT_PIXELS
     } else {
-        process_budget.min(physical)
+        u128::from(pixels)
     };
-    (effective / 3) & !0xFFFF
+    let rt_overhead = if hw_rt_enabled { RT_OVERHEAD } else { 0 };
+    let res_overhead = (eff_pixels.saturating_mul(200 * MIB)) / 1_000_000;
+    let fixed_total = BASE_FIXED + rt_overhead + res_overhead + SAFETY_MARGIN;
+    let headroom = u128::from(available_vram_bytes).saturating_sub(fixed_total);
+    let pool = ((headroom * 70) / 100).max(MIN_POOL);
+    (pool.min(u128::from(u64::MAX)) as u64) & !0xFFFF
 }
 
-/// The pool budget to lower the title's to: the launch's own where it asked
-/// for one, else — on a card whose dedicated memory is under 10 GiB — a
-/// third of the smaller of that and the process's current card budget,
-/// floored at [`AUTO_LEAST`] (`1536 MiB`), else none (the title's stands).
-/// The classification is by the adapter's physical memory, not the process
-/// budget (which moves with other processes and `--card-budget`): a large
-/// card under pressure is not a small card. The title's budgets are sized for
-/// a console's memory and it asks the system nothing, so on an 8 GB card the
-/// unasked-for budget streams past what the card can hold beside the title's
-/// other memory and the layer's own heaps; a third leaves that memory its
-/// room while staying near the 2500 MB the setup guide recommends there, and
-/// the `1536 MiB` floor prevents 6 GB or pressured cards from starving
-/// streamed textures and models. [`lower_budget`] still only ever lowers.
-fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
-    if asked != 0 {
-        return asked;
+fn parse_resolution_pixels(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    let sep = trimmed.find(['x', 'X'])?;
+    let w = trimmed[..sep].trim().parse::<u64>().ok()?;
+    let h = trimmed[sep + 1..].trim().parse::<u64>().ok()?;
+    (w > 0 && h > 0).then(|| w.saturating_mul(h))
+}
+
+fn env_hw_rt_enabled() -> bool {
+    std::env::var("LARP_HW_RT")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+        != Some("0")
+}
+
+fn resolved_output_pixels() -> u64 {
+    ["LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE", "LARP_RESOLUTION"]
+        .into_iter()
+        .find_map(|key| {
+            std::env::var(key)
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .and_then(|res| parse_resolution_pixels(&res))
+        .or_else(|| {
+            larp_core::NATIVE_OUTPUT
+                .get()
+                .map(|&(w, h)| u64::from(w).saturating_mul(u64::from(h)))
+                .filter(|&px| px > 0)
+        })
+        .unwrap_or(0)
+}
+
+/// Scales the title's `CATEGORIES` budgets when lowering the pool from `own_pool`
+/// to `new_pool`, protecting non-texture categories (`1..CATEGORIES`: vehicles,
+/// buildings, geometry, animations, map) at `>= 85%` of their title budgets while
+/// guaranteeing Category `0` keeps at least `45%` of `total_target` and staying
+/// within the uniform `total_target` envelope, 64 KiB aligned.
+pub(crate) fn scale_category_budgets(
+    own_pool: u64,
+    new_pool: u64,
+    own_cats: [u64; CATEGORIES],
+) -> [u64; CATEGORIES] {
+    if new_pool >= own_pool || own_pool == 0 {
+        return own_cats;
     }
-    let third = auto_third_budget(process_budget, physical);
-    if third == 0 {
-        return 0;
+    let mut uniform = [0u64; CATEGORIES];
+    for (dst, &src) in uniform.iter_mut().zip(&own_cats) {
+        *dst = ((u128::from(src) * u128::from(new_pool) / u128::from(own_pool)) as u64) & !0xFFFF;
     }
-    third.max(AUTO_LEAST)
+    let total_target: u64 = uniform.iter().copied().sum();
+
+    let mut desired = [0u64; CATEGORIES];
+    for i in 1..CATEGORIES {
+        let floor = ((u128::from(own_cats[i]) * 85 / 100) as u64) & !0xFFFF;
+        desired[i] = uniform[i].max(floor).min(own_cats[i] & !0xFFFF);
+    }
+    let non_tex_sum: u64 = desired[1..].iter().copied().sum();
+    let non_tex_cap = ((u128::from(total_target) * 55 / 100) as u64) & !0xFFFF;
+
+    let mut out = [0u64; CATEGORIES];
+    if non_tex_sum > non_tex_cap && non_tex_sum > 0 {
+        for i in 1..CATEGORIES {
+            out[i] = (((u128::from(desired[i]) * u128::from(non_tex_cap)) / u128::from(non_tex_sum))
+                as u64)
+                & !0xFFFF;
+        }
+    } else {
+        out[1..].copy_from_slice(&desired[1..]);
+    }
+
+    let final_non_tex_sum: u64 = out[1..].iter().copied().sum();
+    out[0] = total_target
+        .saturating_sub(final_non_tex_sum)
+        .min(own_cats[0])
+        & !0xFFFF;
+    out
 }
 
 /// The budget the launch asked for (`larp run --stream-budget`) takes
-/// the place of the title's, with the category budgets lowered in its
-/// ratio. Where the launch asked for none and the adapter's dedicated
-/// memory is under 10 GiB, a third of the smaller of that and the
-/// process's card budget (floored at [`AUTO_LEAST`]) is asked for instead
-/// ([`auto_stream_budget`]). Explicit `0`/`off`/`none`/`unlimited`/`uncapped`/`title`
-/// suppresses auto-lowering.
+/// the place of the title's, with category budgets scaled through
+/// [`scale_category_budgets`]. Where the launch asked for none (or marked it
+/// auto from startup dedicated VRAM), [`lower_budget`] computes the
+/// authoritative pool from live DXGI `process_budget`, output pixels, and
+/// `LARP_HW_RT != 0` via [`compute_auto_stream_budget_bytes`]. Explicit
+/// `0`/`off`/`none`/`unlimited`/`uncapped`/`title` suppresses auto-lowering.
 ///
 /// The title's budgets are constants its graphics init sets by the console
 /// it sees (`xmem_set_stream_budgets`: the pool's and one for each
@@ -359,37 +426,40 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
 /// multiple of 64 KiB, as the title counts its use (a small page is
 /// refused where the use equals the budget). Only lower: one at or above
 /// the title's leaves the title's.
-/// Upper DXGI cap for an auto-selected stream budget (`2/5` of live DXGI
-/// `process_budget`, 64 KiB-aligned, floored at `1024 MiB`).
-fn dxgi_auto_cap(process_budget: u64) -> u64 {
-    ((process_budget.saturating_mul(2) / 5) & !0xFFFF).max(1024 << 20)
-}
-
 fn resolve_auto_or_asked_target(
     asked: u64,
     auto_marked: bool,
     process_budget: u64,
     physical: u64,
+    hw_rt_enabled: bool,
+    pixels: u64,
 ) -> u64 {
-    if asked != 0 {
-        if auto_marked && process_budget > 0 {
-            asked.min(dxgi_auto_cap(process_budget))
-        } else {
-            asked
-        }
+    if asked != 0 && !auto_marked {
+        return asked;
+    }
+    if process_budget > 0 {
+        compute_auto_stream_budget_bytes(process_budget, hw_rt_enabled, pixels)
+    } else if asked != 0 {
+        asked
+    } else if physical > 0 {
+        let est_avail = physical.saturating_mul(85) / 100;
+        compute_auto_stream_budget_bytes(est_avail, hw_rt_enabled, pixels)
     } else {
-        auto_stream_budget(0, process_budget, physical)
+        0
     }
 }
 
 /// Resolves the effective pool budget and source from launch settings, host VRAM,
 /// and the title's own pool budget. Only lowers below `title_own`.
+#[allow(clippy::too_many_arguments)]
 fn resolve_effective_budget(
     asked: u64,
     explicit_uncapped: bool,
     auto_marked: bool,
     process_budget: u64,
     physical: u64,
+    hw_rt_enabled: bool,
+    pixels: u64,
     title_own: u64,
 ) -> Option<(u64, BudgetSource)> {
     if title_own == 0 {
@@ -399,7 +469,14 @@ fn resolve_effective_budget(
     if asked == 0 && explicit_uncapped {
         return Some((title_own, BudgetSource::Title));
     }
-    let target = resolve_auto_or_asked_target(asked, auto_marked, process_budget, physical);
+    let target = resolve_auto_or_asked_target(
+        asked,
+        auto_marked,
+        process_budget,
+        physical,
+        hw_rt_enabled,
+        pixels,
+    );
     if target == 0 || target >= title_own {
         return Some((title_own, BudgetSource::Title));
     }
@@ -420,9 +497,11 @@ fn lower_budget() {
     let auto_marked = BUDGET_AUTO_MARKED.load(Relaxed);
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
+    let hw_rt_enabled = env_hw_rt_enabled();
+    let pixels = resolved_output_pixels();
     if asked_raw == 0 && explicit_uncapped {
-        let would = auto_stream_budget(0, process, physical);
-        if would != 0 {
+        let would = resolve_auto_or_asked_target(0, false, process, physical, hw_rt_enabled, pixels);
+        if would != 0 && would < own {
             tracing::info!(
                 auto_mb = would >> 20,
                 "streamed memory: keeping the title's own budget (--stream-budget title); auto would lower it on this card"
@@ -430,91 +509,119 @@ fn lower_budget() {
         } else {
             tracing::info!("streamed memory: keeping the title's own budget (--stream-budget title)");
         }
-        if let Some((effective, source)) =
-            resolve_effective_budget(0, true, false, process, physical, own)
-        {
+        if let Some((effective, source)) = resolve_effective_budget(
+            0,
+            true,
+            false,
+            process,
+            physical,
+            hw_rt_enabled,
+            pixels,
+            own,
+        ) {
             record_effective_budget(effective, source);
         }
         return;
     }
-    if asked_raw == 0 {
-        let third = auto_third_budget(process, physical);
-        if third != 0 && third < AUTO_LEAST {
-            static FLOOR_WARNED: AtomicBool = AtomicBool::new(false);
-            if !FLOOR_WARNED.swap(true, Relaxed) {
-                tracing::warn!(
-                    third_mb = third >> 20,
-                    floor_mb = AUTO_LEAST >> 20,
-                    process_budget_mb = process >> 20,
-                    physical_mb = physical >> 20,
-                    "streamed memory: a third of the card's budget ({} MB) fell below the {} MB floor; clamping automatic stream budget to {} MB (use --stream-budget title or <MB> to override)",
-                    third >> 20,
-                    AUTO_LEAST >> 20,
-                    AUTO_LEAST >> 20,
-                );
-            }
-        }
-    }
-    let target = resolve_auto_or_asked_target(asked_raw, auto_marked, process, physical);
+    let target = resolve_auto_or_asked_target(
+        asked_raw,
+        auto_marked,
+        process,
+        physical,
+        hw_rt_enabled,
+        pixels,
+    );
     let is_auto = asked_raw == 0 || auto_marked;
     let source_label = if is_auto { "auto for this card's memory" } else { "--stream-budget" };
     if own == 0 || target == 0 || target >= own {
         if target != 0 && (own == 0 || target >= own) {
-            tracing::warn!(
-                asked_mb = target >> 20,
-                title_mb = own >> 20,
-                "streamed memory: the budget asked for ({}) is not below the title's, which stays",
-                source_label
-            );
+            if is_auto {
+                tracing::info!(
+                    auto_mb = target >> 20,
+                    title_mb = own >> 20,
+                    process_budget_mb = process >> 20,
+                    "streamed memory: auto pool ({} MB) meets or exceeds the title's own ({} MB), leaving title's budget uncapped",
+                    target >> 20,
+                    own >> 20,
+                );
+            } else {
+                tracing::warn!(
+                    asked_mb = target >> 20,
+                    title_mb = own >> 20,
+                    "streamed memory: the budget asked for ({}) is not below the title's, which stays",
+                    source_label
+                );
+            }
         }
-        if let Some((effective, source)) =
-            resolve_effective_budget(asked_raw, explicit_uncapped, auto_marked, process, physical, own)
-        {
+        if let Some((effective, source)) = resolve_effective_budget(
+            asked_raw,
+            explicit_uncapped,
+            auto_marked,
+            process,
+            physical,
+            hw_rt_enabled,
+            pixels,
+            own,
+        ) {
             record_effective_budget(effective, source);
         }
         return;
     }
-    let Some((effective, effective_source)) =
-        resolve_effective_budget(asked_raw, explicit_uncapped, auto_marked, process, physical, own)
-    else {
+    let Some((effective, effective_source)) = resolve_effective_budget(
+        asked_raw,
+        explicit_uncapped,
+        auto_marked,
+        process,
+        physical,
+        hw_rt_enabled,
+        pixels,
+        own,
+    ) else {
         return;
     };
-    if auto_marked && asked_raw != 0 && effective < asked_raw {
+    if auto_marked && asked_raw != 0 && effective != asked_raw {
         tracing::info!(
-            preset_mb = asked_raw >> 20,
-            clamped_mb = effective >> 20,
+            estimate_mb = asked_raw >> 20,
+            live_dxgi_mb = effective >> 20,
             process_budget_mb = process >> 20,
-            "streamed memory: auto stream budget clamped from {} MB to {} MB for live DXGI process budget ({} MB)",
+            "streamed memory: auto stream budget refined from {} MB startup estimate to {} MB for live DXGI process budget ({} MB)",
             asked_raw >> 20,
             effective >> 20,
             process >> 20,
         );
     }
-    let mut categories = [[0u64; 2]; CATEGORIES];
-    for (i, c) in categories.iter_mut().enumerate() {
-        let at = (t.categories + i * 8) as *mut u64;
+    let mut own_cats = [0u64; CATEGORIES];
+    for (i, slot) in own_cats.iter_mut().enumerate() {
+        let at = (t.categories + i * 8) as *const u64;
         // SAFETY: the title's ten budgets, eight bytes each, in its mapped
         // image; its init thread is in the pager's init and nothing reads
         // them before a hand-out.
-        unsafe {
-            c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(effective) / u128::from(own)) as u64) & !0xFFFF;
-            at.write_volatile(c[1]);
-        }
+        *slot = unsafe { at.read_volatile() };
+    }
+    let new_cats = scale_category_budgets(own, effective, own_cats);
+    for (i, &val) in new_cats.iter().enumerate() {
+        let at = (t.categories + i * 8) as *mut u64;
+        // SAFETY: as above.
+        unsafe { at.write_volatile(val) };
     }
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(effective) };
     OWN.store(own, Relaxed);
     LOWERED.store(effective, Relaxed);
     record_effective_budget(effective, effective_source);
-    let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
+    let mb = |cats: &[u64; CATEGORIES]| {
+        cats.iter()
+            .map(|&v| format!("{:.1}", v as f64 / 1048576.0))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     tracing::info!(
         "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
         own >> 20,
         effective >> 20,
         source_label,
-        mb(0),
-        mb(1)
+        mb(&own_cats),
+        mb(&new_cats)
     );
 }
 
@@ -1451,35 +1558,40 @@ mod tests {
     const MIB: u64 = 1 << 20;
 
     #[test]
-    fn auto_stream_budget_only_lowers_small_cards_with_minimum_floor() {
-        // An asked-for budget always stands, whatever the card.
-        assert_eq!(auto_stream_budget(2000 * MIB, 8 << 30, 8 << 30), 2000 * MIB);
-        assert_eq!(auto_stream_budget(2000 * MIB, 16 << 30, 16 << 30), 2000 * MIB);
-        // No ask: a third of the smaller of process budget and the adapter's
-        // physical memory, gated on the physical size being under 10 GiB.
-        assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), ((8 << 30) / 3) & !0xFFFF);
-        assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), 2 << 30);
-        assert_eq!(auto_stream_budget(0, 6 << 30, 6 << 30), 2 << 30);
-        // 4 GiB card and 6 GiB card with low DXGI process budget hit the 1536 MiB floor.
-        assert_eq!(auto_stream_budget(0, 4 << 30, 4 << 30), AUTO_LEAST);
-        assert_eq!(auto_stream_budget(0, 4300 * MIB, 6 << 30), AUTO_LEAST);
-        assert_eq!(auto_stream_budget(0, 4 << 30, 6 << 30), AUTO_LEAST);
-        // A larger adapter whose process budget currently sits below the
-        // gate (pressure, or a low --card-budget) is not a small card.
-        assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), 0);
-        assert_eq!(auto_stream_budget(0, 4 << 30, 16 << 30), 0);
-        // At and above the physical gate, and with physical unknown,
-        // nothing is asked for.
-        assert_eq!(auto_stream_budget(0, 10 << 30, 10 << 30), 0);
-        assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
-        assert_eq!(auto_stream_budget(0, 0, 0), 0);
-        assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
-        // Unknown/zero process budget on an 8 GiB card falls back to physical VRAM.
-        let eight_gib_zero_process = auto_stream_budget(0, 0, 8 << 30);
-        assert!(eight_gib_zero_process > 0);
-        assert_eq!(eight_gib_zero_process, ((8 << 30) / 3) & !0xFFFF);
-        // Unknown/zero process budget on a 4 GiB card hits the 1536 MiB floor.
-        assert_eq!(auto_stream_budget(0, 0, 4 << 30), AUTO_LEAST);
+    fn continuous_dxgi_physics_formula_scales_smoothly_across_gpus_resolutions_and_rt() {
+        let px_1080 = 1920 * 1080;
+        let px_1440 = 2560 * 1440;
+        let px_4k = 3840 * 2160;
+
+        // 6 GB @ 1080p RT-Off (process = 5100 MiB) -> 1381 MiB
+        let b_6g = compute_auto_stream_budget_bytes(5100 * MIB, false, px_1080);
+        assert_eq!(b_6g & 0xFFFF, 0);
+        assert_eq!(b_6g >> 20, 1381);
+
+        // 8 GB @ 1080p / 1440p / 4K RT-Off (process = 6678 MiB)
+        let b_8g_1080 = compute_auto_stream_budget_bytes(6678 * MIB, false, px_1080);
+        let b_8g_1440 = compute_auto_stream_budget_bytes(6678 * MIB, false, px_1440);
+        let b_8g_4k = compute_auto_stream_budget_bytes(6678 * MIB, false, px_4k);
+        assert_eq!(b_8g_1080 >> 20, 2485);
+        assert_eq!(b_8g_1440 >> 20, 2260);
+        // (6678 - 4370.88) * 0.70 = 1614.984 MiB -> 1614 MiB + 15*64 KiB
+        assert!((1614..=1615).contains(&(b_8g_4k >> 20)));
+        assert!(b_8g_1080 > b_8g_1440 && b_8g_1440 > b_8g_4k);
+
+        // 12 GB @ 4K RT-On (process = 10591 MiB) -> 4039 MiB
+        let b_12g_4k_rt = compute_auto_stream_budget_bytes(10591 * MIB, true, px_4k);
+        assert_eq!(b_12g_4k_rt >> 20, 4039);
+
+        // 16 GB+ @ 4K RT-On (process = 14800 MiB) -> 6985 MiB >= 6236 MiB (uncapped)
+        let b_16g_4k_rt = compute_auto_stream_budget_bytes(14800 * MIB, true, px_4k);
+        assert_eq!(b_16g_4k_rt >> 20, 6985);
+        assert!(b_16g_4k_rt >= 6236 * MIB);
+
+        // Unknown pixels (`0`) defaults to 1080p; extreme pressure floors at 1024 MiB; no u64::MAX overflow.
+        assert_eq!(compute_auto_stream_budget_bytes(6678 * MIB, false, 0), b_8g_1080);
+        assert_eq!(compute_auto_stream_budget_bytes(2000 * MIB, true, px_4k), 1024 * MIB);
+        let max_b = compute_auto_stream_budget_bytes(u64::MAX, true, px_4k);
+        assert!(max_b > 0 && (max_b & 0xFFFF) == 0);
     }
 
     #[test]
@@ -1492,93 +1604,138 @@ mod tests {
     }
 
     #[test]
-    fn resolve_effective_budget_tracks_source_and_only_lowers() {
+    fn resolve_effective_budget_respects_overrides_and_refines_auto_from_live_dxgi() {
         const GIB: u64 = 1 << 30;
-        let title_own = 4800 * MIB;
+        let title_own = 6236 * MIB;
+        let px_4k = 3840 * 2160;
+        let px_1080 = 1920 * 1080;
 
         // Explicit uncapped keeps the title's pool budget and labels it `title`.
         assert_eq!(
-            resolve_effective_budget(0, true, false, 8 * GIB, 8 * GIB, title_own),
+            resolve_effective_budget(0, true, false, 6678 * MIB, 8 * GIB, false, px_4k, title_own),
             Some((title_own, BudgetSource::Title))
         );
-        // Large (>= 10 GiB) cards without an explicit ask keep the title's budget.
+        // 16 GB+ live DXGI (14800 MiB) @ 4K RT-On gives 6985 MiB >= 6236 MiB -> leaves title's own uncapped.
         assert_eq!(
-            resolve_effective_budget(0, false, false, 16 * GIB, 16 * GIB, title_own),
+            resolve_effective_budget(6373 * MIB, false, true, 14800 * MIB, 16 * GIB, true, px_4k, title_own),
             Some((title_own, BudgetSource::Title))
         );
-        // Small (< 10 GiB) cards without an explicit ask lower via `auto`.
-        let expected_8g = ((8 * GIB) / 3) & !0xFFFF;
+        // 12 GB live DXGI (10591 MiB) @ 4K RT-On refines 3936 MiB startup estimate up to 4039 MiB.
+        let (eff_12g, src_12g) = resolve_effective_budget(
+            3936 * MIB,
+            false,
+            true,
+            10591 * MIB,
+            12 * GIB,
+            true,
+            px_4k,
+            title_own,
+        )
+        .unwrap();
+        assert_eq!(src_12g, BudgetSource::Auto);
+        assert_eq!(eff_12g >> 20, 4039);
+
+        // 8 GB live DXGI (6678 MiB) @ 1080p RT-Off refines 2685 MiB startup estimate to 2485 MiB.
+        let (eff_8g, src_8g) = resolve_effective_budget(
+            2685 * MIB,
+            false,
+            true,
+            6678 * MIB,
+            8 * GIB,
+            false,
+            px_1080,
+            title_own,
+        )
+        .unwrap();
+        assert_eq!(src_8g, BudgetSource::Auto);
+        assert_eq!(eff_8g >> 20, 2485);
+
+        // Zero DXGI process_budget falls back to startup estimate (if auto_marked) or physical*85%.
         assert_eq!(
-            resolve_effective_budget(0, false, false, 8 * GIB, 8 * GIB, title_own),
-            Some((expected_8g, BudgetSource::Auto))
+            resolve_effective_budget(2685 * MIB, false, true, 0, 8 * GIB, false, px_1080, title_own),
+            Some((2685 * MIB, BudgetSource::Auto))
         );
-        // Low DXGI process budget on a < 10 GiB card floors at `AUTO_LEAST` (1536 MiB).
+        let (eff_phys, src_phys) =
+            resolve_effective_budget(0, false, false, 0, 8 * GIB, false, px_1080, title_own).unwrap();
+        assert_eq!(src_phys, BudgetSource::Auto);
+        assert_eq!(eff_phys, compute_auto_stream_budget_bytes((8 * GIB) * 85 / 100, false, px_1080));
+
+        // Explicit `--stream-budget` (`auto_marked = false`) is NEVER modified by DXGI `process_budget`.
         assert_eq!(
-            resolve_effective_budget(0, false, false, 4300 * MIB, 6 * GIB, title_own),
-            Some((AUTO_LEAST, BudgetSource::Auto))
-        );
-        // Auto VRAM tier passed via launcher/CLI (`auto_marked = true`) records `auto`.
-        assert_eq!(
-            resolve_effective_budget(1536 * MIB, false, true, 6 * GIB, 6 * GIB, title_own),
-            Some((1536 * MIB, BudgetSource::Auto))
-        );
-        // Explicit ask below title budget lowers via `set`.
-        assert_eq!(
-            resolve_effective_budget(2500 * MIB, false, false, 16 * GIB, 16 * GIB, title_own),
+            resolve_effective_budget(2500 * MIB, false, false, 5000 * MIB, 8 * GIB, true, px_4k, title_own),
             Some((2500 * MIB, BudgetSource::Set))
         );
-        // Explicit or auto ask at/above title budget leaves the title's standing.
         assert_eq!(
-            resolve_effective_budget(6000 * MIB, false, false, 16 * GIB, 16 * GIB, title_own),
+            resolve_effective_budget(7000 * MIB, false, false, 6678 * MIB, 8 * GIB, true, px_4k, title_own),
             Some((title_own, BudgetSource::Title))
         );
-        // Zero title budget stays unrecorded (`None`).
+        // Zero title budget stays unrecorded (`None`), and `(0, 0)` keeps title's own.
         assert_eq!(
-            resolve_effective_budget(0, false, false, 8 * GIB, 8 * GIB, 0),
+            resolve_effective_budget(0, false, false, 8 * GIB, 8 * GIB, false, px_1080, 0),
             None
+        );
+        assert_eq!(
+            resolve_effective_budget(0, false, false, 0, 0, false, px_1080, title_own),
+            Some((title_own, BudgetSource::Title))
         );
     }
 
     #[test]
-    fn auto_budget_clamps_to_live_dxgi_process_budget_while_explicit_stays_exact() {
-        const GIB: u64 = 1 << 30;
-        let title_own = 4800 * MIB;
+    fn scale_category_budgets_protects_non_texture_categories_and_conserves_budget() {
+        let own_pool = 6236 * MIB;
+        let own_cats = [
+            5200 * MIB, // Cat 0: textures
+            260 * MIB,  // Cat 1: vehicles / geometry
+            180 * MIB,  // Cat 2: buildings / world
+            120 * MIB,  // Cat 3
+            90 * MIB,   // Cat 4
+            80 * MIB,   // Cat 5
+            70 * MIB,   // Cat 6
+            60 * MIB,   // Cat 7
+            50 * MIB,   // Cat 8
+            40 * MIB,   // Cat 9
+        ];
 
-        // 8 GB card, 1080p auto tier (2500 MiB) with 6535 MiB DXGI budget: 6535 * 2/5 = 2614 MiB -> keeps full 2500 MiB.
-        assert_eq!(
-            resolve_effective_budget(2500 * MIB, false, true, 6535 * MIB, 8 * GIB, title_own),
-            Some((2500 * MIB, BudgetSource::Auto))
-        );
+        // When new_pool >= own_pool or own_pool == 0, categories stay unchanged.
+        assert_eq!(scale_category_budgets(own_pool, own_pool, own_cats), own_cats);
+        assert_eq!(scale_category_budgets(own_pool, own_pool + 512 * MIB, own_cats), own_cats);
+        assert_eq!(scale_category_budgets(0, 2000 * MIB, own_cats), own_cats);
 
-        // 8 GB card, 4K auto tier (1536 MiB) with 6535 MiB DXGI budget -> stays 1536 MiB (auto).
-        assert_eq!(
-            resolve_effective_budget(1536 * MIB, false, true, 6535 * MIB, 8 * GIB, title_own),
-            Some((1536 * MIB, BudgetSource::Auto))
-        );
+        // Moderate reduction (6236 -> 2485 MiB): non-texture categories keep >= 85%, Cat 0 >= 45%.
+        let new_pool_8g = 2485 * MIB;
+        let scaled = scale_category_budgets(own_pool, new_pool_8g, own_cats);
+        let uniform_target: u64 = own_cats
+            .iter()
+            .map(|&c| ((u128::from(c) * u128::from(new_pool_8g) / u128::from(own_pool)) as u64) & !0xFFFF)
+            .sum();
+        let scaled_sum: u64 = scaled.iter().sum();
+        assert!(scaled_sum <= uniform_target);
+        assert!(scaled[0] >= (uniform_target * 45) / 100);
+        for i in 0..CATEGORIES {
+            assert_eq!(scaled[i] & 0xFFFF, 0, "cat {i} must be 64 KiB aligned");
+            assert!(scaled[i] <= own_cats[i], "cat {i} must not exceed own");
+            if i >= 1 {
+                let floor85 = ((u128::from(own_cats[i]) * 85 / 100) as u64) & !0xFFFF;
+                assert!(scaled[i] >= floor85, "cat {i} ({}) fell below 85% floor ({floor85})", scaled[i]);
+            }
+        }
 
-        // Heavily-shared 8 GB card with 5000 MiB DXGI budget: 5000 * 2/5 = 2000 MiB -> clamps 2500 MiB down to 2000 MiB.
-        assert_eq!(
-            resolve_effective_budget(2500 * MIB, false, true, 5000 * MIB, 8 * GIB, title_own),
-            Some((2000 * MIB, BudgetSource::Auto))
-        );
-
-        // Extreme DXGI sharing floors auto cap at 1024 MiB (`>= 1024 MiB`).
-        assert_eq!(
-            resolve_effective_budget(1536 * MIB, false, true, 2000 * MIB, 8 * GIB, title_own),
-            Some((1024 * MIB, BudgetSource::Auto))
-        );
-
-        // Zero/unknown DXGI process_budget preserves the supplied auto tier untouched.
-        assert_eq!(
-            resolve_effective_budget(2500 * MIB, false, true, 0, 8 * GIB, title_own),
-            Some((2500 * MIB, BudgetSource::Auto))
-        );
-
-        // Explicit `--stream-budget` (`auto_marked = false`) is NEVER clamped by DXGI `process_budget`.
-        assert_eq!(
-            resolve_effective_budget(2500 * MIB, false, false, 5000 * MIB, 8 * GIB, title_own),
-            Some((2500 * MIB, BudgetSource::Set))
-        );
+        // Severe reduction (6236 -> 1024 MiB) triggers 55% clamp on non-texture sum so Cat 0 >= 45%.
+        let new_pool_tight = 1024 * MIB;
+        let tight = scale_category_budgets(own_pool, new_pool_tight, own_cats);
+        let tight_target: u64 = own_cats
+            .iter()
+            .map(|&c| ((u128::from(c) * u128::from(new_pool_tight) / u128::from(own_pool)) as u64) & !0xFFFF)
+            .sum();
+        let tight_sum: u64 = tight.iter().sum();
+        assert!(tight_sum <= tight_target);
+        assert!(tight[0] >= (tight_target * 45) / 100);
+        let non_tex_sum: u64 = tight[1..].iter().sum();
+        assert!(non_tex_sum <= (tight_target * 55) / 100);
+        for i in 0..CATEGORIES {
+            assert_eq!(tight[i] & 0xFFFF, 0);
+            assert!(tight[i] <= own_cats[i]);
+        }
     }
 
     #[test]

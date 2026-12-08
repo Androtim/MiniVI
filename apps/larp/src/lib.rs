@@ -272,15 +272,12 @@ where
     let Some((adapter_name, vram_bytes)) = query_vram(adapter_spec) else {
         return (None, None);
     };
-    if vram_bytes > play::VRAM_TIER_12GB_MAX_BYTES {
-        return (None, None);
-    }
     let budget = play::auto_stream_budget_for_vram_rt_res(vram_bytes, hw_rt_enabled, pixels);
     let note = budget.map(|mb| {
         let vram_gib = vram_bytes as f64 / ((1u64 << 30) as f64);
         let rt_label = if hw_rt_enabled { "RT on" } else { "RT off" };
         format!(
-            "stream budget  auto-selected --stream-budget {mb} for '{adapter_name}' ({vram_gib:.2} GiB VRAM, {rt_label})"
+            "stream budget  auto-estimated {mb} MB for '{adapter_name}' ({vram_gib:.2} GiB VRAM, {rt_label}; live DXGI refines at init)"
         )
     });
     (budget, note)
@@ -624,7 +621,7 @@ mod tests {
     }
 
     #[test]
-    fn run_auto_stream_budget_caps_up_to_12gb_rt_aware_without_double_probing_play() {
+    fn run_auto_stream_budget_uses_continuous_formula_without_double_probing_play() {
         // Non-execute and Play paths never probe DXGI here.
         assert_eq!(
             resolve_run_auto_stream_budget(true, false, true, None, None, |_| {
@@ -651,75 +648,35 @@ mod tests {
             }),
             (Some(3000), None)
         );
-        // `<= 6.5 GiB` selects 1536 MiB (RT on and off).
-        assert_eq!(
-            resolve_run_auto_stream_budget(true, true, true, None, None, |_| {
-                Some(("RTX 4050 6GB".to_owned(), 6u64 << 30))
-            })
-            .0,
-            Some(1536)
-        );
-        assert_eq!(
-            resolve_run_auto_stream_budget(true, true, false, None, None, |_| {
-                Some(("RTX 4050 6GB".to_owned(), 6u64 << 30))
-            })
-            .0,
-            Some(1536)
-        );
-        // `<= 8.5 GiB` selects 2500 MiB and formats a startup note.
-        let (budget, note) =
-            resolve_run_auto_stream_budget(true, true, true, None, Some("RX 6600"), |spec| {
-                assert_eq!(spec, Some("RX 6600"));
-                Some(("AMD Radeon RX 6600".to_owned(), 8u64 << 30))
+        for (name, vram, spec) in [
+            ("RTX 4050 6GB", 6u64 << 30, None),
+            ("AMD Radeon RX 6600", 8u64 << 30, Some("RX 6600")),
+            ("RTX 3080 10GB", 10u64 << 30, None),
+            ("RTX 3080 Ti 12GB", 12u64 << 30, None),
+            ("RX 7900 XTX", 24u64 << 30, None),
+        ] {
+            let (b_on, note_on) = resolve_run_auto_stream_budget(true, true, true, None, spec, |s| {
+                assert_eq!(s, spec);
+                Some((name.to_owned(), vram))
             });
-        assert_eq!(budget, Some(2500));
-        assert!(
-            note.as_deref()
-                .is_some_and(|s| s.contains("--stream-budget 2500") && s.contains("AMD Radeon RX 6600"))
-        );
-        // `<= 10.5 GiB` selects 2600 (RT on) / 3000 (RT off).
-        assert_eq!(
-            resolve_run_auto_stream_budget(true, true, true, None, None, |_| {
-                Some(("RTX 3080 10GB".to_owned(), 10u64 << 30))
-            })
-            .0,
-            Some(2600)
-        );
-        assert_eq!(
-            resolve_run_auto_stream_budget(true, true, false, None, None, |_| {
-                Some(("RTX 3080 10GB".to_owned(), 10u64 << 30))
-            })
-            .0,
-            Some(3000)
-        );
-        // `<= 12.5 GiB` selects 3000 (RT on) / 3500 (RT off).
-        let (budget_12_on, note_12_on) =
-            resolve_run_auto_stream_budget(true, true, true, None, None, |_| {
-                Some(("RTX 3080 Ti 12GB".to_owned(), 12u64 << 30))
+            let (b_off, note_off) = resolve_run_auto_stream_budget(true, true, false, None, spec, |s| {
+                assert_eq!(s, spec);
+                Some((name.to_owned(), vram))
             });
-        assert_eq!(budget_12_on, Some(3000));
-        assert!(
-            note_12_on
-                .as_deref()
-                .is_some_and(|s| s.contains("--stream-budget 3000") && s.contains("RT on"))
-        );
-        let (budget_12_off, note_12_off) =
-            resolve_run_auto_stream_budget(true, true, false, None, None, |_| {
-                Some(("RTX 3080 Ti 12GB".to_owned(), 12u64 << 30))
-            });
-        assert_eq!(budget_12_off, Some(3500));
-        assert!(
-            note_12_off
-                .as_deref()
-                .is_some_and(|s| s.contains("--stream-budget 3500") && s.contains("RT off"))
-        );
-        // `> 12.5 GiB` leaves `stream_budget` uncapped (`None`).
-        assert_eq!(
-            resolve_run_auto_stream_budget(true, true, true, None, None, |_| {
-                Some(("RX 7900 XTX".to_owned(), 24u64 << 30))
-            }),
-            (None, None)
-        );
+            assert_eq!(b_on, play::auto_stream_budget_for_vram_rt_res(vram, true, None));
+            assert_eq!(b_off, play::auto_stream_budget_for_vram_rt_res(vram, false, None));
+            assert!(b_off.unwrap() >= b_on.unwrap());
+            assert!(
+                note_on
+                    .as_deref()
+                    .is_some_and(|s| s.contains("RT on") && s.contains(name) && s.contains("live DXGI"))
+            );
+            assert!(
+                note_off
+                    .as_deref()
+                    .is_some_and(|s| s.contains("RT off") && s.contains(name) && s.contains("live DXGI"))
+            );
+        }
         // `run --stream-budget title` parses as `Some(0)` (explicit uncapped).
         let parsed = Cli::try_parse_from(["MiniXS", "run", "title.exe", "--stream-budget", "title"])
             .expect("parse --stream-budget title");
@@ -746,21 +703,24 @@ mod tests {
     #[test]
     fn run_auto_stream_budget_res_scales_4k_and_1440p() {
         let vram_8gb = |_: Option<&str>| Some(("RTX 4060 Ti 8GB".to_owned(), 8u64 << 30));
+        let vram_12gb = |_: Option<&str>| Some(("RTX 3080 Ti 12GB".to_owned(), 12u64 << 30));
+        let b_8_4k = resolve_run_auto_stream_budget_res(true, true, true, Some(3840 * 2160), None, None, vram_8gb).0.unwrap();
+        let b_8_1440 = resolve_run_auto_stream_budget_res(true, true, true, Some(2560 * 1440), None, None, vram_8gb).0.unwrap();
+        let b_8_1080 = resolve_run_auto_stream_budget_res(true, true, true, Some(1920 * 1080), None, None, vram_8gb).0.unwrap();
+        assert!(b_8_1080 > b_8_1440 && b_8_1440 > b_8_4k);
         assert_eq!(
-            resolve_run_auto_stream_budget_res(true, true, true, Some(3840 * 2160), None, None, vram_8gb)
+            resolve_run_auto_stream_budget_res(true, true, true, Some(3840 * 2160), None, None, vram_12gb)
                 .0,
-            Some(1536)
+            Some(3936)
         );
         assert_eq!(
-            resolve_run_auto_stream_budget_res(true, true, true, Some(2560 * 1440), None, None, vram_8gb)
+            resolve_run_auto_stream_budget_res(true, true, false, Some(3840 * 2160), None, None, vram_12gb)
                 .0,
-            Some(2048)
+            Some(4251)
         );
-        assert_eq!(
-            resolve_run_auto_stream_budget_res(true, true, true, Some(1920 * 1080), None, None, vram_8gb)
-                .0,
-            Some(2500)
-        );
+        let b_12_1440_on = resolve_run_auto_stream_budget_res(true, true, true, Some(2560 * 1440), None, None, vram_12gb).0.unwrap();
+        let b_12_1440_off = resolve_run_auto_stream_budget_res(true, true, false, Some(2560 * 1440), None, None, vram_12gb).0.unwrap();
+        assert!(b_12_1440_off > b_12_1440_on && b_12_1440_on > 3936);
         // Explicit overrides remain untouched even at 4K.
         assert_eq!(
             resolve_run_auto_stream_budget_res(true, true, true, Some(3840 * 2160), Some(0), None, |_| {
