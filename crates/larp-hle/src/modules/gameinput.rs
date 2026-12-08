@@ -452,6 +452,32 @@ fn perf_key(keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
+/// Virtual key for full-resolution D3D12 backbuffer screenshots (`VK_F12` / `0x7B`).
+const SCREENSHOT_VK: u8 = 0x7B;
+
+/// Pure edge detector and filter for [`screenshot_key`]: returns `(triggered, filtered_keys)`.
+fn step_screenshot_key(
+    held_state: &std::sync::atomic::AtomicBool,
+    mut keys: Vec<KeyState>,
+) -> (bool, Vec<KeyState>) {
+    let held = keys.iter().any(|k| k.virtual_key == SCREENSHOT_VK);
+    let triggered = held_state.swap(held, Ordering::Relaxed) != held && held;
+    keys.retain(|k| k.virtual_key != SCREENSHOT_VK);
+    (triggered, keys)
+}
+
+/// Full-resolution D3D12 backbuffer screenshot hotkey, F12 (`0x7B`): active in
+/// release and debug builds regardless of controller or keyboard/mouse mode.
+/// Strips only `VK_F12` so controller button prompts and other keys/menus are unaffected.
+fn screenshot_key(keys: Vec<KeyState>) -> Vec<KeyState> {
+    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let (triggered, keys) = step_screenshot_key(&HELD, keys);
+    if triggered {
+        larp_gpu::capture::request_screenshot();
+    }
+    keys
+}
+
 /// Diagnostics: F7 captures the next frame with its targets
 /// (`larp_gpu::capture::key`); F8, while the pass recorder is on
 /// (`larp_gpu::passrec`), starts or stops its continuous recording. The
@@ -1097,6 +1123,7 @@ impl Hub {
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let keys = perf_key(keys);
+        let keys = screenshot_key(keys);
         if let Some(style) = lock(&self.prompts).observe(
             Instant::now(),
             mouse::controls_mode(),
@@ -2207,5 +2234,32 @@ mod hotkey_tests {
         assert_eq!(menu_keys_held(&[key(0x79)]) & menu::TOGGLE, menu::TOGGLE);
         assert_eq!(menu_keys_held(&[key(0x72)]) & menu::TOGGLE, 0);
         assert_eq!(menu_keys_held(&[key(0x78)]) & menu::TOGGLE, 0);
+    }
+
+    #[test]
+    fn screenshot_hotkey_triggers_on_f12_rising_edge_and_preserves_other_keys() {
+        let held = AtomicBool::new(false);
+
+        // F1/F10/F3/W pass through without triggering screenshot.
+        let (triggered, out) = step_screenshot_key(&held, vec![key(0x70), key(0x72), key(0x79), key(b'W')]);
+        assert!(!triggered);
+        assert_eq!(out, vec![key(0x70), key(0x72), key(0x79), key(b'W')]);
+
+        // Rising edge on F12 (0x7B) triggers once and leaves other keys untouched.
+        let (triggered, out) = step_screenshot_key(&held, vec![key(0x7B), key(0x70), key(b'W')]);
+        assert!(triggered);
+        assert_eq!(out, vec![key(0x70), key(b'W')]);
+
+        // Holding F12 across polls does not re-trigger.
+        let (triggered, out) = step_screenshot_key(&held, vec![key(0x7B)]);
+        assert!(!triggered);
+        assert!(out.is_empty());
+
+        // Releasing and pressing F12 again triggers once more.
+        let (triggered, _) = step_screenshot_key(&held, Vec::new());
+        assert!(!triggered);
+        let (triggered, out) = step_screenshot_key(&held, vec![key(0x7B)]);
+        assert!(triggered);
+        assert!(out.is_empty());
     }
 }
