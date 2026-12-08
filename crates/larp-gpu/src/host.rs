@@ -14481,7 +14481,7 @@ impl Meter {
         crate::skinstat::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::nullviews::line(frames);
-        crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb);
+        crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb, cpu);
         let _ = crate::cardmem::figures();
         crate::hostmem::second();
         crate::drivercache::second();
