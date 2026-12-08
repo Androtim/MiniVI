@@ -24,7 +24,8 @@ pub struct PlayArgs {
     /// Run using the Series S hardware profile (`1920x1080` base output).
     #[arg(long)]
     pub series_s: bool,
-    /// Output resolution preset (`4k`, `1440p`, `1440`, `1080to1440`, `1080p`, `900p`, `720p`, or `WxH`).
+    /// Output resolution preset (`native`, `4k`, `1440p`, `1440`, `1080to1440`, `1080p`, `900p`, `720p`, or `WxH`).
+    /// `native` (or `desktop`) is the primary display's own size when the title has an output of it.
     /// A named preset takes the primary display's width when that display is an ultrawide of the
     /// preset's height (`1440p` on `5120x1440` plans `5120x1440`); a `WxH` is taken as written.
     #[arg(long, value_name = "PRESET")]
@@ -561,7 +562,34 @@ where
     let mut display_res_note = None;
 
     // Apply CLI flags; explicit `LARP_*` passed via base env or `--set` wins for `LARP_UPSCALER`.
-    if let Some(res) = args.res.as_deref()
+    if let Some(res) = args.res.as_deref().filter(|res| is_native_preset(res)) {
+        // The primary display's own size, when the title has an output of it; otherwise the
+        // resolution is left unset (the title's default), as with no `--res`.
+        if !has_non_empty(base_env, "LARP_RESOLUTION")
+            && !has_non_empty(&explicit_set, "LARP_RESOLUTION")
+        {
+            let display = query_display();
+            match display.and_then(title_output_for) {
+                Some(output) => {
+                    display_res_note = Some(format!(
+                        "play: --res {} planned as {output} (the primary display)",
+                        res.trim()
+                    ));
+                    translated.insert("LARP_RESOLUTION".to_owned(), output.to_owned());
+                }
+                None => {
+                    let found = display.map_or_else(
+                        || "the primary display's size is not known".to_owned(),
+                        |(w, h)| format!("the title has no {w}x{h} output for the primary display"),
+                    );
+                    display_res_note = Some(format!(
+                        "play: --res {}: {found}; the resolution is left at the title's default",
+                        res.trim()
+                    ));
+                }
+            }
+        }
+    } else if let Some(res) = args.res.as_deref()
         && let Some((larp_res, implied_scale)) = map_resolution_preset(res)?
     {
         if !has_non_empty(base_env, "LARP_RESOLUTION")
@@ -949,10 +977,28 @@ fn map_resolution_preset(preset: &str) -> Result<Option<(&'static str, Option<&'
         "936p" | "936" | "900p" | "900" | "1664x936" => ("1664x936", None),
         "720p" | "720" | "1280x720" => ("1280x720", None),
         _ => bail!(
-            "unsupported --res '{preset}': expected 4k, 1440p, 1080to1440, 1080p, 900p, 720p, or supported WxH"
+            "unsupported --res '{preset}': expected native, 4k, 1440p, 1080to1440, 1080p, 900p, 720p, or supported WxH"
         ),
     };
     Ok(Some(mapped))
+}
+
+/// Whether `--res` asks for the primary display's own size.
+fn is_native_preset(res: &str) -> bool {
+    matches!(res.trim().to_ascii_lowercase().as_str(), "native" | "desktop")
+}
+
+/// The title's output of exactly the display's size (`larp_game::settings`, `resolution`):
+/// 16:9, 16:10 and ultrawide ones.
+fn title_output_for((width, height): (u32, u32)) -> Option<&'static str> {
+    let text = format!("{width}x{height}");
+    larp_game::settings::SETTINGS
+        .iter()
+        .find(|s| matches!(s.target, larp_game::settings::Target::OutputSize { .. }))?
+        .choices
+        .iter()
+        .find(|c| c.text == text)
+        .map(|c| c.text)
 }
 
 /// Whether `--res` was given as a `WxH` size and not as a named preset.
@@ -1424,6 +1470,60 @@ mod tests {
             wide.stream_budget,
             auto_stream_budget_for_vram_rt_res(8u64 << 30, true, Some(5120 * 1440))
         );
+    }
+
+    #[test]
+    fn res_native_plans_the_display_size_when_the_title_has_that_output() {
+        // Ultrawide, 16:10 and 16:9 displays, by either name.
+        assert_eq!(planned_res("native", Some((3440, 1440))).as_deref(), Some("3440x1440"));
+        assert_eq!(planned_res("Desktop", Some((5120, 1440))).as_deref(), Some("5120x1440"));
+        assert_eq!(planned_res("native", Some((2560, 1600))).as_deref(), Some("2560x1600"));
+        assert_eq!(planned_res("native", Some((1920, 1080))).as_deref(), Some("1920x1080"));
+        assert!(
+            plan_on_display("native", Some((3440, 1440)))
+                .display_res_note
+                .as_deref()
+                .is_some_and(|n| n.contains("3440x1440"))
+        );
+
+        // Every size the title lists is planned as itself.
+        let outputs = larp_game::settings::SETTINGS
+            .iter()
+            .find(|s| matches!(s.target, larp_game::settings::Target::OutputSize { .. }))
+            .expect("the resolution setting");
+        assert!(outputs.choices.len() >= 10);
+        for c in outputs.choices {
+            let (w, h) = larp_game::settings::size_of(c.value);
+            assert_eq!(planned_res("native", Some((w, h))).as_deref(), Some(c.text));
+        }
+    }
+
+    #[test]
+    fn res_native_leaves_the_resolution_unset_when_it_cannot_take_the_display_size() {
+        // A size the title has no output for, and no display known: as with no `--res`.
+        for display in [Some((3840, 1080)), Some((1366, 768)), None] {
+            let plan = plan_on_display("native", display);
+            assert!(!plan.updates.contains_key("LARP_RESOLUTION"), "{display:?}");
+            assert!(
+                plan.display_res_note.as_deref().is_some_and(|n| n.contains("title's default")),
+                "{display:?}"
+            );
+        }
+        assert!(
+            plan_on_display("native", Some((3840, 1080)))
+                .display_res_note
+                .is_some_and(|n| n.contains("3840x1080"))
+        );
+
+        // An explicit `LARP_RESOLUTION` still wins, without a word.
+        let TestCmd::Play(args) =
+            TestCli::parse_from(["MiniXS", "play", "title.exe", "--res", "native"]).cmd;
+        let mut base = BTreeMap::new();
+        base.insert("LARP_RESOLUTION".to_owned(), "1920x1080".to_owned());
+        let plan = build_play_plan_with_probes(&args, &base, |_| None, || Some((3440, 1440)))
+            .expect("plan");
+        assert!(!plan.updates.contains_key("LARP_RESOLUTION"));
+        assert!(plan.display_res_note.is_none());
     }
 
     #[test]
