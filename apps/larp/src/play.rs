@@ -25,6 +25,8 @@ pub struct PlayArgs {
     #[arg(long)]
     pub series_s: bool,
     /// Output resolution preset (`4k`, `1440p`, `1440`, `1080to1440`, `1080p`, `900p`, `720p`, or `WxH`).
+    /// A named preset takes the primary display's width when that display is an ultrawide of the
+    /// preset's height (`1440p` on `5120x1440` plans `5120x1440`); a `WxH` is taken as written.
     #[arg(long, value_name = "PRESET")]
     pub res: Option<String>,
     /// Upscaler preset (`dlaa`, `quality`, `balanced`, `performance`, `ultra-quality`, `ultra-performance`, `off`).
@@ -265,6 +267,27 @@ pub(crate) fn query_adapter_dedicated_vram(_adapter_spec: Option<&str>) -> Optio
     None
 }
 
+/// Current mode of the primary display in physical pixels, whatever the process's DPI awareness.
+#[cfg(windows)]
+pub(crate) fn query_primary_display_size() -> Option<(u32, u32)> {
+    use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+    use windows::core::PCWSTR;
+
+    let mut dm = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    // SAFETY: a null device name asks for the primary display, and `dm.dmSize` is initialized.
+    let ok =
+        unsafe { EnumDisplaySettingsW(PCWSTR::null(), ENUM_CURRENT_SETTINGS, &mut dm) }.as_bool();
+    (ok && dm.dmPelsWidth > 0 && dm.dmPelsHeight > 0).then_some((dm.dmPelsWidth, dm.dmPelsHeight))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn query_primary_display_size() -> Option<(u32, u32)> {
+    None
+}
+
 /// Resolved startup plan computed before initializing logging and launching.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlayPlan {
@@ -273,6 +296,8 @@ pub struct PlayPlan {
     pub auto_stream_budget: bool,
     pub card_budget: Option<u64>,
     pub vram_preset_note: Option<String>,
+    /// Says that a named `--res` preset was widened to the ultrawide display.
+    pub display_res_note: Option<String>,
     pub updates: BTreeMap<String, String>,
     pub keys_file: Option<PathBuf>,
     pub live_file: Option<PathBuf>,
@@ -400,6 +425,11 @@ pub fn prepare_before_logging(args: &PlayArgs) -> Result<PlayPlan> {
         println!("{note}");
     }
 
+    if let Some(note) = &plan.display_res_note {
+        larp_core::logging::write_log_line(&format!("# {note}"));
+        println!("{note}");
+    }
+
     if let Some(live) = &plan.live_file {
         let _ = LIVE_FILE_PATH.set(live.clone());
         let _ = LIVE_HEADER.set(format!("version={stamp}\nconsole={console_label}\nlog={}", log_path.display()));
@@ -477,9 +507,16 @@ fn maybe_apply_keys_script(base: &BTreeMap<String, String>, plan: &mut PlayPlan)
 
 /// Pure planner translating `--set`, `VICTORY_*`, and `play` flags cleanly.
 pub fn build_play_plan(args: &PlayArgs, base_env: &BTreeMap<String, String>) -> Result<PlayPlan> {
-    build_play_plan_with_vram(args, base_env, query_adapter_dedicated_vram)
+    build_play_plan_with_probes(
+        args,
+        base_env,
+        query_adapter_dedicated_vram,
+        query_primary_display_size,
+    )
 }
 
+/// The plan with the adapter's memory given and no display known (named `--res` presets stay 16:9).
+#[cfg(test)]
 fn build_play_plan_with_vram<F>(
     args: &PlayArgs,
     base_env: &BTreeMap<String, String>,
@@ -487,6 +524,19 @@ fn build_play_plan_with_vram<F>(
 ) -> Result<PlayPlan>
 where
     F: FnOnce(Option<&str>) -> Option<(String, u64)>,
+{
+    build_play_plan_with_probes(args, base_env, query_vram, || None)
+}
+
+fn build_play_plan_with_probes<F, D>(
+    args: &PlayArgs,
+    base_env: &BTreeMap<String, String>,
+    query_vram: F,
+    query_display: D,
+) -> Result<PlayPlan>
+where
+    F: FnOnce(Option<&str>) -> Option<(String, u64)>,
+    D: FnOnce() -> Option<(u32, u32)>,
 {
     let mut working = base_env.clone();
     let mut explicit_set = BTreeMap::new();
@@ -508,6 +558,7 @@ where
     for (k, v) in &translated {
         working.insert(k.clone(), v.clone());
     }
+    let mut display_res_note = None;
 
     // Apply CLI flags; explicit `LARP_*` passed via base env or `--set` wins for `LARP_UPSCALER`.
     if let Some(res) = args.res.as_deref()
@@ -516,7 +567,22 @@ where
         if !has_non_empty(base_env, "LARP_RESOLUTION")
             && !has_non_empty(&explicit_set, "LARP_RESOLUTION")
         {
-            translated.insert("LARP_RESOLUTION".to_owned(), larp_res.to_owned());
+            // A preset named by its height says nothing of the width: on an ultrawide display
+            // of that height the 16:9 size would be stretched over it, so the display's is taken.
+            let wide = (!is_explicit_size(res))
+                .then(query_display)
+                .flatten()
+                .and_then(|display| widen_to_display(larp_res, display));
+            if let Some(wide) = wide {
+                display_res_note = Some(format!(
+                    "Display {wide} is an ultrawide of this height: --res {} planned as {wide} (pass --res {larp_res} for 16:9)",
+                    res.trim()
+                ));
+            }
+            translated.insert(
+                "LARP_RESOLUTION".to_owned(),
+                wide.unwrap_or(larp_res).to_owned(),
+            );
         }
         if let Some(scale) = implied_scale
             && args.dlss.is_none()
@@ -705,6 +771,7 @@ where
         auto_stream_budget,
         card_budget: args.card_budget,
         vram_preset_note,
+        display_res_note,
         updates,
         keys_file,
         live_file,
@@ -871,6 +938,11 @@ fn map_resolution_preset(preset: &str) -> Result<Option<(&'static str, Option<&'
     let mapped = match lower.as_str() {
         "4k" | "2160p" | "3840x2160" => ("3840x2160", None),
         "3440x1440" | "ultrawide" => ("3440x1440", None),
+        "7680x2160" => ("7680x2160", None),
+        "5120x2160" => ("5120x2160", None),
+        "5120x1440" => ("5120x1440", None),
+        "3840x1600" => ("3840x1600", None),
+        "2560x1080" => ("2560x1080", None),
         "1440p" | "1440" | "2560x1440" => ("2560x1440", None),
         "1080to1440" => ("2560x1440", Some("0.75")),
         "1080p" | "1080" | "1920x1080" => ("1920x1080", None),
@@ -881,6 +953,32 @@ fn map_resolution_preset(preset: &str) -> Result<Option<(&'static str, Option<&'
         ),
     };
     Ok(Some(mapped))
+}
+
+/// Whether `--res` was given as a `WxH` size and not as a named preset.
+fn is_explicit_size(res: &str) -> bool {
+    parse_resolution_pixels(res).is_some()
+}
+
+/// The ultrawide size to plan in place of a named preset's `larp_res`: the display's own, when
+/// it has the preset's height, is wider, and is one of the title's ultrawide outputs
+/// (`larp_game::settings`, `resolution`).
+fn widen_to_display(larp_res: &str, (display_w, display_h): (u32, u32)) -> Option<&'static str> {
+    const WIDE: &[(u32, u32, &str)] = &[
+        (7680, 2160, "7680x2160"),
+        (5120, 2160, "5120x2160"),
+        (5120, 1440, "5120x1440"),
+        (3440, 1440, "3440x1440"),
+        (2560, 1080, "2560x1080"),
+    ];
+    let (w, h) = larp_res.split_once('x')?;
+    let (w, h) = (w.parse::<u32>().ok()?, h.parse::<u32>().ok()?);
+    if h != display_h || display_w <= w {
+        return None;
+    }
+    WIDE.iter()
+        .find(|&&(ww, wh, _)| (ww, wh) == (display_w, display_h))
+        .map(|&(_, _, text)| text)
 }
 
 fn map_dlss_mode(mode: &str) -> Result<(&'static str, Option<&'static str>)> {
@@ -1186,6 +1284,151 @@ mod tests {
         args
     }
 
+    fn plan_on_display(res: &str, display: Option<(u32, u32)>) -> PlayPlan {
+        let TestCmd::Play(args) =
+            TestCli::parse_from(["MiniXS", "play", "title.exe", "--res", res]).cmd;
+        build_play_plan_with_probes(&args, &BTreeMap::new(), |_| None, || display).expect("plan")
+    }
+
+    fn planned_res(res: &str, display: Option<(u32, u32)>) -> Option<String> {
+        plan_on_display(res, display)
+            .updates
+            .get("LARP_RESOLUTION")
+            .cloned()
+    }
+
+    #[test]
+    fn named_res_preset_widens_to_an_ultrawide_display_of_the_same_height() {
+        // 32:9 and 21:9 at 1440 lines (issue #489: `--res 1440p` left 5120x1440 at 2560x1440, stretched).
+        assert_eq!(
+            planned_res("1440p", Some((5120, 1440))).as_deref(),
+            Some("5120x1440")
+        );
+        assert_eq!(
+            planned_res("1440", Some((3440, 1440))).as_deref(),
+            Some("3440x1440")
+        );
+        assert_eq!(
+            planned_res("ultrawide", Some((5120, 1440))).as_deref(),
+            Some("5120x1440")
+        );
+        assert_eq!(
+            planned_res("1080p", Some((2560, 1080))).as_deref(),
+            Some("2560x1080")
+        );
+        assert_eq!(
+            planned_res("4k", Some((5120, 2160))).as_deref(),
+            Some("5120x2160")
+        );
+        assert_eq!(
+            planned_res("2160p", Some((7680, 2160))).as_deref(),
+            Some("7680x2160")
+        );
+
+        // The preset's implied render scale stays with the widened output.
+        let plan = plan_on_display("1080to1440", Some((5120, 1440)));
+        assert_eq!(
+            plan.updates.get("LARP_RESOLUTION").map(String::as_str),
+            Some("5120x1440")
+        );
+        assert_eq!(
+            plan.updates.get("LARP_UPSCALER_SCALE").map(String::as_str),
+            Some("0.75")
+        );
+        assert!(
+            plan.display_res_note
+                .as_deref()
+                .is_some_and(|n| n.contains("5120x1440") && n.contains("--res 2560x1440"))
+        );
+    }
+
+    #[test]
+    fn res_preset_stays_as_named_when_the_display_does_not_call_for_widening() {
+        // No display known, a 16:9 one, another height, or a wide size the title has no mode for.
+        assert_eq!(planned_res("1440p", None).as_deref(), Some("2560x1440"));
+        assert_eq!(
+            planned_res("1440p", Some((2560, 1440))).as_deref(),
+            Some("2560x1440")
+        );
+        assert_eq!(
+            planned_res("1440p", Some((3840, 2160))).as_deref(),
+            Some("2560x1440")
+        );
+        assert_eq!(
+            planned_res("1080p", Some((5120, 1440))).as_deref(),
+            Some("1920x1080")
+        );
+        assert_eq!(
+            planned_res("1080p", Some((3840, 1080))).as_deref(),
+            Some("1920x1080")
+        );
+        assert_eq!(
+            planned_res("720p", Some((5120, 1440))).as_deref(),
+            Some("1280x720")
+        );
+        assert!(
+            plan_on_display("1440p", Some((2560, 1440)))
+                .display_res_note
+                .is_none()
+        );
+
+        // An explicit WxH is taken as written, on any display.
+        assert_eq!(
+            planned_res("2560x1440", Some((5120, 1440))).as_deref(),
+            Some("2560x1440")
+        );
+        assert_eq!(
+            planned_res("3440x1440", Some((5120, 1440))).as_deref(),
+            Some("3440x1440")
+        );
+        assert_eq!(
+            planned_res("3840x2160", Some((5120, 2160))).as_deref(),
+            Some("3840x2160")
+        );
+        assert!(
+            plan_on_display("2560x1440", Some((5120, 1440)))
+                .display_res_note
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn widened_res_preset_keeps_explicit_resolution_and_uses_its_pixels_for_the_auto_budget() {
+        let TestCmd::Play(args) =
+            TestCli::parse_from(["MiniXS", "play", "title.exe", "--res", "1440p"]).cmd;
+        let mut base = BTreeMap::new();
+        base.insert("LARP_RESOLUTION".to_owned(), "1920x1080".to_owned());
+        let plan = build_play_plan_with_probes(&args, &base, |_| None, || Some((5120, 1440)))
+            .expect("plan");
+        assert!(!plan.updates.contains_key("LARP_RESOLUTION"));
+        assert!(plan.display_res_note.is_none());
+
+        // 8 GB: 2560x1440 plans 2048 MB, 5120x1440 the 1536 MB of `LARP_RESOLUTION=5120x1440`.
+        let vram_8gb = |_: Option<&str>| Some(("Test 8GB".to_owned(), 8 * 1024 * 1024 * 1024));
+        let wide =
+            build_play_plan_with_probes(&args, &BTreeMap::new(), vram_8gb, || Some((5120, 1440)))
+                .expect("plan");
+        assert_eq!(wide.stream_budget, Some(1536));
+        assert!(wide.auto_stream_budget);
+    }
+
+    #[test]
+    fn res_accepts_every_ultrawide_size_the_title_lists() {
+        for size in [
+            "2560x1080",
+            "3440x1440",
+            "3840x1600",
+            "5120x1440",
+            "5120x2160",
+            "7680x2160",
+        ] {
+            assert_eq!(planned_res(size, None).as_deref(), Some(size));
+        }
+        let TestCmd::Play(args) =
+            TestCli::parse_from(["MiniXS", "play", "title.exe", "--res", "1234x567"]).cmd;
+        assert!(build_play_plan_with_probes(&args, &BTreeMap::new(), |_| None, || None).is_err());
+    }
+
     #[test]
     fn parses_all_minivi_launcher_and_bench_flags() {
         let parsed = TestCli::try_parse_from([
@@ -1293,7 +1536,8 @@ mod tests {
         ])
         .cmd;
         let base = BTreeMap::new();
-        let plan = build_play_plan(&args, &base).expect("plan");
+        let plan =
+            build_play_plan_with_vram(&args, &base, query_adapter_dedicated_vram).expect("plan");
         assert_eq!(plan.console, Some(Console::SeriesS));
         assert_eq!(plan.updates.get("LARP_RESOLUTION").map(String::as_str), Some("2560x1440"));
         assert_eq!(plan.updates.get("LARP_UPSCALER").map(String::as_str), Some("dlss"));
@@ -1408,7 +1652,8 @@ mod tests {
         base.insert("LARP_FRAME_RATE".into(), String::new());
         base.insert("LARP_PRELOAD".into(), String::new());
 
-        let plan = build_play_plan(&args, &base).expect("plan with empty base env");
+        let plan = build_play_plan_with_vram(&args, &base, query_adapter_dedicated_vram)
+            .expect("plan with empty base env");
         assert_eq!(plan.updates.get("LARP_RESOLUTION").map(String::as_str), Some("2560x1440"));
         assert_eq!(plan.updates.get("LARP_UPSCALER").map(String::as_str), Some("dlss"));
         assert_eq!(plan.updates.get("LARP_UPSCALER_SCALE").map(String::as_str), Some("0.6667"));
@@ -1419,7 +1664,8 @@ mod tests {
 
         // Non-empty explicit LARP_RESOLUTION in base_env must still take precedence over --res.
         base.insert("LARP_RESOLUTION".into(), "1920x1080".into());
-        let plan_override = build_play_plan(&args, &base).expect("plan with non-empty override");
+        let plan_override = build_play_plan_with_vram(&args, &base, query_adapter_dedicated_vram)
+            .expect("plan with non-empty override");
         assert!(!plan_override.updates.contains_key("LARP_RESOLUTION"));
 
         // Empty LARP_INPUT_SCRIPT="" in base_env must not suppress VICTORY_KEYS_FILE conversion.
