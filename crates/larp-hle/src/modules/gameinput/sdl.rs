@@ -35,8 +35,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{
-    A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
-    RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock,
+    A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadKind, PadState,
+    RIGHT, RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock,
 };
 
 /// The thread's period. XInput is read at each poll (`super::POLL`, 8 ms);
@@ -58,8 +58,10 @@ const TRIGGER_DOWN: i16 = 16384;
 const SDL_INIT_GAMEPAD: u32 = 0x2000;
 
 /// `SDL_GamepadButton` by position (south: Xbox A, PlayStation cross), and
-/// our bit for it. Not given to the title: guide, touchpad, paddles, misc.
-const BUTTONS: [(c_int, u32); 14] = [
+/// our bit for it. Touchpad click (20) maps to `VIEW` alongside Back (4),
+/// matching native PlayStation HID (`super::playstation`). Not given to the
+/// title: guide, paddles, misc.
+const BUTTONS: [(c_int, u32); 15] = [
     (0, A), // south
     (1, B), // east
     (2, X), // west
@@ -74,7 +76,111 @@ const BUTTONS: [(c_int, u32); 14] = [
     (12, DOWN),
     (13, LEFT),
     (14, RIGHT),
+    (20, VIEW), // touchpad click
 ];
+const SONY_VID: u16 = 0x054C;
+const GENERIC_PS_VID_PIDS: &[(u16, u16)] = &[
+    (0x7545, 0x1122), (0x7545, 0x0104), (0x7545, 0x0114), (0x7545, 0x0904), (0x7545, 0x0905),
+    (0x2563, 0x0523), (0x2563, 0x0575), (0x2563, 0x058D), (0x11C0, 0x4001),
+    (0x0C12, 0x0E10), (0x0C12, 0x0E15), (0x0C12, 0x0E16), (0x0C12, 0x0E20), (0x0C12, 0x0EF6),
+    (0x0C12, 0x0EF7), (0x0C12, 0x1E10), (0x0C12, 0x1E16), (0x0C12, 0x1E20),
+    (0x0079, 0x0006), (0x0079, 0x0011), (0x0079, 0x181C), (0x0079, 0x1844), (0x0079, 0x18D4),
+];
+
+/// Pure PlayStation vs Xbox classification from SDL3 gamepad metadata
+/// (`4..=6` = PS3/PS4/PS5, `2..=3` = Xbox, `0..=1` = unknown/standard; south label `5` = Cross).
+#[allow(clippy::too_many_arguments)]
+fn classify_pad_fields(
+    mapped: c_int,
+    real: c_int,
+    south_label: c_int,
+    touchpads: c_int,
+    vendor: u16,
+    product: u16,
+    name: &str,
+    joy_name: &str,
+    mapping: &str,
+) -> PadKind {
+    if matches!(mapped, 4..=6) || south_label == 5 {
+        return PadKind::PlayStation;
+    }
+    if !matches!(mapped, 0 | 1) || matches!(real, 2 | 3) {
+        return PadKind::Xbox;
+    }
+    if matches!(real, 4..=6)
+        || touchpads > 0
+        || vendor == SONY_VID
+        || GENERIC_PS_VID_PIDS.contains(&(vendor, product))
+    {
+        return PadKind::PlayStation;
+    }
+    let (ln, lj) = (name.to_ascii_lowercase(), joy_name.to_ascii_lowercase());
+    let has_any = |ks: &[&str]| ks.iter().any(|k| ln.contains(k) || lj.contains(k));
+    if has_any(&["xbox", "xinput", "360", "switch", "nintendo", "joy-con", "gamecube"]) {
+        return PadKind::Xbox;
+    }
+    let has = |tok: &str| mapping.split(',').any(|p| p == tok);
+    let ps_map = (has("x:b0") && has("a:b1") && has("b:b2") && has("y:b3"))
+        || (has("y:b0") && has("b:b1") && has("a:b2") && has("x:b3"));
+    if ps_map
+        || has_any(&[
+            "playstation",
+            "dualshock",
+            "dualsense",
+            "sixaxis",
+            "ps3",
+            "ps4",
+            "ps5",
+            "wireless controller",
+            "szmy-power",
+        ])
+    {
+        PadKind::PlayStation
+    } else {
+        PadKind::Xbox
+    }
+}
+
+fn classify_sdl_pad(api: &Api, gamepad: Gamepad, name: &str) -> PadKind {
+    // SAFETY: `gamepad` is an open SDL3 gamepad handle on the SDL thread.
+    let (mapped, real, south_label, touchpads, vendor, product, joy_name, mapping) = unsafe {
+        let joy = (api.get_gamepad_joystick)(gamepad);
+        let joy_name = if joy.is_null() {
+            String::new()
+        } else {
+            text((api.get_joystick_name)(joy))
+        };
+        let mp = (api.get_gamepad_mapping)(gamepad);
+        let mapping = if mp.is_null() {
+            String::new()
+        } else {
+            let s = text(mp);
+            (api.free)(mp.cast());
+            s
+        };
+        (
+            (api.get_gamepad_type)(gamepad),
+            (api.get_real_gamepad_type)(gamepad),
+            (api.get_gamepad_button_label)(gamepad, 0),
+            (api.get_num_gamepad_touchpads)(gamepad),
+            (api.get_gamepad_vendor)(gamepad),
+            (api.get_gamepad_product)(gamepad),
+            joy_name,
+            mapping,
+        )
+    };
+    classify_pad_fields(
+        mapped,
+        real,
+        south_label,
+        touchpads,
+        vendor,
+        product,
+        name,
+        &joy_name,
+        &mapping,
+    )
+}
 /// `SDL_GamepadAxis`: left x and y, right x and y, left and right trigger.
 const AXES: usize = 6;
 
@@ -132,6 +238,15 @@ api! {
     close_gamepad: c"SDL_CloseGamepad" => unsafe extern "C" fn(Gamepad),
     gamepad_connected: c"SDL_GamepadConnected" => unsafe extern "C" fn(Gamepad) -> bool,
     get_gamepad_name: c"SDL_GetGamepadName" => unsafe extern "C" fn(Gamepad) -> *const c_char,
+    get_gamepad_type: c"SDL_GetGamepadType" => unsafe extern "C" fn(Gamepad) -> c_int,
+    get_real_gamepad_type: c"SDL_GetRealGamepadType" => unsafe extern "C" fn(Gamepad) -> c_int,
+    get_gamepad_vendor: c"SDL_GetGamepadVendor" => unsafe extern "C" fn(Gamepad) -> u16,
+    get_gamepad_product: c"SDL_GetGamepadProduct" => unsafe extern "C" fn(Gamepad) -> u16,
+    get_gamepad_button_label: c"SDL_GetGamepadButtonLabel" => unsafe extern "C" fn(Gamepad, c_int) -> c_int,
+    get_num_gamepad_touchpads: c"SDL_GetNumGamepadTouchpads" => unsafe extern "C" fn(Gamepad) -> c_int,
+    get_gamepad_mapping: c"SDL_GetGamepadMapping" => unsafe extern "C" fn(Gamepad) -> *mut c_char,
+    get_gamepad_joystick: c"SDL_GetGamepadJoystick" => unsafe extern "C" fn(Gamepad) -> *mut c_void,
+    get_joystick_name: c"SDL_GetJoystickName" => unsafe extern "C" fn(*mut c_void) -> *const c_char,
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
@@ -208,6 +323,7 @@ unsafe fn text(s: *const c_char) -> String {
 #[derive(Clone, Copy)]
 struct Snapshot {
     state: PadState,
+    kind: PadKind,
     /// What is down, in [`Packets`]' layout.
     down: u32,
     /// The changes of the slot's state the thread has seen.
@@ -226,16 +342,23 @@ struct Shared {
 pub(super) struct Sdl {
     shared: Arc<Shared>,
     packets: Packets,
+    kinds: [PadKind; PADS],
 }
 
 impl Source for Sdl {
     fn pad(&mut self, slot: usize) -> Option<PadState> {
         let Some(pad) = lock(&self.shared.pads)[slot] else {
             self.packets.gone(slot);
+            self.kinds[slot] = PadKind::Xbox;
             return None;
         };
+        self.kinds[slot] = pad.kind;
         self.packets.read(slot, pad.changes, pad.down, &pad.state);
         Some(pad.state)
+    }
+
+    fn pad_kind(&self, slot: usize) -> PadKind {
+        self.kinds[slot]
     }
 
     fn keys(&mut self) -> Vec<KeyState> {
@@ -275,6 +398,7 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
             Ok(Box::new(Sdl {
                 shared,
                 packets: Packets::default(),
+                kinds: [PadKind::Xbox; PADS],
             }))
         }
         Ok(Err(why)) => Err(why),
@@ -323,6 +447,7 @@ struct Pad {
     id: u32,
     gamepad: Gamepad,
     name: String,
+    kind: PadKind,
     raw: Raw,
     /// The speeds being held, and when they were last sent.
     rumble: Option<((u16, u16), Instant)>,
@@ -335,15 +460,19 @@ struct Raw {
     axes: [i16; AXES],
 }
 
+fn buttons_from(mut pressed: impl FnMut(c_int) -> bool) -> u32 {
+    BUTTONS
+        .iter()
+        .filter(|&&(button, _)| pressed(button))
+        .fold(0, |all, (_, bit)| all | bit)
+}
+
 impl Raw {
     fn read(api: &Api, gamepad: Gamepad) -> Raw {
         // SAFETY: an open gamepad and SDL's button and axis numbers.
         unsafe {
             Raw {
-                buttons: BUTTONS
-                    .iter()
-                    .filter(|&&(button, _)| (api.get_gamepad_button)(gamepad, button))
-                    .fold(0, |all, (_, bit)| all | bit),
+                buttons: buttons_from(|button| (api.get_gamepad_button)(gamepad, button)),
                 axes: std::array::from_fn(|axis| (api.get_gamepad_axis)(gamepad, axis as c_int)),
             }
         }
@@ -476,18 +605,21 @@ impl Thread<'_> {
             }
             // SAFETY: an open gamepad; its name or null.
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
-            tracing::info!(slot, "host pads: connected: {name}");
+            let kind = classify_sdl_pad(&self.api, gamepad, &name);
+            tracing::info!(slot, ?kind, "host pads: connected: {name}");
             let raw = Raw::read(&self.api, gamepad);
             self.pads[slot] = Some(Pad {
                 id,
                 gamepad,
                 name,
+                kind,
                 raw,
                 rumble: None,
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
                 state: raw.state(),
+                kind,
                 down: raw.down(),
                 changes: self.changes[slot],
             });
@@ -507,6 +639,7 @@ impl Thread<'_> {
                 self.changes[slot] = self.changes[slot].wrapping_add(1);
                 changed[slot] = Some(Snapshot {
                     state: raw.state(),
+                    kind: pad.kind,
                     down: raw.down(),
                     changes: self.changes[slot],
                 });
@@ -579,6 +712,63 @@ fn pump() {
         while PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
             TranslateMessage(&message);
             DispatchMessageW(&message);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn touchpad_click_and_back_both_map_to_view() {
+        const SDL_GAMEPAD_BUTTON_BACK: c_int = 4;
+        const SDL_GAMEPAD_BUTTON_TOUCHPAD: c_int = 20;
+
+        assert_eq!(buttons_from(|b| b == SDL_GAMEPAD_BUTTON_TOUCHPAD), VIEW);
+        assert_eq!(buttons_from(|b| b == SDL_GAMEPAD_BUTTON_BACK), VIEW);
+        assert_eq!(
+            buttons_from(|b| b == SDL_GAMEPAD_BUTTON_TOUCHPAD || b == SDL_GAMEPAD_BUTTON_BACK),
+            VIEW
+        );
+
+        let raw = Raw {
+            buttons: buttons_from(|b| b == SDL_GAMEPAD_BUTTON_TOUCHPAD),
+            axes: [0; AXES],
+        };
+        assert_eq!(raw.state().buttons, VIEW);
+        // XINPUT_GAMEPAD_BACK (0x0020) is reflected in edge-line `down()`.
+        assert_eq!(raw.down(), 0x0020);
+    }
+
+    #[test]
+    fn unmapped_sdl_buttons_do_not_leak_bits() {
+        // Guide (5), Misc1 (15), Paddles (16..=19), Misc2+ (21..=25).
+        assert_eq!(buttons_from(|b| matches!(b, 5 | 15..=19 | 21..=25)), 0);
+        assert_eq!(buttons_from(|b| b == 0 || b == 6 || b == 20), A | MENU | VIEW);
+    }
+
+    #[test]
+    fn classify_sdl_pad_table() {
+        use PadKind::{PlayStation as Ps, Xbox as Xb};
+        let cases = [
+            (5, 5, 0, 0, 0, 0, "", "", "", Ps),                                           // SDL PS4 type
+            (3, 3, 0, 0, 0x054C, 0, "DualSense", "", "x:b0,a:b1,b:b2,y:b3", Xb),          // SDL Xbox One wins
+            (1, 1, 5, 0, 0, 0, "Generic", "", "", Ps),                                    // Cross south label
+            (1, 1, 0, 1, 0, 0, "Generic", "", "", Ps),                                    // Touchpad present
+            (1, 1, 0, 0, 0x7545, 0x1122, "PC Gamepad", "", "", Ps),                       // SZMY-POWER VID:PID
+            (1, 1, 0, 0, 0, 0, "USB Pad", "", "a:b1,b:b2,x:b0,y:b3", Ps),                 // DS DirectInput layout
+            (1, 1, 0, 0, 0, 0, "Adapter", "", "y:b0,b:b1,a:b2,x:b3", Ps),                 // PS2 adapter layout
+            (1, 1, 0, 0, 0, 0, "Xbox 360 Pad", "", "x:b0,a:b1,b:b2,y:b3", Xb),            // Non-PS name blocks mapping
+            (1, 1, 0, 0, 0, 0, "Switch Pro", "PS4", "x:b0,a:b1,b:b2,y:b3", Xb),           // Nintendo name blocks
+            (1, 1, 0, 0, 0, 0, "Wireless Controller", "", "", Ps),                        // PS name hint
+            (1, 1, 0, 0, 0x054C, 0, "Generic", "", "", Ps),                               // Sony VID
+            (1, 5, 0, 0, 0, 0, "Generic", "", "", Ps),                                    // Real PS4 type
+            (1, 1, 0, 0, 0, 0, "", "DualSense", "", Ps),                                  // Joystick-name fallback
+            (1, 1, 0, 0, 0x1234, 0x5678, "Generic Pad", "", "a:b0,b:b1,x:b2,y:b3", Xb),   // Unknown fallback
+        ];
+        for (i, &(m, r, lbl, tp, vid, pid, n, jn, map, want)) in cases.iter().enumerate() {
+            assert_eq!(classify_pad_fields(m, r, lbl, tp, vid, pid, n, jn, map), want, "case {i}");
         }
     }
 }

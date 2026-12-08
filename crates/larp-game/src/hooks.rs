@@ -338,6 +338,51 @@ pub struct Capacities {
     pub alias_page_table_uses: [(usize, [u8; 3]); 4],
 }
 
+/// The title's 16-bit range allocator, whose two defects are issue #395's:
+/// the slot ensure reads a slot's two sizes outside the allocator's lock and
+/// only then runs helpers that each lock around themselves, so two workers
+/// can both pass the size test on one slot and overwrite a live node (the
+/// lists take a cycle: a walker spins, or a link becomes -1); and
+/// `is_free_node` accepts -1 as an index, which the merge then scales by the
+/// node's 20 bytes into a write far outside the array. Both fixes are ported
+/// from Victory-xmem (`crates/victory-loader/src/range_allocator.rs`,
+/// upstream PR #466, by vMohammad24, GPL-3.0-or-later; ported 2026-12-06):
+/// same sites, same mechanism, with the detour's relay and copy of the
+/// displaced instructions built by `larp_loader::detour` (`apps/larp`
+/// `hooks.rs` `range_allocator`).
+#[derive(Debug, Clone, Copy)]
+pub struct RangeAllocator {
+    /// `slot_ensure(this, size, slot) -> usize` (`+0xBC0380`, `.pdata`
+    /// `0xBC0380..0xBC0442`, one caller at `+0x82CD41`): reads slot A's and
+    /// slot B's sizes, then frees and allocates on whichever is short, and
+    /// ends in a tail call that reads the slot again. Wrapped whole so the
+    /// read, the four helper calls and the tail call are one step under the
+    /// allocator's lock.
+    pub slot_ensure: Function,
+    /// Offset in the image of the allocator's recursive critical section:
+    /// the lock object, its lock entry (`+0x4B40`, which counts its owner's
+    /// re-entries) and its unlock entry (`+0x4D9DAB0`). The helpers the slot
+    /// ensure calls take the same object, so the wrapper's lock nests.
+    pub lock_object: usize,
+    pub lock: usize,
+    pub unlock: usize,
+    /// `is_free_node`'s head check (`+0xAD52DB`), `je` -> `jbe`: the two
+    /// list heads are the array's last two nodes (`capacity-2`,
+    /// `capacity-1`), so "from the lower head up" is exactly the out-of-range
+    /// half, -1 included, and every legal node index means what it did.
+    pub is_free_node_head: Load,
+    /// Offsets in the image of the allocator's globals: the node array's
+    /// capacity (u32, `+0x908F01C`), the free-range watermark (u16,
+    /// `+0x908F02E`) and the two reserved list heads (u16,
+    /// `+0x908F030`/`+0x908F032`), which the init at `+0x5BA9270` sets to
+    /// the capacity's last two nodes. Logged once at the first slot ensure,
+    /// to see on the running image that they are what the patch assumes.
+    pub capacity: usize,
+    pub watermark: usize,
+    pub head_a: usize,
+    pub head_b: usize,
+}
+
 /// The title's pick of its upscaler (`LARP_UPSCALER`, `larp_gpu::dlss`).
 #[derive(Debug, Clone, Copy)]
 pub struct UpscalerMode {
@@ -697,6 +742,14 @@ pub struct StreamPager {
     /// `g_mem_stream_category_budgets`: ten budgets of eight bytes each,
     /// set with the pool's by `xmem_set_stream_budgets`.
     pub categories: usize,
+    /// `g_sys_pause_q`: the title's pause reasons, a byte. Under its own
+    /// lock `sys_pause_update_q` counts the pause requests held by kind and
+    /// holds bit 0 while one of kind 1 is held, bit 1 while one of kind 2
+    /// is; the one site that makes a request of kind 2 is the wait for the
+    /// streaming around a point, while some of what it counts there is not
+    /// in (`larp_gpu::pager` `STREAMING_PAUSE`). `xmem_stream_pressure_frame_update_q`
+    /// breaks into the debugger over a starved pool while the byte is over 1.
+    pub pause: usize,
     /// `g_mem_pager_window_A_prereserved` and
     /// `g_mem_pager_window_size_prereserved`: the windows the boot reserved
     /// (`xmem_init_memtype_heaps`), whose size overrides the init's argument.
@@ -1207,6 +1260,10 @@ pub struct Hooks {
     pub wcheap: Option<WcHeapWrites>,
     pub upscaler_mode: Option<UpscalerMode>,
     pub capacities: Option<Capacities>,
+    /// The title's 16-bit range allocator: its slot ensure wrapped in the
+    /// allocator's own lock, and its free-node check made to reject the -1
+    /// link (issue #395, `apps/larp` `hooks.rs` `range_allocator`).
+    pub range_allocator: Option<RangeAllocator>,
     /// More recording threads than the build's five (`crate::subrender`).
     pub subrender: Option<&'static crate::subrender::Subrender>,
     pub viewports: Option<Viewports>,
@@ -1435,6 +1492,9 @@ const HOOKS: &[Hooks] = &[Hooks {
         starved: 0x98D_26D0,
         peak: 0x75D_DB98,
         categories: 0x98D_26E0,
+        // `sys_pause_update_q` at title+0x22264D0 (`or`/`and` of the byte at
+        // +0x2226990/+0x22269A0); the kind 2 request at +0x23D5232.
+        pause: 0x744_6278,
         prereserved: 0x71B_F970,
         prereserved_size: 0x71B_F980,
         window_a: 0x9E1_DAC0,
@@ -1640,6 +1700,27 @@ const HOOKS: &[Hooks] = &[Hooks {
             (0x247_40EC, [0x4C, 0x8D, 0x1D]),
             (0x5EB_278D, [0x4C, 0x8D, 0x05]),
         ],
+    }),
+    // push rsi, rdi, rbp, rbx; sub rsp, 28h; mov ebp, [r8+4]; mov rdi, r8.
+    range_allocator: Some(RangeAllocator {
+        slot_ensure: Function {
+            rva: 0xBC_0380,
+            entry: &[0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x41, 0x8B, 0x68, 0x04, 0x4C, 0x89, 0xC7],
+            rip_relative: &[],
+        },
+        lock_object: 0x76B_8E70,
+        lock: 0x4B40,
+        unlock: 0x4D9_DAB0,
+        // cmp word [908F030h], cx; je short (the free node's head check).
+        is_free_node_head: Load {
+            rva: 0xAD_52DB,
+            old: &[0x66, 0x39, 0x0D, 0x4E, 0x9D, 0x5B, 0x08, 0x74, 0x0A],
+            new: &[0x66, 0x39, 0x0D, 0x4E, 0x9D, 0x5B, 0x08, 0x76, 0x0A],
+        },
+        capacity: 0x908_F01C,
+        watermark: 0x908_F02E,
+        head_a: 0x908_F030,
+        head_b: 0x908_F032,
     }),
     upscaler_mode: Some(UpscalerMode {
         pick: Function {

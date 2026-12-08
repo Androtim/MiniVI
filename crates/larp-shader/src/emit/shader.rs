@@ -5,6 +5,13 @@
 use super::bitcode::{Attr, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
+#[cfg(test)]
+thread_local! {
+    /// `(sampler, nonuniform)` of each view-heap handle made on this thread
+    /// ([`Shader::heap_handle`]), for tests.
+    pub(crate) static HEAP_HANDLES: std::cell::RefCell<Vec<(bool, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Where the shader reads its user data: `b0` in this space.
 pub const USER_DATA_SPACE: u32 = 0;
 /// Where immediate samplers are bound: `s<n>` in this space.
@@ -303,6 +310,9 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Every UAV heap handle is rasterizer ordered (`by_hash::ORDERED_VIEWS`).
     pub ordered_views: bool,
+    /// Every UAV globally coherent (`Lower`: a compute program that hands data between its
+    /// threads through memory across group barriers).
+    pub coherent_views: bool,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -392,6 +402,7 @@ impl Shader {
             root_uavs: Vec::new(),
             flags: 0,
             ordered_views: false,
+            coherent_views: false,
             threads: None,
             wave_size: None,
             lds_dwords: 0,
@@ -448,6 +459,8 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
+        #[cfg(test)]
+        record(|| name.to_owned());
         // A buffer offset or element index stays below 2 GiB of bytes.
         // Offsets the title computes from data wrap to near 2^32 (a record
         // before the first, `(x - 1) * stride`); the console reads zeros
@@ -655,6 +668,8 @@ impl Shader {
     }
 
     pub fn annotate(&mut self, block: usize, h: V, props0: u32, props1: u32) -> V {
+        #[cfg(test)]
+        record(|| format!("handle {props0:#x} {props1:#x}"));
         let p = [self.m.i32(props0), self.m.i32(props1)];
         let p = self.m.aggregate(self.t.props, &p);
         self.op(
@@ -730,6 +745,8 @@ impl Shader {
         } else {
             flags::RESOURCE_HEAP
         };
+        #[cfg(test)]
+        HEAP_HANDLES.with(|h| h.borrow_mut().push((sampler, nonuniform)));
         let (s, n) = (self.m.bool(sampler), self.m.bool(nonuniform));
         let h = self.op(
             block,
@@ -745,6 +762,12 @@ impl Shader {
             props.0 | 0x2000
         } else {
             props.0
+        };
+        // (bit 14: globally coherent)
+        let props0 = if self.coherent_views && props0 & 0x1000 != 0 {
+            props0 | 0x4000
+        } else {
+            props0
         };
         self.annotate(block, h, props0, props.1)
     }
@@ -1514,4 +1537,29 @@ mod op_fast_path_tests {
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// While set ([`recording`]): the `dx.op` calls a translation on this
+    /// thread emits, by name, and its handles' properties, in order.
+    static RECORDED: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn record(what: impl FnOnce() -> String) {
+    RECORDED.with(|r| {
+        if let Some(all) = r.borrow_mut().as_mut() {
+            all.push(what());
+        }
+    });
+}
+
+/// Runs `f`, and gives what it emitted ([`RECORDED`]) with its result.
+#[cfg(test)]
+pub(crate) fn recording<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+    RECORDED.with(|r| *r.borrow_mut() = Some(Vec::new()));
+    let out = f();
+    let all = RECORDED.with(|r| r.borrow_mut().take()).unwrap_or_default();
+    (out, all)
 }

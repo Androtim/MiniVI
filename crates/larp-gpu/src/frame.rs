@@ -24,6 +24,40 @@ const ORIGIN: u32 = 0;
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
+/// Final spin-wait margin before a frame-wait deadline (`250 us`), limiting
+/// tail CPU spin under core saturation while keeping sub-millisecond pacing.
+const SPIN_MARGIN: Duration = Duration::from_micros(250);
+
+/// Splits a wait duration into `(coarse_sleep, spin_tail)`: sleeps up to
+/// [`SPIN_MARGIN`] before the deadline and spins the remaining tail.
+fn sleep_spin_split(wait: Duration) -> (Duration, Duration) {
+    if wait.is_zero() {
+        return (Duration::ZERO, Duration::ZERO);
+    }
+    if wait > SPIN_MARGIN {
+        (wait - SPIN_MARGIN, SPIN_MARGIN)
+    } else {
+        (Duration::ZERO, wait)
+    }
+}
+
+/// Hybrid sleep + `SPIN_MARGIN` spin tail wait; returns immediately when
+/// `wait` is zero.
+fn sleep_then_spin(wait: Duration) {
+    if wait.is_zero() {
+        return;
+    }
+    let Some(deadline) = Instant::now().checked_add(wait) else {
+        return;
+    };
+    let (coarse, _) = sleep_spin_split(wait);
+    if !coarse.is_zero() {
+        std::thread::sleep(coarse);
+    }
+    while Instant::now() < deadline {
+        std::hint::spin_loop();
+    }
+}
 
 struct Clock {
     start: Instant,
@@ -34,6 +68,9 @@ struct Clock {
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
+/// Current active frame-pacing interval in microseconds (0 before any interval
+/// is set or ticked), updated lock-free alongside [`CLOCK`].
+static INTERVAL_US: AtomicU64 = AtomicU64::new(0);
 
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
@@ -60,12 +97,23 @@ pub(crate) extern "system" fn set_interval(
         .map(|t| t.load(Ordering::Relaxed))
         .max()
         .unwrap_or(0);
-    *clock() = Some(Clock {
+    let mut guard = clock();
+    INTERVAL_US.store(interval.as_micros().max(1) as u64, Ordering::Relaxed);
+    *guard = Some(Clock {
         start: Instant::now(),
         interval,
         first,
     });
     S_OK
+}
+
+fn interval_us_to_fps(us: u64) -> Option<f32> {
+    (us > 0).then(|| 1_000_000.0 / us as f32)
+}
+
+/// Active frame-rate cap in frames per second (`None` before pacing begins).
+pub(crate) fn cap_fps() -> Option<f32> {
+    interval_us_to_fps(INTERVAL_US.load(Ordering::Relaxed))
 }
 
 /// The clock's interval now (a sixtieth before the title set one).
@@ -102,10 +150,13 @@ fn last(kind: u32) -> &'static AtomicU64 {
 /// let the next one end on the same tick), and how long until it.
 fn next_tick(kind: u32) -> (u64, Duration) {
     let mut clock = clock();
-    let c = clock.get_or_insert_with(|| Clock {
-        start: Instant::now(),
-        interval: SIXTIETH,
-        first: 0,
+    let c = clock.get_or_insert_with(|| {
+        INTERVAL_US.store(SIXTIETH.as_micros() as u64, Ordering::Relaxed);
+        Clock {
+            start: Instant::now(),
+            interval: SIXTIETH,
+            first: 0,
+        }
     });
     let elapsed = c.start.elapsed().as_nanos();
     let interval = c.interval.as_nanos().max(1);
@@ -154,10 +205,10 @@ pub(crate) extern "system" fn wait(
     }
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
     let hr = if wait > limit {
-        std::thread::sleep(limit);
+        sleep_then_spin(limit);
         TIMEOUT
     } else {
-        std::thread::sleep(wait);
+        sleep_then_spin(wait);
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
     };
@@ -208,4 +259,45 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sleep_spin_split_keeps_zero_overhead_and_caps_spin_tail_at_250us() {
+        assert_eq!(sleep_spin_split(Duration::ZERO), (Duration::ZERO, Duration::ZERO));
+        assert_eq!(
+            sleep_spin_split(Duration::from_micros(100)),
+            (Duration::ZERO, Duration::from_micros(100))
+        );
+        assert_eq!(
+            sleep_spin_split(Duration::from_micros(250)),
+            (Duration::ZERO, Duration::from_micros(250))
+        );
+        assert_eq!(
+            sleep_spin_split(Duration::from_micros(251)),
+            (Duration::from_micros(1), Duration::from_micros(250))
+        );
+        assert_eq!(
+            sleep_spin_split(SIXTIETH),
+            (Duration::from_micros(16_667 - 250), Duration::from_micros(250))
+        );
+
+        let t0 = Instant::now();
+        sleep_then_spin(Duration::ZERO);
+        assert!(t0.elapsed() < Duration::from_millis(5));
+
+        sleep_then_spin(Duration::MAX);
+    }
+
+    #[test]
+    fn interval_us_to_fps_maps_common_caps_and_zero() {
+        assert_eq!(interval_us_to_fps(0), None);
+        let fps_60 = interval_us_to_fps(16_667).unwrap();
+        assert!((fps_60 - 60.0).abs() < 0.05);
+        let fps_30 = interval_us_to_fps(33_333).unwrap();
+        assert!((fps_30 - 30.0).abs() < 0.05);
+    }
 }

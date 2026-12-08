@@ -64,6 +64,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/host.rs"),
         include_str!("emit/intersect.rs"),
         include_str!("emit/lower.rs"),
+        include_str!("emit/lower/int_image.rs"),
         include_str!("emit/lower/perm.rs"),
         include_str!("emit/made.rs"),
         include_str!("emit/mod.rs"),
@@ -94,6 +95,7 @@ pub fn sources() -> &'static [&'static str] {
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
     "LARP_BVH_FENCES",
+    "LARP_COHERENT_VIEWS",
     "LARP_EARLY_DEPTH",
     "LARP_HEAP_FIRST_LANE",
     "LARP_HEAP_NONUNIFORM",

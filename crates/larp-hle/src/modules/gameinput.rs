@@ -25,27 +25,62 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 pub mod mouse;
+mod haptics;
 mod taps;
 mod playstation;
 mod ps5_trigger;
 mod script;
 mod sdl;
 mod stats;
+#[cfg(any(windows, test))]
+mod touchpad;
 
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
 pub fn playstation_pad_present() -> bool {
     playstation::present()
 }
 
-/// Before the process ends: stops the motors of native PlayStation pads,
-/// which would otherwise run on until the pad is switched off (an XInput
-/// pad stops on its own when the process goes). Their readers send it with
-/// their next report, so this waits briefly when one was rumbling.
-pub fn stop_rumble_before_exit() {
+/// Whether PlayStation capacitive touchpad world-map navigation should keep
+/// the `mapmouse` camera hooks installed even under `LARP_CONTROLS=pad`.
+pub(crate) fn playstation_touchpad_map_enabled() -> bool {
+    playstation::touchpad_map_enabled()
+}
+
+/// Releases DualSense adaptive triggers (`0x05`), stops rumble motors on all
+/// connected PlayStation and XInput pads, and stops USB PadHaptics streaming.
+/// Safe to call from any exit path (`lifecycle::end`, `kernel::exit`, crashes).
+pub fn shutdown() {
     #[cfg(windows)]
-    if playstation::stop_rumble() {
-        std::thread::sleep(Duration::from_millis(20));
+    {
+        haptics::stop();
+        playstation::stop_rumble();
+        host::stop_xinput_rumble();
     }
+}
+
+#[cfg(windows)]
+fn install_console_ctrl_handler() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(
+            handler: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+    }
+    unsafe extern "system" fn on_ctrl(ctrl_type: u32) -> i32 {
+        // CTRL_C_EVENT (0), CTRL_BREAK_EVENT (1), CTRL_CLOSE_EVENT (2).
+        if ctrl_type <= 2 {
+            shutdown();
+        }
+        0 // FALSE: continue to default handler after pads are released.
+    }
+    INSTALLED.call_once(|| {
+        // SAFETY: valid process-lifetime console control handler.
+        unsafe {
+            SetConsoleCtrlHandler(Some(on_ctrl), 1);
+        }
+    });
 }
 
 /// Whether an XInput pad (an Xbox pad, or one a remapper shows as one) is in
@@ -66,10 +101,59 @@ pub fn xinput_pad_present() -> bool {
     false
 }
 
-/// Installs the DualSense adaptive-trigger hook unless `LARP_DS_TRIGGERS=0`,
-/// enabled by default when a PlayStation controller is connected.
+/// Installs the DualSense adaptive-trigger, R2 vehicle notch, PS5 rumble curve,
+/// dynamic lightbar, and USB PadHaptics audio hooks, and registers a console
+/// control handler so Ctrl+C / console close releases active triggers cleanly.
 pub fn install_dualsense_triggers() {
-    playstation::install_hook();
+    #[cfg(windows)]
+    {
+        playstation::install_hook();
+        haptics::install();
+        install_console_ctrl_handler();
+    }
+}
+
+/// Updates the DualSense LED light bar colour live from the F10 menu
+/// (`None` or `"dynamic"` returns control to the title's live light bar).
+pub fn set_dualsense_lightbar(spec: Option<&str>) {
+    playstation::set_live_lightbar(spec);
+}
+
+/// Toggles USB PadHaptics live from the F10 menu when the mixer hook is active.
+/// Returns `false` if haptics was disabled at startup and requires a restart.
+pub fn set_dualsense_haptics(mode: &str) -> bool {
+    #[cfg(windows)]
+    {
+        haptics::set_live_mode(mode)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = mode;
+        false
+    }
+}
+
+/// Whether the PadHaptics mixer hook is installed for live toggling.
+pub fn dualsense_haptics_live() -> bool {
+    #[cfg(windows)]
+    {
+        haptics::is_hooked()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Updates the USB PadHaptics actuator gain live in dB from the F10 menu.
+pub fn set_dualsense_haptics_gain_db(db: f32) {
+    haptics::set_gain_db(db);
+}
+
+/// Updates the DualSense adaptive trigger effect intensity live from the F10 menu
+/// (`"strong"`, `"medium"`, `"weak"`, or `"off"`).
+pub fn set_dualsense_trigger_intensity(spec: &str) {
+    playstation::set_live_trigger_intensity(spec);
 }
 
 /// The documented errors.
@@ -279,10 +363,20 @@ struct KeyState {
 
 const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28);
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum PadKind {
+    #[default]
+    Xbox,
+    PlayStation,
+}
+
 /// The host's input.
 trait Source: Send {
     /// The pad in host slot `slot`, `None` when the slot is empty.
     fn pad(&mut self, slot: usize) -> Option<PadState>;
+    fn pad_kind(&self, _slot: usize) -> PadKind {
+        PadKind::Xbox
+    }
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
     /// What sets a pad's motor speeds on the host (slot; low frequency,
@@ -358,6 +452,32 @@ fn perf_key(keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
+/// Virtual key for full-resolution D3D12 backbuffer screenshots (`VK_F12` / `0x7B`).
+const SCREENSHOT_VK: u8 = 0x7B;
+
+/// Pure edge detector and filter for [`screenshot_key`]: returns `(triggered, filtered_keys)`.
+fn step_screenshot_key(
+    held_state: &std::sync::atomic::AtomicBool,
+    mut keys: Vec<KeyState>,
+) -> (bool, Vec<KeyState>) {
+    let held = keys.iter().any(|k| k.virtual_key == SCREENSHOT_VK);
+    let triggered = held_state.swap(held, Ordering::Relaxed) != held && held;
+    keys.retain(|k| k.virtual_key != SCREENSHOT_VK);
+    (triggered, keys)
+}
+
+/// Full-resolution D3D12 backbuffer screenshot hotkey, F12 (`0x7B`): active in
+/// release and debug builds regardless of controller or keyboard/mouse mode.
+/// Strips only `VK_F12` so controller button prompts and other keys/menus are unaffected.
+fn screenshot_key(keys: Vec<KeyState>) -> Vec<KeyState> {
+    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let (triggered, keys) = step_screenshot_key(&HELD, keys);
+    if triggered {
+        larp_gpu::capture::request_screenshot();
+    }
+    keys
+}
+
 /// Diagnostics: F7 captures the next frame with its targets
 /// (`larp_gpu::capture::key`); F8, while the pass recorder is on
 /// (`larp_gpu::passrec`), starts or stops its continuous recording. The
@@ -413,10 +533,10 @@ fn menu_keys_held(keys: &[KeyState]) -> u32 {
         .fold(0, |all, (_, action)| all | action)
 }
 
-/// The settings menu's share of a poll (`crate::settings`): the actions
-/// held on the host's pads and keyboard. While the menu takes the input
-/// the title gets pads at rest and no keys.
-fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
+/// Extracts the settings-menu action bitmask, digital gamepad button bitmask
+/// (excluding analog stick/trigger axes), and raw keyboard virtual keys for
+/// a single poll.
+fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, u32, Vec<u8>) {
     use crate::settings as menu;
     const BUTTONS: [(u32, u32); 10] = [
         (UP, menu::UP),
@@ -449,13 +569,102 @@ fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
             }
         }
     }
+    let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+    let pad_buttons = pads.iter().flatten().fold(0u32, |all, p| all | p.buttons);
+    (held, pad_buttons, raw_vks)
+}
+
+/// The settings menu's share of a poll (`crate::settings`): the actions
+/// held on the host's pads and keyboard. While the menu takes the input
+/// the title gets pads at rest and no keys.
+fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
+    use crate::settings as menu;
+    let (held, pad_buttons, raw_vks) = menu_poll_state(pads, keys);
     let pad_pressed = pads.iter().flatten().any(PadState::pressed);
     if pad_pressed || !keys.is_empty() {
         menu::from_pad(pad_pressed && keys.is_empty());
     }
-    let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
-    let anything = !keys.is_empty() || pad_pressed;
-    menu::input_with_keys(held, anything, &raw_vks)
+    menu::input_with_state(held, pad_buttons, &raw_vks)
+}
+
+#[cfg(test)]
+#[test]
+fn menu_poll_state_boundary_between_analog_drift_and_digital_close_button() {
+    use crate::settings as menu;
+    use std::time::{Duration, Instant};
+
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_millis(20);
+
+    // Analog drift above the old 0.25 PadState::pressed() threshold (and up to
+    // the 0.5 stick-to-direction boundary) must not hold title input after the
+    // digital close button releases, while the held digital close button itself
+    // remains swallowed until release (#1254).
+    let drifting_close = PadState {
+        buttons: B,
+        left_x: 0.35,
+        right_y: -0.35,
+        left_trigger: 0.35,
+        ..Default::default()
+    };
+    assert!(drifting_close.pressed());
+    let pads_closing = [Some(drifting_close), None, None, None];
+    let (held_close, btns_close, vks_close) = menu_poll_state(&pads_closing, &[]);
+    assert_eq!(held_close, menu::BACK);
+    assert_eq!(btns_close, B);
+    let sw = menu::Swallow::start(held_close, btns_close, &vks_close, t0);
+    // Digital close button still held: stays swallowed.
+    assert!(sw.active(held_close, btns_close, &vks_close, t1));
+
+    // Release B while keeping analog drift above 0.25: PadState::pressed() is
+    // still true, but menu_poll_state emits no action or digital button, so
+    // swallow ends immediately.
+    let drifting_idle = PadState {
+        buttons: 0,
+        ..drifting_close
+    };
+    assert!(drifting_idle.pressed());
+    let (held_drift, btns_drift, vks_drift) = menu_poll_state(&[Some(drifting_idle), None, None, None], &[]);
+    assert_eq!((held_drift, btns_drift), (0, 0));
+    assert!(!sw.active(held_drift, btns_drift, &vks_drift, t1));
+
+    // Exact 0.5 boundary still emits no direction; above 0.5 maps to RIGHT
+    // without setting pad_buttons, and does not keep a B-close swallow active.
+    let at_half = PadState { left_x: 0.5, ..Default::default() };
+    assert!(at_half.pressed());
+    assert_eq!(menu_poll_state(&[Some(at_half), None, None, None], &[]).0, 0);
+
+    let past_half = PadState { left_x: 0.55, ..Default::default() };
+    let (held_past, btns_past, vks_past) = menu_poll_state(&[Some(past_half), None, None, None], &[]);
+    assert_eq!((held_past, btns_past), (menu::RIGHT, 0));
+    assert!(!sw.active(held_past, btns_past, &vks_past, t1));
+
+    // Even if the stick was deflected past 0.5 at the moment of close, the
+    // swallow still clears cleanly at SWALLOW_MAX.
+    let held_past_close = PadState { buttons: B, left_x: 0.55, ..Default::default() };
+    let (h, b, v) = menu_poll_state(&[Some(held_past_close), None, None, None], &[]);
+    assert_eq!((h, b), (menu::BACK | menu::RIGHT, B));
+    let sw_deflected = menu::Swallow::start(h, b, &v, t0);
+    assert!(sw_deflected.active(held_past, btns_past, &vks_past, t1));
+    assert!(!sw_deflected.active(held_past, btns_past, &vks_past, t0 + menu::SWALLOW_MAX));
+
+    // Controller close chord (View+Menu) with analog drift stays swallowed
+    // across a slow (~1 s) hold while either chord button is held, then
+    // releases despite ongoing drift (or at SWALLOW_MAX if held past the cap).
+    let chord_close = PadState { buttons: VIEW | MENU, left_x: 0.35, ..Default::default() };
+    let (ch, cb, cv) = menu_poll_state(&[Some(chord_close), None, None, None], &[]);
+    assert_eq!((ch, cb), (menu::TOGGLE, VIEW | MENU));
+    let sw_chord = menu::Swallow::start(ch, cb, &cv, t0);
+    let at_1s = t0 + Duration::from_secs(1);
+    assert!(sw_chord.active(ch, cb, &cv, at_1s));
+    let view_only = PadState { buttons: VIEW, left_x: 0.35, ..Default::default() };
+    let (vh, vb, vv) = menu_poll_state(&[Some(view_only), None, None, None], &[]);
+    assert!(sw_chord.active(vh, vb, &vv, at_1s));
+    let menu_only = PadState { buttons: MENU, left_x: 0.35, ..Default::default() };
+    let (mh, mb, mv) = menu_poll_state(&[Some(menu_only), None, None, None], &[]);
+    assert!(sw_chord.active(mh, mb, &mv, at_1s));
+    assert!(!sw_chord.active(held_drift, btns_drift, &vks_drift, at_1s + Duration::from_millis(50)));
+    assert!(!sw_chord.active(ch, cb, &cv, t0 + menu::SWALLOW_MAX));
 }
 
 #[repr(C)]
@@ -522,9 +731,11 @@ impl Device {
             id,
             root_id: id,
             supported_input: kind(index),
-            // Low and high frequency.
+            // Low and high frequency, plus trigger motors when DualSense
+            // adaptive triggers are not explicitly disabled (allows late-connected
+            // PlayStation pads to receive trigger rumble fallback too).
             rumble_motors: if index < PADS {
-                if playstation::enabled() { 0xF } else { 0x3 }
+                if playstation::hooks_enabled() { 0xF } else { 0x3 }
             } else {
                 0
             },
@@ -654,6 +865,115 @@ struct State {
     running: Vec<(u64, ThreadId)>,
 }
 
+#[derive(Default)]
+struct InputPromptTracker {
+    current: Option<larp_game::prompts::Style>,
+    pad_buttons: [u32; PADS],
+    pad_dirs: [[i8; 6]; PADS],
+    prev_keys: [u64; 4],
+    motion: Option<(Instant, i32, i32)>,
+}
+
+impl InputPromptTracker {
+    fn observe(
+        &mut self,
+        now: Instant,
+        mode: mouse::ControlsMode,
+        pads: &[Option<PadState>; PADS],
+        kinds: &[PadKind; PADS],
+        keys: &[KeyState],
+        (clicked, dx, dy): (bool, i32, i32),
+    ) -> Option<larp_game::prompts::Style> {
+        use larp_game::prompts::Style;
+        let mut active_pad = None;
+        for s in 0..PADS {
+            let Some(pad) = pads[s] else {
+                (self.pad_buttons[s], self.pad_dirs[s]) = (0, [0; 6]);
+                continue;
+            };
+            let mut edge = pad.buttons & !self.pad_buttons[s] != 0;
+            self.pad_buttons[s] = pad.buttons;
+            for (dir, v) in self.pad_dirs[s].iter_mut().zip([
+                pad.left_trigger,
+                pad.right_trigger,
+                pad.left_x,
+                pad.left_y,
+                pad.right_x,
+                pad.right_y,
+            ]) {
+                let next = if v >= 0.40 {
+                    1
+                } else if v <= -0.40 {
+                    -1
+                } else if v * f32::from(*dir) <= 0.20 {
+                    0
+                } else {
+                    *dir
+                };
+                edge |= next != 0 && next != *dir;
+                *dir = next;
+            }
+            if edge && active_pad.is_none() {
+                active_pad = Some(if kinds[s] == PadKind::PlayStation {
+                    Style::PlayStation
+                } else {
+                    Style::Xbox
+                });
+            }
+        }
+        let mut cur_keys = [0u64; 4];
+        for k in keys {
+            cur_keys[(k.virtual_key >> 6) as usize] |= 1u64 << (k.virtual_key & 63);
+        }
+        let key_edge = (0..4).any(|i| cur_keys[i] & !self.prev_keys[i] != 0);
+        self.prev_keys = cur_keys;
+        if self
+            .motion
+            .is_some_and(|(t, _, _)| now.saturating_duration_since(t) >= Duration::from_millis(180))
+        {
+            self.motion = None;
+        }
+        let mouse_edge = if clicked {
+            self.motion = None;
+            true
+        } else if dx != 0 || dy != 0 {
+            let (t, x, y) = self.motion.unwrap_or((now, 0, 0));
+            let (x, y) = (x.saturating_add(dx), y.saturating_add(dy));
+            if x.unsigned_abs().max(y.unsigned_abs()) >= 12 {
+                self.motion = None;
+                true
+            } else {
+                self.motion = Some((t, x, y));
+                false
+            }
+        } else {
+            false
+        };
+        let next = match (self.current, active_pad, key_edge || mouse_edge) {
+            (_, Some(s), false) => {
+                self.motion = None;
+                s
+            }
+            (_, _, true) => Style::KeyCaps,
+            (None, _, _) if mode == mouse::ControlsMode::Mnk => Style::KeyCaps,
+            (None, _, _)
+                if (0..PADS).any(|s| pads[s].is_some() && kinds[s] == PadKind::PlayStation) =>
+            {
+                Style::PlayStation
+            }
+            (None, _, _) if pads.iter().any(Option::is_some) || mode == mouse::ControlsMode::Pad => {
+                Style::Xbox
+            }
+            (None, _, _) => Style::KeyCaps,
+            (Some(prev), None, false) => prev,
+        };
+        (self.current != Some(next)).then(|| {
+            self.current = Some(next);
+            next
+        })
+    }
+}
+
 pub struct Hub {
     object: Object,
     devices: [Device; DEVICES],
@@ -666,6 +986,7 @@ pub struct Hub {
     /// thread has not set yet: [`RUMBLE_SET`], the low motor's level << 16,
     /// the high's.
     rumble: [AtomicU64; PADS],
+    prompts: Mutex<InputPromptTracker>,
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
@@ -698,6 +1019,7 @@ impl Hub {
             devices: std::array::from_fn(Device::new),
             rumbler: Mutex::new(source.rumbler()),
             rumble: [const { AtomicU64::new(0) }; PADS],
+            prompts: Mutex::new(InputPromptTracker::default()),
             source: Mutex::new(source),
             state: Mutex::new(State {
                 mapped: true,
@@ -779,11 +1101,12 @@ impl Hub {
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
         stats::poll_begins();
-        let (pads, keys) = {
+        let (pads, kinds, keys) = {
             let asked = Instant::now();
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
             let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+            let kinds: [_; PADS] = std::array::from_fn(|slot| source.pad_kind(slot));
             // `LARP_TRAINER=1`: publish host pad buttons to Z-ROX's shared page and hold menu buttons while open.
             let all_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
             let held_by_trainer = menu_share::exchange(all_buttons);
@@ -795,11 +1118,25 @@ impl Hub {
             let typed = Instant::now();
             let keys = source.keys();
             stats::poll_host(wait, typed.elapsed());
-            (pads, keys)
+            (pads, kinds, keys)
         };
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let keys = perf_key(keys);
+        let keys = screenshot_key(keys);
+        if let Some(style) = lock(&self.prompts).observe(
+            Instant::now(),
+            mouse::controls_mode(),
+            &pads,
+            &kinds,
+            &keys,
+            mouse::take_activity(),
+        ) {
+            if style != larp_game::prompts::Style::KeyCaps {
+                mouse::reset_activity();
+            }
+            larp_game::prompts::set_active_style(style);
+        }
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
@@ -1695,6 +2032,14 @@ mod host {
             None
         }
 
+        fn pad_kind(&self, slot: usize) -> PadKind {
+            if PS_SLOT_IDS[slot].load(Ordering::Relaxed) != u64::MAX {
+                PadKind::PlayStation
+            } else {
+                PadKind::Xbox
+            }
+        }
+
         fn keys(&mut self) -> Vec<KeyState> {
             keys()
         }
@@ -1715,6 +2060,21 @@ mod host {
                 unsafe { XInputSetState(slot as u32, &speeds) };
                 stats::set_state(asked.elapsed());
             })
+        }
+    }
+
+    /// Stops motors on any connected XInput pad on exit (idempotent; no-op when
+    /// no XInput slot was marked connected).
+    pub(super) fn stop_xinput_rumble() {
+        let zero = XINPUT_VIBRATION {
+            wLeftMotorSpeed: 0,
+            wRightMotorSpeed: 0,
+        };
+        for (slot, connected) in CONNECTED.iter().enumerate() {
+            if connected.swap(false, Ordering::AcqRel) {
+                // SAFETY: plain struct; an empty slot just fails.
+                unsafe { XInputSetState(slot as u32, &zero) };
+            }
         }
     }
 
@@ -1874,5 +2234,32 @@ mod hotkey_tests {
         assert_eq!(menu_keys_held(&[key(0x79)]) & menu::TOGGLE, menu::TOGGLE);
         assert_eq!(menu_keys_held(&[key(0x72)]) & menu::TOGGLE, 0);
         assert_eq!(menu_keys_held(&[key(0x78)]) & menu::TOGGLE, 0);
+    }
+
+    #[test]
+    fn screenshot_hotkey_triggers_on_f12_rising_edge_and_preserves_other_keys() {
+        let held = AtomicBool::new(false);
+
+        // F1/F10/F3/W pass through without triggering screenshot.
+        let (triggered, out) = step_screenshot_key(&held, vec![key(0x70), key(0x72), key(0x79), key(b'W')]);
+        assert!(!triggered);
+        assert_eq!(out, vec![key(0x70), key(0x72), key(0x79), key(b'W')]);
+
+        // Rising edge on F12 (0x7B) triggers once and leaves other keys untouched.
+        let (triggered, out) = step_screenshot_key(&held, vec![key(0x7B), key(0x70), key(b'W')]);
+        assert!(triggered);
+        assert_eq!(out, vec![key(0x70), key(b'W')]);
+
+        // Holding F12 across polls does not re-trigger.
+        let (triggered, out) = step_screenshot_key(&held, vec![key(0x7B)]);
+        assert!(!triggered);
+        assert!(out.is_empty());
+
+        // Releasing and pressing F12 again triggers once more.
+        let (triggered, _) = step_screenshot_key(&held, Vec::new());
+        assert!(!triggered);
+        let (triggered, out) = step_screenshot_key(&held, vec![key(0x7B)]);
+        assert!(triggered);
+        assert!(out.is_empty());
     }
 }

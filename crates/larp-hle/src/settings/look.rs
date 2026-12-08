@@ -84,7 +84,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("look.section.mouse", &["+mouse_camera", "+sensitivity", "+invert_y", "+wheel_invert"]),
             ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
-            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers"]),
+            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
         ],
     ),
     (
@@ -250,7 +250,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::Start(i) => {
-            if super::extra::current(s, i) != to {
+            if !super::extra::selection(s, i).selected(to) {
                 super::extra::set(s, i, to);
             }
         }
@@ -541,14 +541,14 @@ fn view(s: &State) -> View {
                 }
                 Item::Start(i) => {
                     let o = &super::extra::STARTS[i];
-                    let at = super::extra::current(s, i);
+                    let at = super::extra::selection(s, i);
                     let fixed = super::extra::fixed(i);
                     let values: Vec<String> = o.values.iter().map(|v| super::extra::name(v.1).to_owned()).collect();
                     let off_on = o.values.len() == 2 && o.values.iter().all(|v| v.1.starts_with("menu.choice.o"));
                     Line::Row {
                         label: t(&format!("look.start.{}.label", o.key)).to_owned(),
-                        value: values[at].clone(),
-                        control: if off_on { Control::Switch(o.values[at].0 == "1") } else { Control::Choice },
+                        value: at.custom.map_or_else(|| values[at.index].clone(), |sens| sens.to_string()),
+                        control: if off_on { Control::Switch(o.values[at.index].0 == "1") } else { Control::Choice },
                         values,
                         dim: fixed,
                         pending: false,
@@ -645,15 +645,19 @@ fn view(s: &State) -> View {
         }
         Some(&Item::Start(i)) => {
             let o = &super::extra::STARTS[i];
-            let at = super::extra::current(s, i);
-            let mut notes = if o.key == "display_mode" { Vec::new() } else { vec![t("look.console.next").to_owned()] };
+            let at = super::extra::selection(s, i);
+            let mut notes = if super::extra::live_now(o) {
+                Vec::new()
+            } else {
+                vec![t("look.console.next").to_owned()]
+            };
             if super::extra::fixed(i) {
                 notes.push(larp_core::i18n::format("look.start.fixed_by", &[&o.first.unwrap_or("")]));
             }
             (
                 t(&format!("look.start.{}.label", o.key)).to_owned(),
                 t(&format!("look.start.{}.about", o.key)).to_owned(),
-                o.values.iter().enumerate().map(|(j, v)| (super::extra::name(v.1).to_owned(), j == at)).collect(),
+                o.values.iter().enumerate().map(|(j, v)| (super::extra::name(v.1).to_owned(), at.selected(j))).collect(),
                 notes,
             )
         }
@@ -1623,6 +1627,110 @@ mod tests {
         assert_eq!(untested_tab("water_quality"), 3);
         assert_eq!(untested_tab("tex_lod_scale_hd"), 2);
         assert_eq!(untested_tab("lighting_quality"), 0);
+    }
+
+    // The input store initializes once per process. Run the named test again
+    // with its own UTF-16 controls file and known environment defaults.
+    fn with_controls(ini: &str, check: impl FnOnce(&mut State, &std::path::Path)) {
+        const CHILD: &str = "LARP_TEST_F10_CONTROLS_CHILD";
+        let thread = std::thread::current();
+        let test = thread.name().expect("named test");
+        let name = test.rsplit("::").next().unwrap();
+        let scratch = |pid| std::env::temp_dir().join(format!("larp-{name}-{pid}"));
+        if std::env::var_os(CHILD).is_none() {
+            let dir = scratch(std::process::id());
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("controls.ini");
+            let mut bytes = vec![0xff, 0xfe];
+            bytes.extend(ini.encode_utf16().flat_map(u16::to_le_bytes));
+            std::fs::write(&path, bytes).unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env(CHILD, std::process::id().to_string())
+                .env("LARP_CONTROLS_INI", &path)
+                .env("LARP_MOUSE_SENS", "0.75")
+                .env("LARP_MOUSE_INVERT_Y", "1")
+                .env("LARP_WHEEL_SCROLL_INVERT", "1")
+                .env("LARP_VEHICLE_AUTO_CENTER", "0")
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(dir);
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+            return;
+        }
+        let parent: u32 = std::env::var(CHILD).unwrap().parse().unwrap();
+        let path = scratch(parent).join("controls.ini");
+        assert_eq!(crate::modules::gameinput::mouse::controls_path(), path);
+        let mut s = State {
+            path: path.with_extension("settings.ini"),
+            file: super::super::file::File::parse(""),
+            opts: Vec::new(),
+            menu: menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        check(&mut s, &path);
+    }
+
+    #[test]
+    fn f10_controls_survive_a_key_rebind() {
+        use super::super::extra::{STARTS, selection, start};
+        use crate::modules::gameinput::mouse;
+        let untouched = "; Caméra\r\nfocus = F\r\n";
+        let ini = format!("{untouched}profile = custom\r\njump = E\r\nsensitivity = 1.48\r\ninvert_y = off\r\nwheel_invert = off\r\nvehicle_auto_center = on\r\n");
+        with_controls(&ini, |s, path| {
+            let sens = start("sensitivity").unwrap();
+            let before = selection(s, sens);
+            assert_eq!(before.custom, Some(1.48));
+            assert_eq!(STARTS[sens].values[before.index].0, "1.5");
+            assert!(!before.selected(before.index));
+            set_to(s, Item::Start(sens), before.index);
+            assert_eq!(mouse::look_sensitivity(), 1.5);
+            // The first F10 save converts the UTF-16 fixture to UTF-8.
+            assert!(std::fs::read_to_string(path).unwrap().starts_with(untouched));
+            for (key, expected) in [("invert_y", "0"), ("wheel_invert", "0"), ("vehicle_auto_center", "1")] {
+                let i = start(key).unwrap();
+                let idx = STARTS[i].values.iter().position(|&(v, _)| v == expected).unwrap();
+                assert!(selection(s, i).selected(idx), "{key} from controls.ini");
+            }
+            for (key, value) in [("sensitivity", "2"), ("invert_y", "1"), ("wheel_invert", "1"), ("vehicle_auto_center", "auto")] {
+                let i = start(key).unwrap();
+                let choice = STARTS[i].values.iter().position(|&(v, _)| v == value).unwrap();
+                set_to(s, Item::Start(i), choice);
+                assert!(selection(s, i).selected(choice), "{key}");
+            }
+            mouse::rebind_control("jump", b'Q').unwrap();
+            let after = std::fs::read_to_string(path).unwrap();
+            assert!(after.starts_with(untouched));
+            for line in ["jump = Q", "sensitivity = 2.00", "invert_y = 1", "wheel_invert = 1", "vehicle_auto_center = auto"] {
+                assert!(after.lines().any(|l| l == line), "{line} missing from {after}");
+            }
+        });
+    }
+
+    #[test]
+    fn f10_can_override_all_four_environment_defaults() {
+        use super::super::extra::{STARTS, selection, start};
+        with_controls("profile = custom\r\njump = E\r\n", |s, path| {
+            for (key, initial, edit, saved) in [
+                ("sensitivity", "0.75", "2", "2.00"),
+                ("invert_y", "1", "0", "0"),
+                ("wheel_invert", "1", "0", "0"),
+                ("vehicle_auto_center", "0", "auto", "auto"),
+            ] {
+                let i = start(key).unwrap();
+                let values = STARTS[i].values;
+                let index = |value: &str| values.iter().position(|&(v, _)| v == value).unwrap();
+                assert_eq!(values_of(s, &Item::Start(i)), Some((values.len(), index(initial))), "{key}");
+                set_to(s, Item::Start(i), index(edit));
+                assert!(selection(s, i).selected(index(edit)), "{key}");
+                let text = std::fs::read_to_string(path).unwrap();
+                let line = format!("{key} = {saved}");
+                assert!(text.lines().any(|l| l == line), "{line} missing from {text}");
+            }
+        });
     }
 
     fn sample(ask_reset: bool) -> View {

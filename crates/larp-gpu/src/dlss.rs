@@ -125,15 +125,29 @@ fn upscaler_of(taken: u64) -> u32 {
     (taken >> UPSCALER_SHIFT) as u32
 }
 
-/// The upscaler asked for, as it can answer: the default is DLSS where it
-/// is ready, else FSR where it is, else the title's own; one asked that is
-/// not ready leaves the title's own ([`status`] says why).
-fn asked_upscaler() -> u32 {
-    match ASKED_UPSCALER.load(Relaxed) {
-        DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
-        u if ready(u) => u,
-        _ => OWN,
+fn resolve_upscaler(asked: u32, is_ready: impl Fn(u32) -> bool) -> (u32, bool) {
+    match asked {
+        DEFAULT => ([DLSS, FSR].into_iter().find(|&u| is_ready(u)).unwrap_or(OWN), false),
+        DLSS if !is_ready(DLSS) && is_ready(FSR) => (FSR, true),
+        u if is_ready(u) => (u, false),
+        _ => (OWN, false),
     }
+}
+
+/// The upscaler asked for, as it can answer: the default is DLSS where it
+/// is ready, else FSR where it is, else the title's own; explicit `DLSS`
+/// falls back to `FSR` when DLSS is unavailable on this GPU and FSR is ready;
+/// any other asked upscaler that is not ready leaves the title's own
+/// ([`status`] says why).
+fn asked_upscaler() -> u32 {
+    let (resolved, fell_back_to_fsr) = resolve_upscaler(ASKED_UPSCALER.load(Relaxed), ready);
+    if fell_back_to_fsr {
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Relaxed) {
+            tracing::info!("DLSS unavailable on this GPU; falling back to FSR");
+        }
+    }
+    resolved
 }
 
 fn asked_for() -> u64 {
@@ -264,40 +278,6 @@ pub(crate) fn on() -> bool {
     upscaler() != OWN
 }
 
-/// Evaluates whether an external PC upscaler is genuinely active and has not
-/// fallen back to [`OWN`].
-fn external_active_with(
-    wanted: bool,
-    not_used: bool,
-    taken: u64,
-    live: bool,
-    asked: u32,
-    is_ready: impl FnOnce(u32) -> bool,
-) -> bool {
-    if !wanted || not_used {
-        return false;
-    }
-    let target = if taken == NOT_TAKEN || live {
-        asked
-    } else {
-        upscaler_of(taken)
-    };
-    target != OWN && is_ready(target)
-}
-
-/// Whether an external PC upscaler (DLSS, FSR, or DittoSR) is enabled,
-/// its runtime DLL loaded, and it did not fall back to [`OWN`].
-pub fn external_active() -> bool {
-    external_active_with(
-        wanted(),
-        NOT_USED.get().is_some(),
-        TAKEN.load(Relaxed),
-        live(),
-        asked_upscaler(),
-        ready,
-    )
-}
-
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
@@ -357,8 +337,9 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: the transformer model's default
-/// for DLAA, Quality and Balanced.
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_E`: CNN preset defaulted on pre-Ada NVIDIA GPUs.
+const PRESET_E: u32 = 5;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: Transformer v2 preset defaulted on Ada+ NVIDIA GPUs.
 const PRESET_M: u32 = 13;
 
 /// `NVSDK_NGX_SUCCEED`.
@@ -660,20 +641,22 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else M.
-fn preset() -> u32 {
-    match std::env::var("LARP_DLSS_PRESET") {
-        Ok(v) => {
-            let v = v.trim();
-            match v.parse::<u32>() {
-                Ok(n) => n,
-                Err(_) => match v.to_ascii_uppercase().as_bytes() {
-                    [c @ b'A'..=b'O'] => u32::from(c - b'A') + 1,
-                    _ => PRESET_M,
-                },
-            }
-        }
-        Err(_) => PRESET_M,
+const fn default_preset(pre_ada_nvidia: bool) -> u32 {
+    if pre_ada_nvidia { PRESET_E } else { PRESET_M }
+}
+
+/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else E on Turing/Ampere and M on Ada+.
+fn resolve_preset(value: Option<&str>, pre_ada_nvidia: bool) -> u32 {
+    let fallback = default_preset(pre_ada_nvidia);
+    let Some(v) = value.map(str::trim) else {
+        return fallback;
+    };
+    match v.parse::<u32>() {
+        Ok(n) => n,
+        Err(_) => match v.to_ascii_uppercase().as_bytes() {
+            [c @ b'A'..=b'O'] => u32::from(c - b'A') + 1,
+            _ => fallback,
+        },
     }
 }
 
@@ -777,7 +760,10 @@ pub fn prepare() -> Result<String, String> {
             model.as_deref().unwrap_or("none: LARP_DLSS_PATH unset")
         ));
     }
-    let preset = preset();
+    let pre_ada_nvidia = host.is_pre_ada_nvidia();
+    let env_preset = std::env::var("LARP_DLSS_PRESET").ok();
+    let preset = resolve_preset(env_preset.as_deref(), pre_ada_nvidia);
+    let auto_pre_ada = env_preset.is_none() && pre_ada_nvidia;
     let negate_jitter = std::env::var("LARP_DLSS_JITTER").as_deref() == Ok("negate");
     let _ = NGX.set(Ngx {
         capability: get_capability,
@@ -791,9 +777,10 @@ pub fn prepare() -> Result<String, String> {
         negate_jitter,
     });
     Ok(format!(
-        "NGX core {core}, model folder {}, preset {}, parameter maps with {}{}",
+        "NGX core {core}, model folder {}, preset {}{}, parameter maps with {}{}",
         model.as_deref().unwrap_or("none (the program's own)"),
         preset_name(preset),
+        if auto_pre_ada { " (default for pre-Ada NVIDIA)" } else { "" },
         layout.name,
         if negate_jitter { ", jitter negated (LARP_DLSS_JITTER=negate)" } else { "" }
     ))
@@ -1429,23 +1416,20 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
-            map.set_f32(c"Jitter.Offset.X", if jitter[0].is_finite() { jitter[0] } else { 0.0 });
-            map.set_f32(c"Jitter.Offset.Y", if jitter[1].is_finite() { jitter[1] } else { 0.0 });
-            map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });
-            map.set_f32(c"MV.Scale.Y", if scale[1] == 0.0 { 1.0 } else { scale[1] });
+            let safe_jitter = sanitize_jitter(jitter);
+            let safe_scale = sanitize_mv_scale(scale);
+            let (safe_pre_exposure, safe_frame_ms) = sanitize_scalars(pre_exposure, frame_ms);
+            map.set_f32(c"Jitter.Offset.X", safe_jitter[0]);
+            map.set_f32(c"Jitter.Offset.Y", safe_jitter[1]);
+            map.set_f32(c"MV.Scale.X", safe_scale[0]);
+            map.set_f32(c"MV.Scale.Y", safe_scale[1]);
             map.set_i32(c"Reset", i32::from(reset));
             map.set_f32(c"Sharpness", 0.0);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
-            map.set_f32(
-                c"DLSS.Pre.Exposure",
-                if pre_exposure.is_finite() && pre_exposure > 0.0 { pre_exposure } else { 1.0 },
-            );
+            map.set_f32(c"DLSS.Pre.Exposure", safe_pre_exposure);
             map.set_f32(c"DLSS.Exposure.Scale", 1.0);
-            map.set_f32(
-                c"FrameTimeDeltaInMsec",
-                if frame_ms.is_finite() && frame_ms >= 0.0 { frame_ms } else { 16.667 },
-            );
+            map.set_f32(c"FrameTimeDeltaInMsec", safe_frame_ms);
             // SAFETY: an open host list, a live feature and its map.
             unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
         };
@@ -1540,24 +1524,85 @@ pub(crate) fn report(frames: f64) {
     );
 }
 
+/// Replaces non-finite jitter offsets with `0.0` before passing to NGX.
+fn sanitize_jitter(jitter: [f32; 2]) -> [f32; 2] {
+    jitter.map(|v| if v.is_finite() { v } else { 0.0 })
+}
+
+/// Replaces zero (`±0.0`) or non-finite motion-vector scale components with `1.0`
+/// before passing to NGX, preserving valid negative scales.
+fn sanitize_mv_scale(scale: [f32; 2]) -> [f32; 2] {
+    scale.map(|v| if v.is_finite() && v != 0.0 { v } else { 1.0 })
+}
+
+/// Replaces non-positive/non-finite pre-exposure and negative/non-finite frame deltas.
+fn sanitize_scalars(pre_exposure: f32, frame_ms: f32) -> (f32, f32) {
+    let pre = if pre_exposure.is_finite() && pre_exposure > 0.0 {
+        pre_exposure
+    } else {
+        1.0
+    };
+    let delta = if frame_ms.is_finite() && frame_ms >= 0.0 {
+        frame_ms
+    } else {
+        16.667
+    };
+    (pre, delta)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{DLSS, FSR, NOT_TAKEN, OWN, external_active, external_active_with};
+    use super::{
+        DEFAULT, DITTO, DLSS, FSR, OWN, PRESET_E, PRESET_M, resolve_preset, resolve_upscaler,
+        sanitize_jitter, sanitize_mv_scale, sanitize_scalars,
+    };
 
     #[test]
-    fn external_active_requires_loaded_non_own_upscaler() {
-        // Without any prepared upscaler DLL in unit-test context, external_active() is false.
-        assert!(!external_active());
-        // Disabled via LARP_UPSCALER=off or NOT_USED keeps TAA active.
-        assert!(!external_active_with(false, false, NOT_TAKEN, false, DLSS, |_| true));
-        assert!(!external_active_with(true, true, NOT_TAKEN, false, DLSS, |_| true));
-        // Fallback to OWN or unready DLL keeps TAA active.
-        assert!(!external_active_with(true, false, NOT_TAKEN, false, OWN, |_| true));
-        assert!(!external_active_with(true, false, NOT_TAKEN, false, DLSS, |_| false));
-        // Non-live build keeps TAKEN decision rather than unapplied ASKED.
-        assert!(!external_active_with(true, false, u64::from(OWN) << 32, false, DLSS, |_| true));
-        // Live build or ready external upscaler enables automatic TAA bypass.
-        assert!(external_active_with(true, false, NOT_TAKEN, false, DLSS, |u| u == DLSS));
-        assert!(external_active_with(true, false, u64::from(OWN) << 32, true, FSR, |u| u == FSR));
+    fn dlss_falls_back_to_fsr_when_dlss_unavailable_and_fsr_ready() {
+        // Explicit DLSS with !dlss_ready && fsr_ready falls back cleanly to FSR and flags the log.
+        assert_eq!(resolve_upscaler(DLSS, |u| matches!(u, FSR | OWN)), (FSR, true));
+        // Explicit DLSS with dlss_ready stays DLSS.
+        assert_eq!(resolve_upscaler(DLSS, |u| matches!(u, DLSS | FSR | OWN)), (DLSS, false));
+        // Explicit DLSS with neither DLSS nor FSR falls back to OWN without the FSR fallback flag.
+        assert_eq!(resolve_upscaler(DLSS, |u| u == OWN), (OWN, false));
+        // Explicit OWN (e.g. LARP_UPSCALER=off / own) stays OWN even when FSR is ready.
+        assert_eq!(resolve_upscaler(OWN, |u| matches!(u, FSR | OWN)), (OWN, false));
+        // Explicit FSR or DITTO do not cross-fallback when unavailable.
+        assert_eq!(resolve_upscaler(FSR, |u| matches!(u, DLSS | OWN)), (OWN, false));
+        assert_eq!(resolve_upscaler(DITTO, |u| matches!(u, FSR | OWN)), (OWN, false));
+        // Default resolution picks FSR when !dlss_ready && fsr_ready without triggering the DLSS fallback note.
+        assert_eq!(resolve_upscaler(DEFAULT, |u| matches!(u, FSR | OWN)), (FSR, false));
+    }
+
+    #[test]
+    fn resolve_preset_defaults_pre_ada_nvidia_to_e_and_honors_explicit_overrides() {
+        assert_eq!(resolve_preset(None, true), PRESET_E);
+        assert_eq!(resolve_preset(None, false), PRESET_M);
+        assert_eq!(resolve_preset(Some("invalid"), true), PRESET_E);
+        assert_eq!(resolve_preset(Some("invalid"), false), PRESET_M);
+        assert_eq!(resolve_preset(Some("M"), true), PRESET_M);
+        assert_eq!(resolve_preset(Some(" e "), false), PRESET_E);
+        assert_eq!(resolve_preset(Some("K"), true), 11);
+        assert_eq!(resolve_preset(Some("13"), true), 13);
+    }
+
+    #[test]
+    fn sanitizes_nonfinite_and_out_of_range_dlss_scalars() {
+        assert_eq!(sanitize_jitter([0.25, -0.5]), [0.25, -0.5]);
+        assert_eq!(sanitize_jitter([f32::NAN, f32::INFINITY]), [0.0, 0.0]);
+        assert_eq!(sanitize_jitter([f32::NEG_INFINITY, 0.125]), [0.0, 0.125]);
+
+        assert_eq!(sanitize_mv_scale([1.0, 2.0]), [1.0, 2.0]);
+        assert_eq!(sanitize_mv_scale([-1.0, -0.5]), [-1.0, -0.5]);
+        assert_eq!(sanitize_mv_scale([0.0, -0.0]), [1.0, 1.0]);
+        assert_eq!(sanitize_mv_scale([f32::NAN, f32::INFINITY]), [1.0, 1.0]);
+        assert_eq!(sanitize_mv_scale([f32::NEG_INFINITY, -0.25]), [1.0, -0.25]);
+
+        assert_eq!(sanitize_scalars(2.5, 8.3), (2.5, 8.3));
+        assert_eq!(sanitize_scalars(1.0, 0.0), (1.0, 0.0));
+        assert_eq!(sanitize_scalars(0.0, -1.0), (1.0, 16.667));
+        assert_eq!(sanitize_scalars(-0.5, f32::NAN), (1.0, 16.667));
+        assert_eq!(sanitize_scalars(f32::NAN, f32::INFINITY), (1.0, 16.667));
+        assert_eq!(sanitize_scalars(f32::INFINITY, f32::NEG_INFINITY), (1.0, 16.667));
     }
 }

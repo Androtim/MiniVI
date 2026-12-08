@@ -186,12 +186,51 @@ fn version_number(name: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
+/// Backoff schedule (~290 ms total) for transient Windows sharing/AV-scan errors
+/// (`ERROR_ACCESS_DENIED`, `ERROR_SHARING_VIOLATION`, `ERROR_LOCK_VIOLATION`)
+/// during save version staging, commit renames, and reads.
+const TRANSIENT_FS_BACKOFFS_MS: [u64; 8] = [10, 20, 30, 40, 50, 50, 50, 50];
+
+fn is_transient_fs_error(e: &std::io::Error) -> bool {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    e.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(
+            e.raw_os_error(),
+            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+        )
+}
+
+fn retry_transient_fs_with<T>(
+    mut op: impl FnMut() -> std::io::Result<T>,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> std::io::Result<T> {
+    let mut backoff_ms = TRANSIENT_FS_BACKOFFS_MS.iter().copied();
+    loop {
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(e) if is_transient_fs_error(&e) => {
+                let Some(ms) = backoff_ms.next() else {
+                    return Err(e);
+                };
+                sleep(std::time::Duration::from_millis(ms));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn retry_transient_fs<T>(op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    retry_transient_fs_with(op, std::thread::sleep)
+}
+
 /// Recovery rule: establish a readable version before pruning any older one.
 /// A broken newer directory keeps its number, not its priority.
 fn current(dir: &Path) -> std::io::Result<Option<Version>> {
     let mut committed = Vec::new();
     let mut highest = 0;
-    for entry in std::fs::read_dir(dir)? {
+    for entry in retry_transient_fs(|| std::fs::read_dir(dir))? {
         let entry = entry?;
         let file = entry.file_name();
         let file = file.to_string_lossy();
@@ -207,7 +246,7 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
     committed.sort_unstable_by(|a, b| b.cmp(a));
     for (i, number) in committed.iter().enumerate() {
         let path = dir.join(format!("v{number}"));
-        let manifest = match std::fs::read(path.join(MANIFEST)) {
+        let manifest = match retry_transient_fs(|| std::fs::read(path.join(MANIFEST))) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
@@ -220,7 +259,7 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
             continue;
         }
         let complete = (0..blobs.len()).try_fold(true, |ok, b| -> std::io::Result<bool> {
-            match std::fs::metadata(path.join(b.to_string())) {
+            match retry_transient_fs(|| std::fs::metadata(path.join(b.to_string()))) {
                 Ok(m) => Ok(ok && m.is_file()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
                 Err(e) => Err(e),
@@ -275,10 +314,12 @@ fn commit(
     blobs: &[(&str, Source<'_>)],
 ) -> std::io::Result<()> {
     let staged = dir.join(format!("v{number}.new"));
-    if staged.exists() {
-        std::fs::remove_dir_all(&staged)?;
+    match retry_transient_fs(|| std::fs::remove_dir_all(&staged)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
-    std::fs::create_dir_all(&staged)?;
+    retry_transient_fs(|| std::fs::create_dir_all(&staged))?;
     let write = |path: PathBuf, data: &[u8]| -> std::io::Result<()> {
         let mut file = std::fs::File::create(path)?;
         file.write_all(data)?;
@@ -295,7 +336,8 @@ fn commit(
     }
     let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
     write(staged.join(MANIFEST), &manifest(name, display, &names))?;
-    std::fs::rename(&staged, dir.join(format!("v{number}")))?;
+    let committed_dir = dir.join(format!("v{number}"));
+    retry_transient_fs(|| std::fs::rename(&staged, &committed_dir))?;
     Ok(())
 }
 
@@ -331,15 +373,38 @@ fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
     let dir = container_dir(root, name);
     let done = current_named(&dir, name).ok()?.is_some(); // a crash after the commit
     if !done {
-        let display = std::fs::read_to_string(old.join(".display")).unwrap_or_default();
-        let mut blobs: Vec<(String, Vec<u8>)> = std::fs::read_dir(old)
-            .ok()?
-            .flatten()
-            .filter_map(|e| {
-                let blob = decode(e.file_name().to_str()?)?;
-                Some((blob, std::fs::read(e.path()).ok()?))
-            })
-            .collect();
+        // Every blob is read or nothing is moved: a blob left out here would
+        // be deleted with the old folder below, now or at a later open. What
+        // cannot be read now (another program holds it) stays where it is.
+        let refused = |what: &Path, e: std::io::Error| -> Option<PathBuf> {
+            tracing::warn!(
+                container = name,
+                file = %what.display(),
+                %e,
+                "game save: not moved to the versioned layout yet"
+            );
+            None
+        };
+        let display = match std::fs::read_to_string(old.join(".display")) {
+            Ok(display) => display,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return refused(&old.join(".display"), e),
+        };
+        let mut blobs: Vec<(String, Vec<u8>)> = Vec::new();
+        for entry in std::fs::read_dir(old).ok()? {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => return refused(old, e),
+            };
+            let Some(blob) = entry.file_name().to_str().and_then(decode) else { continue };
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            match std::fs::read(entry.path()) {
+                Ok(data) => blobs.push((blob, data)),
+                Err(e) => return refused(&entry.path(), e),
+            }
+        }
         blobs.sort();
         let sources: Vec<_> = blobs
             .iter()
@@ -548,6 +613,38 @@ fn a_bad_newer_version_does_not_displace_the_last_complete_save() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A blob of the old layout that cannot be read now (another program
+/// holds it open) stops the move: the old folder stays as it is, and the
+/// move is made whole at a later open. Before, the blob was left out of the
+/// new version, and the next open deleted the old folder with it.
+#[cfg(all(test, windows))]
+#[test]
+fn a_blob_that_cannot_be_read_is_not_lost_when_the_old_layout_is_moved() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-migrate-{}-{unique}", std::process::id()));
+    let old = root.join(file_name("slot"));
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join(file_name("a")), b"first").unwrap();
+    std::fs::write(old.join(file_name("b")), b"second").unwrap();
+    std::fs::write(old.join(".display"), b"Slot").unwrap();
+    {
+        // Open with no sharing, as a scanner or a backup tool may hold it.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(old.join(file_name("b")));
+        let _held = held.unwrap();
+        let _ = migrate(&root, "slot", &old);
+    }
+    let found = containers(&root);
+    let c = Container { dir: container_dir(&root, "slot"), name: "slot".into() };
+    let blobs = read(&c, None);
+    let _ = std::fs::remove_dir_all(&root);
+    let blobs = blobs.expect("the container is there");
+    let names: Vec<&str> = blobs.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["a", "b"]);
+    assert_eq!(blobs[1].1, b"second");
+    assert_eq!(found.len(), 1, "{found:?}");
+}
+
 /// Deletes a container: renamed away (one step), then removed.
 fn delete(root: &Path, name: &str) -> HRESULT {
     let _saves = saves_lock();
@@ -559,7 +656,7 @@ fn delete(root: &Path, name: &str) -> HRESULT {
     }
     let gone = dir.with_extension("gone");
     let _ = std::fs::remove_dir_all(&gone);
-    if let Err(e) = std::fs::rename(&dir, &gone) {
+    if let Err(e) = retry_transient_fs(|| std::fs::rename(&dir, &gone)) {
         return io_error(&dir, &e);
     }
     let _ = std::fs::remove_dir_all(&gone);
@@ -577,7 +674,8 @@ fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8
         .into_iter()
         .map(|name| {
             let i = version.blobs.iter().position(|b| *b == name).ok_or(BLOB_NOT_FOUND)?;
-            let data = std::fs::read(version.blob(i)).map_err(|e| io_error(&c.dir, &e))?;
+            let data = retry_transient_fs(|| std::fs::read(version.blob(i)))
+                .map_err(|e| io_error(&c.dir, &e))?;
             Ok((name, data))
         })
         .collect()
@@ -997,3 +1095,85 @@ static VTABLE: Methods<30> = Methods([
     submit_async as *const (),         // 0xe0
     submit_result as *const (),        // 0xe8
 ]);
+
+#[cfg(test)]
+mod retry_tests {
+    use std::io;
+    use std::time::Duration;
+
+    use super::{TRANSIENT_FS_BACKOFFS_MS, is_transient_fs_error, retry_transient_fs_with};
+
+    #[test]
+    fn retries_transient_errors_with_backoff_and_succeeds() {
+        let mut attempts = 0usize;
+        let mut sleeps = Vec::new();
+        let out = retry_transient_fs_with(
+            || {
+                attempts += 1;
+                if attempts <= 3 {
+                    let err = match attempts {
+                        1 => io::Error::new(io::ErrorKind::PermissionDenied, "AV scan lock"),
+                        2 => io::Error::from_raw_os_error(32), // ERROR_SHARING_VIOLATION
+                        _ => io::Error::from_raw_os_error(5),  // ERROR_ACCESS_DENIED
+                    };
+                    Err(err)
+                } else {
+                    Ok(42usize)
+                }
+            },
+            |d| sleeps.push(d),
+        );
+        assert_eq!(out.unwrap(), 42);
+        assert_eq!(attempts, 4);
+        assert_eq!(
+            sleeps,
+            vec![
+                Duration::from_millis(10),
+                Duration::from_millis(20),
+                Duration::from_millis(30),
+            ]
+        );
+
+        assert!(is_transient_fs_error(&io::Error::from_raw_os_error(33)));
+    }
+
+    #[test]
+    fn exhausts_budget_when_transient_error_persists() {
+        let mut attempts = 0usize;
+        let mut sleeps = Vec::new();
+        let err = retry_transient_fs_with(
+            || -> io::Result<()> {
+                attempts += 1;
+                Err(io::Error::from_raw_os_error(32))
+            },
+            |d| sleeps.push(d),
+        )
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(32));
+        assert_eq!(attempts, TRANSIENT_FS_BACKOFFS_MS.len() + 1);
+        let expected: Vec<Duration> = TRANSIENT_FS_BACKOFFS_MS
+            .iter()
+            .map(|&ms| Duration::from_millis(ms))
+            .collect();
+        assert_eq!(sleeps, expected);
+    }
+
+    #[test]
+    fn non_transient_errors_propagate_immediately_without_sleep() {
+        for kind in [io::ErrorKind::NotFound, io::ErrorKind::StorageFull] {
+            let mut attempts = 0usize;
+            let mut sleeps = 0usize;
+            let err = retry_transient_fs_with(
+                || -> io::Result<()> {
+                    attempts += 1;
+                    Err(io::Error::new(kind, "permanent failure"))
+                },
+                |_| sleeps += 1,
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), kind);
+            assert_eq!(attempts, 1);
+            assert_eq!(sleeps, 0);
+        }
+    }
+}

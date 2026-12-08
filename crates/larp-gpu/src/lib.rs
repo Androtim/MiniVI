@@ -26,6 +26,7 @@ mod askwhy;
 mod texheap;
 mod barriers;
 mod byteviews;
+mod cold_skip;
 mod pix;
 mod made;
 mod heaps;
@@ -34,6 +35,7 @@ pub mod cardmem;
 mod hostmem;
 mod drivercache;
 mod poolheap;
+mod ownedslab;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
@@ -67,6 +69,10 @@ mod constcheck;
 pub mod passrec;
 #[cfg(feature = "diagnostics")]
 mod copystat;
+/// The diagnostics build's counting allocator, for the binary to wrap its
+/// own in.
+#[cfg(feature = "diagnostics")]
+pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
@@ -136,7 +142,10 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
-pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report, set_borderless};
+pub use host::{
+    WindowMessageHandler, alt_enter, dispatch_presenter_message, on_every_report, on_failure,
+    on_frame_thread, on_presenter_message, on_report, set_borderless,
+};
 pub use overlay::perf::set_build_label;
 pub use output_mode::set_present_size;
 pub use hostmem::title_wc_heap;

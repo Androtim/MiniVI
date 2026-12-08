@@ -214,6 +214,7 @@ dependencies = [
  "clap",
  "larp-core",
  "larp-game",
+ "larp-gpu",
  "larp-hle",
  "larp-loader",
  "larp-pe",
@@ -287,6 +288,7 @@ dependencies = [
  "larp-tracy",
  "opus-pure",
  "tracing",
+ "windows",
  "windows-sys",
  "zlib-rs",
 ]

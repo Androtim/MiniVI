@@ -54,10 +54,11 @@ pub fn run(
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     // DirectStorage's decoded results, beside the translations.
     larp_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
-    let image = larp_loader::load(&prepared, &images)?;
+    // Keep an owner in this scope until the watchdog guard has joined its worker.
+    let image = Arc::new(larp_loader::load(&prepared, &images)?);
     // The title's watchdog is fed while a draw or dispatch waits for its
     // pipeline (`larp_gpu::pipeline`, "wait for every pipeline").
-    if let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &prepared.original_hash) {
+    if let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &original_hash) {
         larp_hle::modules::d3d12x::feed_watchdog_at(heartbeat);
     }
     // The program is mapped from the copy `load` wrote: the file's bytes
@@ -107,7 +108,7 @@ pub fn run(
         Console::SeriesS => larp_hle::console::Console::SeriesS,
     });
     larp_core::logging::out_line(&format!("console        {}", larp_hle::console::current().name()));
-    larp_hle::cardmem::ask(card_budget.map(|mb| mb << 20));
+    larp_hle::cardmem::ask(card_budget.map(|mb| mb.saturating_mul(1 << 20)));
     let dlls = larp_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
         larp_core::logging::out_line(&format!("title dll      {name} at {:#x}", dll.base()));
@@ -148,39 +149,38 @@ pub fn run(
     }
     // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
     // and PC Keyboard key-cap prompts:
-    //   LARP_PROMPTS=auto (default), chosen once at start:
-    //     LARP_CONTROLS=mnk                      -> keyboard key caps
-    //     a DualSense/DS4 pad is connected       -> PlayStation prompts
-    //     LARP_CONTROLS=pad, or an XInput pad    -> stock Xbox prompts
-    //     no controller at all                   -> keyboard key caps
+    //   LARP_PROMPTS=auto (default): live-switches between KB+M, Xbox, and PlayStation by last input
     //   LARP_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
     //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
     //   LARP_PROMPTS=xbox: keep stock Xbox prompts
     {
+        use larp_game::prompts::{Style, hook::Mode};
         let prompts_env = std::env::var("LARP_PROMPTS").ok();
         let env_lc = prompts_env.as_deref().map(|s| s.trim().to_ascii_lowercase());
-        let style = match env_lc.as_deref() {
+        let mode = match env_lc.as_deref() {
             Some("xbox") => None,
-            Some("playstation" | "ps" | "dualsense") => Some(larp_game::prompts::Style::PlayStation),
-            Some("keys" | "keycaps" | "keyboard" | "kb") => Some(larp_game::prompts::Style::KeyCaps),
-            _ => auto_prompt_style(),
+            Some("playstation" | "ps" | "dualsense") => Some(Mode::Fixed(Style::PlayStation)),
+            Some("keys" | "keycaps" | "keyboard" | "kb") => Some(Mode::Fixed(Style::KeyCaps)),
+            _ => Some(Mode::Dynamic(auto_prompt_style().unwrap_or(Style::Xbox))),
         };
-        if let Some(style) = style {
-            let label = match style {
-                larp_game::prompts::Style::PlayStation => "PlayStation symbols",
-                larp_game::prompts::Style::KeyCaps => "Keyboard key caps",
+        if let Some(mode) = mode {
+            let label = match mode {
+                Mode::Dynamic(_) => "auto (live)",
+                Mode::Fixed(Style::PlayStation) => "PlayStation symbols",
+                Mode::Fixed(Style::KeyCaps) => "Keyboard key caps",
+                Mode::Fixed(Style::Xbox) => "Xbox",
             };
-            
-            if style == larp_game::prompts::Style::KeyCaps
+
+            if matches!(mode, Mode::Dynamic(_) | Mode::Fixed(Style::KeyCaps))
                 && larp_hle::modules::gameinput::mouse::mnk_enabled()
             {
                 larp_game::prompts::use_bound_keys(
                     larp_hle::modules::gameinput::mouse::bound_keys(),
                 );
             }
-            
+
             if let Some(b) = build {
-                match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, style) } {
+                match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, mode) } {
                     Ok(()) => larp_core::logging::out_line(&format!("prompts        {label}: hook placed")),
                     Err(refused) => larp_core::logging::out_line(&format!("prompts        {label}: {refused}")),
                 }
@@ -188,6 +188,15 @@ pub fn run(
         }
         larp_hle::modules::gameinput::install_dualsense_triggers();
     }
+    // Release DualSense adaptive triggers and stop pad rumble if `run` returns
+    // normally or unwinds after startup.
+    struct PadReleaseGuard;
+    impl Drop for PadReleaseGuard {
+        fn drop(&mut self) {
+            larp_hle::modules::gameinput::shutdown();
+        }
+    }
+    let _pad_release = PadReleaseGuard;
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.
@@ -230,8 +239,9 @@ pub fn run(
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
+    crate::hooks::range_allocator(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
-    crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
+    crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb.saturating_mul(1 << 20))).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
     crate::hooks::render_phases(&hash, image.base());
@@ -279,12 +289,15 @@ pub fn run(
     if std::env::var("LARP_NO_MODS").as_deref() != Ok("1") {
         crate::mods::title_mapped(image.base(), image.info().size_of_image as u64, exe);
     }
-    quiet_title_watchdog(image.base(), &original_hash);
+    // Start only after setup succeeds, immediately before title code can run.
+    // The guard joins its worker before the mapped image is released.
+    let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);
     // SAFETY: imports are bound; from here on we run title code.
-    let main = unsafe { Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
+    let main = unsafe { image.clone().spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    drop(_title_watchdog);
     larp_core::logging::out_line(&format!("title exited with {code}"));
     Ok(())
 }
@@ -542,24 +555,83 @@ impl LoaderLock {
 /// elsewhere (stream-in, a long driver call) still trips it. The flag is
 /// set again every half second, as the title may clear it while it starts.
 /// Off by default: with it a real hang stays a hang instead of ending.
-fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) {
+struct QuietTitleWatchdog {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for QuietTitleWatchdog {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            // Wake the worker immediately; joining guarantees it can no longer
+            // touch the mapped image when run returns and drops it.
+            worker.thread().unpark();
+            let _ = worker.join();
+        }
+    }
+}
+
+fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) -> Option<QuietTitleWatchdog> {
     if !std::env::var("LARP_TITLE_WATCHDOG").is_ok_and(|v| v.trim() == "0") {
-        return;
+        return None;
     }
     let Some(flag) = larp_loader::watchdog_quit_flag(base, hash) else {
         eprintln!("LARP_TITLE_WATCHDOG=0: the title's watchdog is not where it is in the known build; left alone");
-        return;
+        return None;
     };
     eprintln!("LARP_TITLE_WATCHDOG=0: the title's 30 s watchdog is told to quit");
-    let started = std::thread::Builder::new().name("larp-watchdog-off".to_owned()).spawn(move || loop {
-        // SAFETY: a byte of the image's writable data (the flag the
-        // watchdog reads), found by `watchdog_quit_flag`.
-        let byte = unsafe { &*(flag as *const std::sync::atomic::AtomicU8) };
-        byte.fetch_or(1, std::sync::atomic::Ordering::SeqCst);
-        std::thread::sleep(std::time::Duration::from_millis(500));
-    });
-    if let Err(error) = started {
-        eprintln!("LARP_TITLE_WATCHDOG=0: the title's watchdog could not be told to quit: {error}");
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_stop = std::sync::Arc::clone(&stop);
+    let worker = std::thread::Builder::new()
+        .name("larp-watchdog-off".to_owned())
+        .spawn(move || {
+            // SAFETY: the guard joins this worker before the mapped image is
+            // dropped, so this writable byte remains valid for the worker's life.
+            let byte = unsafe { &*(flag as *const std::sync::atomic::AtomicU8) };
+            while !worker_stop.load(std::sync::atomic::Ordering::Acquire) {
+                byte.fetch_or(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::park_timeout(std::time::Duration::from_millis(500));
+            }
+        });
+    match worker {
+        Ok(worker) => Some(QuietTitleWatchdog {
+            stop,
+            worker: Some(worker),
+        }),
+        Err(error) => {
+            eprintln!("LARP_TITLE_WATCHDOG=0: the title's watchdog could not be told to quit: {error}");
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod quiet_title_watchdog_tests {
+    use super::QuietTitleWatchdog;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    #[test]
+    fn dropping_the_guard_stops_and_joins_its_worker() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let worker_finished = Arc::clone(&finished);
+        let worker = std::thread::spawn(move || {
+            while !worker_stop.load(Ordering::Acquire) {
+                std::thread::park();
+            }
+            worker_finished.store(true, Ordering::Release);
+        });
+
+        drop(QuietTitleWatchdog {
+            stop,
+            worker: Some(worker),
+        });
+        assert!(finished.load(Ordering::Acquire));
     }
 }
 
@@ -584,7 +656,7 @@ fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
         style = match style {
             Some(larp_game::prompts::Style::KeyCaps) => "key caps",
             Some(larp_game::prompts::Style::PlayStation) => "PlayStation",
-            None => "Xbox",
+            Some(larp_game::prompts::Style::Xbox) | None => "Xbox",
         },
         "prompts: LARP_PROMPTS=auto picked the button style"
     );
@@ -614,17 +686,8 @@ fn pick_prompt_style(
 /// The start options chosen in the settings menu (its own file beside the
 /// title's settings file, `larp_hle::settings`): each variable the
 /// environment does not set is set from it, each budget the command line
-/// does not give is taken from it. Also reads NVIDIA's shader heap for the
-/// menu. Run before anything reads them (the advisor, the mods, the title).
+/// does not give is taken from it. Run before the advisor, mods and title.
 pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Option<u64>, Option<u64>) {
-    #[cfg(windows)]
-    {
-        let own = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-            .unwrap_or_else(|| "MiniXS.exe".to_owned());
-        larp_hle::settings::shader_heap_is(crate::nvprofile::query_heap_mb(&own));
-    }
     let Ok(cfg) = larp_core::Config::load() else { return (stream, card) };
     let title_dir = exe.parent().unwrap_or(Path::new("."));
     let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
@@ -632,7 +695,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 9] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 13] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -645,7 +708,41 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             _ => None,
         }),
         ("hdr", "LARP_HDR", |v| (v == "1").then_some("1")),
-        ("ds_triggers", "LARP_DS_TRIGGERS", |v| (v == "1").then_some("1")),
+        ("ds_triggers", "LARP_DS_TRIGGERS", |v| match v {
+            "0" => Some("0"),
+            "1" => Some("1"),
+            _ => None,
+        }),
+        ("ds_trigger_strength", "LARP_DS_TRIGGER_STRENGTH", |v| match v {
+            "medium" => Some("medium"),
+            "weak" => Some("weak"),
+            "off" => Some("off"),
+            _ => None,
+        }),
+        ("ds_lightbar", "LARP_DS_LIGHTBAR", |v| match v {
+            "off" => Some("off"),
+            "blue" => Some("blue"),
+            "red" => Some("red"),
+            "amber" => Some("amber"),
+            "magenta" => Some("magenta"),
+            "white" => Some("white"),
+            _ => None,
+        }),
+        ("ds_haptics", "LARP_DS_HAPTICS", |v| match v {
+            "0" => Some("0"),
+            "1" => Some("1"),
+            _ => None,
+        }),
+        ("haptics_gain", "LARP_HAPTICS_GAIN_DB", |v| match v {
+            "0" => Some("0"),
+            "4" => Some("4"),
+            "6" => Some("6"),
+            "8" => Some("8"),
+            "10" => Some("10"),
+            "12" => Some("12"),
+            "14" => Some("14"),
+            _ => None,
+        }),
         ("mfg_unlocker", "LARP_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
         ("perf_overlay", "LARP_PERF_OVERLAY", |v| (v == "1").then_some("1")),
         ("advisor", "LARP_NO_ADVISOR", |v| (v == "0").then_some("1")),
@@ -664,15 +761,35 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         }
     }
     let budget = |key: &str| value(key).and_then(|v| v.parse::<u64>().ok()).filter(|&mb| mb > 0);
+    let menu_stream = value("stream_budget").and_then(|v| parse_stream_budget_value(&v));
     let env_stream = std::env::var("LARP_STREAM_BUDGET").ok();
     let env_stream_mb = std::env::var("LARP_STREAM_BUDGET_MB").ok();
     let stream = resolve_stream_budget_choice(
         stream,
         env_stream.as_deref(),
         env_stream_mb.as_deref(),
-        budget("stream_budget"),
+        menu_stream,
     );
     (stream, card.or_else(|| budget("card_budget")))
+}
+
+fn parse_stream_budget_value(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "0" | "off" | "none" | "unlimited" | "uncapped" | "title"
+    ) {
+        Some(0)
+    } else {
+        trimmed
+            .parse::<u64>()
+            .ok()
+            .filter(|&mb| mb > 0)
+            .map(|mb| mb.min(crate::MAX_BUDGET_MB))
+    }
 }
 
 fn resolve_stream_budget_choice(
@@ -681,7 +798,7 @@ fn resolve_stream_budget_choice(
     env_fallback: Option<&str>,
     menu_budget: Option<u64>,
 ) -> Option<u64> {
-    // Preserve Some(0) so `pager::lower_budget` treats explicit `--stream-budget 0` as uncapped.
+    // Preserve Some(0) so `pager::lower_budget` treats explicit `--stream-budget 0` / `title` as uncapped.
     if let Some(mb) = stream {
         return Some(mb);
     }
@@ -691,16 +808,7 @@ fn resolve_stream_budget_choice(
         .map(str::trim)
         .find(|s| !s.is_empty());
     match raw {
-        Some(raw) => {
-            if matches!(
-                raw.to_ascii_lowercase().as_str(),
-                "0" | "off" | "none" | "unlimited" | "uncapped"
-            ) {
-                Some(0)
-            } else {
-                raw.parse::<u64>().ok().filter(|&mb| mb > 0).or(menu_budget)
-            }
-        }
+        Some(raw) => parse_stream_budget_value(raw).or(menu_budget),
         None => menu_budget,
     }
 }
@@ -746,7 +854,7 @@ mod prompt_style_tests {
 
 #[cfg(test)]
 mod stream_budget_env_tests {
-    use super::resolve_stream_budget_choice;
+    use super::{parse_stream_budget_value, resolve_stream_budget_choice};
 
     #[test]
     fn cli_and_env_fallbacks_preserve_uncapped_and_accept_mb_alias() {
@@ -767,6 +875,11 @@ mod stream_budget_env_tests {
             Some(0)
         );
         assert_eq!(
+            resolve_stream_budget_choice(None, Some("title"), None, Some(4000)),
+            Some(0)
+        );
+        assert_eq!(parse_stream_budget_value(" Title "), Some(0));
+        assert_eq!(
             resolve_stream_budget_choice(None, None, None, Some(4000)),
             Some(4000)
         );
@@ -774,5 +887,10 @@ mod stream_budget_env_tests {
             resolve_stream_budget_choice(None, Some("invalid"), Some("2800"), Some(4000)),
             Some(4000)
         );
+        assert_eq!(parse_stream_budget_value(&u64::MAX.to_string()), Some(crate::MAX_BUDGET_MB));
+        assert_eq!(parse_stream_budget_value("1048577"), Some(crate::MAX_BUDGET_MB));
+        assert_eq!(parse_stream_budget_value("1048576"), Some(crate::MAX_BUDGET_MB));
+        assert_eq!((crate::MAX_BUDGET_MB).saturating_mul(1 << 20), crate::MAX_BUDGET_MB << 20);
+        assert_eq!(u64::MAX.saturating_mul(1 << 20), u64::MAX);
     }
 }

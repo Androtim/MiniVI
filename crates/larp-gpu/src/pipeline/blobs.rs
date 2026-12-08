@@ -286,15 +286,27 @@ fn vkd3d_host() -> Option<&'static str> {
     .as_deref()
 }
 
+fn flush_manifest() {
+    match super::manifest::flush() {
+        Some(Ok(entries)) => tracing::debug!(entries, "pipeline warm manifest: saved for the next start"),
+        Some(Err(e)) => tracing::warn!(error = %e, "pipeline warm manifest: not saved"),
+        None => {}
+    }
+}
+
 /// Appends the title's creations the list on disk lacks
 /// (`super::created::save` with `sync_data`), and says so.
 pub(crate) fn save_created() {
     log_created(super::created::save());
+    flush_manifest();
 }
 
 /// Periodic catalog flush (`flush()` only) run off the blob writer shards.
 fn save_created_periodic(flush_catalog: bool, flush_used: bool) {
     log_created(super::created::save_periodic_parts(flush_catalog, flush_used));
+    if flush_catalog {
+        flush_manifest();
+    }
 }
 
 fn log_created(res: Option<std::io::Result<(usize, usize)>>) {
@@ -473,6 +485,28 @@ thread_local! {
     /// This thread is making a pipeline a title thread waited for
     /// ([`in_play`]).
     static IN_PLAY_NOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The name of the pipeline [`pipeline`] was last asked for on this
+    /// thread ([`take_last_name`]).
+    static LAST_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The name on disk of the pipeline [`pipeline`] was last asked for on this
+/// thread, made, loaded or passed over, taken (so `None` until it is asked
+/// for another): what `super::manifest` keeps against a title pipeline's key.
+pub(crate) fn take_last_name() -> Option<String> {
+    LAST_NAME.with(|name| name.borrow_mut().take())
+}
+
+/// The folder this run's blobs are kept in: `None` with the blobs off or
+/// without a cache folder.
+pub(crate) fn entries_dir() -> Option<&'static Path> {
+    store()?.entries.as_deref()
+}
+
+/// Whether the blob named `name` is queued for the writer or on disk
+/// ([`Store::on_disk`]): what [`unless_on_disk`] passes a pipeline over for.
+pub(crate) fn on_disk(name: &str) -> bool {
+    store().is_some_and(|store| store.on_disk(name))
 }
 
 /// `make`'s result and whether it was passed over: with `warming`, a
@@ -482,9 +516,17 @@ thread_local! {
 /// nothing of it ([`passed_over`]). For a pipeline made at the menu for
 /// its blob alone (`super::make`): at a start after the first, every one.
 pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, bool) {
+    /// Resets the thread's warming state, also if `make` unwinds.
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            WARMING.set((false, false));
+        }
+    }
     WARMING.set((warming, false));
+    let _reset = Reset;
     let made = make();
-    let (_, passed) = WARMING.replace((false, false));
+    let passed = WARMING.get().1;
     (made, passed)
 }
 
@@ -661,7 +703,9 @@ pub(crate) fn in_play_counts() -> (InPlay, InPlay) {
 /// Blobs the host refused at creation, by result code.
 static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
 
-/// Pipelines not created because their entry was there ([`unless_on_disk`]).
+/// Pipelines not created because their entry was there ([`unless_on_disk`])
+/// and nothing asked for them: counted by `super::make` once released, so one
+/// a draw asked for meanwhile, and that is made after all, is not counted.
 pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
@@ -682,9 +726,9 @@ fn pipeline_in<T>(
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<T>,
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
 ) -> windows::core::Result<T> {
+    LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
     if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
         WARMING.set((true, true));
-        PASSED_OVER.fetch_add(1, Relaxed);
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
@@ -866,6 +910,12 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     ) {
         forget(&store.pending, name, &blob);
     }
+}
+
+/// The most entries given to the writer and not written yet at once, since
+/// the start.
+pub(crate) fn queue_peak() -> u64 {
+    COUNTS.queue_peak.load(Relaxed)
 }
 
 /// Removes a completed job's blob if a later job has not replaced it.
@@ -1079,7 +1129,7 @@ pub(crate) fn save_soon() {
         let written = COUNTS.written.load(Relaxed);
         let written_changed = WRITTEN.swap(written, Relaxed) != written;
         LAST_CATALOG.store(now, Relaxed);
-        if super::created::catalog_waiting() || written_changed {
+        if super::created::catalog_waiting() || written_changed || super::manifest::dirty() {
             flush_bits |= SAVE_CATALOG_BIT;
         }
     }

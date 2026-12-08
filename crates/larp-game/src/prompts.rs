@@ -12,6 +12,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use larp_core::pad::{
     PadControl, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
@@ -28,15 +29,28 @@ pub mod hook;
 mod playstation;
 
 /// What the icon movie's button pictures become.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Style {
+    /// Stock Xbox button pictures (no redraw needed).
+    #[default]
+    Xbox = 0,
     /// Key caps of the keys the keyboard's stand-in gamepad binds.
-    KeyCaps,
+    KeyCaps = 1,
     /// A PlayStation pad's symbols, in the title's own button frames.
-    PlayStation,
+    PlayStation = 2,
 }
 
 impl Style {
+    #[must_use]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::KeyCaps,
+            2 => Self::PlayStation,
+            _ => Self::Xbox,
+        }
+    }
+
     /// `movie` redrawn in this style, its lettering from `glyph`.
     #[cfg_attr(
         not(any(windows, test)),
@@ -48,10 +62,36 @@ impl Style {
         glyph: &dyn Fn(char) -> Option<Glyph>,
     ) -> Result<Vec<u8>, Refusal> {
         match self {
+            Self::Xbox => Ok(movie.to_vec()),
             Self::KeyCaps => key_caps(movie, glyph),
             Self::PlayStation => playstation::playstation(movie, glyph),
         }
     }
+}
+
+static ACTIVE_STYLE: AtomicU8 = AtomicU8::new(Style::KeyCaps as u8);
+static DYNAMIC: AtomicBool = AtomicBool::new(false);
+
+pub fn configure_style(initial: Style, dynamic: bool) {
+    DYNAMIC.store(dynamic, Ordering::Release);
+    ACTIVE_STYLE.store(initial as u8, Ordering::Release);
+}
+
+#[must_use]
+pub fn active_style() -> Style {
+    Style::from_u8(ACTIVE_STYLE.load(Ordering::Acquire))
+}
+
+pub fn set_active_style(style: Style) -> bool {
+    if !DYNAMIC.load(Ordering::Acquire) {
+        return false;
+    }
+    let next = style as u8;
+    let changed = ACTIVE_STYLE.swap(next, Ordering::AcqRel) != next;
+    if changed {
+        tracing::info!(?style, "prompts: switched active button style");
+    }
+    changed
 }
 
 /// An offset from an image's base to an 8-byte pointer.
