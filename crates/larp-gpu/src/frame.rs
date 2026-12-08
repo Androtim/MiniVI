@@ -24,9 +24,9 @@ const ORIGIN: u32 = 0;
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
-/// Final spin-wait margin before a frame-wait deadline (`1.5 ms`), trading
-/// negligible tail CPU spin for sub-millisecond frame pacing jitter.
-const SPIN_MARGIN: Duration = Duration::from_micros(1500);
+/// Final spin-wait margin before a frame-wait deadline (`250 us`), limiting
+/// tail CPU spin under core saturation while keeping sub-millisecond pacing.
+const SPIN_MARGIN: Duration = Duration::from_micros(250);
 
 /// Splits a wait duration into `(coarse_sleep, spin_tail)`: sleeps up to
 /// [`SPIN_MARGIN`] before the deadline and spins the remaining tail.
@@ -249,23 +249,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sleep_spin_split_keeps_zero_overhead_and_caps_spin_tail_at_1500us() {
+    fn sleep_spin_split_keeps_zero_overhead_and_caps_spin_tail_at_250us() {
         assert_eq!(sleep_spin_split(Duration::ZERO), (Duration::ZERO, Duration::ZERO));
         assert_eq!(
-            sleep_spin_split(Duration::from_micros(500)),
-            (Duration::ZERO, Duration::from_micros(500))
+            sleep_spin_split(Duration::from_micros(100)),
+            (Duration::ZERO, Duration::from_micros(100))
         );
         assert_eq!(
-            sleep_spin_split(Duration::from_micros(1500)),
-            (Duration::ZERO, Duration::from_micros(1500))
+            sleep_spin_split(Duration::from_micros(250)),
+            (Duration::ZERO, Duration::from_micros(250))
         );
         assert_eq!(
-            sleep_spin_split(Duration::from_micros(1501)),
-            (Duration::from_micros(1), Duration::from_micros(1500))
+            sleep_spin_split(Duration::from_micros(251)),
+            (Duration::from_micros(1), Duration::from_micros(250))
         );
         assert_eq!(
             sleep_spin_split(SIXTIETH),
-            (Duration::from_micros(16_667 - 1500), Duration::from_micros(1500))
+            (Duration::from_micros(16_667 - 250), Duration::from_micros(250))
         );
 
         let t0 = Instant::now();

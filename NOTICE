@@ -695,6 +695,21 @@ Upstream Foundations & Attributions
         against `SizeOfImage` with overflow checking
         (`crates/larp-pe/src/image.rs`).
 
+31. larpcity/larp (`6e1c82a` / PR #3033, `c5afd02` / PR #3196, `43620b3` / PR #3212)
+    - License: GPL-3.0-or-later
+    - Repository: https://github.com/larpcity/larp
+    - Contributions (`v2.1.0-rc.4` zero-cache hardening ports):
+      * `larpcity/larp@6e1c82a` (PR #3033): Retain COM fence references
+        (`FenceRef`) across held queue waits/signals and deferred `Late::Signal`
+        entries (`crates/larp-gpu/src/{fence,host,queue}.rs`).
+      * `larpcity/larp@c5afd02` (PR #3196): Substitute null views via
+        `sampler_in_views` when a sampler record appears in a view descriptor
+        heap (`crates/larp-gpu/src/descriptor/host.rs`).
+      * `larpcity/larp@43620b3` (PR #3212): Isolate flight-claimed trigger
+        and `I/J/K/L` bindings from throttle and camera fallbacks while in the
+        pilot seat (`crates/larp-hle/src/modules/gameinput/mouse.rs`,
+        `docs/controls-and-input.md`).
+
 Third-Party Code Included in Source Tree
 ----------------------------------------
 
