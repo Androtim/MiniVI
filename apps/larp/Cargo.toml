@@ -36,7 +36,7 @@ walkdir.workspace = true
 larp-tracy.workspace = true
 tracing.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_SystemInformation"] }
-windows = { workspace = true, features = ["Win32_Graphics_Dxgi"] }
+windows = { workspace = true, features = ["Win32_Graphics_Dxgi", "Win32_Graphics_Gdi"] }
 
 [target.'cfg(windows)'.dependencies]
 mimalloc.workspace = true
