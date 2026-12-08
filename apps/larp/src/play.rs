@@ -733,6 +733,7 @@ pub fn translate_victory_vars(env: &BTreeMap<String, String>) -> BTreeMap<String
         ("VICTORY_FSR_VERSION", "LARP_FSR_VERSION"),
         ("VICTORY_MFG_UNLOCKER_DLL", "LARP_MFG_UNLOCKER_DLL"),
         ("VICTORY_STREAM_BUDGET", "LARP_STREAM_BUDGET"),
+        ("VICTORY_DSTORAGE_WORKERS", "LARP_DSTORAGE_WORKERS"),
         ("VICTORY_AUDIO_OFFLOAD", "LARP_AUDIO_OFFLOAD"),
         ("VICTORY_APU_ASYNC", "LARP_APU_ASYNC"),
         ("VICTORY_APU_THREADS", "LARP_APU_THREADS"),
@@ -1184,6 +1185,29 @@ mod tests {
     fn base_args() -> PlayArgs {
         let TestCmd::Play(args) = TestCli::parse_from(["MiniXS", "play", "C:\\title\\app.exe"]).cmd;
         args
+    }
+
+    #[test]
+    fn victory_dstorage_workers_reaches_the_worker_count_unless_larp_names_one() {
+        // v2026.12 launchers set `VICTORY_DSTORAGE_WORKERS`; it was dropped without a word (#442).
+        let mut env = BTreeMap::new();
+        env.insert("VICTORY_DSTORAGE_WORKERS".to_owned(), " 6 ".to_owned());
+        let out = translate_victory_vars(&env);
+        assert_eq!(out.get("LARP_DSTORAGE_WORKERS").map(String::as_str), Some("6"));
+
+        env.insert("LARP_DSTORAGE_WORKERS".to_owned(), "3".to_owned());
+        assert!(!translate_victory_vars(&env).contains_key("LARP_DSTORAGE_WORKERS"));
+
+        let TestCmd::Play(args) = TestCli::parse_from([
+            "MiniXS",
+            "play",
+            "title.exe",
+            "--set",
+            "VICTORY_DSTORAGE_WORKERS=4",
+        ])
+        .cmd;
+        let plan = build_play_plan_with_vram(&args, &BTreeMap::new(), |_| None).expect("plan");
+        assert_eq!(plan.updates.get("LARP_DSTORAGE_WORKERS").map(String::as_str), Some("4"));
     }
 
     #[test]
