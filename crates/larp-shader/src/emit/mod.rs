@@ -127,13 +127,13 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use sampler::StaticSampler;
 pub use lower::{
     HeapFirstLane, HeapNonuniform, bvh_fences_enabled, coherent_views_enabled, heap_first_lane,
-    heap_nonuniform, host_amd, host_rdna4, host_uses_wave32, host_wave64, quad_live_on,
-    set_host_amd, set_host_max_wave, set_host_rdna, set_host_rdna2, set_host_rdna4,
+    heap_nonuniform, host_amd, host_nvidia, host_rdna4, host_uses_wave32, host_wave64, quad_live_on,
+    set_host_amd, set_host_max_wave, set_host_nvidia, set_host_rdna, set_host_rdna2, set_host_rdna4,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SHIFT_STRUCTURE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
+    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};

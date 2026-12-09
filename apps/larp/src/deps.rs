@@ -547,12 +547,23 @@ pub fn get_mfg(dir: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-/// `MiniXS.exe preload`: compatibility entry point for launcher/CLI preload actions.
-pub fn preload(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
-    crate::translate::run(paths, false, false, false, jobs)?;
+/// `MiniXS.exe shaders`: fast compatibility no-op for legacy `MiniXS-Launcher` v0.2.x
+/// Step 1 of 2 shader warmup (which previously invoked the in-memory diagnostic translator
+/// without writing to `%LOCALAPPDATA%\larp\cache`, causing multi-minute stalls on every launch).
+pub fn shaders() -> Result<()> {
     println!(
-        "Note: MiniXS v2.1.0 caches compiled GPU pipeline blobs automatically on demand \
-         (use `MiniXS.exe play --preload` to warm known pipelines and exit)."
+        "MiniXS v2.1 caches translated shaders and compiled GPU pipeline blobs automatically on demand \
+         under %LOCALAPPDATA%\\larp\\cache; standalone `shaders` warmup is not required \
+         (use `MiniXS.exe translate` for offline diagnostics or `MiniXS.exe play --preload` to warm known pipelines)."
+    );
+    Ok(())
+}
+
+/// `MiniXS.exe preload`: fast compatibility no-op for launcher/CLI preload actions.
+pub fn preload(_paths: Vec<PathBuf>, _jobs: Option<usize>) -> Result<()> {
+    println!(
+        "MiniXS v2.1 caches compiled GPU pipeline blobs automatically on demand under %LOCALAPPDATA%\\larp\\cache \
+         (use `MiniXS.exe translate` for offline diagnostics or `MiniXS.exe play --preload` to warm known pipelines and exit)."
     );
     Ok(())
 }

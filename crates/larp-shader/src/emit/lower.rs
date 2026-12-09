@@ -64,6 +64,10 @@ pub(crate) struct Lowered {
     pub dxil: Vec<u8>,
     #[cfg(all(test, windows))]
     pub(super) typed_buffer_accesses: Vec<(String, [i64; 2], Option<i64>)>,
+    /// For tests: each user-data `cbufferLoadLegacy` of the lowered IR, before clean-up, as
+    /// (constant row, the value added to it if any; see `bitcode::Module::cbuffer_rows`).
+    #[cfg(test)]
+    pub(super) user_rows: Vec<(i64, Option<V>)>,
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -786,6 +790,10 @@ struct Lower<'a> {
     /// The queries of the sites with a candidate body, by site ordinal
     /// ([`rayquery::OpenQuery`]).
     ray_queries: HashMap<u32, rayquery::OpenQuery>,
+    /// The [`super::shader::USER_ZERO`] dword once loaded, and whether it is
+    /// being loaded ([`Self::user_at`]).
+    user_zero: Option<V>,
+    user_zero_loading: bool,
 }
 
 /// The round mode of 16-bit float results (MODE bits 3:2: 0 nearest even, 3 toward zero)
@@ -2783,6 +2791,50 @@ thread_local! {
     pub(super) static TEST_HOST_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// Whether the host GPU is NVIDIA's; see [`set_host_nvidia`].
+static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: whether user-data rows add the host's zero
+    /// ([`user_zero_wanted`]), whatever the host and the stage.
+    pub(super) static TEST_USER_ZERO: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: whether the host is NVIDIA's for [`user_zero_wanted`], whatever
+    /// [`set_host_nvidia`] said (the stage still decides, as on a real host).
+    pub(super) static TEST_HOST_NVIDIA: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the host GPU is NVIDIA's: its graphics stages add the host's zero to their
+/// user-data rows (`super::shader::USER_ZERO` says why).
+pub fn set_host_nvidia(nvidia: bool) {
+    HOST_NVIDIA.store(nvidia, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host GPU is NVIDIA's ([`set_host_nvidia`]).
+pub fn host_nvidia() -> bool {
+    HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a program of `stage` adds the host's zero to its user-data rows: on NVIDIA, in the
+/// stages of a graphics pipeline (`super::shader::USER_ZERO`); compute programs and other
+/// GPUs read their rows as before.
+fn user_zero_wanted(stage: HwStage) -> bool {
+    #[cfg(test)]
+    if let Some(wanted) = TEST_USER_ZERO.get() {
+        return wanted;
+    }
+    #[cfg(test)]
+    if let Some(nvidia) = TEST_HOST_NVIDIA.get() {
+        return user_zero_for(nvidia, stage);
+    }
+    user_zero_for(host_nvidia(), stage)
+}
+
+/// [`user_zero_wanted`] on a host that is NVIDIA's (`nvidia`) or not.
+fn user_zero_for(nvidia: bool, stage: HwStage) -> bool {
+    nvidia && stage != HwStage::Cs
+}
+
 /// Whether lowering uses the forms for an adapter limited to 32 lanes.
 pub fn host_uses_wave32() -> bool {
     // (lane pairs: lowered for waves of 64, which the pairing then makes of the host's)
@@ -3480,6 +3532,8 @@ impl<'a> Lower<'a> {
             round16: &fixed.round16,
             mode16: Some(0),
             ray_queries: HashMap::new(),
+            user_zero: None,
+            user_zero_loading: false,
         }
     }
 
@@ -4113,6 +4167,8 @@ impl<'a> Lower<'a> {
             .typed_buffer_accesses()
             .map(|(name, props, mask)| (name.to_owned(), props, mask))
             .collect();
+        #[cfg(test)]
+        let user_rows = self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h));
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish()
@@ -4120,6 +4176,8 @@ impl<'a> Lower<'a> {
         Ok(Lowered {
             #[cfg(all(test, windows))]
             typed_buffer_accesses,
+            #[cfg(test)]
+            user_rows,
             wave_size,
             cmp_samplers,
             root_cbvs,
@@ -4709,6 +4767,22 @@ impl<'a> Lower<'a> {
         };
         let entry = self.s.entry;
         let row = self.s.m.i32(index / 4);
+        // The row plus a dword the host sets to 0 (`USER_ZERO`, which says why).
+        let row = if self.user_zero_loading || !user_zero_wanted(self.x.native.stage) {
+            row
+        } else {
+            let zero = match self.user_zero {
+                Some(z) => z,
+                None => {
+                    self.user_zero_loading = true;
+                    let z = self.host_word(RootType::Other(super::shader::USER_ZERO), 0, 0);
+                    self.user_zero_loading = false;
+                    self.user_zero = Some(z);
+                    z
+                }
+            };
+            self.s.m.bin(entry, Bin::Add, row, zero)
+        };
         let r = self.s.op(
             entry,
             "cbufferLoadLegacy.i32",

@@ -536,15 +536,18 @@ pub(crate) fn may_place_cap(budget: u64) -> u64 {
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let may = f
-        .used
-        .saturating_add(PLACED_SINCE.load(Relaxed))
-        .saturating_add(bytes)
-        <= may_place_cap(f.budget);
-    if may {
-        PLACED_SINCE.fetch_add(bytes, Relaxed);
-    }
-    may
+    reserve_placement(&PLACED_SINCE, f.used, may_place_cap(f.budget), bytes)
+}
+
+/// Atomically reserves `bytes` against `placed` so concurrent placement requests
+/// cannot race past `limit` once `used` is accounted for.
+fn reserve_placement(placed: &AtomicU64, used: u64, limit: u64, bytes: u64) -> bool {
+    placed
+        .fetch_update(Relaxed, Relaxed, |current| {
+            let next = current.checked_add(bytes)?;
+            (next <= limit.checked_sub(used)?).then_some(next)
+        })
+        .is_ok()
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -920,5 +923,28 @@ mod tests {
         // Zero or missing figures clear sustained timers and do nothing.
         assert_eq!(gov.step(None, rec_t + Duration::from_secs(1)), None);
         assert_eq!(gov.step(figures(0, 0), rec_t + Duration::from_secs(2)), None);
+    }
+
+    #[test]
+    fn only_one_racing_request_can_take_the_last_bytes() {
+        use super::{AtomicU64, Relaxed, reserve_placement};
+        let placed = AtomicU64::new(0);
+        let barrier = std::sync::Barrier::new(8);
+        let winners = std::thread::scope(|s| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        reserve_placement(&placed, 16, 24, 8)
+                    })
+                })
+                .collect();
+            workers.into_iter().map(|w| usize::from(w.join().unwrap())).sum::<usize>()
+        });
+        assert_eq!(winners, 1);
+        assert_eq!(placed.load(Relaxed), 8);
+        assert!(!reserve_placement(&placed, 25, 24, 0));
+        assert!(!reserve_placement(&placed, 0, u64::MAX, u64::MAX));
+        assert_eq!(placed.load(Relaxed), 8);
     }
 }

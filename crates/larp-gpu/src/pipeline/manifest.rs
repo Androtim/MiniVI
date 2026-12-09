@@ -536,6 +536,7 @@ fn translation_settings() -> [u8; 32] {
     hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
     hash.update(&[
         u8::from(larp_shader::emit::host_uses_wave32()),
+        u8::from(larp_shader::emit::host_nvidia()),
         u8::from(larp_shader::emit::host_amd()),
         larp_shader::emit::mesh_ls32() as u8,
         u8::from(larp_shader::emit::host_wave64()),

@@ -715,6 +715,32 @@ Upstream Foundations & Attributions
         pilot seat (`crates/larp-hle/src/modules/gameinput/mouse.rs`,
         `docs/controls-and-input.md`).
 
+32. larpcity/larp (`038c34e` / PR #2811, `e33e369` / PR #3986, `4cca837` / PR #3864) & iceboerg00/larp-amd (`b53f699` / PR #727)
+    - License: GPL-3.0-or-later
+    - Repositories:
+      * https://github.com/larpcity/larp
+      * https://github.com/iceboerg00/larp-amd
+    - Contributions (`v2.1.1-rc.3` NVIDIA flicker fix, descriptor sweep perf,
+      atomic VRAM budget reservation, RDNA 4 FSR FG safety, aircraft controls &
+      cache-warmup fix):
+      * `larpcity/larp@038c34e` (PR #2811, `cafeoh` & `PoPoGH`): Add host zero
+        dword (`USER_ZERO` `0x10a`) to NVIDIA graphics user-data rows to fix
+        black and flickering objects in mesh-shader pipelines
+        (`crates/larp-shader/src/emit/{bitcode,buffer_tests,lower,lower/int_image,lower/perm,mod,shader}.rs`,
+        `crates/larp-shader/tests/page_boundaries/dispatch.rs`,
+        `crates/larp-gpu/src/{draw,host,pipeline/manifest,shader_cache}.rs`).
+      * `larpcity/larp@e33e369` (PR #3986, `Zeref`): Sweep descriptor stage
+        tables incrementally (`ceil(allocated/4)` pages/call) with batched
+        `Order::retire_batch` outside `Host::submitted` lock
+        (`crates/larp-gpu/src/{descriptor/stage,host}.rs`).
+      * `larpcity/larp@4cca837` (PR #3864, `Kadir Ates`): Classic PC aircraft
+        throttle on `W`/`S`, rudder on `A`/`D`, and `I/J/K/L` pitch/roll
+        alternates (`crates/larp-hle/src/{modules/gameinput/mouse,vehicle}.rs`,
+        `docs/{controls-and-input.md,controls.example.ini}`).
+      * `iceboerg00/larp-amd@b53f699` (PR #727, `TibixDev`): Atomically reserve
+        local VRAM placement budget via `fetch_update` in `cardmem::may_place`
+        (`crates/larp-gpu/src/cardmem.rs`).
+
 Third-Party Code Included in Source Tree
 ----------------------------------------
 
