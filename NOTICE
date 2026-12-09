@@ -756,9 +756,11 @@ Upstream Foundations & Attributions
         (`crates/larp-gpu/src/pipeline.rs`, `crates/larp-hle/src/modules/kernel.rs`),
         x86-64 MXCSR FTZ/DAZ denormal flushing on title threads via
         `SetThreadContext` (`LARP_DENORMALS=keep` opt-out)
-        (`crates/larp-hle/src/modules/placement.rs`), and `LARP_FOLD_SENDS`
+        (`crates/larp-hle/src/modules/placement.rs`), `LARP_FOLD_SENDS`
         pre-submission command-list folding into `ExecuteCommandLists`
-        (`crates/larp-gpu/src/foldsends.rs`, `crates/larp-gpu/src/host.rs`).
+        (`crates/larp-gpu/src/foldsends.rs`, `crates/larp-gpu/src/host.rs`), and
+        worker-side mip texture pre-creation (`larp-mips-textures`, bounded queue)
+        (`crates/larp-gpu/src/texevents.rs`, `crates/larp-gpu/src/mips.rs`).
 
 Third-Party Code Included in Source Tree
 ----------------------------------------
