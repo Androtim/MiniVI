@@ -417,7 +417,17 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
                     format!("{} {} (kept mip textures {})", p.name(), mb(b), mb(kept))
                 } else if p == Pool::Copies && place == Place::Card {
                     let (sl_live, sl_kept) = crate::ownedslab::stats();
-                    format!("{} {} (slab live {} / kept {})", p.name(), mb(b), mb(sl_live), mb(sl_kept))
+                    let [card_b, hash_b, map_b] = crate::shadow::card_copy_stats();
+                    format!(
+                        "{} {} (slab {}/{}, card {}, hash {}, map {})",
+                        p.name(),
+                        mb(b),
+                        mb(sl_live),
+                        mb(sl_kept),
+                        mb(card_b),
+                        mb(hash_b),
+                        mb(map_b),
+                    )
                 } else if p == Pool::Textures && place == Place::Card {
                     let twins = crate::resource::TWINS[0].load(Ordering::Relaxed);
                     format!("{} {} (twins {})", p.name(), mb(b), twins)

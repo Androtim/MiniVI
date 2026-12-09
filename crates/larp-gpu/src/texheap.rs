@@ -77,10 +77,11 @@ pub(crate) const BLOCK_LARGE: u64 = 64 << 20;
 /// Tighter heap size (`32 MiB`) used when live DXGI budget is `< 9 GiB` to
 /// cut empty heap fragmentation nearly in half without visual loss.
 pub(crate) const BLOCK_TIGHT: u64 = 32 << 20;
-/// Ultra-tight heap size (`16 MiB`) used when live DXGI budget is `< 9 GiB`
-/// at `> 4 MP` (`4K`) to slash stranded D3D12MA free-block slack (~370 MiB -> ~180 MiB)
-/// without lowering stream-budget or touching 1080p / >= 9 GiB GPUs.
-pub(crate) const BLOCK_TIGHT_4K: u64 = 16 << 20;
+/// Ultra-tight heap size (`8 MiB`) used when live DXGI budget is `< 9 GiB`
+/// at `> 4 MP` (`4K`) to slash stranded D3D12MA free-block slack (~306 MiB -> ~150 MiB)
+/// and halve safety-spare heap overhead without lowering stream-budget or touching
+/// 1080p / >= 9 GiB GPUs.
+pub(crate) const BLOCK_TIGHT_4K: u64 = 8 << 20;
 const BLOCK_TIGHT_UNDER: u64 = 9 << 30;
 const BLOCK_4K_PIXELS: u64 = 4_000_000;
 
@@ -319,7 +320,7 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::{BLOCK_LARGE, BLOCK_TIGHT, MAX_SHED_PER_TICK, SpareState, choose_block_size};
+    use super::{BLOCK_LARGE, BLOCK_TIGHT, BLOCK_TIGHT_4K, MAX_SHED_PER_TICK, SpareState, choose_block_size, choose_block_size_for_res};
 
     #[test]
     fn choose_block_size_uses_32mib_under_9gib_and_64mib_otherwise() {
@@ -331,6 +332,9 @@ mod tests {
         assert_eq!(choose_block_size(9 * GIB), BLOCK_LARGE);
         assert_eq!(choose_block_size(12 * GIB), BLOCK_LARGE);
         assert_eq!(choose_block_size(16 * GIB), BLOCK_LARGE);
+        assert_eq!(choose_block_size_for_res(8 * GIB, 3840 * 2160), BLOCK_TIGHT_4K);
+        assert_eq!(choose_block_size_for_res(8 * GIB, 1920 * 1080), BLOCK_TIGHT);
+        assert_eq!(choose_block_size_for_res(12 * GIB, 3840 * 2160), BLOCK_LARGE);
     }
 
     struct MockPools {

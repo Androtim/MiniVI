@@ -236,8 +236,8 @@ const CARD_LEAST: u64 = 1 << 20;
 /// The most bytes of copies in the card's memory (their "before" twins not
 /// counted: a copy shaders write takes its size twice).
 const CARD_MOST: u64 = 1024 << 20;
-const CARD_MOST_4K_TIGHT: u64 = 192 << 20;
-const WINDOW_MAPPED_MOST_4K_TIGHT: u64 = 64 << 20;
+const CARD_MOST_4K_TIGHT: u64 = 64 << 20;
+const WINDOW_MAPPED_MOST_4K_TIGHT: u64 = 0;
 const COPY_TIGHT_UNDER: u64 = 9 << 30;
 const COPY_4K_PIXELS: u64 = 4_000_000;
 
@@ -276,6 +276,15 @@ pub(crate) fn card_stats() -> [u64; 10] {
     out[8] = CARD_BYTES[0].load(Ordering::Relaxed);
     out[9] = CARD_BYTES[1].load(Ordering::Relaxed);
     out
+}
+
+/// Live card-copy, hash-twin, and mapped-window bytes for `LARP_VRAM_BREAKDOWN`.
+pub(crate) fn card_copy_stats() -> [u64; 3] {
+    [
+        CARD_BYTES[0].load(Ordering::Relaxed),
+        CARD_BYTES[1].load(Ordering::Relaxed),
+        MAPPED[0].load(Ordering::Relaxed),
+    ]
 }
 
 /// The bytes of the hashes kept on the card for a copy of `size` bytes: 16
