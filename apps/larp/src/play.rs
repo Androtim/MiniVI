@@ -156,11 +156,32 @@ fn parse_explicit_stream_budget(raw: &str, source_name: &str) -> Result<Explicit
     Ok(ExplicitStreamBudget::Mb(mb))
 }
 
+/// Picks the best adapter for startup VRAM estimation when DXGI's
+/// `HIGH_PERFORMANCE` preference is unavailable: the non-software adapter
+/// with the largest dedicated VRAM (so hybrid iGPU + dGPU laptops do not
+/// pick adapter 0's small iGPU), falling back to the first adapter if none
+/// qualify.
+#[cfg(any(windows, test))]
+fn pick_preferred_adapter_vram(adapters: &[(String, u64, bool)]) -> Option<(String, u64)> {
+    let mut best_hw: Option<(&str, u64)> = None;
+    for (name, vram, is_sw) in adapters {
+        if !*is_sw && *vram > 0 && best_hw.is_none_or(|(_, best)| *vram > best) {
+            best_hw = Some((name.as_str(), *vram));
+        }
+    }
+    if let Some((name, vram)) = best_hw {
+        return Some((name.to_owned(), vram));
+    }
+    adapters.first().map(|(name, vram, _)| (name.clone(), *vram))
+}
+
 #[cfg(windows)]
 pub(crate) fn query_adapter_dedicated_vram(adapter_spec: Option<&str>) -> Option<(String, u64)> {
     use windows::Win32::Graphics::Dxgi::{
-        CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
+        CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+        IDXGIAdapter1, IDXGIFactory1, IDXGIFactory6,
     };
+    use windows::core::Interface;
 
     // SAFETY: standard DXGI factory/adapter enumeration with valid COM smart pointers.
     unsafe {
@@ -194,23 +215,37 @@ pub(crate) fn query_adapter_dedicated_vram(adapter_spec: Option<&str>) -> Option
             }
         }
 
-        let mut fallback: Option<(String, u64)> = None;
+        // Match `larp_gpu::adapter`: ask DXGI for the high-performance GPU
+        // first so hybrid/Optimus laptops don't estimate against adapter 0's iGPU.
+        if let Ok(factory6) = factory.cast::<IDXGIFactory6>() {
+            let mut idx = 0u32;
+            while let Ok(adapter) = factory6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                idx,
+                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+            ) {
+                if let Ok(desc) = adapter.GetDesc1() {
+                    let vram = desc.DedicatedVideoMemory as u64;
+                    let is_sw = (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0;
+                    if !is_sw && vram > 0 {
+                        return Some((desc_name(&desc), vram));
+                    }
+                }
+                idx += 1;
+            }
+        }
+
+        let mut adapters = Vec::new();
         let mut idx = 0u32;
         while let Ok(adapter) = factory.EnumAdapters1(idx) {
             if let Ok(desc) = adapter.GetDesc1() {
                 let name = desc_name(&desc);
                 let vram = desc.DedicatedVideoMemory as u64;
                 let is_sw = (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0;
-                if fallback.is_none() {
-                    fallback = Some((name.clone(), vram));
-                }
-                if !is_sw && vram > 0 {
-                    return Some((name, vram));
-                }
+                adapters.push((name, vram, is_sw));
             }
             idx += 1;
         }
-        fallback
+        pick_preferred_adapter_vram(&adapters)
     }
 }
 
@@ -1730,5 +1765,33 @@ mod tests {
         .expect("title plan");
         assert_eq!(plan_title.stream_budget, None);
         assert!(!plan_title.auto_stream_budget);
+    }
+
+    #[test]
+    fn preferred_adapter_vram_picks_discrete_gpu_over_igpu_and_skips_software() {
+        let hybrid = vec![
+            ("Intel(R) UHD Graphics".to_owned(), 128u64 << 20, false),
+            (
+                "NVIDIA GeForce RTX 3050 6GB Laptop GPU".to_owned(),
+                6001u64 << 20,
+                false,
+            ),
+            ("Microsoft Basic Render Driver".to_owned(), 0, true),
+        ];
+        assert_eq!(
+            pick_preferred_adapter_vram(&hybrid),
+            Some((
+                "NVIDIA GeForce RTX 3050 6GB Laptop GPU".to_owned(),
+                6001u64 << 20
+            ))
+        );
+
+        let sw_only = vec![("Microsoft Basic Render Driver".to_owned(), 0, true)];
+        assert_eq!(
+            pick_preferred_adapter_vram(&sw_only),
+            Some(("Microsoft Basic Render Driver".to_owned(), 0))
+        );
+
+        assert_eq!(pick_preferred_adapter_vram(&[]), None);
     }
 }
