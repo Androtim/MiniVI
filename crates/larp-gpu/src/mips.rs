@@ -1982,16 +1982,22 @@ pub(crate) fn submission() {
 /// An explicit launch limit takes precedence over the target-based ceiling,
 /// with a budget for the card's memory (`target`) or without one (then
 /// nothing is kept unless the limit asks for it).
-/// For `< 11 GiB` targets (e.g., 10-12 GB cards after margin deduction), uses
-/// a conservative `target / 32` clamped to `128..256 MiB`; `>= 11 GiB` keeps
-/// `target / 24` clamped to `128..512 MiB`.
-fn kept_limit(target: Option<u64>, cap: Option<u64>) -> u64 {
+/// On `< 9 GiB` targets with hardware ray tracing active, caps unreferenced
+/// evicted-mip retention at `64 MiB` to preserve RT VRAM headroom with zero
+/// visual quality loss; `< 11 GiB` otherwise uses `target / 32` clamped to
+/// `128..256 MiB`; `>= 11 GiB` keeps `target / 24` clamped to `128..512 MiB`.
+fn kept_limit_with_rt(target: Option<u64>, cap: Option<u64>, hw_rt: bool) -> u64 {
     match (cap, target) {
         (Some(cap), _) => cap,
+        (None, Some(target)) if hw_rt && target < (9 << 30) => (target / 96).clamp(64 << 20, 64 << 20),
         (None, Some(target)) if target < (11 << 30) => (target / 32).clamp(128 << 20, 256 << 20),
         (None, Some(target)) => (target / 24).clamp(128 << 20, 512 << 20),
         (None, None) => 0,
     }
+}
+
+fn kept_limit(target: Option<u64>, cap: Option<u64>) -> u64 {
+    kept_limit_with_rt(target, cap, crate::bvh::hooked())
 }
 
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.

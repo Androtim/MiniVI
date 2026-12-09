@@ -237,10 +237,19 @@ const SPARE_HYSTERESIS_BYTES: u64 = 256 << 20;
 
 /// Computes the unbuffered target spare count for `figures` and heap `block`
 /// size by scaling linearly with half of available target headroom.
+/// On `< 9 GiB` budgets with hardware ray tracing active, caps spares at
+/// [`SPARES_TIGHT`] so idle empty texture heaps do not consume RT VRAM headroom.
 pub(crate) fn spare_blocks_for_block(figures: Option<Figures>, block: u64) -> usize {
+    spare_blocks_for_block_with_rt(figures, block, crate::bvh::hooked())
+}
+
+pub(crate) fn spare_blocks_for_block_with_rt(figures: Option<Figures>, block: u64, hw_rt: bool) -> usize {
     let block = block.max(1);
     match figures {
         Some(f) if f.used <= f.target() => {
+            if hw_rt && f.budget > 0 && f.budget < PLACE_TIGHT_UNDER {
+                return SPARES_TIGHT;
+            }
             let headroom = f.target().saturating_sub(f.used);
             ((headroom / 2 / block) as usize).clamp(SPARES_TIGHT, SPARES_ROOM)
         }
@@ -518,14 +527,27 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// placement from `80%` to `72%` of budget so real streamed textures keep room.
 const PLACE_TIGHT_UNDER: u64 = 9 << 30;
 
-/// Maximum card-memory ceiling for [`may_place`] given live `budget` (`72%`
-/// when `0 < budget < 9 GiB`, else `80%`).
-pub(crate) fn may_place_cap(budget: u64) -> u64 {
+/// Maximum card-memory ceiling for [`may_place`] given live `budget` and
+/// whether hardware ray tracing is active:
+/// - `< 9 GiB` + RT ON: `56%` (reserves VRAM for RT BLAS/TLAS/positions pool)
+/// - `9..12 GiB` + RT ON: `68%`
+/// - `< 9 GiB` + RT OFF: `72%`
+/// - `>= 9 GiB` + RT OFF (or `>= 12 GiB` + RT ON): `80%`
+pub(crate) fn may_place_cap_with_rt(budget: u64, hw_rt: bool) -> u64 {
     if budget > 0 && budget < PLACE_TIGHT_UNDER {
-        ((u128::from(budget) * 72) / 100) as u64
+        let pct = if hw_rt { 56 } else { 72 };
+        ((u128::from(budget) * pct) / 100) as u64
+    } else if hw_rt && budget > 0 && budget < SHARE_UNDER {
+        ((u128::from(budget) * 68) / 100) as u64
     } else {
         (budget / 10) * 8
     }
+}
+
+/// Maximum card-memory ceiling for [`may_place`] given live `budget` (`72%`
+/// when `0 < budget < 9 GiB`, else `80%`, tightened further when HW RT is active).
+pub(crate) fn may_place_cap(budget: u64) -> u64 {
+    may_place_cap_with_rt(budget, crate::bvh::hooked())
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
