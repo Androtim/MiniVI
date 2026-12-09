@@ -1936,9 +1936,8 @@ pub(crate) fn census() -> Census {
                 _ => 3,
             };
             let title = footprint(&r.desc).map_or(0, |f| f.size) as usize;
-            c.pool_all.push((start, start + title, made.map_or(0, |(host, _)| host.bytes), kind));
+            c.pool_all.push((start, start + title, made.map_or(0, |host| host.bytes), kind));
         }
-        let made = r.host.made.get();
         let twin = r.host.twin.get().and_then(|t| t.as_ref());
         match made {
             Some(host) => {
@@ -2034,9 +2033,10 @@ pub(crate) fn census() -> Census {
         let in_pool = matches!(r.backing, Backing::Address(_)) && pool.iter().any(|&(s, e)| s <= start && start < e);
         let twin = r
             .host
-            .made
+            .twin
             .get()
-            .and_then(|(_, t)| t.as_ref().map(|t| t.colour.bytes + t.plane.as_ref().map_or(0, |p| p.bytes)));
+            .and_then(|t| t.as_ref())
+            .map(|t| t.colour.bytes + t.plane_if_made().map_or(0, |p| p.bytes));
         c.largest.push((
             bytes,
             format!(
@@ -2375,7 +2375,7 @@ pub(crate) fn host_copy_fed(this: This) -> Option<bool> {
     if this.is_null() {
         return None;
     }
-    resource(this).host.made.get().map(|(h, _)| h.fed())
+    resource(this).host.made.get().map(|h| h.fed())
 }
 
 /// A title texture's host copy if it is made, without making it.
@@ -3173,7 +3173,7 @@ pub(crate) fn describe_at(address: u64, viewed: Option<This>) -> String {
         let r = resource(this);
         let d = &r.desc;
         // (Not asked through `hosted_ref`: looking is no use.)
-        let fed = r.host.made.get().map(|(h, _)| h.fed());
+        let fed = r.host.made.get().map(|h| h.fed());
         let host = match fed {
             None => "none",
             Some(true) => "fed",

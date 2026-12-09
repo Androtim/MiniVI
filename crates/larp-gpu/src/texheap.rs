@@ -87,7 +87,7 @@ const BLOCK_4K_PIXELS: u64 = 4_000_000;
 
 static BLOCK_SIZE: OnceLock<u64> = OnceLock::new();
 
-/// Chooses the pool heap block size (`16 MiB` when `0 < budget < 9 GiB` at `> 4 MP`,
+/// Chooses the pool heap block size (`8 MiB` when `0 < budget < 9 GiB` at `> 4 MP`,
 /// `32 MiB` when `0 < budget < 9 GiB`, otherwise `64 MiB`).
 pub(crate) fn choose_block_size_for_res(budget: u64, pixels: u64) -> u64 {
     if budget > 0 && budget < BLOCK_TIGHT_UNDER {

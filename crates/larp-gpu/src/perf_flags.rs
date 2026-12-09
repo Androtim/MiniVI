@@ -1,10 +1,12 @@
 //! Environment-variable feature flags for experimental post-`v1.1.2` GPU
 //! CPU-overhead fast paths.
 //!
-//! Every flag defaults to **OFF** (safe/known-good path) to prevent upstream
-//! regressions (such as all-black world textures reported in `larp` #285 / #252).
-//! Set `<FLAG>=1` (or `on`/`true`/`yes`) to explicitly opt in for A/B testing
-//! without rebuilding:
+//! High-risk flags (`LARP_FAST_HEAP_TABLES`, `LARP_OPT_COPY_BATCH`) default to
+//! **OFF** (`=1` to opt in) to prevent upstream regressions (such as all-black
+//! world textures reported in `larp` #285 / #252). Verified flags
+//! (`LARP_OPT_VIEW_MIRROR`, `LARP_OPT_LIST_REUSE`, `LARP_OPT_RELEASE_HELD`,
+//! `LARP_OPT_SKIP_UNTOUCHED_LISTS`, `LARP_OPT_FENCE_WAIT`) default to **ON**
+//! (`=0`/`off`/`false` to disable for A/B testing without rebuilding):
 //! - `LARP_FAST_HEAP_TABLES`: early `(list.id(), heaps)` cache check in
 //!   `draw::State::heap_buffers` and `view_shifts`.
 //! - `LARP_OPT_COPY_BATCH`: unified `small_and_heap_send` + sorted/coalesced
