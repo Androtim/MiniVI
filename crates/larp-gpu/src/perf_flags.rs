@@ -105,6 +105,15 @@ pub(crate) fn opt_release_held() -> bool {
     )
 }
 
+/// Default ON (`LARP_OPT_FENCE_WAIT=0|off|false` to disable):
+/// detour the title's busy-wait fence wait (`+0x4FB0AD0`) to a short spin
+/// followed by `WaitOnAddress`, woken by `WakeByAddressAll` in `fence::set`.
+#[inline]
+pub fn opt_fence_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(&ON, "LARP_OPT_FENCE_WAIT", "title fence wait")
+}
+
 /// Default ON (`LARP_OPT_SKIP_UNTOUCHED_LISTS=0|off|false` to disable):
 /// skip submitting untouched empty title command lists to
 /// `ExecuteCommandLists`. Default: ON.

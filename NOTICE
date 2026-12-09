@@ -820,6 +820,11 @@ Upstream Foundations & Attributions
         `larp_read_in_place_avx2` VEH-guarded memory copy (`crates/larp-gpu/src/safecopy.rs`).
       * `gamingwithhomie/larp` PR #4014 (`vanya890`): Preserve all 4 DirectStorage
         priority classes including real-time (`crates/larp-hle/src/modules/dstorage.rs`).
+      * `gamingwithhomie/larp` PR #4477 (`ExzoTikStyle`): Native `WaitOnAddress` /
+        `WakeByAddressAll` title fence-wait detour (`+0x4FB0AD0`, `LARP_OPT_FENCE_WAIT`)
+        replacing the title's busy-wait `Sleep(0)` spin (`crates/larp-gpu/src/fence.rs`,
+        `crates/larp-gpu/src/perf_flags.rs`, `crates/larp-game/src/hooks.rs`,
+        `apps/larp/src/hooks.rs`, `apps/larp/src/run.rs`).
 
 Third-Party Code Included in Source Tree
 ----------------------------------------

@@ -2622,10 +2622,33 @@ impl State {
         if crate::host::host().is_none() {
             return;
         }
+        let next_depth = crate::descriptor::dsv_record(depth);
+        let mut same = self.targets_set
+            && next_depth == self.depth_view
+            && self.targets.len() == self.target_views.len()
+            && (self.depth_view.is_none() || self.depth != 0);
+        if same {
+            let mut idx = 0usize;
+            for &h in handles {
+                match crate::descriptor::rtv_record(h) {
+                    Some(record) if self.target_views.get(idx) == Some(&record) => idx += 1,
+                    _ => {
+                        same = false;
+                        break;
+                    }
+                }
+            }
+            if idx != self.target_views.len() {
+                same = false;
+            }
+        }
         self.target_handles.clear();
         self.target_handles.extend_from_slice(handles);
         self.depth_handle = depth;
         self.targets_set = true;
+        if same {
+            return;
+        }
         self.target_views.clear();
         for &h in handles {
             match crate::descriptor::rtv_record(h) {
@@ -2636,7 +2659,7 @@ impl State {
                 ),
             }
         }
-        self.depth_view = crate::descriptor::dsv_record(depth);
+        self.depth_view = next_depth;
         if self.depth_view.is_some_and(|record| crate::resource::depth_and_unordered(record.resource)) {
             crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
         }
