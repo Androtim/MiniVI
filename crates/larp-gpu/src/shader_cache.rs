@@ -63,6 +63,7 @@ struct BuildInputs<'a> {
     view_heap_limit: u32,
     view_title_limit: u32,
     host_uses_wave32: bool,
+    host_nvidia: bool,
     host_amd: bool,
     mesh_ls32: u8,
     host_wave64: bool,
@@ -99,6 +100,7 @@ fn build_key(inputs: &BuildInputs<'_>) -> [u8; 32] {
     // (NVIDIA leaves every AMD workaround off).
     hash.update(&[
         u8::from(inputs.host_uses_wave32),
+        u8::from(inputs.host_nvidia),
         u8::from(inputs.host_amd),
         inputs.mesh_ls32,
         u8::from(inputs.host_wave64),
@@ -162,6 +164,7 @@ fn build_with(sources: &[&str], encode_version: u32, epoch: u32) -> [u8; 32] {
         view_heap_limit: larp_shader::emit::view_heap_limit(),
         view_title_limit: larp_shader::emit::view_title_limit(),
         host_uses_wave32: larp_shader::emit::host_uses_wave32(),
+        host_nvidia: larp_shader::emit::host_nvidia(),
         host_amd: larp_shader::emit::host_amd(),
         mesh_ls32: larp_shader::emit::mesh_ls32() as u8,
         host_wave64: larp_shader::emit::host_wave64(),
@@ -534,6 +537,7 @@ mod tests {
             view_heap_limit: 1_500_000,
             view_title_limit: 1_400_000,
             host_uses_wave32: true,
+            host_nvidia: false,
             host_amd: false,
             mesh_ls32: 1,
             host_wave64: false,

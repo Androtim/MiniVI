@@ -92,11 +92,27 @@ enum Command {
     },
     /// Run every shader found (containers, SGD5 files) through the
     /// translator and report what it cannot handle yet.
-    #[command(visible_alias = "shaders")]
     Translate {
         paths: Vec<PathBuf>,
         /// Check emitted DXIL with dxil.dll's validator (`LARP_DXIL`,
         /// else the newest Windows SDK's).
+        #[arg(long)]
+        validate: bool,
+        /// Also create a host D3D12 pipeline for each emitted shader.
+        #[arg(long)]
+        pipelines: bool,
+        /// Print one line per program and outcome.
+        #[arg(long)]
+        list: bool,
+        /// Worker threads (default: every logical core).
+        #[arg(long)]
+        jobs: Option<usize>,
+    },
+    /// Compatibility entry point for `MiniXS-Launcher` v1 shader warmup (`shaders <dir>`).
+    /// Runs offline diagnostics only when `--validate`, `--pipelines`, or `--list` is passed.
+    Shaders {
+        paths: Vec<PathBuf>,
+        /// Check emitted DXIL with dxil.dll's validator.
         #[arg(long)]
         validate: bool,
         /// Also create a host D3D12 pipeline for each emitted shader.
@@ -468,6 +484,22 @@ pub fn run_cli() -> Result<()> {
             }
             translate::run(paths, validate, pipelines, list, jobs)
         }
+        Command::Shaders {
+            paths,
+            validate,
+            pipelines,
+            list,
+            jobs,
+        } => {
+            if validate || pipelines || list {
+                if let Some(n) = std::env::var("LARP_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
+                    larp_hle::translate_as_host(n);
+                }
+                translate::run(paths, validate, pipelines, list, jobs)
+            } else {
+                deps::shaders()
+            }
+        }
         Command::Run {
             exe,
             unimplemented,
@@ -570,7 +602,11 @@ mod tests {
         ));
         assert!(matches!(
             Cli::try_parse_from(["MiniXS", "shaders", "shaders_dir"]).map(|c| c.command),
-            Ok(Command::Translate { .. })
+            Ok(Command::Shaders { validate: false, pipelines: false, list: false, .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["MiniXS", "shaders", "--validate", "shaders_dir"]).map(|c| c.command),
+            Ok(Command::Shaders { validate: true, .. })
         ));
         assert!(matches!(
             Cli::try_parse_from(["MiniXS", "translate", "shaders_dir"]).map(|c| c.command),

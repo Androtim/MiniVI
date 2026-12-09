@@ -124,7 +124,7 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed};
 use std::sync::atomic::{Ordering::Release, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -418,6 +418,20 @@ struct Order {
 static ORDER: Mutex<Order> = Mutex::new(Order { serial: 0, live: BTreeSet::new(), ended: VecDeque::new() });
 
 impl Order {
+    /// Stamps and records `ended` under `ORDER`, returning any entries whose
+    /// stamp is already below every live list's serial.
+    fn retire_batch(&mut self, ended: impl IntoIterator<Item = Ended>) -> Vec<Ended> {
+        let stamp = self.serial;
+        for ended in ended {
+            count(match ended {
+                Ended::Kept(_) => N::EndedViews,
+                Ended::Set(_) => N::EndedSets,
+            });
+            self.ended.push_back((stamp, ended));
+        }
+        self.ready()
+    }
+
     /// What may be given back now: what ended with a stamp below every
     /// live list's serial (no list that could have found it is live).
     fn ready(&mut self) -> Vec<Ended> {
@@ -480,15 +494,7 @@ fn retire(ended: Ended) {
 fn retire_all(ended: impl IntoIterator<Item = Ended>) {
     let ready = {
         let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
-        let stamp = order.serial;
-        for ended in ended {
-            count(match ended {
-                Ended::Kept(_) => N::EndedViews,
-                Ended::Set(_) => N::EndedSets,
-            });
-            order.ended.push_back((stamp, ended));
-        }
-        let ready = order.ready();
+        let ready = order.retire_batch(ended);
         // (A list that stays live holds back everything that ends after
         // it: said once.)
         if order.ended.len() > WAITING_MOST {
@@ -2166,55 +2172,93 @@ fn range(view: &View) -> Option<(u64, u64)> {
     }
 }
 
+/// Sweeps up to `ceil(allocated / 4)` allocated pages of `table` starting at
+/// `*cursor` (wrapping around `0..PAGES`), collecting expired `Ended::Kept`
+/// entries into `retired` outside `e.kept` locks while synchronizing
+/// `ranged.remove()` under `e.kept` only when `kept.range.is_some()`.
+fn sweep_table_incremental(
+    table: &Table,
+    ranged: &Mutex<Option<Ranged<u32, u32>>>,
+    let_go: N,
+    cursor: &AtomicUsize,
+    now: u64,
+    retired: &mut Vec<Ended>,
+) -> usize {
+    let alloc_count = table.0.iter().filter(|p| p.get().is_some()).count();
+    if alloc_count == 0 {
+        return 0;
+    }
+    let budget = alloc_count.div_ceil(4);
+    let start = cursor.load(Relaxed) % PAGES;
+    let mut swept = 0usize;
+    let mut next_cursor = start;
+    for offset in 0..PAGES {
+        let p = (start + offset) % PAGES;
+        next_cursor = (p + 1) % PAGES;
+        let Some(page) = table.0[p].get() else { continue };
+        for (n, e) in page.iter().enumerate() {
+            let used = e.used.load(Relaxed);
+            if used == 0 {
+                continue;
+            }
+            let key = e.key.load(Acquire);
+            if key != 0 && (used + IDLE_FRAMES >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
+                continue;
+            }
+            if key != 0 {
+                moved_now();
+            }
+            // (Busy: a making; looked at again next time.)
+            let Ok(mut held) = e.kept.try_lock() else { continue };
+            if e.key.load(Acquire) != 0 {
+                continue;
+            }
+            e.used.store(0, Relaxed);
+            // Its key cleared, then its place: it answers no more, and
+            // ends.
+            e.view.store(std::ptr::null_mut(), Release);
+            if let Some(kept) = held.take() {
+                count(let_go);
+                if kept.range.is_some()
+                    && let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+                {
+                    ranged.remove((p * PAGE + n) as u32);
+                }
+                retired.push(Ended::Kept(kept));
+            }
+        }
+        swept += 1;
+        if swept >= budget {
+            break;
+        }
+    }
+    cursor.store(next_cursor, Relaxed);
+    swept
+}
+
 /// Every [`SWEEP_FRAMES`] frames: lets go of the kept views no list used
 /// for [`IDLE_FRAMES`] frames and of those that answer no more, and ends
 /// the sets of threads that make views no more. Called before a submission
 /// starts, by the thread that submits.
 pub(crate) fn sweep() {
     static SWEPT: AtomicU64 = AtomicU64::new(0);
+    static TABLE_CURSOR: AtomicUsize = AtomicUsize::new(0);
+    static PLACED_CURSOR: AtomicUsize = AtomicUsize::new(0);
     let frame = crate::frame::current();
     let last = SWEPT.load(Relaxed);
     if frame < last + SWEEP_FRAMES || SWEPT.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
     }
     let now = frame + 1;
-    for (table, ranged, let_go) in [(&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)] {
-        for (p, page) in table.0.iter().enumerate() {
-            let Some(page) = page.get() else { continue };
-            for (n, e) in page.iter().enumerate() {
-                let used = e.used.load(Relaxed);
-                if used == 0 {
-                    continue;
-                }
-                let key = e.key.load(Acquire);
-                if key != 0 && (used + IDLE_FRAMES >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
-                    continue;
-                }
-                if key != 0 {
-                    moved_now();
-                }
-                // (Busy: a making; looked at again next time.)
-                let Ok(mut held) = e.kept.try_lock() else { continue };
-                if e.key.load(Acquire) != 0 {
-                    continue;
-                }
-                e.used.store(0, Relaxed);
-                // Its key cleared, then its place: it answers no more, and
-                // ends.
-                e.view.store(std::ptr::null_mut(), Release);
-                if let Some(kept) = held.take() {
-                    count(let_go);
-                    retire(Ended::Kept(kept));
-                }
-                // Under the entry's lock: a making of it inserts its range so.
-                if let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                    ranged.remove((p * PAGE + n) as u32);
-                }
-            }
-        }
+    let mut retired: Vec<Ended> = Vec::new();
+    for (table, ranged, let_go, cursor) in [
+        (&TABLE, &RANGED, N::LetGo, &TABLE_CURSOR),
+        (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced, &PLACED_CURSOR),
+    ] {
+        sweep_table_incremental(table, ranged, let_go, cursor, now, &mut retired);
     }
     for shared in &SHARED {
-        // (Retired and let go after the locks.)
+        // (Retired and let go after the locks, batched with table sweeps.)
         let mut gone: Vec<Arc<Kept>> = Vec::new();
         let mut unindexed: Vec<Arc<Kept>> = Vec::new();
         if let Some(shared) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -2231,9 +2275,13 @@ pub(crate) fn sweep() {
             }
             count_n(N::LetGoPlaced, gone.len() as u64);
         }
-        // Out of their map and its index, they end.
-        retire_all(gone.into_iter().map(Ended::Kept));
+        // Out of their map and its index, move into `retired` before dropping `unindexed`
+        // so the last `Arc` ref stays alive until the batched `retire_all` below.
+        retired.extend(gone.into_iter().map(Ended::Kept));
         drop(unindexed);
+    }
+    if !retired.is_empty() {
+        retire_all(retired);
     }
     // Threads that make views of per-frame memory no more: their sets end.
     let mines: Vec<Arc<Mutex<Mine>>> = {
@@ -2621,5 +2669,125 @@ mod tests {
         assert_eq!(weak.strong_count(), 0, "exited thread's Mine must not remain pinned in MINES");
         let after = MINES.lock().unwrap_or_else(|e| e.into_inner()).len();
         assert!(after <= before, "MINES length {after} exceeded pre-thread baseline {before}");
+    }
+
+    fn fake_kept(key: u64, range: Option<(u64, u64)>) -> Arc<Kept> {
+        Arc::new(Kept {
+            staged: Staged {
+                slot: 0,
+                index: 0,
+                resource: None,
+                #[cfg(feature = "diagnostics")]
+                why: 0,
+            },
+            view: View::Constant(0, 256),
+            is_buffer: false,
+            key,
+            range,
+            stamp: 0,
+            met: AtomicBool::new(false),
+            resolved: None,
+            texture: None,
+            used: AtomicU64::new(0),
+        })
+    }
+
+    fn init_page(table: &Table, page_idx: usize) {
+        let _ = table.0[page_idx].get_or_init(|| (0..PAGE).map(|_| Entry::default()).collect());
+    }
+
+    fn put_entry(
+        table: &Table,
+        ranged: &Mutex<Option<Ranged<u32, u32>>>,
+        idx: u32,
+        used: u64,
+        key_val: u64,
+        range: Option<(u64, u64)>,
+    ) {
+        let e = table.entry(idx).expect("valid page index");
+        e.used.store(used, Relaxed);
+        e.key.store(key_val, Release);
+        if let Some((a, b)) = range {
+            ranged
+                .lock()
+                .unwrap()
+                .get_or_insert_with(Ranged::default)
+                .insert(idx, 1, a, b);
+        }
+        *e.kept.lock().unwrap() = Some(fake_kept(key_val, range));
+    }
+
+    #[test]
+    fn sweep_incremental_cursor_sweeps_quarter_and_wraps_cleanly() {
+        let table = Table([const { OnceLock::new() }; PAGES]);
+        let ranged = Mutex::new(None);
+        let cursor = AtomicUsize::new(0);
+
+        let mut retired = Vec::new();
+        assert_eq!(sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 100, &mut retired), 0);
+        assert!(retired.is_empty());
+
+        let pages = [0, 3, 7, 15, 31, 64, 512, PAGES - 1];
+        for &p in &pages {
+            init_page(&table, p);
+            let idx = (p * PAGE) as u32;
+            put_entry(&table, &ranged, idx, 10, 1, Some((0x1000 + p as u64 * 0x100, 0x1080 + p as u64 * 0x100)));
+        }
+
+        let expected_batches = [[0, 3], [7, 15], [31, 64], [512, PAGES - 1]];
+        for (step, expected) in expected_batches.iter().enumerate() {
+            retired.clear();
+            let swept = sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 100, &mut retired);
+            assert_eq!(swept, 2, "step {step} swept wrong page count");
+            assert_eq!(retired.len(), 2, "step {step} retired wrong entries");
+            for &p in expected {
+                let idx = (p * PAGE) as u32;
+                assert!(table.made(idx).unwrap().kept.lock().unwrap().is_none(), "page {p} not swept");
+            }
+        }
+        assert_eq!(cursor.load(Relaxed), 0);
+        assert_eq!(ranged.lock().unwrap().as_ref().map_or(0, |r| r.by_id.len()), 0);
+
+        put_entry(&table, &ranged, 0, 10, 2, None);
+        put_entry(&table, &ranged, (3 * PAGE) as u32, 10, 2, None);
+        retired.clear();
+        assert_eq!(sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 100, &mut retired), 2);
+        assert_eq!(retired.len(), 2);
+        assert_eq!(cursor.load(Relaxed), 4);
+    }
+
+    #[test]
+    fn sweep_skips_ranged_lock_when_range_none_and_batches_past_reaped_from() {
+        let table_a = Table([const { OnceLock::new() }; PAGES]);
+        let table_b = Table([const { OnceLock::new() }; PAGES]);
+        let ranged_a = Mutex::new(None);
+        let ranged_b = Mutex::new(None);
+        let cursor_a = AtomicUsize::new(0);
+        let cursor_b = AtomicUsize::new(0);
+
+        for i in 0..20u32 {
+            put_entry(&table_a, &ranged_a, i, 10, 1, None);
+            put_entry(&table_b, &ranged_b, i, 10, 1, None);
+        }
+
+        let _ranged_guard = ranged_a.lock().unwrap();
+        let mut retired = Vec::new();
+        assert_eq!(sweep_table_incremental(&table_a, &ranged_a, N::LetGo, &cursor_a, 100, &mut retired), 1);
+        assert_eq!(sweep_table_incremental(&table_b, &ranged_b, N::LetGoPlaced, &cursor_b, 100, &mut retired), 1);
+        drop(_ranged_guard);
+
+        assert_eq!(retired.len(), 40);
+        assert!(retired.len() >= REAPED_FROM);
+
+        let mut order = Order { serial: 5, live: BTreeSet::new(), ended: VecDeque::new() };
+        order.live.insert(5);
+        let ready_while_live = order.retire_batch(retired);
+        assert!(ready_while_live.is_empty());
+        assert_eq!(order.ended.len(), 40);
+
+        order.live.remove(&5);
+        let ready = order.ready();
+        assert_eq!(ready.len(), 40);
+        assert!(ready.len() >= REAPED_FROM);
     }
 }

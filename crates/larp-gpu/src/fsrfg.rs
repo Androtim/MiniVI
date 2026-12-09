@@ -87,6 +87,45 @@ struct OverrideVersion {
     id: u64,
 }
 
+/// Selects the FidelityFX frame-generation version override for `env_val` (`LARP_FSR_FG_VERSION`)
+/// and host GPU class. On AMD RDNA 4 (RX 9000), defaults to FSR `3.1` when unset so FSR 4.0 FG
+/// driver hangs (`0x887A0005` / `0x887A0006`) are avoided while still letting users explicitly
+/// opt into `4.0` or `default`.
+fn resolve_pinned_version(
+    env_val: Option<&str>,
+    is_rdna4: bool,
+    offered: &[(u64, String)],
+) -> Option<(u64, String)> {
+    let asked = env_val.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(asked) = asked {
+        if asked.eq_ignore_ascii_case("default") {
+            return None;
+        }
+        let found = offered.iter().find(|(_, name)| name.contains(asked)).cloned();
+        match &found {
+            Some((_, name)) => {
+                tracing::info!(asked, version = %name, "FSR frame generation: version pinned by LARP_FSR_FG_VERSION");
+            }
+            None => tracing::warn!(
+                asked,
+                offered = ?offered.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),
+                "FSR frame generation: LARP_FSR_FG_VERSION names no version the card offers; the newest is taken"
+            ),
+        }
+        return found;
+    }
+    if is_rdna4
+        && let Some((id, name)) = offered.iter().find(|(_, name)| name.contains("3.1")).cloned()
+    {
+        tracing::info!(
+            version = %name,
+            "FSR frame generation: AMD RDNA 4 detected; defaulting to FSR 3.1.x for stability (set LARP_FSR_FG_VERSION=4.0 or default to opt into FSR 4)"
+        );
+        return Some((id, name));
+    }
+    None
+}
+
 /// The version id `LARP_FSR_FG_VERSION` asks for (`3.1`, `4.0`, `3.1.6`: the first version
 /// the runtime offers whose name holds it), if it names one the card has. `None`: the
 /// runtime picks the newest, as without the switch.
@@ -94,21 +133,14 @@ fn pinned_version(library: ffx::Library) -> Option<(u64, String)> {
     static PINNED: std::sync::OnceLock<Option<(u64, String)>> = std::sync::OnceLock::new();
     PINNED
         .get_or_init(|| {
-            let asked = std::env::var("LARP_FSR_FG_VERSION").ok()?.trim().to_owned();
-            if asked.is_empty() || asked.eq_ignore_ascii_case("default") {
+            let env_val = std::env::var("LARP_FSR_FG_VERSION").ok();
+            let has_env = env_val.as_deref().is_some_and(|s| !s.trim().is_empty());
+            let is_rdna4 = crate::host::host().is_some_and(|h| h.is_amd_rdna4());
+            if !has_env && !is_rdna4 {
                 return None;
             }
             let offered = ffx::versions(library, ffx::CREATE_FRAMEGENERATION);
-            let found = offered.iter().find(|(_, name)| name.contains(asked.as_str())).cloned();
-            match &found {
-                Some((_, name)) => tracing::info!(asked, version = %name, "FSR frame generation: version pinned by LARP_FSR_FG_VERSION"),
-                None => tracing::warn!(
-                    asked,
-                    offered = ?offered.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),
-                    "FSR frame generation: LARP_FSR_FG_VERSION names no version the card offers; the newest is taken"
-                ),
-            }
-            found
+            resolve_pinned_version(env_val.as_deref(), is_rdna4, &offered)
         })
         .clone()
 }
@@ -432,5 +464,28 @@ impl Context {
             return Err(format!("the generation returned FidelityFX {result}"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod version_selection_tests {
+    use super::resolve_pinned_version;
+
+    #[test]
+    fn rdna4_defaults_to_fsr_31_when_unset_while_allowing_explicit_opt_in() {
+        let offered = vec![(0x4002, "4.0.2".to_owned()), (0x3106, "3.1.6".to_owned())];
+        // AMD RDNA 4 with unset env pins to 3.1.6 for stability.
+        assert_eq!(
+            resolve_pinned_version(None, true, &offered),
+            Some((0x3106, "3.1.6".to_owned()))
+        );
+        // Non-RDNA 4 GPUs (NVIDIA, RDNA 2/3, Intel) stay completely untouched.
+        assert_eq!(resolve_pinned_version(None, false, &offered), None);
+        // Explicit `default` or `4.0` overrides let RDNA 4 users opt into FSR 4.
+        assert_eq!(resolve_pinned_version(Some("default"), true, &offered), None);
+        assert_eq!(
+            resolve_pinned_version(Some("4.0"), true, &offered),
+            Some((0x4002, "4.0.2".to_owned()))
+        );
     }
 }
