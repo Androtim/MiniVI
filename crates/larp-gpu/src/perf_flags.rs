@@ -77,28 +77,28 @@ pub(crate) fn opt_copy_batch() -> bool {
     env_bool(&ON, "LARP_OPT_COPY_BATCH", "copy-upload batching & coalescing")
 }
 
-/// Opt-in (`LARP_OPT_VIEW_MIRROR=1`): descriptor `null_kind` skip, WC
-/// `strides_held` shadowing, and `is_buffer` bitset. Default: OFF.
+/// Default ON (`LARP_OPT_VIEW_MIRROR=0|off|false` to disable): descriptor
+/// `null_kind` skip, WC `strides_held` shadowing, and `is_buffer` bitset.
 #[inline]
 pub(crate) fn opt_view_mirror() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "LARP_OPT_VIEW_MIRROR", "descriptor view mirror fast path")
+    env_bool_default_on(&ON, "LARP_OPT_VIEW_MIRROR", "descriptor view mirror fast path")
 }
 
-/// Opt-in (`LARP_OPT_LIST_REUSE=1`): command-list reset/recycle fast path.
-/// Default: OFF.
+/// Default ON (`LARP_OPT_LIST_REUSE=0|off|false` to disable): command-list
+/// reset/recycle fast path.
 #[inline]
 pub(crate) fn opt_list_reuse() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "LARP_OPT_LIST_REUSE", "command-list reset/recycle fast path")
+    env_bool_default_on(&ON, "LARP_OPT_LIST_REUSE", "command-list reset/recycle fast path")
 }
 
-/// Opt-in (`LARP_OPT_RELEASE_HELD=1`): non-blocking `release_held` + bounded
-/// `larp-reaper` COM drop thread. Default: OFF.
+/// Default ON (`LARP_OPT_RELEASE_HELD=0|off|false` to disable): non-blocking
+/// `release_held` + bounded `larp-reaper` COM drop thread.
 #[inline]
 pub(crate) fn opt_release_held() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(
+    env_bool_default_on(
         &ON,
         "LARP_OPT_RELEASE_HELD",
         "non-blocking release_held + bounded COM reaper",

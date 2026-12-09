@@ -825,6 +825,10 @@ Upstream Foundations & Attributions
         replacing the title's busy-wait `Sleep(0)` spin (`crates/larp-gpu/src/fence.rs`,
         `crates/larp-gpu/src/perf_flags.rs`, `crates/larp-game/src/hooks.rs`,
         `apps/larp/src/hooks.rs`, `apps/larp/src/run.rs`).
+      * `gamingwithhomie/larp` PR #4178 (`ExzoTikStyle`): Published `Arc` span
+        snapshot, incremental `Span::{min_from, max_to}` bounds, `Picks::update`,
+        lock-free per-shadow `Shadow::whole_due`, and monotonic `heap_buffers`
+        frame gate (`crates/larp-gpu/src/draw.rs`, `crates/larp-gpu/src/shadow.rs`).
 
 Third-Party Code Included in Source Tree
 ----------------------------------------
