@@ -553,10 +553,40 @@ pub(crate) fn may_place_cap_with_rt(budget: u64, hw_rt: bool) -> u64 {
     }
 }
 
+/// Output pixel count above which `< 9 GiB` GPUs reserve extra VRAM headroom
+/// for high-resolution render targets (`1440p`/`4K`) when placing optional
+/// `Pool::Copies` buffers on the card.
+const HIGH_RES_PIXELS: u64 = 2_500_000;
+const BASE_1080P_PIXELS: u64 = 1920 * 1080;
+
+/// Maximum card-memory ceiling for [`may_place`] given live `budget`,
+/// whether hardware ray tracing is active, and output `pixels`:
+/// - `< 9 GiB` at `<= 1080p`: `64%` (RT ON) / `72%` (RT OFF)
+/// - `< 9 GiB` at `> 2.5 MP` (`1440p`/`4K`): reserves `180 MiB` per extra MP
+///   above 1080p (up to `1,200 MiB`) so startup `Pool::Copies` do not crowd out
+///   4K render targets (`Pool::Textures` + `Pool::AliasPool`) into WDDM spills
+/// - `9..12 GiB` + RT ON: `68%`
+/// - `>= 9 GiB` + RT OFF (or `>= 12 GiB` + RT ON): `80%` (untouched)
+pub(crate) fn may_place_cap_with_rt_res(budget: u64, hw_rt: bool, pixels: u64) -> u64 {
+    let base = may_place_cap_with_rt(budget, hw_rt);
+    if budget > 0 && budget < PLACE_TIGHT_UNDER && pixels > HIGH_RES_PIXELS {
+        let extra_px = pixels.saturating_sub(BASE_1080P_PIXELS);
+        let rt_reserve = ((u128::from(extra_px) * (180u128 << 20)) / 1_000_000)
+            .min(1200u128 << 20) as u64;
+        // Keep a floor so essential small early copies can still fit while
+        // preventing startup bulk copies from spilling 4K render targets.
+        let floor = (budget / 3).min(base);
+        base.saturating_sub(rt_reserve).max(floor)
+    } else {
+        base
+    }
+}
+
 /// Maximum card-memory ceiling for [`may_place`] given live `budget` (`72%`
-/// when `0 < budget < 9 GiB`, else `80%`, tightened further when HW RT is active).
+/// when `0 < budget < 9 GiB`, else `80%`, tightened further when HW RT or high
+/// resolution is active on `< 9 GiB` GPUs).
 pub(crate) fn may_place_cap(budget: u64) -> u64 {
-    may_place_cap_with_rt(budget, crate::bvh::hooked())
+    may_place_cap_with_rt_res(budget, crate::bvh::hooked(), crate::pager::resolved_output_pixels())
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's

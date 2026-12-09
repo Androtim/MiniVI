@@ -77,18 +77,34 @@ pub(crate) const BLOCK_LARGE: u64 = 64 << 20;
 /// Tighter heap size (`32 MiB`) used when live DXGI budget is `< 9 GiB` to
 /// cut empty heap fragmentation nearly in half without visual loss.
 pub(crate) const BLOCK_TIGHT: u64 = 32 << 20;
+/// Ultra-tight heap size (`16 MiB`) used when live DXGI budget is `< 9 GiB`
+/// at `> 4 MP` (`4K`) to slash stranded D3D12MA free-block slack (~370 MiB -> ~180 MiB)
+/// without lowering stream-budget or touching 1080p / >= 9 GiB GPUs.
+pub(crate) const BLOCK_TIGHT_4K: u64 = 16 << 20;
 const BLOCK_TIGHT_UNDER: u64 = 9 << 30;
+const BLOCK_4K_PIXELS: u64 = 4_000_000;
 
 static BLOCK_SIZE: OnceLock<u64> = OnceLock::new();
 
-/// Chooses the pool heap block size (`32 MiB` when `0 < budget < 9 GiB`,
-/// otherwise `64 MiB`).
-pub(crate) fn choose_block_size(budget: u64) -> u64 {
+/// Chooses the pool heap block size (`16 MiB` when `0 < budget < 9 GiB` at `> 4 MP`,
+/// `32 MiB` when `0 < budget < 9 GiB`, otherwise `64 MiB`).
+pub(crate) fn choose_block_size_for_res(budget: u64, pixels: u64) -> u64 {
     if budget > 0 && budget < BLOCK_TIGHT_UNDER {
-        BLOCK_TIGHT
+        if pixels > BLOCK_4K_PIXELS {
+            BLOCK_TIGHT_4K
+        } else {
+            BLOCK_TIGHT
+        }
     } else {
         BLOCK_LARGE
     }
+}
+
+/// Chooses the pool heap block size (`32 MiB` when `0 < budget < 9 GiB`,
+/// otherwise `64 MiB`).
+#[cfg(test)]
+pub(crate) fn choose_block_size(budget: u64) -> u64 {
+    choose_block_size_for_res(budget, 0)
 }
 
 /// Active pool heap block size, initialized once from live DXGI budget when
@@ -162,7 +178,8 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     }
     let block = *BLOCK_SIZE.get_or_init(|| {
         let budget = crate::cardmem::figures().map_or(0, |f| f.budget);
-        choose_block_size(budget)
+        let pixels = crate::pager::resolved_output_pixels();
+        choose_block_size_for_res(budget, pixels)
     });
     ALLOCATOR
         .get_or_init(|| {

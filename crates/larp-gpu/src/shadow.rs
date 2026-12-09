@@ -232,6 +232,23 @@ const CARD_LEAST: u64 = 1 << 20;
 /// The most bytes of copies in the card's memory (their "before" twins not
 /// counted: a copy shaders write takes its size twice).
 const CARD_MOST: u64 = 1024 << 20;
+const CARD_MOST_4K_TIGHT: u64 = 192 << 20;
+const WINDOW_MAPPED_MOST_4K_TIGHT: u64 = 64 << 20;
+const COPY_TIGHT_UNDER: u64 = 9 << 30;
+const COPY_4K_PIXELS: u64 = 4_000_000;
+
+fn is_tight_4k_card() -> bool {
+    crate::pager::resolved_output_pixels() > COPY_4K_PIXELS
+        && crate::cardmem::figures().is_some_and(|f| f.budget > 0 && f.budget < COPY_TIGHT_UNDER)
+}
+
+fn effective_card_most() -> u64 {
+    if is_tight_4k_card() { CARD_MOST_4K_TIGHT } else { CARD_MOST }
+}
+
+fn effective_window_mapped_most() -> u64 {
+    if is_tight_4k_card() { WINDOW_MAPPED_MOST_4K_TIGHT } else { WINDOW_MAPPED_MOST }
+}
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -269,7 +286,7 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, CARD_MOST);
+    let (least, most) = (CARD_LEAST, effective_card_most());
     if size < least || size >= 1 << 30 {
         return None;
     }
@@ -384,7 +401,7 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
     let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
+    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > effective_window_mapped_most() {
         if room {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         }
