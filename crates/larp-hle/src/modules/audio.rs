@@ -602,6 +602,7 @@ struct Voice {
     /// Reusable per-frame decode output and bit-gathering scratch buffers.
     scratch: Vec<i16>,
     frame_buf: Vec<u8>,
+    frame_cursor: xma::PacketCursor,
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
@@ -913,6 +914,7 @@ impl Xma {
             pcm: VecDeque::with_capacity(xma::FRAME_SAMPLES * channels * 2),
             scratch: Vec::with_capacity(xma::FRAME_SAMPLES * channels),
             frame_buf: Vec::with_capacity(xma::PACKET_BYTES),
+            frame_cursor: xma::PacketCursor::default(),
             skip: words.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             dry_since: None,
@@ -1231,6 +1233,7 @@ fn decode_with(context: &mut DecoderContext<'_>, voice: &mut Voice, seams: Seams
             // Tell the title at once; with `LARP_XMA_HOLD_MS`, wait before
             // flushing the tail for a refill. `LARP_XMA_KEEP_DRY`: dry
             // mid-frame waits until refilled.
+            voice.frame_cursor = xma::PacketCursor::default();
             let hold = Duration::from_millis(u64::from(tuning().hold_ms));
             let keep = seams.keep_dry && voice.head.is_some();
             if !hold.is_zero() || keep {
@@ -1258,6 +1261,7 @@ fn decode_with(context: &mut DecoderContext<'_>, voice: &mut Voice, seams: Seams
             }
             seam::add(seam::ENDED);
             voice.ended = true;
+            voice.frame_cursor = xma::PacketCursor::default();
             voice.trace.ended_ms = Some(voice.trace.since.elapsed().as_millis());
             context.set_field(2, 26, 5, INPUT_INVALID);
             context.set_field(2, 31, 1, 1);
@@ -1265,6 +1269,7 @@ fn decode_with(context: &mut DecoderContext<'_>, voice: &mut Voice, seams: Seams
         }
         voice.carried = false;
         current = 1 - current;
+        voice.frame_cursor = xma::PacketCursor::default();
         context.set_field(4, 31, 1, current);
         context.set_field(2, 0, 26, 0);
     } else {
@@ -1279,6 +1284,7 @@ fn decode_with(context: &mut DecoderContext<'_>, voice: &mut Voice, seams: Seams
     // never kept for an input after this one.)
     let head = voice.head.take();
     let Some(data) = heap_bytes(address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
+        voice.frame_cursor = xma::PacketCursor::default();
         if head.is_some() {
             seam::add(seam::LET_GO);
         }
@@ -1290,14 +1296,17 @@ fn decode_with(context: &mut DecoderContext<'_>, voice: &mut Voice, seams: Seams
         if offset >= 32 && offset != head.offset {
             seam::add(seam::LET_GO);
         } else if decode_across(context, voice, current, data, head) {
+            voice.frame_cursor = xma::PacketCursor::default();
             return true;
         }
     }
     let mut at = context.field(2, 0, 26) as usize;
     if at < 32 {
         at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
+        voice.frame_cursor = xma::PacketCursor::default();
     }
-    let Some(frame) = xma::read_frame_into(data, at, &mut voice.frame_buf) else {
+    let Some(frame) = xma::read_frame_into_with_cursor(data, at, &mut voice.frame_buf, &mut voice.frame_cursor) else {
+        voice.frame_cursor = xma::PacketCursor::default();
         // This input is used up. A frame that runs past its end goes on in the next input.
         if xma::crosses_end(data, at) {
             seam::add(seam::CROSSED);
@@ -1358,6 +1367,7 @@ fn decode_with(context: &mut DecoderContext<'_>, voice: &mut Voice, seams: Seams
         // The loop's own skip is of its first frame, decoded next: not of
         // this one, its last.
         voice.skip = context.field(1, 17, 3) as usize * xma::SUBFRAME_SAMPLES;
+        voice.frame_cursor = xma::PacketCursor::default();
     }
     if next == 0 {
         context.set_field(0, 20 + current, 1, 0);
@@ -2237,6 +2247,7 @@ mod tests {
             pcm: std::iter::repeat_n(0, blocks * SAMPLES_PER_BLOCK).collect(),
             scratch: Vec::new(),
             frame_buf: Vec::new(),
+            frame_cursor: xma::PacketCursor::default(),
             skip: 0,
             ended: true,
             dry_since: None,
@@ -2623,6 +2634,7 @@ mod tests {
             pcm: VecDeque::new(),
             scratch: Vec::new(),
             frame_buf: Vec::new(),
+            frame_cursor: xma::PacketCursor::default(),
             skip: 0,
             ended: false,
             dry_since: None,
@@ -2717,6 +2729,7 @@ mod tests {
             pcm: VecDeque::new(),
             scratch: Vec::new(),
             frame_buf: Vec::new(),
+            frame_cursor: xma::PacketCursor::default(),
             skip: 0,
             ended: false,
             dry_since: None,
@@ -2854,6 +2867,7 @@ mod tests {
             pcm: (1..=samples as i16).collect(),
             scratch: Vec::new(),
             frame_buf: Vec::new(),
+            frame_cursor: xma::PacketCursor::default(),
             skip: 0,
             ended: false,
             dry_since: None,
@@ -3361,6 +3375,7 @@ mod tests {
             pcm,
             scratch: Vec::new(),
             frame_buf: Vec::new(),
+            frame_cursor: xma::PacketCursor::default(),
             skip: 0,
             ended: true,
             dry_since: None,

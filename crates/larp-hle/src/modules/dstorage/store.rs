@@ -20,7 +20,7 @@ use std::fs::OpenOptions;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -206,6 +206,36 @@ fn parse_cap_bytes(raw: Option<&str>) -> Option<u64> {
     Some(gb.saturating_mul(1 << 30))
 }
 
+/// Disables further writes and drops any queued entries under `store.queue`'s
+/// lock so no racing producer can push an entry after the queue is cleared.
+fn stop_writing_with(store: &Store, writing: &AtomicBool) {
+    let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
+    writing.store(false, Release);
+    queue.clear();
+}
+
+/// Marks store startup as failed, disables writes, and drains any entries
+/// queued while `STATE == LOADING` so their decoded buffers are not leaked
+/// for the rest of the process lifetime.
+fn fail_open_with(store: &Store, state: &AtomicU8, writing: &AtomicBool) {
+    state.store(FAILED, Release);
+    stop_writing_with(store, writing);
+}
+
+/// Enqueues `entry` if writing is still enabled under `store.queue`'s lock.
+/// Returns `false` (dropping `entry` immediately) once `stop_writing_with`
+/// has disabled writes.
+fn enqueue_entry(store: &Store, writing: &AtomicBool, entry: Entry) -> bool {
+    let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
+    if !writing.load(Acquire) {
+        return false;
+    }
+    queue.push_back(entry);
+    drop(queue);
+    store.wake.notify_one();
+    true
+}
+
 /// Keeps decoded results in `dir` (a folder of the cache) across runs. The
 /// store is read on a thread of its own; until it is, nothing is served.
 pub(crate) fn open(dir: PathBuf) {
@@ -236,17 +266,22 @@ pub(crate) fn open(dir: PathBuf) {
             let Some(store) = STORE.get() else { return };
             match load(store, &dir) {
                 Ok(files) => {
-                    STATE.store(READY, Relaxed);
+                    STATE.store(READY, Release);
                     write(store, files);
                 }
                 Err(error) => {
-                    STATE.store(FAILED, Relaxed);
+                    fail_open_with(store, &STATE, &WRITING);
                     tracing::warn!(dir = %dir.display(), %error, "dstorage store: cannot be opened; nothing is stored or served");
                 }
             }
         });
     if started.is_err() {
-        STATE.store(FAILED, Relaxed);
+        if let Some(store) = STORE.get() {
+            fail_open_with(store, &STATE, &WRITING);
+        } else {
+            STATE.store(FAILED, Release);
+            WRITING.store(false, Release);
+        }
     }
 }
 
@@ -477,9 +512,9 @@ fn write(store: &Store, mut files: Files) {
             }
         };
         if let Err(error) = write_one(store, &mut files, &entry) {
-            WRITING.store(false, Relaxed);
             tracing::warn!(%error, "dstorage store: a write failed; nothing more is stored in this run");
-            store.queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            stop_writing_with(store, &WRITING);
+            return;
         }
     }
 }
@@ -807,7 +842,7 @@ impl Wanted<'_> {
 
     /// A copy of `bytes` for the writer, if its queue has room for them.
     pub(crate) fn keep(&self, bytes: &[u8]) -> Option<Kept> {
-        if !WRITING.load(Relaxed) || STATE.load(Relaxed) == FAILED {
+        if !WRITING.load(Acquire) || STATE.load(Acquire) == FAILED {
             return None;
         }
         let n = bytes.len() as u64;
@@ -828,8 +863,7 @@ impl Wanted<'_> {
             path: self.file.path.clone(),
             bytes,
         };
-        store.queue.lock().unwrap_or_else(|e| e.into_inner()).push_back(entry);
-        store.wake.notify_one();
+        let _ = enqueue_entry(store, &WRITING, entry);
     }
 
     /// The check's result: the stored bytes against a decode of the same
@@ -1126,5 +1160,78 @@ mod tests {
         assert!(!by_off.contains_key(&500) && map.contains_key(&3));
         evict(&mut map, &mut by_off, 0, 300);
         assert!(map.contains_key(&3));
+    }
+
+    #[test]
+    fn failed_open_drains_queued_entries_and_rejects_late_puts() {
+        let store = Store {
+            data: PathBuf::from("data.bin"),
+            cap: 64 << 20,
+            index: RwLock::new(IndexMap::default()),
+            queue: Mutex::new(VecDeque::new()),
+            wake: Condvar::new(),
+        };
+        let state = AtomicU8::new(LOADING);
+        let writing = AtomicBool::new(true);
+        let mk = |i: u64, n: usize| {
+            PENDING.fetch_add(n as u64, Relaxed);
+            Entry {
+                key: Key([i as u8; KEY]),
+                path: Box::from("G:\\data\\stream.rpf"),
+                bytes: Kept(vec![0xAB; n]),
+            }
+        };
+
+        for i in 0..3u64 {
+            assert!(enqueue_entry(&store, &writing, mk(i, 4096)));
+        }
+        assert_eq!(store.queue.lock().unwrap().len(), 3);
+
+        fail_open_with(&store, &state, &writing);
+        assert_eq!(state.load(Acquire), FAILED);
+        assert!(!writing.load(Acquire));
+        assert!(store.queue.lock().unwrap().is_empty());
+
+        assert!(!enqueue_entry(&store, &writing, mk(9, 8192)));
+        assert!(store.queue.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn concurrent_enqueue_and_fail_open_never_leaves_orphaned_entries() {
+        let store = Store {
+            data: PathBuf::from("data.bin"),
+            cap: 64 << 20,
+            index: RwLock::new(IndexMap::default()),
+            queue: Mutex::new(VecDeque::new()),
+            wake: Condvar::new(),
+        };
+        let state = AtomicU8::new(LOADING);
+        let writing = AtomicBool::new(true);
+
+        std::thread::scope(|s| {
+            for t in 0..4u64 {
+                let store = &store;
+                let writing = &writing;
+                s.spawn(move || {
+                    for i in 0..64u64 {
+                        PENDING.fetch_add(512, Relaxed);
+                        let entry = Entry {
+                            key: Key([((t << 4) ^ i) as u8; KEY]),
+                            path: Box::from("G:\\data\\race.rpf"),
+                            bytes: Kept(vec![t as u8; 512]),
+                        };
+                        let _ = enqueue_entry(store, writing, entry);
+                    }
+                });
+            }
+            s.spawn(|| {
+                std::thread::yield_now();
+                fail_open_with(&store, &state, &writing);
+            });
+        });
+
+        assert_eq!(state.load(Acquire), FAILED);
+        assert!(!writing.load(Acquire));
+        assert!(store.queue.lock().unwrap().is_empty());
     }
 }

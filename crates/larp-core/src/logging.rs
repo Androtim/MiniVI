@@ -54,8 +54,10 @@ use tracing_subscriber::util::SubscriberInitExt;
 /// Optional active session log file written alongside stderr.
 static LOG_FILE: OnceLock<Mutex<File>> = OnceLock::new();
 
-/// Opens (creating/truncating) the session log file at `path`. Subsequent calls
-/// after the first are ignored cleanly.
+/// Creates and opens a new session log file at `path`, returning
+/// `ErrorKind::AlreadyExists` if `path` already exists so callers can pick a
+/// unique filename without clobbering an earlier session's log. Subsequent
+/// calls after the first successful open are ignored cleanly.
 pub fn open_log_file(path: &Path) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -63,9 +65,8 @@ pub fn open_log_file(path: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     let file = OpenOptions::new()
-        .create(true)
+        .create_new(true)
         .write(true)
-        .truncate(true)
         .open(path)?;
     let _ = LOG_FILE.set(Mutex::new(file));
     Ok(())

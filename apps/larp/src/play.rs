@@ -159,11 +159,32 @@ fn parse_explicit_stream_budget(raw: &str, source_name: &str) -> Result<Explicit
     Ok(ExplicitStreamBudget::Mb(mb))
 }
 
+/// Picks the best adapter for startup VRAM estimation when DXGI's
+/// `HIGH_PERFORMANCE` preference is unavailable: the non-software adapter
+/// with the largest dedicated VRAM (so hybrid iGPU + dGPU laptops do not
+/// pick adapter 0's small iGPU), falling back to the first adapter if none
+/// qualify.
+#[cfg(any(windows, test))]
+fn pick_preferred_adapter_vram(adapters: &[(String, u64, bool)]) -> Option<(String, u64)> {
+    let mut best_hw: Option<(&str, u64)> = None;
+    for (name, vram, is_sw) in adapters {
+        if !*is_sw && *vram > 0 && best_hw.is_none_or(|(_, best)| *vram > best) {
+            best_hw = Some((name.as_str(), *vram));
+        }
+    }
+    if let Some((name, vram)) = best_hw {
+        return Some((name.to_owned(), vram));
+    }
+    adapters.first().map(|(name, vram, _)| (name.clone(), *vram))
+}
+
 #[cfg(windows)]
 pub(crate) fn query_adapter_dedicated_vram(adapter_spec: Option<&str>) -> Option<(String, u64)> {
     use windows::Win32::Graphics::Dxgi::{
-        CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
+        CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+        IDXGIAdapter1, IDXGIFactory1, IDXGIFactory6,
     };
+    use windows::core::Interface;
 
     // SAFETY: standard DXGI factory/adapter enumeration with valid COM smart pointers.
     unsafe {
@@ -197,23 +218,37 @@ pub(crate) fn query_adapter_dedicated_vram(adapter_spec: Option<&str>) -> Option
             }
         }
 
-        let mut fallback: Option<(String, u64)> = None;
+        // Match `larp_gpu::adapter`: ask DXGI for the high-performance GPU
+        // first so hybrid/Optimus laptops don't estimate against adapter 0's iGPU.
+        if let Ok(factory6) = factory.cast::<IDXGIFactory6>() {
+            let mut idx = 0u32;
+            while let Ok(adapter) = factory6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                idx,
+                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+            ) {
+                if let Ok(desc) = adapter.GetDesc1() {
+                    let vram = desc.DedicatedVideoMemory as u64;
+                    let is_sw = (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0;
+                    if !is_sw && vram > 0 {
+                        return Some((desc_name(&desc), vram));
+                    }
+                }
+                idx += 1;
+            }
+        }
+
+        let mut adapters = Vec::new();
         let mut idx = 0u32;
         while let Ok(adapter) = factory.EnumAdapters1(idx) {
             if let Ok(desc) = adapter.GetDesc1() {
                 let name = desc_name(&desc);
                 let vram = desc.DedicatedVideoMemory as u64;
                 let is_sw = (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0;
-                if fallback.is_none() {
-                    fallback = Some((name.clone(), vram));
-                }
-                if !is_sw && vram > 0 {
-                    return Some((name, vram));
-                }
+                adapters.push((name, vram, is_sw));
             }
             idx += 1;
         }
-        fallback
+        pick_preferred_adapter_vram(&adapters)
     }
 }
 
@@ -358,9 +393,8 @@ pub fn prepare_before_logging(args: &PlayArgs) -> Result<PlayPlan> {
     apply_runtime_sdk_discovery();
 
     let log_dir = resolve_log_dir(&plan.updates, &base);
-    let log_path = log_dir.join(format_play_log_filename(local_timestamp()));
-    larp_core::logging::open_log_file(&log_path)
-        .with_context(|| format!("opening session log {}", log_path.display()))?;
+    let log_path = open_unique_play_log(&log_dir, local_timestamp())
+        .with_context(|| format!("opening session log in {}", log_dir.display()))?;
 
     let stamp = build_stamp();
     let console_label = if matches!(plan.console, Some(Console::SeriesS)) {
@@ -1086,6 +1120,48 @@ pub fn format_play_log_filename(ts: LocalTimestamp) -> String {
         "minixs-play-{:04}{:02}{:02}-{:02}{:02}{:02}.log",
         ts.year, ts.month, ts.day, ts.hour, ts.minute, ts.second
     )
+}
+
+fn format_play_log_filename_suffix(ts: LocalTimestamp, suffix: &str) -> String {
+    format!(
+        "minixs-play-{:04}{:02}{:02}-{:02}{:02}{:02}-{suffix}.log",
+        ts.year, ts.month, ts.day, ts.hour, ts.minute, ts.second
+    )
+}
+
+/// Opens a unique session log file in `log_dir`, retrying with numeric/PID
+/// suffixes on `AlreadyExists` (`os error 183`) so rapid double-clicks or
+/// same-second restarts never fail with exit code 1.
+fn open_unique_play_log_with(
+    log_dir: &Path,
+    ts: LocalTimestamp,
+    mut open_fn: impl FnMut(&Path) -> std::io::Result<()>,
+) -> std::io::Result<PathBuf> {
+    let first = log_dir.join(format_play_log_filename(ts));
+    match open_fn(&first) {
+        Ok(()) => return Ok(first),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    for n in 2..=32u32 {
+        let candidate = log_dir.join(format_play_log_filename_suffix(ts, &n.to_string()));
+        match open_fn(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let pid_fallback = log_dir.join(format_play_log_filename_suffix(
+        ts,
+        &format!("pid{}", std::process::id()),
+    ));
+    open_fn(&pid_fallback)?;
+    Ok(pid_fallback)
+}
+
+fn open_unique_play_log(log_dir: &Path, ts: LocalTimestamp) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(log_dir)?;
+    open_unique_play_log_with(log_dir, ts, larp_core::logging::open_log_file)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2196,5 +2272,101 @@ mod tests {
         .expect("title plan");
         assert_eq!(plan_title.stream_budget, None);
         assert!(!plan_title.auto_stream_budget);
+    }
+
+    #[test]
+    fn preferred_adapter_vram_picks_discrete_gpu_over_igpu_and_skips_software() {
+        let hybrid = vec![
+            ("Intel(R) UHD Graphics".to_owned(), 128u64 << 20, false),
+            (
+                "NVIDIA GeForce RTX 3050 6GB Laptop GPU".to_owned(),
+                6001u64 << 20,
+                false,
+            ),
+            ("Microsoft Basic Render Driver".to_owned(), 0, true),
+        ];
+        assert_eq!(
+            pick_preferred_adapter_vram(&hybrid),
+            Some((
+                "NVIDIA GeForce RTX 3050 6GB Laptop GPU".to_owned(),
+                6001u64 << 20
+            ))
+        );
+
+        let sw_only = vec![("Microsoft Basic Render Driver".to_owned(), 0, true)];
+        assert_eq!(
+            pick_preferred_adapter_vram(&sw_only),
+            Some(("Microsoft Basic Render Driver".to_owned(), 0))
+        );
+
+        assert_eq!(pick_preferred_adapter_vram(&[]), None);
+    }
+
+    #[test]
+    fn unique_play_log_retries_with_suffix_on_already_exists() {
+        let ts = LocalTimestamp {
+            year: 2026,
+            month: 12,
+            day: 9,
+            hour: 16,
+            minute: 27,
+            second: 3,
+        };
+        let mut attempts = Vec::new();
+        let chosen = open_unique_play_log_with(Path::new("logs"), ts, |p| {
+            attempts.push(p.file_name().unwrap().to_string_lossy().into_owned());
+            if attempts.len() < 3 {
+                Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "exists"))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            attempts,
+            [
+                "minixs-play-20261209-162703.log",
+                "minixs-play-20261209-162703-2.log",
+                "minixs-play-20261209-162703-3.log",
+            ]
+        );
+        assert_eq!(chosen, Path::new("logs").join("minixs-play-20261209-162703-3.log"));
+    }
+
+    #[test]
+    fn unique_play_log_real_filesystem_does_not_clobber_and_rejects_file_dir() {
+        let ts = LocalTimestamp {
+            year: 2026,
+            month: 12,
+            day: 9,
+            hour: 16,
+            minute: 27,
+            second: 4,
+        };
+        let base = std::env::temp_dir().join(format!(
+            "minixs-play-log-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let first_path = base.join(format_play_log_filename(ts));
+        std::fs::write(&first_path, "existing-session-log\n").unwrap();
+
+        let second = open_unique_play_log(&base, ts).unwrap();
+        assert_eq!(second, base.join("minixs-play-20261209-162704-2.log"));
+        assert_eq!(std::fs::read_to_string(&first_path).unwrap(), "existing-session-log\n");
+
+        let third = open_unique_play_log(&base, ts).unwrap();
+        assert_eq!(third, base.join("minixs-play-20261209-162704-3.log"));
+        assert!(second.exists() && third.exists());
+
+        // If `log_dir` is a regular file, `create_dir_all` must fail immediately.
+        let file_as_dir = base.join("not-a-dir");
+        std::fs::write(&file_as_dir, "blocker").unwrap();
+        assert!(open_unique_play_log(&file_as_dir, ts).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
