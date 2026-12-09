@@ -16,6 +16,7 @@
 //! `present` (swap chain).
 
 mod submitzones;
+mod foldsends;
 pub mod framewaits;
 mod adapter;
 mod ambient;

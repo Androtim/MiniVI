@@ -7968,7 +7968,7 @@ impl Host {
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    self.send_ahead(list.cast()?);
                     Ok(())
                 })?;
                 Ok(())
@@ -7977,7 +7977,7 @@ impl Host {
         if let Err(e) = sent {
             fail(format_args!("readback objects' bytes could not be sent up ({e})"));
         }
-        self.card_sent(crate::queues::GRAPHICS);
+        self.ahead_sent();
         let mut held: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::with_capacity(owned.len());
         let mut retired_up: Vec<ID3D12Resource> = Vec::new();
         let mut retired_bytes: usize = 0;
@@ -8047,7 +8047,7 @@ impl Host {
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    self.send_ahead(list.cast()?);
                     Ok(())
                 })?;
                 Ok(())
@@ -8056,7 +8056,7 @@ impl Host {
         if let Err(e) = sent {
             fail(format_args!("readback objects' bytes could not be sent up ({e})"));
         }
-        self.card_sent(crate::queues::GRAPHICS);
+        self.ahead_sent();
         let mut held: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::new();
         for send in owned {
             // Until this submission has finished (it is counted started);
@@ -8471,7 +8471,7 @@ impl Host {
                     crate::cardzones::layer_close(&list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
-                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                        self.send_ahead(list.cast()?);
                         Ok(())
                     })?;
                     Ok(())
@@ -8484,7 +8484,7 @@ impl Host {
                 h.set_sent(number);
             }
             keep_small(number, (lease, list), Vec::new());
-            self.card_sent(crate::queues::GRAPHICS);
+            self.ahead_sent();
         }
         // Until this submission has finished (it is counted started).
         for upload in drained.uploads {
@@ -8626,7 +8626,7 @@ impl Host {
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    self.send_ahead(list.cast()?);
                     Ok(())
                 })?;
                 Ok(())
@@ -8649,7 +8649,7 @@ impl Host {
             crate::mips::sent(*handle);
         }
         keep_small(number, (lease, list), Vec::new());
-        self.card_sent(crate::queues::GRAPHICS);
+        self.ahead_sent();
         // Until this submission has finished (it is counted started).
         for buffer in buffers {
             retire(buffer);
@@ -8719,7 +8719,7 @@ impl Host {
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    self.send_ahead(list.cast()?);
                     Ok(())
                 })?;
                 Ok(())
@@ -8729,7 +8729,7 @@ impl Host {
             fail(format_args!("the texture events' uploads into texture objects could not be sent ({e})"));
         }
         keep_small(number, (lease, list), Vec::new());
-        self.card_sent(crate::queues::GRAPHICS);
+        self.ahead_sent();
         // Until this submission has finished (it is counted started).
         for u in uploads {
             retire(u.buffer);
@@ -9123,7 +9123,7 @@ impl Host {
                     crate::cardzones::layer_close(list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
-                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                        self.send_ahead(list.cast()?);
                         Ok(())
                     })?;
                     Ok(())
@@ -9132,7 +9132,7 @@ impl Host {
             if let Err(e) = recorded {
                 fail(format_args!("host copies in the card's memory could not be brought up to date ({e})"));
             }
-            self.card_sent(crate::queues::GRAPHICS);
+            self.ahead_sent();
             used.push((false, sync));
         }
         // Behind the send-up, in a list of their own (every buffer starts
@@ -9161,7 +9161,7 @@ impl Host {
                     crate::cardzones::layer_close(list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
-                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                        self.send_ahead(list.cast()?);
                         Ok(())
                     })?;
                     Ok(())
@@ -9170,7 +9170,7 @@ impl Host {
             if let Err(e) = recorded {
                 fail(format_args!("copies between host copies on the card could not be sent ({e})"));
             }
-            self.card_sent(crate::queues::GRAPHICS);
+            self.ahead_sent();
             used.push((false, sync));
         }
         // The copies' buffers live until the flight lands.
@@ -9412,6 +9412,7 @@ impl Host {
                 }
                 list.Close()?;
                 let graphics = &self.queues[crate::queues::GRAPHICS];
+                self.send_held(crate::foldsends::n::FLUSH_OWN);
                 graphics.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
                 graphics.Signal(fence, sent)?;
                 self.card_sent(crate::queues::GRAPHICS);
@@ -9561,6 +9562,7 @@ impl Host {
                     self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire),
                     crate::queues::WHY_SEND,
                 );
+                self.send_held(crate::foldsends::n::FLUSH_FETCH);
                 graphics.ExecuteCommandLists(&lists);
                 graphics.Signal(&fence, sent)?;
                 {
@@ -10000,6 +10002,7 @@ impl Host {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
+                    self.send_held(crate::foldsends::n::FLUSH_FETCH);
                     self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                     self.card_sent(crate::queues::GRAPHICS);
                     let value = self.signal(submitted, crate::queues::GRAPHICS)?;
@@ -10224,10 +10227,52 @@ impl Host {
         if !self.sends_made.swap(false, Ordering::Relaxed) || !late {
             return;
         }
+        if crate::foldsends::owe_signal() {
+            return;
+        }
         match self.signal(submitted, crate::queues::GRAPHICS) {
             Ok(value) => self.sends_at.store(value, Ordering::Release),
             Err(e) => fail(format_args!("the sends to the graphics queue could not be followed by a signal ({e})")),
         }
+    }
+
+    /// A list of the layer's own for the graphics queue ahead of a
+    /// submission's lists: held for the submission's own call while this
+    /// thread prepares one with `LARP_FOLD_SENDS` (`crate::foldsends`), else
+    /// sent now.
+    fn send_ahead(&self, list: ID3D12CommandList) {
+        if let Some(list) = crate::foldsends::hold(list) {
+            // SAFETY: a closed list and our queue.
+            unsafe { self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list)]) };
+        }
+    }
+
+    /// After [`Host::send_ahead`]: the card's clock is told of the send,
+    /// unless the list is held (the submission's send tells it).
+    fn ahead_sent(&self) {
+        if !crate::foldsends::holding() {
+            self.card_sent(crate::queues::GRAPHICS);
+        }
+    }
+
+    /// Before other work this thread sends the graphics queue: the lists
+    /// held for a submission's call (`crate::foldsends`) go first, in a call
+    /// of their own; `why` (`crate::foldsends::n`) counts it.
+    fn send_held(&self, why: usize) {
+        self.send_held_lists(crate::foldsends::flush(why));
+    }
+
+    /// Held lists sent to the graphics queue in one call of their own.
+    fn send_held_lists(&self, lists: Vec<ID3D12CommandList>) {
+        if lists.is_empty() {
+            return;
+        }
+        let lists: Vec<Option<ID3D12CommandList>> = lists.into_iter().map(Some).collect();
+        crate::submitzones::host(|| {
+            // SAFETY: closed lists and our queue.
+            unsafe { self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&lists) };
+        });
+        self.card_sent(crate::queues::GRAPHICS);
     }
 
     /// Tile mappings of reserved buffers (`crate::sparse`) go to the
@@ -10245,6 +10290,7 @@ impl Host {
         } else {
             self.sends_made.store(true, Ordering::Relaxed);
         }
+        self.send_held(crate::foldsends::n::FLUSH_TILES);
         crate::submitzones::host(|| send(&self.queues[crate::queues::GRAPHICS]));
     }
 
@@ -10491,6 +10537,7 @@ impl Host {
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
         // SAFETY: a closed list, our queue and the caller's fence.
         unsafe {
+            self.send_held(crate::foldsends::n::FLUSH_OWN);
             self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
             self.queues[crate::queues::GRAPHICS].Signal(fence, value)?;
         }
@@ -10706,6 +10753,17 @@ impl Host {
         }
         if setup && queue == crate::queues::GRAPHICS {
             self.order(crate::queues::GRAPHICS, submitted[crate::queues::COMPUTE], crate::queues::WHY_SETUP);
+        }
+        let folding = late && queue == crate::queues::GRAPHICS && crate::foldsends::on();
+        if folding {
+            let (left, owed) = crate::foldsends::open();
+            self.send_held_lists(left);
+            if owed {
+                match self.signal(&mut submitted, crate::queues::GRAPHICS) {
+                    Ok(value) => self.sends_at.store(value, Ordering::Release),
+                    Err(e) => fail(format_args!("the sends to the graphics queue could not be followed by a signal ({e})")),
+                }
+            }
         }
         // Uploads into title texture objects at the title's events
         // (`crate::texevents`, the video planes): on the queue ahead of
@@ -11022,6 +11080,17 @@ impl Host {
         }
         if late {
             crate::submitzones::to(crate::submitzones::Place::Execute);
+            let owed = folding && {
+                let (held, owed) = crate::foldsends::close();
+                if !held.is_empty() {
+                    let k = held.len();
+                    lists.splice(0..0, held.into_iter().map(Some));
+                    for end in ends.iter_mut() {
+                        *end += k;
+                    }
+                }
+                owed
+            };
             let signalled = crate::submitzones::host(|| {
                 // The compute queue's lists and the relay's fetch go to the
                 // queues one at a time ([`Host::behind_fetch`]).
@@ -11045,6 +11114,9 @@ impl Host {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
+            if owed {
+                self.sends_at.store(marks.first().copied().unwrap_or(fence), Ordering::Release);
+            }
             let back = declared_writes(runs);
             let closed = closed_ranges(runs);
             let backs: Vec<(usize, usize)> = runs
@@ -14667,6 +14739,7 @@ impl Meter {
                 h.log_video_memory("periodic");
             }
             crate::cardzones::report();
+            crate::foldsends::report();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }

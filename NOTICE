@@ -754,9 +754,11 @@ Upstream Foundations & Attributions
       * `wizard369op/wizardslop@ca05808` (`LARPSLOP 0.5.0`): Idempotent pipeline
         cache save on all exit paths (`exit`, `TerminateProcess`, clean close)
         (`crates/larp-gpu/src/pipeline.rs`, `crates/larp-hle/src/modules/kernel.rs`),
-        and x86-64 MXCSR FTZ/DAZ denormal flushing on title threads via
+        x86-64 MXCSR FTZ/DAZ denormal flushing on title threads via
         `SetThreadContext` (`LARP_DENORMALS=keep` opt-out)
-        (`crates/larp-hle/src/modules/placement.rs`).
+        (`crates/larp-hle/src/modules/placement.rs`), and `LARP_FOLD_SENDS`
+        pre-submission command-list folding into `ExecuteCommandLists`
+        (`crates/larp-gpu/src/foldsends.rs`, `crates/larp-gpu/src/host.rs`).
 
 Third-Party Code Included in Source Tree
 ----------------------------------------
