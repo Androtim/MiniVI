@@ -8,6 +8,7 @@
 //! stencil reference, topology, targets) is set on the host list as the
 //! title sets it.
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use larp_shader::{ResourceType, RootType, UsedResource};
@@ -759,7 +760,6 @@ struct Scratch {
     twins: Vec<(u32, View, View)>,
     viewed: Vec<(u32, ResourceType)>,
     kinds: Vec<Option<ResourceType>>,
-    heap_spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
 }
 
 impl Scratch {
@@ -777,7 +777,6 @@ impl Scratch {
             twins,
             viewed,
             kinds,
-            heap_spans,
         } = self;
         values.reuse();
         made.reuse();
@@ -790,7 +789,6 @@ impl Scratch {
         twins.reuse();
         viewed.reuse();
         kinds.reuse();
-        heap_spans.reuse();
     }
 }
 
@@ -1677,10 +1675,10 @@ const SWEEP_PASSES: usize = 16;
 
 /// What the pass over the buffer views shaders pick by index
 /// ([`State::heap_buffers`]) keeps of a title slot from pass to pass.
-struct Picked {
+struct Picked<T = crate::shadow::Shadow> {
     /// The host copy the slot's view reads and the range `[from, to)` it
     /// reads there; none while its memory has no copy.
-    copy: Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    copy: Option<(std::sync::Arc<T>, u64, u64)>,
     /// The title memory whose host copies decide `copy`
     /// (`descriptor::host::buffer_copy_watched`).
     watch: (u64, u64),
@@ -1688,7 +1686,7 @@ struct Picked {
     entry: Option<u32>,
 }
 
-impl Picked {
+impl<T> Picked<T> {
     fn same(&self, other: &Self) -> bool {
         self.watch == other.watch
             && self.entry == other.entry
@@ -1705,7 +1703,7 @@ impl Picked {
 /// The pass's slots of one host heap, with what names the ones to look at
 /// again: a release by the entry of the view it ends, a change of host
 /// copies by the memory it is told for.
-struct Picks {
+struct Picks<T = crate::shadow::Shadow> {
     passes: u64,
     /// The counts of copy changes (`descriptor::stage::seq`) and of ended
     /// views (`descriptor::ended_count`) the last pass began at.
@@ -1716,7 +1714,7 @@ struct Picks {
     cursor: u32,
     #[cfg(feature = "diagnostics")]
     sweep_frame: u64,
-    slots: crate::host::FastMap<u32, Picked>,
+    slots: crate::host::FastMap<u32, Picked<T>>,
     /// (entry, slot) of the slots whose record names a table entry.
     by_entry: std::collections::BTreeSet<(u32, u32)>,
     /// The slots of each watched range.
@@ -1726,9 +1724,12 @@ struct Picks {
     /// refreshes each copy over the span its views cover, and working the
     /// spans out from every slot at every pass was most of the pass (some
     /// 80,000 slots for 6,400 copies, each hashed into a map made anew).
-    spans: crate::host::FastMap<usize, Span>,
-    /// Cached per-copy spans from `spans`, refreshed only when `spans_dirty` is set.
-    spans_cache: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    spans: crate::host::FastMap<usize, Span<T>>,
+    /// Cached snapshot of `(shadow, min_from, max_to)` for every entry in
+    /// `spans`, rebuilt only when `spans_dirty` is set (a copy added/removed
+    /// or a span's outer `[min_from, max_to)` boundary changed). Avoids
+    /// cloning ~6,400 `Arc<Shadow>`s every frame.
+    published: std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]>,
     spans_bytes: u64,
     spans_dirty: bool,
     scratch_slots: Vec<u32>,
@@ -1736,7 +1737,7 @@ struct Picks {
     views: u32,
 }
 
-impl Default for Picks {
+impl<T> Default for Picks<T> {
     fn default() -> Self {
         Self {
             passes: 0,
@@ -1750,9 +1751,9 @@ impl Default for Picks {
             by_entry: Default::default(),
             by_watch: Default::default(),
             spans: Default::default(),
-            spans_cache: Vec::new(),
+            published: std::sync::Arc::from([]),
             spans_bytes: 0,
-            spans_dirty: true,
+            spans_dirty: false,
             scratch_slots: Vec::new(),
             views: 0,
         }
@@ -1762,24 +1763,24 @@ impl Default for Picks {
 /// The views of [`Picks`]' slots that read one host copy: where they begin
 /// and end in title memory, each with the number of views there. The span
 /// they cover is from the lowest beginning to the highest end.
-struct Span {
-    shadow: std::sync::Arc<crate::shadow::Shadow>,
+struct Span<T = crate::shadow::Shadow> {
+    shadow: std::sync::Arc<T>,
     from: std::collections::BTreeMap<u64, u32>,
     to: std::collections::BTreeMap<u64, u32>,
+    min_from: u64,
+    max_to: u64,
 }
 
-impl Span {
-    fn min_from(&self) -> Option<u64> {
-        self.from.keys().next().copied()
-    }
-
-    fn max_to(&self) -> Option<u64> {
-        self.to.keys().next_back().copied()
-    }
+/// Monotonic per-frame gate for [`State::heap_buffers`]: `0` means no pass has
+/// run yet and `frame + 1` stamps `frame`, so out-of-order recorder arrivals
+/// (`11, 10, 11`) cannot regress the gate and re-admit a frame.
+fn admit_heap_pass_frame(last_stamp: &AtomicU64, frame: u64) -> bool {
+    let stamp = frame.saturating_add(1);
+    last_stamp.fetch_max(stamp, Ordering::AcqRel) < stamp
 }
 
-impl Picks {
-    fn take(&mut self, slot: u32) -> Option<Picked> {
+impl<T> Picks<T> {
+    fn take(&mut self, slot: u32) -> Option<Picked<T>> {
         let was = self.slots.remove(&slot)?;
         if let Some(entry) = was.entry {
             self.by_entry.remove(&(entry, slot));
@@ -1787,19 +1788,36 @@ impl Picks {
         if let Some((shadow, from, to)) = &was.copy {
             let key = std::sync::Arc::as_ptr(shadow) as usize;
             if let Some(span) = self.spans.get_mut(&key) {
-                for (ends, at) in [(&mut span.from, from), (&mut span.to, to)] {
-                    if let Some(n) = ends.get_mut(at) {
-                        *n -= 1;
-                        if *n == 0 {
-                            ends.remove(at);
-                        }
+                let mut from_removed = false;
+                if let Some(n) = span.from.get_mut(from) {
+                    *n -= 1;
+                    if *n == 0 {
+                        span.from.remove(from);
+                        from_removed = true;
+                    }
+                }
+                let mut to_removed = false;
+                if let Some(n) = span.to.get_mut(to) {
+                    *n -= 1;
+                    if *n == 0 {
+                        span.to.remove(to);
+                        to_removed = true;
                     }
                 }
                 if span.from.is_empty() {
                     self.spans.remove(&key);
+                    self.spans_dirty = true;
+                } else {
+                    if from_removed && *from == span.min_from {
+                        span.min_from = *span.from.keys().next().unwrap();
+                        self.spans_dirty = true;
+                    }
+                    if to_removed && *to == span.max_to {
+                        span.max_to = *span.to.keys().next_back().unwrap();
+                        self.spans_dirty = true;
+                    }
                 }
                 self.views -= 1;
-                self.spans_dirty = true;
             }
         }
         if let Some(at) = self.by_watch.get_mut(&was.watch) {
@@ -1811,46 +1829,86 @@ impl Picks {
         Some(was)
     }
 
-    fn put(&mut self, slot: u32, picked: Picked) {
+    fn put(&mut self, slot: u32, picked: Picked<T>) {
         if let Some(entry) = picked.entry {
             self.by_entry.insert((entry, slot));
         }
         if let Some((shadow, from, to)) = &picked.copy {
-            let span = self.spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| Span {
-                shadow: shadow.clone(),
-                from: Default::default(),
-                to: Default::default(),
-            });
-            *span.from.entry(*from).or_default() += 1;
-            *span.to.entry(*to).or_default() += 1;
+            let key = std::sync::Arc::as_ptr(shadow) as usize;
+            if let Some(span) = self.spans.get_mut(&key) {
+                *span.from.entry(*from).or_default() += 1;
+                *span.to.entry(*to).or_default() += 1;
+                if *from < span.min_from {
+                    span.min_from = *from;
+                    self.spans_dirty = true;
+                }
+                if *to > span.max_to {
+                    span.max_to = *to;
+                    self.spans_dirty = true;
+                }
+            } else {
+                let mut from_map = std::collections::BTreeMap::new();
+                from_map.insert(*from, 1);
+                let mut to_map = std::collections::BTreeMap::new();
+                to_map.insert(*to, 1);
+                self.spans.insert(
+                    key,
+                    Span {
+                        shadow: shadow.clone(),
+                        from: from_map,
+                        to: to_map,
+                        min_from: *from,
+                        max_to: *to,
+                    },
+                );
+                self.spans_dirty = true;
+            }
             self.views += 1;
-            self.spans_dirty = true;
         }
         self.by_watch.entry(picked.watch).or_default().insert(slot);
         self.slots.insert(slot, picked);
     }
 
-    fn spans(&mut self) -> (&[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)], u64) {
+    /// Updates `slot` to `now`, skipping all index/span mutations when nothing
+    /// changed.
+    fn update(&mut self, slot: u32, now: Option<Picked<T>>) {
+        match (self.slots.get(&slot), now.as_ref()) {
+            (None, None) => return,
+            (Some(was), Some(next)) if was.same(next) => return,
+            _ => {}
+        }
+        self.take(slot);
+        if let Some(now) = now {
+            self.put(slot, now);
+        }
+    }
+
+    /// Returns the cached snapshot of `(shadow, min_from, max_to)` for every
+    /// copy in `spans`, rebuilding only when a span was added, removed, or
+    /// changed its outer endpoints.
+    fn published_spans(&mut self) -> (std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]>, u64) {
         if self.spans_dirty {
-            self.spans_cache.clear();
             let mut bytes = 0u64;
-            for span in self.spans.values() {
-                if let (Some(from), Some(to)) = (span.min_from(), span.max_to()) {
-                    bytes += to - from;
-                    self.spans_cache.push((span.shadow.clone(), from, to));
-                }
-            }
+            let built: Vec<_> = self
+                .spans
+                .values()
+                .map(|span| {
+                    bytes += span.max_to.saturating_sub(span.min_from);
+                    (span.shadow.clone(), span.min_from, span.max_to)
+                })
+                .collect();
+            self.published = std::sync::Arc::from(built);
             self.spans_bytes = bytes;
             self.spans_dirty = false;
         }
-        (&self.spans_cache, self.spans_bytes)
+        (self.published.clone(), self.spans_bytes)
     }
 
     /// What a look at a slot no event named found changed, as an index of
     /// [`HEAP_SWEEP_FOUND`]: `before` and `now` what was kept of the slot
     /// and what is, `alive` whether its record names a view now.
     #[cfg(feature = "diagnostics")]
-    fn unheard(before: Option<&Picked>, alive: bool, now: Option<&Picked>) -> Option<usize> {
+    fn unheard(before: Option<&Picked<T>>, alive: bool, now: Option<&Picked<T>>) -> Option<usize> {
         let had = before.and_then(|p| p.copy.as_ref());
         let has = now.and_then(|p| p.copy.as_ref());
         match (had, has) {
@@ -2622,10 +2680,33 @@ impl State {
         if crate::host::host().is_none() {
             return;
         }
+        let next_depth = crate::descriptor::dsv_record(depth);
+        let mut same = self.targets_set
+            && next_depth == self.depth_view
+            && self.targets.len() == self.target_views.len()
+            && (self.depth_view.is_none() || self.depth != 0);
+        if same {
+            let mut idx = 0usize;
+            for &h in handles {
+                match crate::descriptor::rtv_record(h) {
+                    Some(record) if self.target_views.get(idx) == Some(&record) => idx += 1,
+                    _ => {
+                        same = false;
+                        break;
+                    }
+                }
+            }
+            if idx != self.target_views.len() {
+                same = false;
+            }
+        }
         self.target_handles.clear();
         self.target_handles.extend_from_slice(handles);
         self.depth_handle = depth;
         self.targets_set = true;
+        if same {
+            return;
+        }
         self.target_views.clear();
         for &h in handles {
             match crate::descriptor::rtv_record(h) {
@@ -2636,7 +2717,7 @@ impl State {
                 ),
             }
         }
-        self.depth_view = crate::descriptor::dsv_record(depth);
+        self.depth_view = next_depth;
         if self.depth_view.is_some_and(|record| crate::resource::depth_and_unordered(record.resource)) {
             crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
         }
@@ -3731,9 +3812,16 @@ impl State {
         // frame.
         // shortcut: what the title writes into such buffers between lists
         // of one frame is seen a frame late.
-        static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+        static FRAME: AtomicU64 = AtomicU64::new(0);
+        static WHOLE_PASS: Mutex<()> = Mutex::new(());
         let frame = crate::frame::current();
-        if FRAME.swap(frame, Ordering::Relaxed) == frame {
+        if FRAME.load(Ordering::Acquire) >= frame.saturating_add(1) {
+            return Some(gpu);
+        }
+        // Serialize admitted passes through refresh so a later frame cannot
+        // overtake an earlier frame's copies.
+        let _pass = WHOLE_PASS.lock().unwrap_or_else(|e| e.into_inner());
+        if !admit_heap_pass_frame(&FRAME, frame) {
             return Some(gpu);
         }
         let started = std::time::Instant::now();
@@ -3914,17 +4002,7 @@ impl State {
                     }
                 }
             }
-            match (picks.slots.get(&index), now) {
-                (Some(was), Some(now)) if was.same(&now) => {}
-                (_, Some(now)) => {
-                    picks.take(index);
-                    picks.put(index, now);
-                }
-                (Some(_), None) => {
-                    picks.take(index);
-                }
-                (None, None) => {}
-            }
+            picks.update(index, now);
         }
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
@@ -3932,43 +4010,24 @@ impl State {
         use crate::host::Reuse;
         slots.reuse();
         picks.scratch_slots = slots;
-        let (cached, bytes) = picks.spans();
-        let mut spans = std::mem::take(&mut self.scratch.heap_spans);
-        spans.clear();
-        spans.extend_from_slice(cached);
+        let (spans, bytes) = picks.published_spans();
+        // Refresh can defer work on the list. Let heap destruction acquire
+        // KEPT_HEAP_PICKS independently of that work.
         drop(kept);
-        // Memory that is not write-watched is copied whole by every refresh.
-        // It was once refreshed only every 120 frames (unmapped pages read
-        // one by one cost 14 GB a frame in one run, before they were
-        // remembered): streamed geometry then drew from stale buffers, and
-        // the garbage ended runs (the card stopped answering 14-90 frames
-        // into the opening cutscene; with every frame it ran on). The pass
-        // costs some 30 ms a frame this way.
-        // Only this frame's refreshes matter (`EVERY` is 1): clear the map on
-        // each frame transition instead of keeping entries across frames.
-        static WHOLE: std::sync::Mutex<Option<(u64, crate::host::FastMap<usize, u64>)>> = std::sync::Mutex::new(None);
-        let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
-        let (seen_frame, whole) = whole.get_or_insert_with(|| (frame, Default::default()));
-        clear_whole_if_new_frame(seen_frame, whole, frame);
-        for (shadow, from, to) in &spans {
-            if shadow.unwatched() {
-                // By the copy's number: a copy made where one let go was
-                // (`shadow::let_go_idle`) has never been refreshed.
-                let key = shadow.id() as usize;
-                // At most one whole refresh of it a frame.
-                const EVERY: u64 = 1;
-                match whole.get(&key) {
-                    Some(&last) if frame < last + EVERY => continue,
-                    _ => {
-                        whole.insert(key, frame);
-                    }
-                }
+        // Memory that is not write-watched is copied whole by every refresh
+        // (and must be refreshed every frame so streamed geometry is never
+        // drawn from stale buffers). Each copy tracks its own monotonic
+        // last-refreshed frame stamp (`Shadow::whole_due`) so an unwatched
+        // copy is refreshed at most once per strictly newer frame without
+        // keeping a map of past copy IDs.
+        for (shadow, from, to) in spans.iter() {
+            if shadow.unwatched() && !shadow.whole_due(frame) {
+                continue;
             }
             shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
         }
+        drop(_pass);
         let span_count = spans.len() as u64;
-        spans.reuse();
-        self.scratch.heap_spans = spans;
         HEAP_PASS_VIEWS[0].fetch_add(slot_count, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(span_count, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
@@ -8141,13 +8200,6 @@ pub(crate) fn forget_heap(host_heap: usize) {
     drop(removed);
 }
 
-fn clear_whole_if_new_frame(seen_frame: &mut u64, whole: &mut crate::host::FastMap<usize, u64>, frame: u64) {
-    if *seen_frame != frame {
-        *seen_frame = frame;
-        whole.clear();
-    }
-}
-
 pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
@@ -8355,10 +8407,13 @@ mod fixed_state_tests {
 
 #[cfg(test)]
 mod heap_pick_cleanup_tests {
-    use super::{KEPT_HEAP_PICKS, Picks, clear_whole_if_new_frame, forget_heap};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::{KEPT_HEAP_PICKS, Picked, Picks, admit_heap_pass_frame, forget_heap};
 
     #[test]
-    fn forget_heap_evicts_destroyed_heap_picks_and_clears_whole_on_new_frame() {
+    fn forget_heap_evicts_destroyed_heap_picks() {
         let addr = 0xDEAD_BEEF_usize;
         {
             let mut lock = KEPT_HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
@@ -8368,17 +8423,42 @@ mod heap_pick_cleanup_tests {
         forget_heap(addr);
         let lock = KEPT_HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
         assert!(!lock.as_ref().is_some_and(|m| m.contains_key(&addr)));
+    }
 
-        let mut seen_frame = 24u64;
-        let mut whole = crate::host::FastMap::default();
-        for id in 0..300usize {
-            whole.insert(id, 24);
-        }
-        clear_whole_if_new_frame(&mut seen_frame, &mut whole, 24);
-        assert_eq!(whole.len(), 300);
-        clear_whole_if_new_frame(&mut seen_frame, &mut whole, 25);
-        assert_eq!(seen_frame, 25);
-        assert!(whole.is_empty());
+    #[test]
+    fn picks_published_spans_skip_rebuild_on_unchanged_and_interior_updates() {
+        let mut picks = Picks::<u32>::default();
+        let a = Arc::new(1u32);
+        let b = Arc::new(2u32);
+        picks.update(0, Some(Picked { copy: Some((a.clone(), 100, 500)), watch: (100, 500), entry: Some(10) }));
+        picks.update(1, Some(Picked { copy: Some((a.clone(), 200, 400)), watch: (200, 400), entry: Some(11) }));
+        picks.update(2, Some(Picked { copy: Some((b.clone(), 0, 64)), watch: (0, 64), entry: None }));
+
+        let (first, bytes) = picks.published_spans();
+        assert_eq!(bytes, 464);
+
+        // Identical update keeps the exact same Arc.
+        picks.update(0, Some(Picked { copy: Some((a.clone(), 100, 500)), watch: (100, 500), entry: Some(10) }));
+        assert!(Arc::ptr_eq(&first, &picks.published_spans().0));
+
+        // Interior change inside [100, 500) keeps the exact same Arc.
+        picks.update(1, Some(Picked { copy: Some((a.clone(), 250, 350)), watch: (250, 350), entry: Some(11) }));
+        assert!(Arc::ptr_eq(&first, &picks.published_spans().0));
+
+        // Expanding outer bound invalidates and rebuilds.
+        picks.update(1, Some(Picked { copy: Some((a.clone(), 50, 600)), watch: (50, 600), entry: Some(11) }));
+        let (next, next_bytes) = picks.published_spans();
+        assert!(!Arc::ptr_eq(&first, &next));
+        assert_eq!(next_bytes, 614);
+    }
+
+    #[test]
+    fn heap_pass_frame_gate_rejects_out_of_order_and_duplicate_frames() {
+        let gate = AtomicU64::new(0);
+        let frames = [0u64, 0, 11, 10, 11, 12];
+        let admitted: Vec<bool> = frames.iter().map(|&f| admit_heap_pass_frame(&gate, f)).collect();
+        assert_eq!(admitted, vec![true, false, true, false, false, true]);
+        assert_eq!(gate.load(Ordering::Relaxed), 13);
     }
 }
 

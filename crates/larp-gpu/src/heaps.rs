@@ -56,11 +56,11 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
-/// Default buffer heap size (`128 MiB`), tight size (`64 MiB`) for `Kind::Card`
-/// on `< 9 GiB` DXGI budgets to halve buffer-heap fragmentation and idle spare
-/// VRAM, and the largest buffer cut from a heap (`32 MiB`).
+/// Default buffer heap size (`128 MiB`), tight size (`32 MiB`, matching `MOST`)
+/// for `Kind::Card` on `< 9 GiB` DXGI budgets to minimize buffer-heap
+/// fragmentation and idle spare VRAM, and the largest buffer cut from a heap (`32 MiB`).
 const HEAP_LARGE: u64 = 128 << 20;
-const HEAP_TIGHT: u64 = 64 << 20;
+const HEAP_TIGHT: u64 = 32 << 20;
 const HEAP_TIGHT_UNDER: u64 = 9 << 30;
 const MOST: u64 = 32 << 20;
 
@@ -274,8 +274,11 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             len += n;
         }
         h.free.insert(at, len);
+        let tight_card_pressure = kind == Kind::Card as usize
+            && crate::cardmem::figures()
+                .is_some_and(|f| f.budget > 0 && f.budget < HEAP_TIGHT_UNDER && f.used > f.target());
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
+        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && (tight_card_pressure || other_empty()) {
             pool.heaps[heap].take()
         } else {
             None

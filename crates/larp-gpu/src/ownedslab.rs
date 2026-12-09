@@ -34,14 +34,61 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_TYPE_DEFAULT, ID3D12Heap,
 };
 
-/// The bytes of a heap.
+/// Default heap size (`16 MiB`) and tight-4K heap size (`4 MiB`) on `< 9 GiB`
+/// GPUs above 1440p (`> 4 MP`) for finer reclamation granularity and lower
+/// dead-hole retention.
 const HEAP: u64 = 16 << 20;
-/// The largest copy placed: one heap holds 16 of them at least.
+const HEAP_TIGHT_4K: u64 = 4 << 20;
+/// The largest copy placed: fits 4+ times in a tight heap and 16+ times in a default heap.
 const LARGEST: u64 = 1 << 20;
 /// A buffer's placement alignment.
 const ALIGN: u64 = 1 << 16;
-/// What the heaps kept may hold past twice the copies alive.
+/// What the heaps kept may hold past the growth multiple of copies alive.
 const SLACK: u64 = 64 << 20;
+const SLACK_TIGHT_4K: u64 = 16 << 20;
+const TIGHT_BUDGET_UNDER: u64 = 9 << 30;
+const TIGHT_HIGH_RES_PIXELS: u64 = 4_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SlabConfig {
+    heap: u64,
+    slack: u64,
+    mul_num: u64,
+    mul_den: u64,
+}
+
+const DEFAULT_CFG: SlabConfig = SlabConfig {
+    heap: HEAP,
+    slack: SLACK,
+    mul_num: 2,
+    mul_den: 1,
+};
+
+const TIGHT_4K_CFG: SlabConfig = SlabConfig {
+    heap: HEAP_TIGHT_4K,
+    slack: SLACK_TIGHT_4K,
+    mul_num: 4,
+    mul_den: 3,
+};
+
+fn choose_slab_config(budget: u64, output_pixels: u64) -> SlabConfig {
+    if budget > 0 && budget < TIGHT_BUDGET_UNDER && output_pixels > TIGHT_HIGH_RES_PIXELS {
+        TIGHT_4K_CFG
+    } else {
+        DEFAULT_CFG
+    }
+}
+
+fn current_slab_config() -> SlabConfig {
+    let budget = crate::cardmem::figures().map_or(0, |f| f.budget);
+    let pixels = crate::pager::resolved_output_pixels();
+    choose_slab_config(budget, pixels)
+}
+
+/// Live copy bytes and kept slab heap bytes, for `LARP_VRAM_BREAKDOWN` telemetry.
+pub(crate) fn stats() -> (u64, u64) {
+    (COUNTS.live.load(Relaxed), COUNTS.kept.load(Relaxed))
+}
 
 /// The bytes of copies placed and alive, and of the heaps that hold them
 /// (with the one placed in now).
@@ -60,11 +107,12 @@ static COUNTS: Counts = Counts {
 /// and the heap's turn as the one placed in are over.
 struct Book {
     counts: &'static Counts,
+    bytes: u64,
 }
 
 impl Drop for Book {
     fn drop(&mut self) {
-        self.counts.kept.fetch_sub(HEAP, Relaxed);
+        self.counts.kept.fetch_sub(self.bytes, Relaxed);
     }
 }
 
@@ -84,25 +132,26 @@ impl Drop for Placed {
 /// Where in a heap whose next free offset is `next` a buffer of `size`
 /// bytes goes (the offset, and the next free one after it); `None` if it
 /// does not fit.
-fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
+fn fit(next: u64, size: u64, heap: u64) -> Option<(u64, u64)> {
     let at = next.checked_next_multiple_of(ALIGN)?;
     let end = at.checked_add(size.checked_next_multiple_of(ALIGN)?)?;
-    (end <= HEAP).then_some((at, end))
+    (end <= heap).then_some((at, end))
 }
 
 /// Whether one more heap may be made for a copy of `size` bytes, with
 /// `live` bytes of copies alive and `kept` bytes of heaps kept.
-fn may_grow(live: u64, kept: u64, size: u64) -> bool {
-    kept.saturating_add(HEAP)
-        <= live
-            .saturating_add(size)
-            .saturating_mul(2)
-            .saturating_add(SLACK)
+fn may_grow(live: u64, kept: u64, size: u64, cfg: SlabConfig) -> bool {
+    let scaled = live
+        .saturating_add(size)
+        .saturating_mul(cfg.mul_num)
+        / cfg.mul_den;
+    kept.saturating_add(cfg.heap) <= scaled.saturating_add(cfg.slack)
 }
 
 /// The heap placed in now, and its next free offset.
 struct Now<H> {
     heap: H,
+    size: u64,
     next: u64,
     book: Arc<Book>,
 }
@@ -118,14 +167,19 @@ impl<H: Clone> Slabs<H> {
     /// A heap and an offset in it, never placed before, for a buffer of
     /// `size` bytes, made by `make` if the last does not hold it; `None`
     /// for a copy to commit on its own.
-    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
+    fn place_with(
+        &mut self,
+        size: u64,
+        cfg: SlabConfig,
+        make: impl FnOnce(u64) -> Option<H>,
+    ) -> Option<(H, u64, Placed)> {
         if size == 0 || size > LARGEST {
             return None;
         }
         let bytes = size.next_multiple_of(ALIGN);
         let counts = self.counts;
         if let Some(n) = self.now.as_mut()
-            && let Some((at, end)) = fit(n.next, bytes)
+            && let Some((at, end)) = fit(n.next, bytes, n.size)
         {
             n.next = end;
             counts.live.fetch_add(bytes, Relaxed);
@@ -137,13 +191,16 @@ impl<H: Clone> Slabs<H> {
         }
         // The last heap is let go here: the copies in it hold it.
         self.now = None;
-        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
+        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes, cfg) {
             return None;
         }
-        let heap = make()?;
-        counts.kept.fetch_add(HEAP, Relaxed);
-        let book = Arc::new(Book { counts });
-        let (at, end) = fit(0, bytes)?;
+        let heap = make(cfg.heap)?;
+        counts.kept.fetch_add(cfg.heap, Relaxed);
+        let book = Arc::new(Book {
+            counts,
+            bytes: cfg.heap,
+        });
+        let (at, end) = fit(0, bytes, cfg.heap)?;
         counts.live.fetch_add(bytes, Relaxed);
         let placed = Placed {
             book: book.clone(),
@@ -151,10 +208,16 @@ impl<H: Clone> Slabs<H> {
         };
         self.now = Some(Now {
             heap: heap.clone(),
+            size: cfg.heap,
             next: end,
             book,
         });
         Some((heap, at, placed))
+    }
+
+    #[cfg(test)]
+    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
+        self.place_with(size, DEFAULT_CFG, |_| make())
     }
 }
 
@@ -167,16 +230,17 @@ static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
 /// `size` bytes, and the place to keep with the copy; `None` for a copy to
 /// commit on its own.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
+    let cfg = current_slab_config();
     SLABS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .place(size, make)
+        .place_with(size, cfg, make)
 }
 
-fn make() -> Option<ID3D12Heap> {
+fn make(heap_bytes: u64) -> Option<ID3D12Heap> {
     let host = crate::host::host()?;
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: heap_bytes,
         Properties: D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
@@ -197,8 +261,9 @@ fn make() -> Option<ID3D12Heap> {
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
     crate::host::name(&heap, || "host copies of memory the GPU owns".to_owned());
     tracing::debug!(
+        heap_mb = heap_bytes >> 20,
         live_mb = COUNTS.live.load(Relaxed) >> 20,
-        kept_mb = (COUNTS.kept.load(Relaxed) + HEAP) >> 20,
+        kept_mb = (COUNTS.kept.load(Relaxed) + heap_bytes) >> 20,
         "host copies: a heap made for copies of memory the GPU owns"
     );
     Some(heap)
@@ -214,23 +279,33 @@ mod tests {
 
     #[test]
     fn copies_are_placed_one_after_another_on_64_kib() {
-        assert_eq!(fit(0, 1), Some((0, ALIGN)));
-        assert_eq!(fit(ALIGN, 3 * ALIGN), Some((ALIGN, 4 * ALIGN)));
-        assert_eq!(fit(ALIGN + 1, ALIGN), Some((2 * ALIGN, 3 * ALIGN)));
+        assert_eq!(fit(0, 1, HEAP), Some((0, ALIGN)));
+        assert_eq!(fit(ALIGN, 3 * ALIGN, HEAP), Some((ALIGN, 4 * ALIGN)));
+        assert_eq!(fit(ALIGN + 1, ALIGN, HEAP), Some((2 * ALIGN, 3 * ALIGN)));
     }
 
     #[test]
     fn a_copy_that_does_not_fit_asks_for_a_new_heap() {
-        assert_eq!(fit(HEAP - ALIGN, ALIGN), Some((HEAP - ALIGN, HEAP)));
-        assert_eq!(fit(HEAP - ALIGN, ALIGN + 1), None);
-        assert_eq!(fit(HEAP, 1), None);
-        assert_eq!(fit(u64::MAX - 1, ALIGN), None);
+        assert_eq!(fit(HEAP - ALIGN, ALIGN, HEAP), Some((HEAP - ALIGN, HEAP)));
+        assert_eq!(fit(HEAP - ALIGN, ALIGN + 1, HEAP), None);
+        assert_eq!(fit(HEAP, 1, HEAP), None);
+        assert_eq!(fit(u64::MAX - 1, ALIGN, HEAP), None);
     }
 
     #[test]
     fn the_largest_copy_fits_a_fresh_heap_many_times() {
         const { assert!(LARGEST <= HEAP / 16) };
-        assert_eq!(fit(0, LARGEST), Some((0, LARGEST)));
+        const { assert!(LARGEST <= HEAP_TIGHT_4K / 4) };
+        assert_eq!(fit(0, LARGEST, HEAP), Some((0, LARGEST)));
+        assert_eq!(fit(0, LARGEST, HEAP_TIGHT_4K), Some((0, LARGEST)));
+    }
+
+    #[test]
+    fn tight_4k_slab_config_only_applies_to_under_9gib_above_1440p() {
+        assert_eq!(choose_slab_config(7 << 30, 3840 * 2160), TIGHT_4K_CFG);
+        assert_eq!(choose_slab_config(7 << 30, 1920 * 1080), DEFAULT_CFG);
+        assert_eq!(choose_slab_config(12 << 30, 3840 * 2160), DEFAULT_CFG);
+        assert_eq!(choose_slab_config(16 << 30, 3840 * 2160), DEFAULT_CFG);
     }
 
     #[test]

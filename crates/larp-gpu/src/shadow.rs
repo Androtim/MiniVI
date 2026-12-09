@@ -98,6 +98,10 @@ pub(crate) struct Shadow {
     /// A number no other copy has had. Its address is no name for a copy:
     /// one let go and another made may share it.
     id: u64,
+    /// Frame stamp (`frame + 1`) when an unwatched copy was last refreshed
+    /// whole by `draw::State::heap_buffers`; `0` means never refreshed
+    /// ([`Shadow::whole_due`], [`advance_whole_stamp`]).
+    whole_at: AtomicU64,
     /// With [`cards`], for a big title buffer: `buffer` is in the card's
     /// own memory, and this is the rest of the copy.
     card: Option<Card>,
@@ -232,6 +236,23 @@ const CARD_LEAST: u64 = 1 << 20;
 /// The most bytes of copies in the card's memory (their "before" twins not
 /// counted: a copy shaders write takes its size twice).
 const CARD_MOST: u64 = 1024 << 20;
+const CARD_MOST_4K_TIGHT: u64 = 64 << 20;
+const WINDOW_MAPPED_MOST_4K_TIGHT: u64 = 0;
+const COPY_TIGHT_UNDER: u64 = 9 << 30;
+const COPY_4K_PIXELS: u64 = 4_000_000;
+
+fn is_tight_4k_card() -> bool {
+    crate::pager::resolved_output_pixels() > COPY_4K_PIXELS
+        && crate::cardmem::figures().is_some_and(|f| f.budget > 0 && f.budget < COPY_TIGHT_UNDER)
+}
+
+fn effective_card_most() -> u64 {
+    if is_tight_4k_card() { CARD_MOST_4K_TIGHT } else { CARD_MOST }
+}
+
+fn effective_window_mapped_most() -> u64 {
+    if is_tight_4k_card() { WINDOW_MAPPED_MOST_4K_TIGHT } else { WINDOW_MAPPED_MOST }
+}
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -257,6 +278,15 @@ pub(crate) fn card_stats() -> [u64; 10] {
     out
 }
 
+/// Live card-copy, hash-twin, and mapped-window bytes for `LARP_VRAM_BREAKDOWN`.
+pub(crate) fn card_copy_stats() -> [u64; 3] {
+    [
+        CARD_BYTES[0].load(Ordering::Relaxed),
+        CARD_BYTES[1].load(Ordering::Relaxed),
+        MAPPED[0].load(Ordering::Relaxed),
+    ]
+}
+
 /// The bytes of the hashes kept on the card for a copy of `size` bytes: 16
 /// for each 64 KiB piece (a copy that does not start on a piece boundary
 /// has one piece more).
@@ -269,7 +299,7 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, CARD_MOST);
+    let (least, most) = (CARD_LEAST, effective_card_most());
     if size < least || size >= 1 << 30 {
         return None;
     }
@@ -383,8 +413,13 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 /// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
+    let limit = effective_window_mapped_most();
+    if limit == 0 {
+        MAPPED[2].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
     let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
+    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > limit {
         if room {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         }
@@ -1985,7 +2020,14 @@ impl Shadow {
         self.watched.load(Ordering::Relaxed) == NOT_WATCHED
     }
 
+    /// Whether this unwatched copy is due for its once-per-frame whole refresh
+    /// at `frame`, atomically advancing its monotonic stamp when admitted.
+    pub(crate) fn whole_due(&self, frame: u64) -> bool {
+        advance_whole_stamp(&self.whole_at, frame)
+    }
+
     /// The copy's own number (see the field).
+    #[allow(dead_code)]
     pub(crate) fn id(&self) -> u64 {
         self.id
     }
@@ -2158,6 +2200,7 @@ impl Shadow {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 NEXT.fetch_add(1, Ordering::Relaxed)
             },
+            whole_at: AtomicU64::new(0),
             card: None,
             seen: AtomicU64::new(u64::MAX),
             window: false,
@@ -5323,10 +5366,35 @@ mod window_reach_tests {
     }
 }
 
+/// Advances a monotonic frame gate where `0` means never run and `frame + 1`
+/// stamps `frame`, admitting only strictly newer frames even under
+/// out-of-order concurrent arrivals (e.g. `11, 10, 11`).
+fn advance_whole_stamp(whole_at: &AtomicU64, frame: u64) -> bool {
+    let stamp = frame.saturating_add(1);
+    whole_at.fetch_max(stamp, Ordering::Relaxed) < stamp
+}
+
 #[cfg(test)]
 mod leak_bound_tests {
-    use super::trim_snapshot_pool;
+    use super::{advance_whole_stamp, trim_snapshot_pool};
     use crate::watch::PAGE;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn whole_due_admits_frame_zero_and_rejects_stale_or_duplicate_frames() {
+        let whole_at = AtomicU64::new(0);
+        let frames = [0u64, 0, 11, 10, 11, 12];
+        let admitted: Vec<bool> = frames.iter().map(|&f| advance_whole_stamp(&whole_at, f)).collect();
+        assert_eq!(admitted, vec![true, false, true, false, false, true]);
+        assert_eq!(whole_at.load(Ordering::Relaxed), 13);
+
+        assert!(advance_whole_stamp(&whole_at, u64::MAX - 2));
+        assert_eq!(whole_at.load(Ordering::Relaxed), u64::MAX - 1);
+        assert!(advance_whole_stamp(&whole_at, u64::MAX - 1));
+        assert_eq!(whole_at.load(Ordering::Relaxed), u64::MAX);
+        assert!(!advance_whole_stamp(&whole_at, u64::MAX));
+        assert!(!advance_whole_stamp(&whole_at, 0));
+    }
 
     #[test]
     fn snapshot_pool_trims_to_budget_when_idle_or_pressured() {

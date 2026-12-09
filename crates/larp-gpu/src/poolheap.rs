@@ -382,31 +382,12 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             }
         }
     }
-    // Largest first, each at the lowest offset (0, or the end of one
-    // placed) where everything placed that it would overlap shares a page
-    // with it.
-    let mut order: Vec<usize> = (0..ones.len()).collect();
-    order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
     let heaps_n = if one_heap { 1 } else { 3 };
-    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
-    let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
-    let mut offsets = vec![0u64; ones.len()];
-    for &i in &order {
-        let one = &ones[i];
-        let there = &mut placed[one.heap];
-        let at = ends[one.heap]
-            .iter()
-            .map(|&end| end.next_multiple_of(one.alignment))
-            .find(|&at| there.iter().all(|&(from, to, j)| to <= at || from >= at + one.size || shares[i][j]))
-            .unwrap_or(0);
-        offsets[i] = at;
-        there.push((at, at + one.size, i));
-        let end = at + one.size;
-        let ends = &mut ends[one.heap];
-        if let Err(spot) = ends.binary_search(&end) {
-            ends.insert(spot, end);
-        }
-    }
+    let items: Vec<(u64, u64, usize, usize)> = ones
+        .iter()
+        .map(|o| (o.size, o.alignment, o.heap, o.address))
+        .collect();
+    let (offsets, placed, baseline_held) = pack_alias_heaps(&items, &shares, heaps_n);
     let flags: [D3D12_HEAP_FLAGS; 3] = if one_heap {
         [D3D12_HEAP_FLAG_NONE; 3]
     } else {
@@ -449,9 +430,11 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     LAST[0].store(ones.len() as u64, Relaxed);
     LAST[1].store(own, Relaxed);
     LAST[2].store(held, Relaxed);
-    tracing::debug!(
+    let saved_mb = baseline_held.saturating_sub(held) >> 20;
+    let msg = format!(
         "alias pool: {:#x}+{:#x} laid out on the host: {} members of {} with pages under them, {} MB with memory of its \
-         own each, {} MB in {} heap(s), members overlapping only where the title has them share a page",
+         own each, {} MB in {} heap(s) (greedy baseline {} MB, saved {} MB), members overlapping only where the title \
+         has them share a page",
         range.0,
         range.1 - range.0,
         ones.len(),
@@ -459,13 +442,183 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         own >> 20,
         held >> 20,
         heaps.len(),
+        baseline_held >> 20,
+        saved_mb,
     );
+    if crate::hostmem::breakdown_info() || saved_mb > 0 {
+        tracing::info!("{msg}");
+    } else {
+        tracing::debug!("{msg}");
+    }
     let places = ones
         .iter()
         .enumerate()
         .map(|(i, o)| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc }))
         .collect();
     Ok(Layout { range, placement, heaps, places })
+}
+
+/// Evaluates one deterministic placement `(order, max_overlap_fit)` for
+/// `items = [(size, alignment, heap, tie_key)]` under the strict overlap rule
+/// (`i` and `j` may overlap iff `shares[i][j]`), returning `(offsets, placed, total_heap_bytes)`.
+fn pack_one_order(
+    items: &[(u64, u64, usize, usize)],
+    shares: &[Vec<bool>],
+    heaps_n: usize,
+    order: &[usize],
+    max_overlap_fit: bool,
+) -> (Vec<u64>, Vec<Vec<(u64, u64, usize)>>, u64) {
+    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
+    let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
+    let mut heap_top: Vec<u64> = vec![0; heaps_n];
+    let mut offsets = vec![0u64; items.len()];
+    for &i in order {
+        let (size, alignment, heap, _) = items[i];
+        let there = &mut placed[heap];
+        let cur_top = heap_top[heap];
+        let at = if !max_overlap_fit {
+            ends[heap]
+                .iter()
+                .map(|&end| end.next_multiple_of(alignment))
+                .find(|&at| there.iter().all(|&(from, to, j)| to <= at || from >= at + size || shares[i][j]))
+                .unwrap_or(0)
+        } else {
+            // Prefer valid placements that keep the heap top minimal and maximize
+            // shared-byte overlap with already-placed partners so non-sharing space
+            // remains available for later items.
+            let mut best: Option<(u64, u64, u64)> = None; // (new_top, Reverse-scored overlap, at)
+            let mut last_at = u64::MAX;
+            for &end in &ends[heap] {
+                let at = end.next_multiple_of(alignment);
+                if at == last_at {
+                    continue;
+                }
+                last_at = at;
+                let end_at = at + size;
+                let mut valid = true;
+                let mut overlap = 0u64;
+                for &(from, to, j) in there.iter() {
+                    if to <= at || from >= end_at {
+                        continue;
+                    }
+                    if !shares[i][j] {
+                        valid = false;
+                        break;
+                    }
+                    overlap += to.min(end_at) - from.max(at);
+                }
+                if !valid {
+                    continue;
+                }
+                let new_top = cur_top.max(end_at);
+                let better = match best {
+                    None => true,
+                    Some((b_top, b_ov, b_at)) => {
+                        new_top < b_top
+                            || (new_top == b_top && (overlap > b_ov || (overlap == b_ov && at < b_at)))
+                    }
+                };
+                if better {
+                    best = Some((new_top, overlap, at));
+                }
+            }
+            best.map_or(0, |(_, _, at)| at)
+        };
+        offsets[i] = at;
+        let end = at + size;
+        there.push((at, end, i));
+        heap_top[heap] = heap_top[heap].max(end);
+        let ends = &mut ends[heap];
+        if let Err(spot) = ends.binary_search(&end) {
+            ends.insert(spot, end);
+        }
+    }
+    let total_bytes: u64 = placed
+        .iter()
+        .map(|there| {
+            let top = there
+                .iter()
+                .map(|p| p.1)
+                .max()
+                .unwrap_or(0)
+                .max(PAGE as u64)
+                .next_multiple_of(PAGE as u64);
+            let align = there
+                .iter()
+                .map(|p| items[p.2].1)
+                .max()
+                .unwrap_or(PAGE as u64);
+            top.next_multiple_of(align)
+        })
+        .sum();
+    (offsets, placed, total_bytes)
+}
+
+/// Packs alias-pool members across several fast deterministic orderings and
+/// overlap-fit heuristics, returning the smallest valid layout alongside the
+/// original greedy baseline's total byte size.
+fn pack_alias_heaps(
+    items: &[(u64, u64, usize, usize)],
+    shares: &[Vec<bool>],
+    heaps_n: usize,
+) -> (Vec<u64>, Vec<Vec<(u64, u64, usize)>>, u64) {
+    let n = items.len();
+    let mut size_order: Vec<usize> = (0..n).collect();
+    size_order.sort_by_key(|&i| (std::cmp::Reverse(items[i].0), items[i].3));
+
+    let baseline = pack_one_order(items, shares, heaps_n, &size_order, false);
+    let baseline_bytes = baseline.2;
+    if n <= 2 {
+        return (baseline.0, baseline.1, baseline_bytes);
+    }
+
+    let mut conflict_weight = vec![0u64; n];
+    let mut conflict_degree = vec![0u64; n];
+    let mut sharing_degree = vec![0usize; n];
+    for i in 0..n {
+        let mut cw = 0u64;
+        let mut cd = 0u64;
+        let mut sd = 0usize;
+        for j in 0..n {
+            if i == j || items[i].2 != items[j].2 {
+                continue;
+            }
+            if shares[i][j] {
+                sd += 1;
+            } else {
+                cw = cw.saturating_add(items[j].0);
+                cd += 1;
+            }
+        }
+        conflict_weight[i] = cw;
+        conflict_degree[i] = cd;
+        sharing_degree[i] = sd;
+    }
+
+    let mut cw_order: Vec<usize> = (0..n).collect();
+    cw_order.sort_by_key(|&i| (std::cmp::Reverse(conflict_weight[i]), std::cmp::Reverse(items[i].0), items[i].3));
+
+    let mut pinned_order: Vec<usize> = (0..n).collect();
+    pinned_order.sort_by_key(|&i| (sharing_degree[i], std::cmp::Reverse(items[i].0), items[i].3));
+
+    let mut prod_order: Vec<usize> = (0..n).collect();
+    prod_order.sort_by_key(|&i| (std::cmp::Reverse(items[i].0.saturating_mul(conflict_degree[i] + 1)), items[i].3));
+
+    let mut best = baseline;
+    for (order, max_ov) in [
+        (&size_order, true),
+        (&cw_order, false),
+        (&cw_order, true),
+        (&pinned_order, false),
+        (&pinned_order, true),
+        (&prod_order, true),
+    ] {
+        let cand = pack_one_order(items, shares, heaps_n, order, max_ov);
+        if cand.2 < best.2 {
+            best = cand;
+        }
+    }
+    (best.0, best.1, baseline_bytes)
 }
 
 /// The size and alignment of a texture of `desc` made castable to `casts`,
@@ -522,4 +675,42 @@ pub(crate) fn report() {
         c[BUSY],
         c[NO_HEAP],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PAGE, pack_alias_heaps};
+
+    #[test]
+    fn multi_order_packer_respects_sharing_alignment_and_beats_or_matches_greedy() {
+        let m = PAGE as u64;
+        // Item 0 (4 pages) shares with 1 (3 pages) and 2 (3 pages); 1 and 2 do NOT share.
+        // Item 3 (3 pages) shares ONLY with 1; item 4 (3 pages) shares ONLY with 2.
+        // Greedy largest-first places 0 at 0, then 1 at 0 (overlaps 0), then 2 at 3*m (overlaps 0),
+        // then 3 at 0 (overlaps 0? no -> pushed past 2 to 6*m!). Reordering or max-overlap packs tighter.
+        let items = vec![
+            (4 * m, m, 0, 0x1000),
+            (3 * m, m, 0, 0x2000),
+            (3 * m, m, 0, 0x3000),
+            (3 * m, m, 0, 0x4000),
+            (3 * m, m, 0, 0x5000),
+        ];
+        let mut shares = vec![vec![false; 5]; 5];
+        for (a, b) in [(0, 1), (0, 2), (1, 3), (2, 4), (3, 4)] {
+            shares[a][b] = true;
+            shares[b][a] = true;
+        }
+        let (offsets, placed, baseline) = pack_alias_heaps(&items, &shares, 1);
+        let packed_top = placed[0].iter().map(|p| p.1).max().unwrap_or(0);
+        assert!(packed_top <= baseline, "packed {packed_top} exceeded baseline {baseline}");
+        for &(a_from, a_to, i) in &placed[0] {
+            assert_eq!(offsets[i], a_from);
+            assert_eq!(a_from % items[i].1, 0);
+            for &(b_from, b_to, j) in &placed[0] {
+                if i != j && a_from < b_to && b_from < a_to {
+                    assert!(shares[i][j], "non-sharing items {i} and {j} overlapped");
+                }
+            }
+        }
+    }
 }

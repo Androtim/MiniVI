@@ -336,7 +336,7 @@ fn env_hw_rt_enabled() -> bool {
         != Some("0")
 }
 
-fn resolved_output_pixels() -> u64 {
+pub(crate) fn resolved_output_pixels() -> u64 {
     ["LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE", "LARP_RESOLUTION"]
         .into_iter()
         .find_map(|key| {

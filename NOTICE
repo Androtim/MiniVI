@@ -805,6 +805,31 @@ Upstream Foundations & Attributions
         within-packet XMA frame index via `PacketCursor` for O(1) sequential
         reads (`crates/larp-formats/src/xma.rs`, `crates/larp-hle/src/modules/audio.rs`).
 
+37. larpalpatin/LarpCeption (`009337a`, `dc1fbbe`, `10aa4f2`) & gamingwithhomie/larp (PR #4014, #4178, #3986, #4477)
+    - License: GPL-3.0-or-later
+    - Repositories:
+      * https://github.com/larpalpatin/LarpCeption
+      * https://github.com/gamingwithhomie/larp
+    - Contributions (`exp/moonshot-v2` non-destructive VRAM, RT, streaming & CPU wins):
+      * `larpalpatin/LarpCeption@009337a` (Lowtide): Best-fit D3D12MA texture
+        heap packing (`LARP_TEXHEAP_FIT`, `ALLOCATION_FLAG_STRATEGY_MIN_MEMORY`)
+        in `crates/larp-gpu/d3d12ma/shim.cpp` and normal-priority `larp-reaper`
+        in `crates/larp-gpu/src/host.rs`.
+      * `larpalpatin/LarpCeption@dc1fbbe`: Device-local VRAM `Ready::counts`
+        (`u252`) in release builds (`crates/larp-gpu/src/rt.rs`) and AVX2
+        `larp_read_in_place_avx2` VEH-guarded memory copy (`crates/larp-gpu/src/safecopy.rs`).
+      * `gamingwithhomie/larp` PR #4014 (`vanya890`): Preserve all 4 DirectStorage
+        priority classes including real-time (`crates/larp-hle/src/modules/dstorage.rs`).
+      * `gamingwithhomie/larp` PR #4477 (`ExzoTikStyle`): Native `WaitOnAddress` /
+        `WakeByAddressAll` title fence-wait detour (`+0x4FB0AD0`, `LARP_OPT_FENCE_WAIT`)
+        replacing the title's busy-wait `Sleep(0)` spin (`crates/larp-gpu/src/fence.rs`,
+        `crates/larp-gpu/src/perf_flags.rs`, `crates/larp-game/src/hooks.rs`,
+        `apps/larp/src/hooks.rs`, `apps/larp/src/run.rs`).
+      * `gamingwithhomie/larp` PR #4178 (`ExzoTikStyle`): Published `Arc` span
+        snapshot, incremental `Span::{min_from, max_to}` bounds, `Picks::update`,
+        lock-free per-shadow `Shadow::whole_due`, and monotonic `heap_buffers`
+        frame gate (`crates/larp-gpu/src/draw.rs`, `crates/larp-gpu/src/shadow.rs`).
+
 Third-Party Code Included in Source Tree
 ----------------------------------------
 

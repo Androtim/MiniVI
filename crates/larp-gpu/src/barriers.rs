@@ -889,7 +889,15 @@ impl Read {
     /// says to the list and to the texture's twin.
     fn texture(&mut self, r: &TextureRecord) {
         use windows::core::Interface;
-        let (at, raw, depth_unordered, twin) = if let Some((cached, at, raw, du, ref twin)) = self.last_tex
+        let unordered = |layout| {
+            matches!(
+                layout,
+                LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS
+            )
+        };
+        let [from, to] = r.layout;
+        let needs_twin = unordered(from) || unordered(to);
+        let (at, raw, depth_unordered, mut twin) = if let Some((cached, at, raw, du, ref twin)) = self.last_tex
             && cached == r.resource
         {
             (at, raw, du, twin.clone())
@@ -917,6 +925,12 @@ impl Read {
             self.last_tex = Some((r.resource, at, raw, depth_unordered, twin.clone()));
             (at, raw, depth_unordered, twin)
         };
+        if depth_unordered && needs_twin && twin.is_none() {
+            twin = crate::resource::twin_for(r.resource as crate::object::This, true);
+            if let Some((_, _, _, _, ref mut cached_twin)) = self.last_tex {
+                *cached_twin = twin.clone();
+            }
+        }
         let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
         if let Some(twin) = twin {
             // The shaders' unordered access is the twin's, a texture the
@@ -924,8 +938,6 @@ impl Read {
             // barrier, which orders the twin's writes and reads as the
             // entry orders the depth texture's.
             self.take(Global { sync: r.sync, access: r.access });
-            let unordered = |layout| matches!(layout, LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS);
-            let [from, to] = r.layout;
             if unordered(to) && !unordered(from) && from != LAYOUT_UNDEFINED {
                 self.twins.push((true, at, twin, r.sub));
             } else if unordered(from) && !unordered(to) && to != LAYOUT_UNDEFINED {

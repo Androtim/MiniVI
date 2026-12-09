@@ -77,18 +77,35 @@ pub(crate) const BLOCK_LARGE: u64 = 64 << 20;
 /// Tighter heap size (`32 MiB`) used when live DXGI budget is `< 9 GiB` to
 /// cut empty heap fragmentation nearly in half without visual loss.
 pub(crate) const BLOCK_TIGHT: u64 = 32 << 20;
+/// Ultra-tight heap size (`8 MiB`) used when live DXGI budget is `< 9 GiB`
+/// at `> 4 MP` (`4K`) to slash stranded D3D12MA free-block slack (~306 MiB -> ~150 MiB)
+/// and halve safety-spare heap overhead without lowering stream-budget or touching
+/// 1080p / >= 9 GiB GPUs.
+pub(crate) const BLOCK_TIGHT_4K: u64 = 8 << 20;
 const BLOCK_TIGHT_UNDER: u64 = 9 << 30;
+const BLOCK_4K_PIXELS: u64 = 4_000_000;
 
 static BLOCK_SIZE: OnceLock<u64> = OnceLock::new();
 
-/// Chooses the pool heap block size (`32 MiB` when `0 < budget < 9 GiB`,
-/// otherwise `64 MiB`).
-pub(crate) fn choose_block_size(budget: u64) -> u64 {
+/// Chooses the pool heap block size (`8 MiB` when `0 < budget < 9 GiB` at `> 4 MP`,
+/// `32 MiB` when `0 < budget < 9 GiB`, otherwise `64 MiB`).
+pub(crate) fn choose_block_size_for_res(budget: u64, pixels: u64) -> u64 {
     if budget > 0 && budget < BLOCK_TIGHT_UNDER {
-        BLOCK_TIGHT
+        if pixels > BLOCK_4K_PIXELS {
+            BLOCK_TIGHT_4K
+        } else {
+            BLOCK_TIGHT
+        }
     } else {
         BLOCK_LARGE
     }
+}
+
+/// Chooses the pool heap block size (`32 MiB` when `0 < budget < 9 GiB`,
+/// otherwise `64 MiB`).
+#[cfg(test)]
+pub(crate) fn choose_block_size(budget: u64) -> u64 {
+    choose_block_size_for_res(budget, 0)
 }
 
 /// Active pool heap block size, initialized once from live DXGI budget when
@@ -162,7 +179,8 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     }
     let block = *BLOCK_SIZE.get_or_init(|| {
         let budget = crate::cardmem::figures().map_or(0, |f| f.budget);
-        choose_block_size(budget)
+        let pixels = crate::pager::resolved_output_pixels();
+        choose_block_size_for_res(budget, pixels)
     });
     ALLOCATOR
         .get_or_init(|| {
@@ -302,7 +320,7 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::{BLOCK_LARGE, BLOCK_TIGHT, MAX_SHED_PER_TICK, SpareState, choose_block_size};
+    use super::{BLOCK_LARGE, BLOCK_TIGHT, BLOCK_TIGHT_4K, MAX_SHED_PER_TICK, SpareState, choose_block_size, choose_block_size_for_res};
 
     #[test]
     fn choose_block_size_uses_32mib_under_9gib_and_64mib_otherwise() {
@@ -314,6 +332,9 @@ mod tests {
         assert_eq!(choose_block_size(9 * GIB), BLOCK_LARGE);
         assert_eq!(choose_block_size(12 * GIB), BLOCK_LARGE);
         assert_eq!(choose_block_size(16 * GIB), BLOCK_LARGE);
+        assert_eq!(choose_block_size_for_res(8 * GIB, 3840 * 2160), BLOCK_TIGHT_4K);
+        assert_eq!(choose_block_size_for_res(8 * GIB, 1920 * 1080), BLOCK_TIGHT);
+        assert_eq!(choose_block_size_for_res(12 * GIB, 3840 * 2160), BLOCK_LARGE);
     }
 
     struct MockPools {

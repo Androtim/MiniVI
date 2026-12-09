@@ -1691,13 +1691,8 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
         std::thread::Builder::new()
             .name("larp-reaper".into())
             .spawn(move || {
-                #[cfg(windows)]
-                unsafe {
-                    use windows::Win32::System::Threading::{
-                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-                    };
-                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                }
+                // Normal priority: at BELOW_NORMAL the reaper can starve under heavy
+                // subrender worker load, filling its bounded queue and delaying VRAM/COM drops.
                 while let Ok((bytes, batch)) = rx.recv() {
                     drop(batch);
                     if bytes != 0 {
@@ -3657,7 +3652,7 @@ fn record_twin_copy(
     // plane since shaders last wrote the twin. In the title
     // nothing writes that plane but the twin's pass (its 192 draws against
     // it only test), so the twin lacks nothing. Counted.
-    if colour && twin.plane.is_some() {
+    if colour && twin.plane_if_made().is_some() {
         crate::resource::PLANES[1].fetch_add(1, Ordering::Relaxed);
     }
     let subresource = |texture: &ID3D12Resource, index: u32| D3D12_TEXTURE_COPY_LOCATION {
@@ -3993,11 +3988,50 @@ const SPARE_MOST: u64 = 128 << 20;
 /// Scratch chunks made in the card's memory, and their bytes.
 pub(crate) static SCRATCH_ON_CARD: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Budget threshold (`9 GiB`) under which `Pool::Bind` scratch avoids sitting
+/// idle in ReBAR/GPU_UPLOAD VRAM when VRAM headroom is tight.
+const SCRATCH_TIGHT_UNDER: u64 = 9 << 30;
+const SCRATCH_SPARE_TIGHT: u64 = 32 << 20;
+const SCRATCH_SPARE_PRESSURE: u64 = 16 << 20;
+const SCRATCH_CARD_HEADROOM: u64 = 512 << 20;
+
+fn scratch_spare_cap() -> u64 {
+    let ram_cap = match available_physical_ram() {
+        Some(avail) if avail < (2 << 30) => 0,
+        Some(avail) if avail < (4 << 30) => 32 << 20,
+        _ => SPARE_MOST,
+    };
+    let vram_cap = match crate::cardmem::figures() {
+        Some(f) if f.budget > 0 && f.budget < SCRATCH_TIGHT_UNDER => {
+            if f.used > f.budget {
+                0
+            } else if f.used > f.target() {
+                SCRATCH_SPARE_PRESSURE
+            } else {
+                SCRATCH_SPARE_TIGHT
+            }
+        }
+        _ => SPARE_MOST,
+    };
+    ram_cap.min(vram_cap)
+}
+
+fn scratch_allow_card_vram() -> bool {
+    match crate::cardmem::figures() {
+        Some(f) if f.budget > 0 && f.budget < SCRATCH_TIGHT_UNDER => {
+            f.used.saturating_add(SCRATCH_CARD_HEADROOM) <= f.target()
+        }
+        _ => true,
+    }
+}
+
 /// A buffer of `size` bytes for scratch memory: in the card's memory
-/// ([`SCRATCH_ON_CARD`]) if the host can, else upload memory.
+/// ([`SCRATCH_ON_CARD`]) if the host can and VRAM headroom permits, else upload memory.
 #[track_caller]
 fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8, bool)> {
-    if let Some((buffer, data)) = host.card_mapped_buffer(Pool::Bind, size) {
+    if scratch_allow_card_vram()
+        && let Some((buffer, data)) = host.card_mapped_buffer(Pool::Bind, size)
+    {
         crate::made::at("card-mapped buffer", size);
         SCRATCH_ON_CARD[0].fetch_add(1, Ordering::Relaxed);
         SCRATCH_ON_CARD[1].fetch_add(size, Ordering::Relaxed);
@@ -4070,13 +4104,9 @@ fn trim_spare_from<T>(
     evicted
 }
 
-/// Trims pooled scratch buffers in [`SPARE`] when physical RAM gets tight.
+/// Trims pooled scratch buffers in [`SPARE`] when physical RAM or tight VRAM gets low.
 fn trim_spare() {
-    let max_bytes = match available_physical_ram() {
-        Some(avail) if avail < (2 << 30) => 0,
-        Some(avail) if avail < (4 << 30) => 32 << 20,
-        _ => SPARE_MOST,
-    };
+    let max_bytes = scratch_spare_cap();
     let evicted = trim_spare_from(&SPARE, max_bytes, &ALIVE);
     drop(evicted);
 }
@@ -4114,11 +4144,12 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     if chunks.is_empty() {
         return;
     }
+    let cap = scratch_spare_cap();
     let mut freed = Vec::new();
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
-            match spare.give(chunk, size, SPARE_MOST) {
+            match spare.give(chunk, size, cap) {
                 None => {
                     ALIVE[3].fetch_add(1, Ordering::Relaxed);
                     ALIVE[4].fetch_add(size, Ordering::Relaxed);
@@ -12167,7 +12198,7 @@ impl HostList {
         }
         #[cfg(feature = "diagnostics")]
         crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
-        let Some(plane) = &twin.plane else { return };
+        let Some(plane) = twin.plane_if_made() else { return };
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
             crate::barriers::record_textures(&self.list, &[write]);
