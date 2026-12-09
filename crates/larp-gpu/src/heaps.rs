@@ -56,10 +56,38 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
-/// A heap's size, and the largest buffer cut from one (larger ones are
-/// committed, as before).
-const HEAP: u64 = 128 << 20;
+/// Default buffer heap size (`128 MiB`), tight size (`64 MiB`) for `Kind::Card`
+/// on `< 9 GiB` DXGI budgets to halve buffer-heap fragmentation and idle spare
+/// VRAM, and the largest buffer cut from a heap (`32 MiB`).
+const HEAP_LARGE: u64 = 128 << 20;
+const HEAP_TIGHT: u64 = 64 << 20;
+const HEAP_TIGHT_UNDER: u64 = 9 << 30;
 const MOST: u64 = 32 << 20;
+
+fn choose_heap_size(kind: Kind, budget: u64) -> u64 {
+    if kind == Kind::Card && budget > 0 && budget < HEAP_TIGHT_UNDER {
+        HEAP_TIGHT
+    } else {
+        HEAP_LARGE
+    }
+}
+
+fn heap_size_for(kind: Kind) -> u64 {
+    if kind != Kind::Card {
+        return HEAP_LARGE;
+    }
+    static CARD_HEAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CARD_HEAP.get_or_init(|| {
+        let budget = crate::cardmem::figures().map_or(0, |f| f.budget);
+        let size = choose_heap_size(Kind::Card, budget);
+        tracing::info!(
+            heap_mb = size >> 20,
+            budget_mb = budget >> 20,
+            "placed buffers: card heap block size selected"
+        );
+        size
+    })
+}
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
 
@@ -87,6 +115,7 @@ impl Kind {
 
 struct Heap {
     heap: ID3D12Heap,
+    size: u64,
     /// Free pieces: offset to length, none touching another.
     free: BTreeMap<u64, u64>,
     /// Their bytes.
@@ -95,7 +124,7 @@ struct Heap {
 
 impl Heap {
     fn empty(&self) -> bool {
-        self.free_bytes == HEAP
+        self.free_bytes == self.size
     }
 }
 
@@ -166,8 +195,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             return None;
         }
     }
+    let heap_bytes = heap_size_for(kind);
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: heap_bytes,
         Properties: match kind {
             Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
@@ -194,14 +224,14 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         return None;
     };
-    crate::made::at("heap of placed buffers", HEAP);
-    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    crate::made::at("heap of placed buffers", heap_bytes);
+    crate::hostmem::heap_of_pieces(kind.place(), heap_bytes);
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let mut free = BTreeMap::new();
-    if HEAP > len {
-        free.insert(len, HEAP - len);
+    if heap_bytes > len {
+        free.insert(len, heap_bytes - len);
     }
-    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len };
+    let made = Heap { heap: heap.clone(), size: heap_bytes, free, free_bytes: heap_bytes - len };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -254,7 +284,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
     // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        crate::hostmem::heap_of_pieces_gone(place, HEAP);
+        crate::hostmem::heap_of_pieces_gone(place, h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }

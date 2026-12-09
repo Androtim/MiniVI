@@ -1077,10 +1077,13 @@ pub(crate) fn prepare_host() {
 
 /// At the end of a run: the pipelines' blobs still queued are written
 /// (`blobs::end`), and the title's creations the lists on disk lack
-/// (`created::save`).
+/// (`created::save`). Guarded so calling from multiple exit paths saves once.
 pub fn save_pipeline_cache() {
-    blobs::end();
-    blobs::save_created();
+    static SAVED: std::sync::Once = std::sync::Once::new();
+    SAVED.call_once(|| {
+        blobs::end();
+        blobs::save_created();
+    });
 }
 
 /// The diagnostics report's line of the pipeline blobs (`blobs::report`).

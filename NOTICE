@@ -741,6 +741,43 @@ Upstream Foundations & Attributions
         local VRAM placement budget via `fetch_update` in `cardmem::may_place`
         (`crates/larp-gpu/src/cardmem.rs`).
 
+33. wizard369op/wizardslop (`48bbe9f`, `ca05808`) & SousaTrashBin/larp
+    - License: GPL-3.0-or-later
+    - Repositories:
+      * https://github.com/wizard369op/wizardslop
+      * https://github.com/SousaTrashBin/larp
+    - Contributions (`v2.1.1-rc.4` perf, zero-stutter & VRAM sprint):
+      * `wizard369op/wizardslop@48bbe9f` (`LARPSLOP 0.4.1`): Bounded non-blocking
+        in-world graphics PSO compilation (`LARP_PIPELINE_SKIP_MS`, default
+        1500 ms, capped at 32 in-flight pipelines, never in menu/loading or for
+        compute/lasting/cull/screen passes) (`crates/larp-gpu/src/pipeline/make.rs`).
+      * `wizard369op/wizardslop@ca05808` (`LARPSLOP 0.5.0`): Idempotent pipeline
+        cache save on all exit paths (`exit`, `TerminateProcess`, clean close)
+        (`crates/larp-gpu/src/pipeline.rs`, `crates/larp-hle/src/modules/kernel.rs`),
+        x86-64 MXCSR FTZ/DAZ denormal flushing on title threads via
+        `SetThreadContext` (`LARP_DENORMALS=keep` opt-out)
+        (`crates/larp-hle/src/modules/placement.rs`), `LARP_FOLD_SENDS`
+        pre-submission command-list folding into `ExecuteCommandLists`
+        (`crates/larp-gpu/src/foldsends.rs`, `crates/larp-gpu/src/host.rs`), and
+        worker-side mip texture pre-creation (`larp-mips-textures`, bounded queue)
+        (`crates/larp-gpu/src/texevents.rs`, `crates/larp-gpu/src/mips.rs`).
+
+34. iceboerg00/larp-amd (`e1a7de8`, `d4dbf22`, `4dad2cf` / PR #639, `be97eb5`) & MrEikka/jaxe
+    - License: GPL-3.0-or-later
+    - Repositories:
+      * https://github.com/iceboerg00/larp-amd
+      * https://github.com/MrEikka/jaxe
+    - Contributions (`v2.1.1-rc.4` Intel XeSS Frame Generation & AMD sparse sync):
+      * `MrEikka/jaxe` & `iceboerg00/larp-amd@{e1a7de8,d4dbf22,4dad2cf}` (`nomfpv`
+        / `larp-amd-fix`): Intel XeSS Frame Generation (`LARP_XESS_FG=2..4`,
+        `LARP_XESS_PATH`, XeSS SDK 3.0 proxy swap chain + XeLL latency reduction,
+        exact `COPY_SOURCE` HUD-less resource tagging, F9/F10 HUD status, and
+        `--fg-type xess` CLI integration) (`crates/larp-gpu/src/{xefg,dlssfg,host,lib,overlay/perf}.rs`,
+        `apps/larp/src/play.rs`).
+      * `iceboerg00/larp-amd@be97eb5` (issue #698): Wait graphics queue behind
+        submitted copy-queue work before mapping or unmapping sparse piece buffer
+        tiles (`LARP_TILES_AFTER_COPIES`, fixing RX 9070 XT tile-mapping race).
+
 Third-Party Code Included in Source Tree
 ----------------------------------------
 

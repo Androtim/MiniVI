@@ -16,6 +16,7 @@
 //! `present` (swap chain).
 
 mod submitzones;
+mod foldsends;
 pub mod framewaits;
 mod adapter;
 mod ambient;
@@ -59,6 +60,7 @@ pub mod slfg;
 pub mod ffx;
 pub mod fsr;
 mod fsrfg;
+mod xefg;
 mod mvfg;
 pub mod capture;
 pub mod console;

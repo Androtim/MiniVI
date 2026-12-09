@@ -1227,6 +1227,9 @@ pub fn landed(into: Destination, ok: bool) {
         Work::Change { id, shape, hosted, new, cpu, capped, image, origin } => {
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, capped, image.as_ref(), DETILED_BYTES, kept_check());
+            if d.upload.is_some() {
+                made_ahead(&hosted);
+            }
             (id, d, shape, new, origin)
         }
     };
@@ -1274,6 +1277,90 @@ pub fn landed(into: Destination, ok: bool) {
 
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
 const PLACEMENT: u64 = 512;
+
+/// Textures that wait to be made early, or made early wait for their drain,
+/// at most: bounds what making early puts on the card ahead of `Host::mips_send`.
+const EARLY_MOST: u64 = 256;
+
+/// Creates `hosted`'s host texture on a dedicated single worker thread
+/// (`larp-mips-textures`) ahead of the render-thread drain (`Host::mips_send`),
+/// avoiding both submit-thread stalls and 16-thread D3D12MA lock contention.
+fn made_ahead(hosted: &Arc<Hosted>) {
+    if hosted.made().is_some() || hosted.unmade() || !hosted.give_early() {
+        return;
+    }
+    static MAKER: std::sync::OnceLock<Option<Ahead<Arc<Hosted>>>> = std::sync::OnceLock::new();
+    let maker = MAKER.get_or_init(|| Ahead::start("larp-mips-textures", EARLY_MOST as usize, make_early));
+    let given = maker.as_ref().map_or(Given::Stopped, |maker| maker.give(hosted.clone()));
+    if given != Given::Queued {
+        hosted.not_given_early();
+    }
+}
+
+fn make_early(hosted: Arc<Hosted>) {
+    if Arc::strong_count(&hosted) <= 1 {
+        hosted.early_dealt_with();
+        return;
+    }
+    if crate::texevents::early_undrained().0 >= EARLY_MOST {
+        hosted.not_given_early();
+        return;
+    }
+    let _ = hosted.make_early();
+    hosted.early_dealt_with();
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Given {
+    Queued,
+    Full,
+    Stopped,
+}
+
+struct Ahead<T> {
+    to: std::sync::mpsc::SyncSender<T>,
+    name: &'static str,
+    stop_said: std::sync::atomic::AtomicBool,
+}
+
+impl<T: Send + 'static> Ahead<T> {
+    fn start(name: &'static str, most: usize, work: impl Fn(T) + Send + 'static) -> Option<Ahead<T>> {
+        let (to, from) = std::sync::mpsc::sync_channel::<T>(most);
+        let run = move || {
+            larp_tracy::thread_name(name);
+            let mut panics = 0u64;
+            while let Ok(thing) = from.recv() {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(thing))).is_err() {
+                    panics += 1;
+                    if panics == 1 {
+                        tracing::error!("{name}: its work panicked; it goes on with the next (said once)");
+                    }
+                }
+            }
+        };
+        match std::thread::Builder::new().name(name.into()).spawn(run) {
+            Ok(_) => Some(Ahead { to, name, stop_said: Default::default() }),
+            Err(e) => {
+                tracing::warn!(error = %e, "{name}: no thread of its own: its work is left undone");
+                None
+            }
+        }
+    }
+
+    fn give(&self, thing: T) -> Given {
+        match self.to.try_send(thing) {
+            Ok(()) => Given::Queued,
+            Err(std::sync::mpsc::TrySendError::Full(_)) => Given::Full,
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                if !self.stop_said.swap(true, Relaxed) {
+                    let name = self.name;
+                    tracing::error!("{name}: its thread stopped: its work is left undone from here on (said once)");
+                }
+                Given::Stopped
+            }
+        }
+    }
+}
 
 /// What a buffer's detiling made.
 struct Detiled {
@@ -1982,16 +2069,22 @@ pub(crate) fn submission() {
 /// An explicit launch limit takes precedence over the target-based ceiling,
 /// with a budget for the card's memory (`target`) or without one (then
 /// nothing is kept unless the limit asks for it).
-/// For `< 11 GiB` targets (e.g., 10-12 GB cards after margin deduction), uses
-/// a conservative `target / 32` clamped to `128..256 MiB`; `>= 11 GiB` keeps
-/// `target / 24` clamped to `128..512 MiB`.
-fn kept_limit(target: Option<u64>, cap: Option<u64>) -> u64 {
+/// On `< 9 GiB` targets with hardware ray tracing active, caps unreferenced
+/// evicted-mip retention at `64 MiB` to preserve RT VRAM headroom with zero
+/// visual quality loss; `< 11 GiB` otherwise uses `target / 32` clamped to
+/// `128..256 MiB`; `>= 11 GiB` keeps `target / 24` clamped to `128..512 MiB`.
+fn kept_limit_with_rt(target: Option<u64>, cap: Option<u64>, hw_rt: bool) -> u64 {
     match (cap, target) {
         (Some(cap), _) => cap,
+        (None, Some(target)) if hw_rt && target < (9 << 30) => (target / 96).clamp(64 << 20, 64 << 20),
         (None, Some(target)) if target < (11 << 30) => (target / 32).clamp(128 << 20, 256 << 20),
         (None, Some(target)) => (target / 24).clamp(128 << 20, 512 << 20),
         (None, None) => 0,
     }
+}
+
+fn kept_limit(target: Option<u64>, cap: Option<u64>) -> u64 {
+    kept_limit_with_rt(target, cap, crate::bvh::hooked())
 }
 
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.

@@ -302,7 +302,7 @@ pub fn compute_auto_stream_budget_bytes(
 ) -> u64 {
     const MIB: u128 = 1 << 20;
     const BASE_FIXED: u128 = 2200 * MIB;
-    const RT_OVERHEAD: u128 = 450 * MIB;
+    const RT_OVERHEAD: u128 = 700 * MIB;
     const SAFETY_MARGIN: u128 = 512 * MIB;
     const MIN_POOL: u128 = 1024 * MIB;
     const DEFAULT_PIXELS: u128 = 1920 * 1080;
@@ -438,7 +438,12 @@ fn resolve_auto_or_asked_target(
         return asked;
     }
     if process_budget > 0 {
-        compute_auto_stream_budget_bytes(process_budget, hw_rt_enabled, pixels)
+        let avail = if physical > 0 && physical < (14 << 30) {
+            process_budget.min(physical.saturating_mul(85) / 100)
+        } else {
+            process_budget
+        };
+        compute_auto_stream_budget_bytes(avail, hw_rt_enabled, pixels)
     } else if asked != 0 {
         asked
     } else if physical > 0 {
@@ -1578,13 +1583,13 @@ mod tests {
         assert!((1614..=1615).contains(&(b_8g_4k >> 20)));
         assert!(b_8g_1080 > b_8g_1440 && b_8g_1440 > b_8g_4k);
 
-        // 12 GB @ 4K RT-On (process = 10591 MiB) -> 4039 MiB
+        // 12 GB @ 4K RT-On (process = 10591 MiB, 700 MiB RT overhead) -> 3864 MiB
         let b_12g_4k_rt = compute_auto_stream_budget_bytes(10591 * MIB, true, px_4k);
-        assert_eq!(b_12g_4k_rt >> 20, 4039);
+        assert_eq!(b_12g_4k_rt >> 20, 3864);
 
-        // 16 GB+ @ 4K RT-On (process = 14800 MiB) -> 6985 MiB >= 6236 MiB (uncapped)
+        // 16 GB+ @ 4K RT-On (process = 14800 MiB, 700 MiB RT overhead) -> 6810 MiB >= 6236 MiB (uncapped)
         let b_16g_4k_rt = compute_auto_stream_budget_bytes(14800 * MIB, true, px_4k);
-        assert_eq!(b_16g_4k_rt >> 20, 6985);
+        assert_eq!(b_16g_4k_rt >> 20, 6810);
         assert!(b_16g_4k_rt >= 6236 * MIB);
 
         // Unknown pixels (`0`) defaults to 1080p; extreme pressure floors at 1024 MiB; no u64::MAX overflow.
@@ -1620,7 +1625,7 @@ mod tests {
             resolve_effective_budget(6373 * MIB, false, true, 14800 * MIB, 16 * GIB, true, px_4k, title_own),
             Some((title_own, BudgetSource::Title))
         );
-        // 12 GB live DXGI (10591 MiB) @ 4K RT-On refines 3936 MiB startup estimate up to 4039 MiB.
+        // 12 GB live DXGI (10591 MiB, clamped to 12 GiB * 85% = 10444 MiB) @ 4K RT-On.
         let (eff_12g, src_12g) = resolve_effective_budget(
             3936 * MIB,
             false,
@@ -1633,7 +1638,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(src_12g, BudgetSource::Auto);
-        assert_eq!(eff_12g >> 20, 4039);
+        assert_eq!(
+            eff_12g,
+            compute_auto_stream_budget_bytes((12 * GIB) * 85 / 100, true, px_4k)
+        );
+
+        // Unloaded startup DXGI (7181 MiB) on an 8 GB card is clamped to physical * 85%.
+        let (eff_8g_startup, _) = resolve_effective_budget(
+            2225 * MIB,
+            false,
+            true,
+            7181 * MIB,
+            8 * GIB,
+            true,
+            px_1080,
+            title_own,
+        )
+        .unwrap();
+        assert_eq!(
+            eff_8g_startup,
+            compute_auto_stream_budget_bytes((8 * GIB) * 85 / 100, true, px_1080)
+        );
 
         // 8 GB live DXGI (6678 MiB) @ 1080p RT-Off refines 2685 MiB startup estimate to 2485 MiB.
         let (eff_8g, src_8g) = resolve_effective_budget(

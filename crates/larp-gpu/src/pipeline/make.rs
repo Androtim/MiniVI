@@ -62,6 +62,10 @@ pub(crate) struct Pending {
     /// A budgeted wait already dropped a draw or dispatch with this
     /// pipeline: never budget-drop it again outside in-world async mode.
     dropped_once: AtomicBool,
+    /// When an in-world draw first found this graphics pipeline still
+    /// compiling under `LARP_PIPELINE_SKIP_MS`: draws with it are skipped
+    /// until the bounded cap elapses, then waited for normally.
+    skip_from: OnceLock<Instant>,
     /// Present in `used-pipelines.txt` from an earlier run so warmup can
     /// keep its host PSO resident up to the residency cap.
     used: AtomicBool,
@@ -108,6 +112,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            skip_from: OnceLock::new(),
             used: AtomicBool::new(false),
             base: None,
         }
@@ -129,6 +134,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            skip_from: OnceLock::new(),
             used: AtomicBool::new(false),
             base: Some(base.clone()),
         }
@@ -891,6 +897,83 @@ fn in_world_wait_policy(lasting: bool, cull: bool, screen_pass: bool, is_in_worl
 
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
 
+/// Default bounded non-blocking skip window (`1500 ms`) for newly encountered
+/// in-world graphics PSOs (`LARP_PIPELINE_SKIP_MS`).
+const DEFAULT_PIPELINE_SKIP_MS: u64 = 1500;
+/// Above this many in-flight pipelines (e.g. a cold start's initial batch),
+/// fall back to synchronous waits so carry-forward world passes do not miss.
+const SKIP_QUEUED: u64 = 32;
+
+fn parse_skip_cap(
+    raw_skip_ms: Option<&str>,
+    compile_async: Option<bool>,
+    raw_wait_ms: Option<&str>,
+) -> Option<Duration> {
+    if let Some(raw) = raw_skip_ms.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw.eq_ignore_ascii_case("off") || raw.eq_ignore_ascii_case("sync") {
+            return None;
+        }
+        return raw.parse::<u64>().ok().filter(|&ms| ms > 0).map(Duration::from_millis);
+    }
+    if compile_async == Some(false) {
+        return None;
+    }
+    if let Some(raw) = raw_wait_ms.map(str::trim).filter(|s| !s.is_empty())
+        && (raw.eq_ignore_ascii_case("sync") || raw.parse::<u64>().is_ok_and(|ms| ms > 0))
+    {
+        return None;
+    }
+    if compile_async == Some(true) {
+        return None;
+    }
+    Some(Duration::from_millis(DEFAULT_PIPELINE_SKIP_MS))
+}
+
+fn skip_cap() -> Option<Duration> {
+    static CAP: OnceLock<Option<Duration>> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let raw_skip = std::env::var("LARP_PIPELINE_SKIP_MS").ok();
+        let raw_async = std::env::var("LARP_COMPILE_ASYNC").ok();
+        let raw_wait = std::env::var("LARP_PIPELINE_WAIT_MS").ok();
+        let cap = parse_skip_cap(
+            raw_skip.as_deref(),
+            parse_compile_async(raw_async.as_deref()),
+            raw_wait.as_deref(),
+        );
+        if let Some(d) = cap {
+            tracing::info!(
+                cap_ms = d.as_millis() as u64,
+                max_queued = SKIP_QUEUED,
+                "pipelines: in play, non-critical graphics draws skip while compiling up to cap (LARP_PIPELINE_SKIP_MS)"
+            );
+        }
+        cap
+    })
+}
+
+fn bounded_skip(p: &Pending, lasting: bool, cull: bool, screen_pass: bool, in_world_now: bool) -> bool {
+    let Some(cap) = skip_cap() else {
+        return false;
+    };
+    if lasting || cull || screen_pass || !in_world_now || waiting() > SKIP_QUEUED {
+        return false;
+    }
+    let from = *p.skip_from.get_or_init(|| {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let nth = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+        if nth <= 16 || nth.is_power_of_two() {
+            tracing::info!(
+                being_made = waiting(),
+                nth,
+                pipeline = %p.key,
+                "pipeline: skipping in-world graphics draw while compiling (LARP_PIPELINE_SKIP_MS)"
+            );
+        }
+        Instant::now()
+    });
+    from.elapsed() < cap
+}
+
 fn note_skip() {
     let n = SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
     if n == 1 || n.is_multiple_of(1000) {
@@ -966,6 +1049,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 }
             }
             ReadyWait::LegacyMenuWait => {
+                if bounded_skip(p, p.lasting(), cull, screen_pass, in_world_now) {
+                    start_at(p, REQUESTED, true);
+                    note_skip();
+                    return None;
+                }
                 start(p, REQUESTED);
                 if !in_world_now
                     && !p.lasting()
@@ -2885,6 +2973,7 @@ fn say_drained() {
             created_compute = CREATED[1].load(Ordering::Relaxed),
             short_wait_episodes = SHORT[0].load(Ordering::Relaxed),
             short_wait_episode_ms = SHORT[1].load(Ordering::Relaxed),
+            skipped_draws = SKIPPED.load(Ordering::Relaxed),
             watchdog_feeds = FEEDS.load(Ordering::Relaxed),
             resident_gb = format_args!("{:.1}", crate::host::private_resident() as f64 / 1e9),
             workers_waiting_s = WORKER_NS[0].load(Ordering::Relaxed) / 1_000_000_000,
@@ -4343,5 +4432,26 @@ mod leave_out_tests {
         assert_eq!(invalid, ["all", "not-a-hash", "0x", "1234"]);
         assert_eq!(parse_leave_out(None), (Vec::new(), Vec::new()));
         assert_eq!(parse_leave_out(Some(" , ")), (Vec::new(), Vec::new()));
+    }
+}
+
+#[cfg(test)]
+mod skip_cap_tests {
+    use super::{DEFAULT_PIPELINE_SKIP_MS, parse_skip_cap};
+    use std::time::Duration;
+
+    #[test]
+    fn defaults_to_bounded_skip_and_respects_overrides() {
+        assert_eq!(
+            parse_skip_cap(None, None, None),
+            Some(Duration::from_millis(DEFAULT_PIPELINE_SKIP_MS))
+        );
+        assert_eq!(parse_skip_cap(Some("750"), None, None), Some(Duration::from_millis(750)));
+        assert_eq!(parse_skip_cap(Some("0"), None, None), None);
+        assert_eq!(parse_skip_cap(Some("off"), None, None), None);
+        assert_eq!(parse_skip_cap(None, Some(false), None), None);
+        assert_eq!(parse_skip_cap(None, None, Some("sync")), None);
+        assert_eq!(parse_skip_cap(None, None, Some("200")), None);
+        assert_eq!(parse_skip_cap(None, Some(true), None), None);
     }
 }
