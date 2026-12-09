@@ -791,6 +791,20 @@ Upstream Foundations & Attributions
         SRV and UAV formats against host D3D12 `CheckFeatureSupport`
         (`crates/larp-gpu/src/descriptor/host.rs`).
 
+36. gamingwithhomie/larp (`aad75b9` / PR #3307, `be92649` / PR #3292, `0aef1d4` / PR #3828)
+    - License: GPL-3.0-or-later
+    - Repository: https://github.com/gamingwithhomie/larp
+    - Contributions (`v2.1.1-rc.6` HLE stability & O(1) XMA audio cursor):
+      * `gamingwithhomie/larp@aad75b9` (PR #3307, `Logan`): Guard null
+        `GWLP_USERDATA` and negative text length in `xgameui` dialog handling
+        (`crates/larp-hle/src/modules/xgameui.rs`).
+      * `gamingwithhomie/larp@be92649` (PR #3292, `Logan`): Drain the
+        DirectStorage decoded-result store queue and disable writes under lock
+        when store open or write fails (`crates/larp-hle/src/modules/dstorage/store.rs`).
+      * `gamingwithhomie/larp@0aef1d4` (PR #3828, `ZerefDragnee1l`): Track
+        within-packet XMA frame index via `PacketCursor` for O(1) sequential
+        reads (`crates/larp-formats/src/xma.rs`, `crates/larp-hle/src/modules/audio.rs`).
+
 Third-Party Code Included in Source Tree
 ----------------------------------------
 
