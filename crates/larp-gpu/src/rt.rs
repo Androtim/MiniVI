@@ -404,11 +404,23 @@ fn make_ready() -> Option<Ready> {
         return None;
     };
     tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
-    let dwords = COUNTS_DWORDS;
-    let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, u64::from(dwords) * 4)?;
+    let counts_bytes = COUNTS_BYTES;
+    #[cfg(feature = "diagnostics")]
+    let (counts, counts_data) = match counts_heap_for(true) {
+        CountsHeap::CpuShared => {
+            let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, counts_bytes)?;
+            // SAFETY: the mapping of a buffer of that many bytes.
+            unsafe { std::ptr::write_bytes(data, 0, counts_bytes as usize) };
+            (counts, data as usize)
+        }
+        CountsHeap::DeviceLocal => unreachable!(),
+    };
+    #[cfg(not(feature = "diagnostics"))]
+    let counts = match counts_heap_for(false) {
+        CountsHeap::DeviceLocal => host.uav_buffer(crate::hostmem::Pool::RayTracing, counts_bytes)?,
+        CountsHeap::CpuShared => unreachable!(),
+    };
     crate::host::name(&counts, || "host ray tracing counts".into());
-    // SAFETY: the mapping of a buffer of that many bytes.
-    unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
     let empty = make_empty(host, &device, true)?;
     // SAFETY: live buffers owned by `Ready` for the process lifetime.
     let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
@@ -422,7 +434,7 @@ fn make_ready() -> Option<Ready> {
         counts,
         counts_gpu,
         #[cfg(feature = "diagnostics")]
-        counts_data: data as usize,
+        counts_data,
         copies,
     })
 }
@@ -472,6 +484,28 @@ const _: () = assert!(COUNT_DWORDS <= POSITION_COUNTS_AT);
 
 /// Dwords of the counts buffer.
 const COUNTS_DWORDS: u32 = POSITION_COUNTS_AT + POSITION_COUNTS;
+
+/// Byte size of the counts buffer (`u252`).
+const COUNTS_BYTES: u64 = (COUNTS_DWORDS as u64) * 4;
+
+/// Heap selection for `Ready::counts` (`u252`).
+///
+/// Only `diagnostics` builds read `counts_data` on the CPU. Release builds bind
+/// `counts` exclusively as a GPU root UAV, so allocating it in device-local
+/// `DEFAULT` VRAM avoids PCIe L0 atomic serialization on RT `InterlockedAdd`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CountsHeap {
+    DeviceLocal,
+    CpuShared,
+}
+
+const fn counts_heap_for(diagnostics: bool) -> CountsHeap {
+    if diagnostics {
+        CountsHeap::CpuShared
+    } else {
+        CountsHeap::DeviceLocal
+    }
+}
 
 // ---- the pool ----
 

@@ -815,6 +815,11 @@ Upstream Foundations & Attributions
         heap packing (`LARP_TEXHEAP_FIT`, `ALLOCATION_FLAG_STRATEGY_MIN_MEMORY`)
         in `crates/larp-gpu/d3d12ma/shim.cpp` and normal-priority `larp-reaper`
         in `crates/larp-gpu/src/host.rs`.
+      * `larpalpatin/LarpCeption@dc1fbbe`: Device-local VRAM `Ready::counts`
+        (`u252`) in release builds (`crates/larp-gpu/src/rt.rs`) and AVX2
+        `larp_read_in_place_avx2` VEH-guarded memory copy (`crates/larp-gpu/src/safecopy.rs`).
+      * `gamingwithhomie/larp` PR #4014 (`vanya890`): Preserve all 4 DirectStorage
+        priority classes including real-time (`crates/larp-hle/src/modules/dstorage.rs`).
 
 Third-Party Code Included in Source Tree
 ----------------------------------------
