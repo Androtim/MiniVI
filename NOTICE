@@ -741,6 +741,20 @@ Upstream Foundations & Attributions
         local VRAM placement budget via `fetch_update` in `cardmem::may_place`
         (`crates/larp-gpu/src/cardmem.rs`).
 
+33. wizard369op/wizardslop (`48bbe9f`, `ca05808`) & SousaTrashBin/larp
+    - License: GPL-3.0-or-later
+    - Repositories:
+      * https://github.com/wizard369op/wizardslop
+      * https://github.com/SousaTrashBin/larp
+    - Contributions (`exp/moonshot-perf` R&D sprint):
+      * `wizard369op/wizardslop@48bbe9f` (`LARPSLOP 0.4.1`): Bounded non-blocking
+        in-world graphics PSO compilation (`LARP_PIPELINE_SKIP_MS`, default
+        1500 ms, capped at 32 in-flight pipelines, never in menu/loading or for
+        compute/lasting/cull/screen passes) (`crates/larp-gpu/src/pipeline/make.rs`).
+      * `wizard369op/wizardslop@ca05808` (`LARPSLOP 0.5.0`): Idempotent pipeline
+        cache save on all exit paths (`exit`, `TerminateProcess`, clean close)
+        (`crates/larp-gpu/src/pipeline.rs`, `crates/larp-hle/src/modules/kernel.rs`).
+
 Third-Party Code Included in Source Tree
 ----------------------------------------
 
