@@ -42,7 +42,7 @@ pub struct PlayArgs {
     /// Disable automatic frame generation hook preparation override.
     #[arg(long, hide = true)]
     pub no_framegen_ready: bool,
-    /// Frame generation backend (`dlss`, `fsr`, `mvfg`, `ditto`, `auto`).
+    /// Frame generation backend (`dlss`, `fsr`, `xess`, `mvfg`, `ditto`, `auto`).
     #[arg(long, value_name = "BACKEND")]
     pub fg_type: Option<String>,
     /// Frame-rate cap (`30`, `40`, `60`, etc.).

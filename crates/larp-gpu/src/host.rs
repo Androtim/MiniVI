@@ -2858,9 +2858,9 @@ fn create() -> windows::core::Result<Host> {
                 tracing::warn!("device-removed data asked (LARP_D3D12_DRED) but this D3D12 gave no settings for it");
             }
         }
-        // Streamline, only on explicit opt-in (`LARP_FG_BACKEND=streamline`):
-        // loaded before the device. Unset, nothing of it is loaded or run.
-        if crate::slfg::backend_streamline() {
+        // Streamline, only on explicit opt-in (`LARP_FG_BACKEND=streamline`) and not
+        // when Intel XeSS FG is requested: loaded before the device.
+        if !crate::xefg::on() && crate::slfg::backend_streamline() {
             crate::slfg::init();
         }
         let native = !on_wine();
@@ -2916,13 +2916,6 @@ fn create() -> windows::core::Result<Host> {
         larp_shader::emit::set_host_nvidia(card.is_some_and(|(vendor, _)| vendor == 0x10de));
         let is_amd = card.is_some_and(|(vendor, _)| vendor == 0x1002);
         larp_shader::emit::set_host_amd(is_amd);
-        // Under Wine/Proton (vkd3d-proton on RADV), AMD's Windows-compiler `LARP_NO_LIVE_QUADS`
-        // lists cause colored spots on lights and glass (larp-amd #632 / larp #1087). Default
-        // them off under Wine when unset, set here so Windows shader cache keys stay untouched.
-        if is_amd && on_wine() && std::env::var_os("LARP_NO_LIVE_QUADS").is_none() {
-            std::env::set_var("LARP_NO_LIVE_QUADS", "0");
-            tracing::info!("Wine: the AMD lists of LARP_NO_LIVE_QUADS are off (set LARP_NO_LIVE_QUADS to take them)");
-        }
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
@@ -7973,9 +7966,12 @@ impl Host {
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
                 }
                 crate::cardzones::layer_close(&list);
+                // Flush any folded texture uploads first, then execute in its own call so
+                // D3D12 decays copied buffers back to COMMON and flushes transfer caches.
+                self.send_held(crate::foldsends::n::FLUSH_OWN);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
-                    self.send_ahead(list.cast()?);
+                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })?;
                 Ok(())
@@ -7984,7 +7980,7 @@ impl Host {
         if let Err(e) = sent {
             fail(format_args!("readback objects' bytes could not be sent up ({e})"));
         }
-        self.ahead_sent();
+        self.card_sent(crate::queues::GRAPHICS);
         let mut held: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::with_capacity(owned.len());
         let mut retired_up: Vec<ID3D12Resource> = Vec::new();
         let mut retired_bytes: usize = 0;
@@ -8052,9 +8048,12 @@ impl Host {
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
                 }
                 crate::cardzones::layer_close(&list);
+                // Flush any folded texture uploads first, then execute in its own call so
+                // D3D12 decays copied buffers back to COMMON and flushes transfer caches.
+                self.send_held(crate::foldsends::n::FLUSH_OWN);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
-                    self.send_ahead(list.cast()?);
+                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })?;
                 Ok(())
@@ -8063,7 +8062,7 @@ impl Host {
         if let Err(e) = sent {
             fail(format_args!("readback objects' bytes could not be sent up ({e})"));
         }
-        self.ahead_sent();
+        self.card_sent(crate::queues::GRAPHICS);
         let mut held: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::new();
         for send in owned {
             // Until this submission has finished (it is counted started);
@@ -9128,9 +9127,12 @@ impl Host {
                         }
                     }
                     crate::cardzones::layer_close(list);
+                    // Execute in its own call so D3D12 decays dirty buffers back to COMMON
+                    // before list 2 / title lists read or copy them.
+                    self.send_held(crate::foldsends::n::FLUSH_OWN);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
-                        self.send_ahead(list.cast()?);
+                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                         Ok(())
                     })?;
                     Ok(())
@@ -9139,7 +9141,7 @@ impl Host {
             if let Err(e) = recorded {
                 fail(format_args!("host copies in the card's memory could not be brought up to date ({e})"));
             }
-            self.ahead_sent();
+            self.card_sent(crate::queues::GRAPHICS);
             used.push((false, sync));
         }
         // Behind the send-up, in a list of their own (every buffer starts
@@ -9166,9 +9168,12 @@ impl Host {
                         list.CopyBufferRegion(&c.dst.buffer, c.to, &c.src.buffer, c.from, c.len);
                     }
                     crate::cardzones::layer_close(list);
+                    // Execute in its own call so copied src/dst buffers decay back to COMMON
+                    // before the submission's title lists and card.check run.
+                    self.send_held(crate::foldsends::n::FLUSH_OWN);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
-                        self.send_ahead(list.cast()?);
+                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                         Ok(())
                     })?;
                     Ok(())
@@ -9177,7 +9182,7 @@ impl Host {
             if let Err(e) = recorded {
                 fail(format_args!("copies between host copies on the card could not be sent ({e})"));
             }
-            self.ahead_sent();
+            self.card_sent(crate::queues::GRAPHICS);
             used.push((false, sync));
         }
         // The copies' buffers live until the flight lands.

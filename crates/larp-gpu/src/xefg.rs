@@ -15,7 +15,7 @@
 
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::HWND;
@@ -155,7 +155,7 @@ pub(crate) fn on() -> bool {
 /// Intel's swap chain presents in this run (made at the swap chain's creation). Read without [`RUNNING`]'s lock: the
 /// presenting thread holds it through XeLL's wait ([`sleep`]), and other threads ask this each frame.
 pub(crate) fn presents() -> bool {
-    PRESENTS.load(Relaxed)
+    PRESENTS.load(Acquire)
 }
 
 static PRESENTS: AtomicBool = AtomicBool::new(false);
@@ -353,7 +353,7 @@ fn held() -> std::sync::MutexGuard<'static, Option<Running>> {
 
 /// Intel's proxy swap chain for `hwnd` in place of a plain one, when XeSS FG is asked for; `None` (asked for or
 /// not) leaves the plain one to the caller. Depth inverted, motion vectors at render size without jitter: the
-/// title's (1.0.2.1); a frame of another kind is presented without generation.
+/// title's; a frame of another kind is presented without generation.
 pub(crate) fn swap_chain(
     factory: &IDXGIFactory2,
     device: &ID3D12Device,
@@ -415,18 +415,25 @@ pub(crate) fn swap_chain(
     let interpolated = (asked() - 1).min(props.max_supported_interpolations.max(1));
     // SAFETY: as above.
     unsafe { (api.set_interpolated)(fg, interpolated) };
+    // SAFETY: the SDK hands out an IDXGISwapChain4 with a reference for us.
+    let swap_chain: IDXGISwapChain3 = match unsafe { IDXGISwapChain4::from_raw(chain) }.cast() {
+        Ok(sc) => sc,
+        Err(e) => {
+            tracing::warn!(error = %e, "XeSS frame generation: swap chain did not cast to IDXGISwapChain3; presenting without it");
+            return None;
+        }
+    };
     tracing::info!(
         version = VERSION.get().map_or("?", String::as_str),
         asked = asked(),
-        most = props.max_supported_interpolations + 1,
-        multiplier = interpolated + 1,
+        most = props.max_supported_interpolations.saturating_add(1),
+        multiplier = interpolated.saturating_add(1),
         "XeSS frame generation: its swap chain presents"
     );
     *held() = Some(Running { fg, xell, id: 0, flags, enabled: false, tagged: false, slept: None, meter: Meter::new() });
-    PRESENTS.store(true, Relaxed);
     SHOWN_EACH.store(0, Relaxed);
-    // SAFETY: the SDK hands out an IDXGISwapChain4 with a reference for us.
-    unsafe { IDXGISwapChain4::from_raw(chain) }.cast().ok()
+    PRESENTS.store(true, Release);
+    Some(swap_chain)
 }
 
 fn flat(m: [[f32; 4]; 4]) -> [f32; 16] {

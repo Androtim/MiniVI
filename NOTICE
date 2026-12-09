@@ -762,12 +762,12 @@ Upstream Foundations & Attributions
         worker-side mip texture pre-creation (`larp-mips-textures`, bounded queue)
         (`crates/larp-gpu/src/texevents.rs`, `crates/larp-gpu/src/mips.rs`).
 
-34. iceboerg00/larp-amd (`e1a7de8`, `d4dbf22`, `4dad2cf` / PR #639, `be97eb5`, `434ceb0`) & MrEikka/jaxe
+34. iceboerg00/larp-amd (`e1a7de8`, `d4dbf22`, `4dad2cf` / PR #639, `be97eb5`) & MrEikka/jaxe
     - License: GPL-3.0-or-later
     - Repositories:
       * https://github.com/iceboerg00/larp-amd
       * https://github.com/MrEikka/jaxe
-    - Contributions (`v2.1.1-rc.4` Intel XeSS Frame Generation & AMD/Linux stability):
+    - Contributions (`v2.1.1-rc.4` Intel XeSS Frame Generation & AMD sparse sync):
       * `MrEikka/jaxe` & `iceboerg00/larp-amd@{e1a7de8,d4dbf22,4dad2cf}` (`nomfpv`
         / `larp-amd-fix`): Intel XeSS Frame Generation (`LARP_XESS_FG=2..4`,
         `LARP_XESS_PATH`, XeSS SDK 3.0 proxy swap chain + XeLL latency reduction,
@@ -777,9 +777,6 @@ Upstream Foundations & Attributions
       * `iceboerg00/larp-amd@be97eb5` (issue #698): Wait graphics queue behind
         submitted copy-queue work before mapping or unmapping sparse piece buffer
         tiles (`LARP_TILES_AFTER_COPIES`, fixing RX 9070 XT tile-mapping race).
-      * `iceboerg00/larp-amd@434ceb0` (issue #632 / upstream `larp#1087`): Disable
-        Windows-compiler `LARP_NO_LIVE_QUADS` lists by default on AMD under Wine/
-        Proton (`vkd3d-proton` / RADV) unless explicitly set (`crates/larp-gpu/src/host.rs`).
 
 Third-Party Code Included in Source Tree
 ----------------------------------------
