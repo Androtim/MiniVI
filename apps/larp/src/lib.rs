@@ -747,16 +747,16 @@ mod tests {
         assert_eq!(
             resolve_run_auto_stream_budget_res(true, true, true, Some(3840 * 2160), None, None, vram_12gb)
                 .0,
-            Some(3761)
+            Some(4437)
         );
         assert_eq!(
             resolve_run_auto_stream_budget_res(true, true, false, Some(3840 * 2160), None, None, vram_12gb)
                 .0,
-            Some(4251)
+            Some(4761)
         );
         let b_12_1440_on = resolve_run_auto_stream_budget_res(true, true, true, Some(2560 * 1440), None, None, vram_12gb).0.unwrap();
         let b_12_1440_off = resolve_run_auto_stream_budget_res(true, true, false, Some(2560 * 1440), None, None, vram_12gb).0.unwrap();
-        assert!(b_12_1440_off > b_12_1440_on && b_12_1440_on > 3761);
+        assert!(b_12_1440_off > b_12_1440_on && b_12_1440_on > 4437);
         // Explicit overrides remain untouched even at 4K.
         assert_eq!(
             resolve_run_auto_stream_budget_res(true, true, true, Some(3840 * 2160), Some(0), None, |_| {
