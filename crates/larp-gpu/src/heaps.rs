@@ -56,11 +56,11 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
-/// Default buffer heap size (`128 MiB`), tight size (`64 MiB`) for `Kind::Card`
-/// on `< 9 GiB` DXGI budgets to halve buffer-heap fragmentation and idle spare
-/// VRAM, and the largest buffer cut from a heap (`32 MiB`).
+/// Default buffer heap size (`128 MiB`), tight size (`32 MiB`, matching `MOST`)
+/// for `Kind::Card` on `< 9 GiB` DXGI budgets to minimize buffer-heap
+/// fragmentation and idle spare VRAM, and the largest buffer cut from a heap (`32 MiB`).
 const HEAP_LARGE: u64 = 128 << 20;
-const HEAP_TIGHT: u64 = 64 << 20;
+const HEAP_TIGHT: u64 = 32 << 20;
 const HEAP_TIGHT_UNDER: u64 = 9 << 30;
 const MOST: u64 = 32 << 20;
 
