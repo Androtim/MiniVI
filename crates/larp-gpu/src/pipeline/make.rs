@@ -29,7 +29,7 @@
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
 //! passes and frames read ([`Pending::lasting`]).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -349,6 +349,16 @@ impl Pending {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
     }
 
+    /// What the host driver compiles for it, one key per shader ([`Queue::pop`]):
+    /// the shared container (never freed), and the low bit for a quad mask
+    /// variant's pixel stage, which is a program of its own.
+    fn stage_keys(&self) -> impl Iterator<Item = usize> + '_ {
+        let quad = self.base.is_some();
+        self.shaders
+            .iter()
+            .map(move |s| Arc::as_ptr(s) as usize | usize::from(quad && s.stage == "pixel"))
+    }
+
     /// Whether what a draw or dispatch with it would have written can be
     /// lost for good when it is dropped ([`wait_lasting`]): a dispatch's
     /// results are read by later passes and frames, and the title's
@@ -552,6 +562,7 @@ fn refresh_quad_commit_guard() {
             "pipelines: Windows commit headroom or free RAM is low; pausing quad mask variant retention to avoid OOM"
         );
     }
+    crate::doctor::note_low_commit_headroom(headroom);
 }
 
 /// Whether the card's memory in use has reached or exceeded the layer's target
@@ -2346,9 +2357,21 @@ const QUEUED: u8 = 1;
 const REQUESTED: u8 = 2;
 const MAKING: u8 = 3;
 
+/// How far into the graphics lane [`Queue::pop`] looks for a pipeline
+/// whose new shaders no other worker is compiling: a material's variants
+/// run to more than 64 in the world's load (a model of the queue over its
+/// 22,882 pipelines left 441 such starts at 64, 4 at 256).
+const GRAPHICS_SCAN: usize = 256;
+
 struct Queue {
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    /// Every shader a popped pipeline had ([`Pending::stage_keys`]): the
+    /// first pipeline with one has the driver compile it.
+    started: BTreeSet<usize>,
+    /// Of those, the ones the first pipeline is still being made with, and
+    /// by which worker: until that worker pops again ([`Queue::done`]).
+    compiling: Vec<(usize, usize)>,
 }
 
 impl Queue {
@@ -2356,7 +2379,14 @@ impl Queue {
         Self {
             queued: VecDeque::new(),
             requested: VecDeque::new(),
+            started: BTreeSet::new(),
+            compiling: Vec::new(),
         }
+    }
+
+    /// Worker `worker` made what it popped last (or leaves).
+    fn done(&mut self, worker: usize) {
+        self.compiling.retain(|&(w, _)| w != worker);
     }
 
     /// Queues a pipeline, or puts a queued one among those asked for.
@@ -2388,16 +2418,44 @@ impl Queue {
     /// The next pipeline for worker `worker` to make, marked as being made
     /// by it ([`Pending::maker`]) under the queue's lock.
     fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
+        self.done(worker);
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
-        // A queued entry can have been asked for since, and claimed.
-        let p = requested.or_else(|| {
-            std::iter::from_fn(|| self.queued.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-        })?;
+        let p = requested.or_else(|| self.pop_graphics())?;
+        for key in p.stage_keys() {
+            if self.started.insert(key) {
+                self.compiling.push((worker, key));
+            }
+        }
         p.queue_state.store(MAKING, Ordering::Relaxed);
         p.maker.store(worker_id(worker), Ordering::Release);
         Some(p)
+    }
+
+    /// The first queued pipeline none of whose shaders another worker is
+    /// compiling for the first time, within [`GRAPHICS_SCAN`] of the front;
+    /// else the front one. Avoids duplicate cold shader compiles across
+    /// workers when the title submits a material's variants consecutively.
+    fn pop_graphics(&mut self) -> Option<Arc<Pending>> {
+        // A queued entry can have been asked for since, and claimed.
+        while self.queued.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != QUEUED) {
+            self.queued.pop_front();
+        }
+        let compiling = &self.compiling;
+        let at = if compiling.is_empty() {
+            0
+        } else {
+            self.queued
+                .iter()
+                .take(GRAPHICS_SCAN)
+                .position(|p| {
+                    p.queue_state.load(Ordering::Relaxed) == QUEUED
+                        && !p.stage_keys().any(|k| compiling.iter().any(|&(_, c)| c == k))
+                })
+                .unwrap_or(0)
+        };
+        self.queued.remove(at)
     }
 }
 
@@ -2452,6 +2510,7 @@ fn next_for_with_hook(
     mut on_park: impl FnMut(bool),
 ) -> Option<Arc<Pending>> {
     let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
+    guard.done(worker_index);
     loop {
         if shutdown.load(Ordering::Acquire) {
             return None;
@@ -2673,6 +2732,7 @@ fn worker_loop(worker_index: usize, in_world_cap: usize) {
         WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
         finished();
     }
+    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(worker_index);
     WORKERS.fetch_sub(1, Ordering::AcqRel);
 }
 
@@ -4409,6 +4469,131 @@ mod tests {
         assert_eq!(boost_target(taken.maker.load(Ordering::Acquire), false), Some(5));
         drop(Making::new(&taken.maker, worker_id(5)));
         assert_eq!(taken.maker.load(Ordering::Acquire), 0);
+    }
+
+    fn shader(stage: &'static str, name: &str) -> Arc<Shader> {
+        Arc::new(Shader {
+            stage,
+            hash: name.to_owned(),
+            full_hash: *blake3::hash(name.as_bytes()).as_bytes(),
+            container: Vec::new(),
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+            ambient: None,
+            cull: false,
+        })
+    }
+
+    fn took(queue: &mut Queue, worker: usize) -> String {
+        let p = queue.pop(worker).expect("a pipeline queued");
+        p.shaders.iter().map(|s| s.hash.as_str()).collect::<Vec<_>>().join("+")
+    }
+
+    #[test]
+    fn graphics_lane_passes_over_a_shader_another_worker_compiles_first() {
+        let [m1, m2, m3, m4] = ["m1", "m2", "m3", "m4"].map(|n| shader("mesh", n));
+        let [pa, pb, pc, pd, pe, pf, pg] = ["pa", "pb", "pc", "pd", "pe", "pf", "pg"].map(|n| shader("pixel", n));
+        let of = |m: &Arc<Shader>, p: &Arc<Shader>| Arc::new(Pending::new(vec![m.clone(), p.clone()], None));
+        let mut queue = Queue::new();
+        let [a1, a2, b1, c1] = [of(&m1, &pa), of(&m1, &pb), of(&m2, &pc), of(&m3, &pd)];
+        for p in [&a1, &a2, &b1, &c1] {
+            queue.push(p, QUEUED);
+        }
+        assert_eq!(took(&mut queue, 0), "m1+pa");
+        // m1 is being compiled by worker 0: a2 waits, not compiled twice.
+        assert_eq!(took(&mut queue, 1), "m2+pc");
+        // One asked for by a draw goes first all the same.
+        let asked = of(&m1, &pe);
+        queue.push(&asked, REQUESTED);
+        assert_eq!(took(&mut queue, 2), "m1+pe");
+        // Worker 0 made a1: m1 is compiled, a2 is next again, in order.
+        assert_eq!(took(&mut queue, 0), "m1+pb");
+        assert_eq!(took(&mut queue, 1), "m3+pd");
+        // With none to pass to, the front one is made anyway.
+        let [e1, e2] = [of(&m4, &pf), of(&m4, &pg)];
+        queue.push(&e1, QUEUED);
+        queue.push(&e2, QUEUED);
+        assert_eq!(took(&mut queue, 0), "m4+pf");
+        assert_eq!(took(&mut queue, 1), "m4+pg");
+        assert!(queue.pop(2).is_none());
+        // A quad mask variant shares its base's mesh program, not its pixel one.
+        let quad = Pending::quad_of(&a1);
+        let [base, variant] = [a1.stage_keys().collect::<Vec<_>>(), quad.stage_keys().collect::<Vec<_>>()];
+        assert_eq!(base[0], variant[0]);
+        assert_ne!(base[1], variant[1]);
+    }
+
+    #[test]
+    fn throttled_worker_clears_compiling_entries_before_parking() {
+        let [m1, m2] = ["m1", "m2"].map(|n| shader("mesh", n));
+        let [pa, pb] = ["pa", "pb"].map(|n| shader("pixel", n));
+        let p1 = Arc::new(Pending::new(vec![m1.clone(), pa.clone()], None));
+        let p2 = Arc::new(Pending::new(vec![m1.clone(), pb.clone()], None));
+        let p3 = Arc::new(Pending::new(vec![m2.clone(), pb.clone()], None));
+        let queue = Arc::new(Mutex::new(Queue::new()));
+        {
+            let mut q = queue.lock().unwrap();
+            q.push(&p1, QUEUED);
+            q.push(&p2, QUEUED);
+            q.push(&p3, QUEUED);
+            // Worker 2 pops p1 (marks m1+pa as compiling by worker 2).
+            let popped = q.pop(2).unwrap();
+            assert!(Arc::ptr_eq(&popped, &p1));
+            assert!(!q.compiling.is_empty());
+        }
+        let available = Arc::new(Condvar::new());
+        let throttled = Arc::new(Condvar::new());
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let hold = Arc::new(AtomicBool::new(false));
+        let phases = Arc::new(AtomicBool::new(false));
+        let parked = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let handle = {
+            let queue = Arc::clone(&queue);
+            let available = Arc::clone(&available);
+            let throttled = Arc::clone(&throttled);
+            let shutdown = Arc::clone(&shutdown);
+            let hold = Arc::clone(&hold);
+            let phases = Arc::clone(&phases);
+            let parked = Arc::clone(&parked);
+            std::thread::spawn(move || {
+                next_for_with_hook(
+                    &queue,
+                    &available,
+                    &throttled,
+                    &shutdown,
+                    &hold,
+                    &phases,
+                    2,
+                    1,
+                    |is_throttled| {
+                        assert!(is_throttled);
+                        let (lock, cv) = &*parked;
+                        *lock.lock().unwrap() = true;
+                        cv.notify_all();
+                    },
+                )
+            })
+        };
+
+        // Wait until worker 2 has entered the throttled park path.
+        {
+            let (lock, cv) = &*parked;
+            let mut p = lock.lock().unwrap();
+            while !*p {
+                p = cv.wait(p).unwrap();
+            }
+        }
+        // Acquiring `queue` guarantees worker 2 is now sleeping inside `throttled.wait`.
+        {
+            let mut q = queue.lock().unwrap();
+            assert!(q.compiling.is_empty(), "parking on throttled must clear worker's compiling entries");
+            let next = q.pop(0).unwrap();
+            assert!(Arc::ptr_eq(&next, &p2), "worker 0 should take p2 in order once worker 2 parked");
+            shutdown.store(true, Ordering::Release);
+            throttled.notify_all();
+        }
+        assert!(handle.join().unwrap().is_none());
     }
 }
 

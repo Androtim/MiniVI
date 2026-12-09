@@ -1187,6 +1187,18 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
         hr = format_args!("{:#010x}", hr as u32),
         "dstorage: request failed: {why}"
     );
+    // HRESULT_FROM_WIN32(ERROR_COMMITMENT_LIMIT = 1455) = 0x800705AF.
+    if (hr as u32) == 0x8007_05AF {
+        static COMMIT_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !COMMIT_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::error!(
+                code = "MXS-101",
+                hr = "0x800705af",
+                "[MXS-101] DirectStorage read failed due to Windows commit/pagefile exhaustion (0x800705AF): \
+                 free 20+ GB on C:\\, clear old cache blobs (keep used-pipelines.txt), or enlarge Windows pagefile"
+            );
+        }
+    }
     hr
 }
 

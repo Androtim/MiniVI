@@ -114,11 +114,12 @@ pub(crate) fn report(device: &ID3D12Device, adapter: Option<&IDXGIAdapter3>) {
     let missing = caps.missing();
     if !missing.is_empty() {
         tracing::error!(
+            code = "MXS-402",
             adapter = %name,
             driver = %driver,
             ?missing,
-            "host card: lacks what the translated programs use; affected pipelines may be refused \
-             (a newer driver may add support)"
+            "[MXS-402] host card: lacks what the translated programs use; affected pipelines may be refused \
+             (a newer driver or D3D12 SM 6.6 / Binding Tier 3 GPU is required)"
         );
     }
 }

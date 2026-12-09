@@ -778,6 +778,19 @@ Upstream Foundations & Attributions
         submitted copy-queue work before mapping or unmapping sparse piece buffer
         tiles (`LARP_TILES_AFTER_COPIES`, fixing RX 9070 XT tile-mapping race).
 
+35. gamingwithhomie/larp (`1243a7b` / PR #4434, `0c5a9eb` / PR #4179) & victory-7900xtx (`08706c7`)
+    - License: GPL-3.0-or-later
+    - Repository: https://github.com/gamingwithhomie/larp
+    - Contributions (`v2.1.1-rc.5` cold-compile dedup & typed-buffer validation):
+      * `gamingwithhomie/larp@1243a7b` (PR #4434, `Dr.Jumbled` / `aptenstudio`):
+        Avoid duplicate cold shader compiles across pipeline workers by tracking
+        active shader stage keys in `Queue::pop` / `Queue::pop_graphics`
+        (`crates/larp-gpu/src/pipeline/make.rs`).
+      * `gamingwithhomie/larp@0c5a9eb` (PR #4179, `setsumi-vrc`, ported from
+        `victory-7900xtx@08706c7` by `mattiolocoding`): Validate typed buffer
+        SRV and UAV formats against host D3D12 `CheckFeatureSupport`
+        (`crates/larp-gpu/src/descriptor/host.rs`).
+
 Third-Party Code Included in Source Tree
 ----------------------------------------
 
