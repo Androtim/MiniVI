@@ -35,6 +35,8 @@ mod sparse;
 pub mod cardmem;
 mod hostmem;
 mod drivercache;
+mod cacheprune;
+pub(crate) mod doctor;
 mod poolheap;
 mod ownedslab;
 pub mod heapfeed;

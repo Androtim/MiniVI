@@ -226,6 +226,13 @@ fn store() -> Option<&'static Store> {
                 "pipeline blobs: the native adapter or driver identity is unavailable; blob caching is disabled for this run"
             );
         }
+        crate::cacheprune::spawn_background(
+            dir.clone(),
+            store.entries.clone(),
+            native.is_some(),
+            crate::shader_cache::dir().cloned(),
+            Arc::clone(&store.known_on_disk),
+        );
         store
     }))
 }
@@ -587,7 +594,8 @@ fn read(store: &Store, name: &str) -> Found {
     }
     let _zone = larp_tracy::zone!("pipeline blob: read");
     let began = Instant::now();
-    let bytes = std::fs::read(path_of(dir, name));
+    let path = path_of(dir, name);
+    let bytes = std::fs::read(&path);
     let found = match bytes {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
@@ -596,7 +604,12 @@ fn read(store: &Store, name: &str) -> Found {
                 && &bytes[..8] == TAG
                 && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
                 && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
-            if whole { Found::Blob(Arc::from(&bytes[HEADER..])) } else { Found::Damaged }
+            if whole {
+                crate::cacheprune::touch_if_stale(&path);
+                Found::Blob(Arc::from(&bytes[HEADER..]))
+            } else {
+                Found::Damaged
+            }
         }
     };
     COUNTS.read.add(began.elapsed());

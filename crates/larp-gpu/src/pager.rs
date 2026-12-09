@@ -1027,12 +1027,14 @@ impl State {
         let done = unsafe { VirtualAlloc(at as *const _, len, MEM_COMMIT, PAGE_READWRITE) };
         add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
         if done.is_null() {
+            let os_err = std::io::Error::last_os_error();
             tracing::error!(
                 at = format_args!("{at:#x}"),
                 len = format_args!("{len:#x}"),
-                error = std::io::Error::last_os_error().to_string(),
+                error = os_err.to_string(),
                 "streamed memory: the host refused to commit pages of the arena; the hand-out is refused"
             );
+            crate::doctor::note_commit_failure(os_err.raw_os_error());
             return false;
         }
         add(COMMITS, 1);
