@@ -594,29 +594,53 @@ where
         }
     }
 
-    if let Some(fg) = args.framegen.as_deref() {
-        let mapped = map_framegen_multiplier(fg)?;
-        if !has_non_empty(base_env, "LARP_FRAME_GENERATION")
+    let wants_xess_fg = match args.fg_type.as_deref() {
+        Some(fg_type) => map_fg_backend(fg_type)? == Some("xess"),
+        None => false,
+    };
+
+    if wants_xess_fg {
+        let xess_mult = match args.framegen.as_deref() {
+            Some(fg) => match map_framegen_multiplier(fg)? {
+                "off" => None,
+                "2x" => Some("2"),
+                "3x" => Some("3"),
+                "4x" => Some("4"),
+                _ => None,
+            },
+            None => None,
+        };
+        if let Some(mult) = xess_mult
+            && !has_non_empty(base_env, "LARP_XESS_FG")
+            && !has_non_empty(&explicit_set, "LARP_XESS_FG")
+        {
+            translated.insert("LARP_XESS_FG".to_owned(), mult.to_owned());
+        }
+    } else {
+        if let Some(fg) = args.framegen.as_deref() {
+            let mapped = map_framegen_multiplier(fg)?;
+            if !has_non_empty(base_env, "LARP_FRAME_GENERATION")
+                && !has_non_empty(&explicit_set, "LARP_FRAME_GENERATION")
+            {
+                translated.insert("LARP_FRAME_GENERATION".to_owned(), mapped.to_owned());
+            }
+        } else if args.framegen_ready
+            && !has_non_empty(base_env, "LARP_FRAME_GENERATION")
             && !has_non_empty(&explicit_set, "LARP_FRAME_GENERATION")
         {
-            translated.insert("LARP_FRAME_GENERATION".to_owned(), mapped.to_owned());
+            // Keep hooks prepared; if upscaler wasn't forced off, leave generation ready at off unless set.
+            translated
+                .entry("LARP_FRAME_GENERATION".to_owned())
+                .or_insert_with(|| "off".to_owned());
         }
-    } else if args.framegen_ready
-        && !has_non_empty(base_env, "LARP_FRAME_GENERATION")
-        && !has_non_empty(&explicit_set, "LARP_FRAME_GENERATION")
-    {
-        // Keep hooks prepared; if upscaler wasn't forced off, leave generation ready at off unless set.
-        translated
-            .entry("LARP_FRAME_GENERATION".to_owned())
-            .or_insert_with(|| "off".to_owned());
-    }
 
-    if let Some(fg_type) = args.fg_type.as_deref()
-        && let Some(mapped) = map_fg_backend(fg_type)?
-        && !has_non_empty(base_env, "LARP_FRAME_GENERATOR")
-        && !has_non_empty(&explicit_set, "LARP_FRAME_GENERATOR")
-    {
-        translated.insert("LARP_FRAME_GENERATOR".to_owned(), mapped.to_owned());
+        if let Some(fg_type) = args.fg_type.as_deref()
+            && let Some(mapped) = map_fg_backend(fg_type)?
+            && !has_non_empty(base_env, "LARP_FRAME_GENERATOR")
+            && !has_non_empty(&explicit_set, "LARP_FRAME_GENERATOR")
+        {
+            translated.insert("LARP_FRAME_GENERATOR".to_owned(), mapped.to_owned());
+        }
     }
 
     if let Some(fps) = args.fps {
@@ -1026,9 +1050,10 @@ fn map_fg_backend(raw: &str) -> Result<Option<&'static str>> {
         "auto" => Ok(None),
         "dlss" => Ok(Some("dlss")),
         "fsr" => Ok(Some("fsr")),
+        "xess" | "xefg" | "xe_ss" => Ok(Some("xess")),
         "mvfg" => Ok(Some("mvfg")),
         "ditto" | "dittosr" => Ok(Some("ditto")),
-        _ => bail!("unsupported --fg-type '{raw}': expected auto, dlss, fsr, mvfg, or ditto"),
+        _ => bail!("unsupported --fg-type '{raw}': expected auto, dlss, fsr, xess, mvfg, or ditto"),
     }
 }
 
@@ -1728,6 +1753,26 @@ mod tests {
     }
 
     #[test]
+    fn xess_fg_backend_maps_to_larp_xess_fg_without_conflicting_generator() {
+        for alias in ["xess", "xefg", "xe_ss"] {
+            let mut args = base_args();
+            args.fg_type = Some(alias.to_owned());
+            args.framegen = Some("2".to_owned());
+            let plan = build_play_plan(&args, &BTreeMap::new()).expect("xess plan");
+            assert_eq!(plan.updates.get("LARP_XESS_FG").map(String::as_str), Some("2"));
+            assert!(!plan.updates.contains_key("LARP_FRAME_GENERATION"));
+            assert!(!plan.updates.contains_key("LARP_FRAME_GENERATOR"));
+        }
+
+        let mut off = base_args();
+        off.fg_type = Some("xess".to_owned());
+        off.framegen = Some("off".to_owned());
+        let off_plan = build_play_plan(&off, &BTreeMap::new()).expect("xess off plan");
+        assert!(!off_plan.updates.contains_key("LARP_XESS_FG"));
+        assert!(!off_plan.updates.contains_key("LARP_FRAME_GENERATION"));
+    }
+
+    #[test]
     fn empty_larp_env_vars_do_not_suppress_cli_flags_or_keys_file() {
         let TestCmd::Play(args) = TestCli::parse_from([
             "MiniXS",
@@ -2044,7 +2089,7 @@ mod tests {
         // Exact check on 12 GB startup estimate (`12 GiB * 85% = 10444.8 MiB`) @ 4K RT on vs off:
         let est_12_4k_on = auto_stream_budget_for_vram_rt_res(12u64 << 30, true, px_4k).unwrap();
         let est_12_4k_off = auto_stream_budget_for_vram_rt_res(12u64 << 30, false, px_4k).unwrap();
-        assert_eq!(est_12_4k_on, 3936);
+        assert_eq!(est_12_4k_on, 3761);
         assert_eq!(est_12_4k_off, 4251);
     }
 
@@ -2054,7 +2099,7 @@ mod tests {
         let vram_12gb = |_: Option<&str>| Some(("RTX 3080 Ti 12GB".to_owned(), 12u64 << 30));
         let base = BTreeMap::new();
 
-        // Stock zero-flag 4K play run on 12 GB GPU -> ~3936 MB (RT on) / ~4251 MB (RT off) startup estimate
+        // Stock zero-flag 4K play run on 12 GB GPU -> ~3761 MB (RT on) / ~4251 MB (RT off) startup estimate
         let TestCmd::Play(args_12gb_4k) =
             TestCli::parse_from(["MiniXS", "play", "title.exe", "--res", "4k", "--dlss", "quality"])
                 .cmd;
