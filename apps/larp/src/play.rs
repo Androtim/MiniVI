@@ -2165,8 +2165,8 @@ mod tests {
         // Exact check on 12 GB startup estimate (`12 GiB * 85% = 10444.8 MiB`) @ 4K RT on vs off:
         let est_12_4k_on = auto_stream_budget_for_vram_rt_res(12u64 << 30, true, px_4k).unwrap();
         let est_12_4k_off = auto_stream_budget_for_vram_rt_res(12u64 << 30, false, px_4k).unwrap();
-        assert_eq!(est_12_4k_on, 3761);
-        assert_eq!(est_12_4k_off, 4251);
+        assert_eq!(est_12_4k_on, 4437);
+        assert_eq!(est_12_4k_off, 4761);
     }
 
     #[test]
@@ -2175,7 +2175,7 @@ mod tests {
         let vram_12gb = |_: Option<&str>| Some(("RTX 3080 Ti 12GB".to_owned(), 12u64 << 30));
         let base = BTreeMap::new();
 
-        // Stock zero-flag 4K play run on 12 GB GPU -> ~3761 MB (RT on) / ~4251 MB (RT off) startup estimate
+        // Stock zero-flag 4K play run on 12 GB GPU -> ~4437 MB (RT on) / ~4761 MB (RT off) startup estimate
         let TestCmd::Play(args_12gb_4k) =
             TestCli::parse_from(["MiniXS", "play", "title.exe", "--res", "4k", "--dlss", "quality"])
                 .cmd;

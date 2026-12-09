@@ -908,8 +908,9 @@ fn in_world_wait_policy(lasting: bool, cull: bool, screen_pass: bool, is_in_worl
 
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
 
-/// Default bounded non-blocking skip window (`1500 ms`) for newly encountered
-/// in-world graphics PSOs (`LARP_PIPELINE_SKIP_MS`).
+/// Opt-in bounded non-blocking skip window (`1500 ms`) when `LARP_PIPELINE_SKIP_MS=on`.
+/// Off (`None`) by default so newly encountered in-world draws wait cleanly instead of
+/// flickering surfaces or shadows while moving.
 const DEFAULT_PIPELINE_SKIP_MS: u64 = 1500;
 /// Above this many in-flight pipelines (e.g. a cold start's initial batch),
 /// fall back to synchronous waits so carry-forward world passes do not miss.
@@ -920,24 +921,15 @@ fn parse_skip_cap(
     compile_async: Option<bool>,
     raw_wait_ms: Option<&str>,
 ) -> Option<Duration> {
-    if let Some(raw) = raw_skip_ms.map(str::trim).filter(|s| !s.is_empty()) {
-        if raw.eq_ignore_ascii_case("off") || raw.eq_ignore_ascii_case("sync") {
-            return None;
-        }
-        return raw.parse::<u64>().ok().filter(|&ms| ms > 0).map(Duration::from_millis);
-    }
-    if compile_async == Some(false) {
+    let _ = (compile_async, raw_wait_ms);
+    let raw = raw_skip_ms.map(str::trim).filter(|s| !s.is_empty())?;
+    if raw.eq_ignore_ascii_case("off") || raw.eq_ignore_ascii_case("sync") {
         return None;
     }
-    if let Some(raw) = raw_wait_ms.map(str::trim).filter(|s| !s.is_empty())
-        && (raw.eq_ignore_ascii_case("sync") || raw.parse::<u64>().is_ok_and(|ms| ms > 0))
-    {
-        return None;
+    if raw.eq_ignore_ascii_case("on") || raw.eq_ignore_ascii_case("true") {
+        return Some(Duration::from_millis(DEFAULT_PIPELINE_SKIP_MS));
     }
-    if compile_async == Some(true) {
-        return None;
-    }
-    Some(Duration::from_millis(DEFAULT_PIPELINE_SKIP_MS))
+    raw.parse::<u64>().ok().filter(|&ms| ms > 0).map(Duration::from_millis)
 }
 
 fn skip_cap() -> Option<Duration> {
@@ -4626,9 +4618,14 @@ mod skip_cap_tests {
     use std::time::Duration;
 
     #[test]
-    fn defaults_to_bounded_skip_and_respects_overrides() {
+    fn defaults_to_off_and_respects_opt_in_overrides() {
+        assert_eq!(parse_skip_cap(None, None, None), None);
         assert_eq!(
-            parse_skip_cap(None, None, None),
+            parse_skip_cap(Some("on"), None, None),
+            Some(Duration::from_millis(DEFAULT_PIPELINE_SKIP_MS))
+        );
+        assert_eq!(
+            parse_skip_cap(Some("true"), None, None),
             Some(Duration::from_millis(DEFAULT_PIPELINE_SKIP_MS))
         );
         assert_eq!(parse_skip_cap(Some("750"), None, None), Some(Duration::from_millis(750)));

@@ -321,6 +321,11 @@ static TEXTURE_DROP_PLACED: AtomicBool = AtomicBool::new(false);
 static DYNAMIC_VRAM_ON: OnceLock<bool> = OnceLock::new();
 
 const MAX_DYNAMIC_STAGE: u32 = 4;
+/// Maximum governor stage reachable from soft over-target pressure while still
+/// under the real DXGI budget (`Stage 1`: `2048px` cap, `0` mip drop). Stages
+/// `2..=4` (`1024px` / mip drops) are reserved strictly for genuine over-budget
+/// VRAM spills (`f.used > f.budget`).
+const SOFT_MAX_DYNAMIC_STAGE: u32 = 1;
 const HARD_OVER_BUDGET_HOLD: Duration = Duration::from_secs(2);
 const HARD_OVER_BUDGET_COOLDOWN: Duration = Duration::from_secs(4);
 const SOFT_OVER_TARGET_HOLD: Duration = Duration::from_secs(5);
@@ -411,9 +416,12 @@ impl DynamicGovernor {
         if f.used > target {
             self.over_budget_since = None;
             self.under_recovery_since = None;
+            if self.stage >= SOFT_MAX_DYNAMIC_STAGE {
+                self.over_target_since = None;
+                return None;
+            }
             let since = *self.over_target_since.get_or_insert(now);
-            if self.stage < MAX_DYNAMIC_STAGE
-                && now.saturating_duration_since(since) >= SOFT_OVER_TARGET_HOLD
+            if now.saturating_duration_since(since) >= SOFT_OVER_TARGET_HOLD
                 && self.cooldown_elapsed(now, SOFT_OVER_TARGET_COOLDOWN)
             {
                 let old = self.stage;
@@ -529,13 +537,13 @@ const PLACE_TIGHT_UNDER: u64 = 9 << 30;
 
 /// Maximum card-memory ceiling for [`may_place`] given live `budget` and
 /// whether hardware ray tracing is active:
-/// - `< 9 GiB` + RT ON: `56%` (reserves VRAM for RT BLAS/TLAS/positions pool)
+/// - `< 9 GiB` + RT ON: `64%` (balances RT BLAS/TLAS headroom without starving GPU placement)
 /// - `9..12 GiB` + RT ON: `68%`
 /// - `< 9 GiB` + RT OFF: `72%`
 /// - `>= 9 GiB` + RT OFF (or `>= 12 GiB` + RT ON): `80%`
 pub(crate) fn may_place_cap_with_rt(budget: u64, hw_rt: bool) -> u64 {
     if budget > 0 && budget < PLACE_TIGHT_UNDER {
-        let pct = if hw_rt { 56 } else { 72 };
+        let pct = if hw_rt { 64 } else { 72 };
         ((u128::from(budget) * pct) / 100) as u64
     } else if hw_rt && budget > 0 && budget < SHARE_UNDER {
         ((u128::from(budget) * 68) / 100) as u64
@@ -693,10 +701,11 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 mod tests {
     use super::{
         AUTO_TEXTURE_DROP, DynamicGovernor, Figures, MAX_DYNAMIC_STAGE, MOST_TEXTURE_DROP,
-        SHARE_UNDER, SPARES_ROOM, SPARES_TIGHT, USER_TEXTURE_DROP, ask_texture_drop,
-        auto_texture_drop, combine_texture_drop, may_place_cap, should_share_for_budget,
-        spare_blocks, spare_blocks_for_block, spare_blocks_with_hysteresis,
-        spare_blocks_with_hysteresis_for_block, stage_policy, texture_drop,
+        SHARE_UNDER, SOFT_MAX_DYNAMIC_STAGE, SPARES_ROOM, SPARES_TIGHT, USER_TEXTURE_DROP,
+        ask_texture_drop, auto_texture_drop, combine_texture_drop, may_place_cap,
+        may_place_cap_with_rt, should_share_for_budget, spare_blocks, spare_blocks_for_block,
+        spare_blocks_with_hysteresis, spare_blocks_with_hysteresis_for_block, stage_policy,
+        texture_drop,
     };
     use std::sync::atomic::Ordering::Relaxed;
     use std::time::{Duration, Instant};
@@ -767,10 +776,12 @@ mod tests {
         );
         assert_eq!(cur, 12);
 
-        // `may_place_cap`: 72% under 9 GiB, 80% at and above 9 GiB.
+        // `may_place_cap`: 72% under 9 GiB (64% with RT on), 80% at and above 9 GiB (68% with RT on < 12 GiB).
         assert_eq!(may_place_cap(0), 0);
         assert_eq!(may_place_cap(6 * GB), ((6 * GB as u128 * 72) / 100) as u64);
         assert_eq!(may_place_cap(8 * GB), ((8 * GB as u128 * 72) / 100) as u64);
+        assert_eq!(may_place_cap_with_rt(8 * GB, true), ((8 * GB as u128 * 64) / 100) as u64);
+        assert_eq!(may_place_cap_with_rt(10 * GB, true), ((10 * GB as u128 * 68) / 100) as u64);
         assert_eq!(may_place_cap((9 * GB) - 1), (((9 * GB - 1) as u128 * 72) / 100) as u64);
         assert_eq!(may_place_cap(9 * GB), (9 * GB / 10) * 8);
         assert_eq!(may_place_cap(12 * GB), (12 * GB / 10) * 8);
@@ -882,16 +893,24 @@ mod tests {
             Some((0, 1, "sustained over VRAM target"))
         );
 
-        // Soft over-target cooldown is 6s before stepping 1 -> 2 -> 3 -> 4.
-        let mut cur_t = t1 + Duration::from_secs(5);
+        // Soft over-target pressure (still below real DXGI budget) MUST cap at Stage 1 (2048px)
+        // and never degrade into Stage 2/3/4 (1024px / mip drops) until `used > budget`.
+        let t_hold = t1 + Duration::from_secs(5);
+        assert_eq!(gov.step(over_target, t_hold + Duration::from_secs(6)), None);
+        assert_eq!(gov.step(over_target, t_hold + Duration::from_secs(30)), None);
+        assert_eq!(gov.stage, SOFT_MAX_DYNAMIC_STAGE);
+
+        // Once genuinely over DXGI budget (`used > budget`), hard escalation still steps 1 -> 2 -> 3 -> 4.
+        let over_budget = figures(budget, budget + 64 * MB);
+        let mut cur_t = t_hold + Duration::from_secs(31);
         for expected in [(1, 2), (2, 3), (3, 4)] {
-            assert_eq!(gov.step(over_target, cur_t + Duration::from_secs(1)), None);
-            assert_eq!(gov.step(over_target, cur_t + Duration::from_millis(5999)), None);
+            assert_eq!(gov.step(over_budget, cur_t), None);
+            cur_t += Duration::from_secs(4);
             assert_eq!(
-                gov.step(over_target, cur_t + Duration::from_secs(6)),
-                Some((expected.0, expected.1, "sustained over VRAM target"))
+                gov.step(over_budget, cur_t),
+                Some((expected.0, expected.1, "over DXGI budget"))
             );
-            cur_t += Duration::from_secs(6);
+            cur_t += Duration::from_secs(1);
         }
         assert_eq!(gov.stage, MAX_DYNAMIC_STAGE);
     }
