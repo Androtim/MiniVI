@@ -253,6 +253,7 @@ pub(crate) fn spare_blocks_for_block_with_rt(figures: Option<Figures>, block: u6
             let headroom = f.target().saturating_sub(f.used);
             ((headroom / 2 / block) as usize).clamp(SPARES_TIGHT, SPARES_ROOM)
         }
+        Some(f) if f.used > f.target() && f.budget > 0 && f.budget < PLACE_TIGHT_UNDER => 1,
         _ => SPARES_TIGHT,
     }
 }
@@ -280,7 +281,7 @@ pub(crate) fn spare_blocks_with_hysteresis_for_block(
         return SPARES_TIGHT;
     };
     if f.used > f.target() {
-        return SPARES_TIGHT;
+        return if f.budget > 0 && f.budget < PLACE_TIGHT_UNDER { 1 } else { SPARES_TIGHT };
     }
     let headroom = f.target().saturating_sub(f.used);
     let padded = (((headroom + SPARE_HYSTERESIS_BYTES) / 2 / block) as usize)

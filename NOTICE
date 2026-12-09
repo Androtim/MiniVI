@@ -805,6 +805,17 @@ Upstream Foundations & Attributions
         within-packet XMA frame index via `PacketCursor` for O(1) sequential
         reads (`crates/larp-formats/src/xma.rs`, `crates/larp-hle/src/modules/audio.rs`).
 
+37. larpalpatin/LarpCeption (`009337a`, `dc1fbbe`, `10aa4f2`) & gamingwithhomie/larp (PR #4014, #4178, #3986, #4477)
+    - License: GPL-3.0-or-later
+    - Repositories:
+      * https://github.com/larpalpatin/LarpCeption
+      * https://github.com/gamingwithhomie/larp
+    - Contributions (`exp/moonshot-v2` non-destructive VRAM, RT, streaming & CPU wins):
+      * `larpalpatin/LarpCeption@009337a` (Lowtide): Best-fit D3D12MA texture
+        heap packing (`LARP_TEXHEAP_FIT`, `ALLOCATION_FLAG_STRATEGY_MIN_MEMORY`)
+        in `crates/larp-gpu/d3d12ma/shim.cpp` and normal-priority `larp-reaper`
+        in `crates/larp-gpu/src/host.rs`.
+
 Third-Party Code Included in Source Tree
 ----------------------------------------
 

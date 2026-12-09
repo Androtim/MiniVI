@@ -449,7 +449,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     LAST[0].store(ones.len() as u64, Relaxed);
     LAST[1].store(own, Relaxed);
     LAST[2].store(held, Relaxed);
-    tracing::debug!(
+    let msg = format!(
         "alias pool: {:#x}+{:#x} laid out on the host: {} members of {} with pages under them, {} MB with memory of its \
          own each, {} MB in {} heap(s), members overlapping only where the title has them share a page",
         range.0,
@@ -460,6 +460,11 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         held >> 20,
         heaps.len(),
     );
+    if crate::hostmem::breakdown_info() {
+        tracing::info!("{msg}");
+    } else {
+        tracing::debug!("{msg}");
+    }
     let places = ones
         .iter()
         .enumerate()
