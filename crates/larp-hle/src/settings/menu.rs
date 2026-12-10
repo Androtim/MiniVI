@@ -172,6 +172,9 @@ pub(super) struct Menu {
     /// The menu's own file (style, console, see-through and the start
     /// options), as key and value; `None` until read.
     values: Option<std::collections::BTreeMap<String, String>>,
+    /// Start-option keys edited in F10 during this session (so `extra::selection`
+    /// prefers the F10 edit over the startup launcher env var).
+    pub(super) edited_starts: std::collections::BTreeSet<&'static str>,
     /// Where the cursor is in the new look.
     pub(super) look: super::look::Place,
 }
@@ -210,6 +213,9 @@ pub(super) fn classic(s: &State) -> bool {
 
 /// The console chosen for the next start (true: Series S).
 pub(super) fn series_s(s: &State) -> bool {
+    if s.sync.active() && !s.menu.edited_starts.contains("console") {
+        return crate::console::current() == crate::console::Console::SeriesS;
+    }
     match value(s, "console").as_deref() {
         Some("series-s") => true,
         Some("series-x") => false,
@@ -218,8 +224,8 @@ pub(super) fn series_s(s: &State) -> bool {
 }
 
 /// Whether the command line fixed the console.
-pub(super) fn console_fixed() -> bool {
-    super::CONSOLE_FROM_COMMAND_LINE.load(std::sync::atomic::Ordering::Relaxed)
+pub(super) fn console_fixed(s: &State) -> bool {
+    !s.sync.active() && super::CONSOLE_FROM_COMMAND_LINE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The see-through choices of the new look's background, in percent.
@@ -240,7 +246,10 @@ pub(super) fn set_see(s: &mut State, to: u8) {
 /// The other console for the next start.
 pub(super) fn switch_console(s: &mut State) {
     let to = !series_s(s);
-    set_value(s, "console", Some(if to { "series-s" } else { "series-x" }));
+    let val = if to { "series-s" } else { "series-x" };
+    s.menu.edited_starts.insert("console");
+    set_value(s, "console", Some(val));
+    s.sync.record("console", val);
     println!("settings       menu: console at the next start -> {}", if to { "Series S" } else { "Series X" });
 }
 
@@ -549,7 +558,7 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
         s.menu.page = (page + 1) % PAGE_COUNT;
     } else if act & CONFIRM != 0 && o != STYLE_ROW {
-        match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
+        match s.opts[o].def.env.filter(|_| s.opts[o].is_env_locked()) {
             Some(var) => {
                 s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var]));
             }
@@ -648,6 +657,7 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
         }
         ControlRow::Enabled => {
             let on = idx != 0;
+            s.sync.record("controls", if on { "mnk" } else { "pad" });
             mouse::set_live_enabled(on).map(|p| {
                 format!(
                     "Mouse & keyboard -> {} ({})",
@@ -658,6 +668,8 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
         }
         ControlRow::MouseCamera => {
             let direct = idx != 0;
+            s.sync
+                .record("mouse_camera", if direct { "direct" } else { "stick" });
             mouse::set_mouse_camera_direct(direct).map(|p| {
                 format!(
                     "Mouse camera mode -> {} ({}; restart to apply)",
@@ -668,6 +680,7 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
         }
         ControlRow::Sensitivity => {
             let sens = SENS_STEPS[idx.min(SENS_STEPS.len() - 1)];
+            s.sync.record("sensitivity", &format!("{sens:.2}"));
             mouse::set_sensitivity(sens).map(|p| {
                 format!(
                     "Mouse sensitivity -> {sens:.2} ({})",
@@ -677,6 +690,7 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
         }
         ControlRow::InvertY => {
             let on = idx != 0;
+            s.sync.record("invert_y", if on { "1" } else { "0" });
             mouse::set_invert_y(on).map(|p| {
                 format!(
                     "Invert mouse Y -> {} ({})",
@@ -687,6 +701,7 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
         }
         ControlRow::WheelInvert => {
             let on = idx != 0;
+            s.sync.record("wheel_invert", if on { "1" } else { "0" });
             mouse::set_wheel_invert(on).map(|p| {
                 format!(
                     "Invert wheel scroll -> {} ({})",
@@ -701,6 +716,7 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
                 1 => mouse::AutoCenterMode::Auto,
                 _ => mouse::AutoCenterMode::On,
             };
+            s.sync.record("vehicle_auto_center", mode.ini_value());
             mouse::set_vehicle_auto_center_mode(mode).map(|p| {
                 format!(
                     "Vehicle auto-center -> {} ({})",
@@ -805,13 +821,19 @@ fn act_on_controls(s: &mut State, act: u32) {
 /// once, and given to the title at once or at the next start.
 pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     let opt = &mut s.opts[o];
-    if opt.wanted == to {
+    if opt.wanted == to && opt.env.is_none() {
         return;
     }
-    let (was, def) = (opt.text(opt.wanted), opt.def);
+    let was = opt
+        .env
+        .as_ref()
+        .map_or_else(|| opt.text(opt.wanted), |(t, _)| t.clone());
+    let def = opt.def;
+    opt.env = None;
     opt.wanted = to;
     let text = to.map_or("default", |i| def.choices[i].text);
     s.file.set(def.key, text, def.page);
+    s.sync.record(def.key, text);
     let saved = match save(&s.path, &s.file.text()) {
         Ok(()) => format!("written to {}", s.path.display()),
         Err(e) => format!("not written to {} ({e})", s.path.display()),
@@ -1219,8 +1241,8 @@ fn show_classic(s: &State) {
         let opt = &s.opts[o];
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
         let mut spans = vec![span(LABEL_AT, setting_label(opt.def), label_tone)];
-        match (&opt.env, s.menu.edit.filter(|_| selected)) {
-            (Some((text, _)), _) => {
+        match (&opt.env, opt.is_env_locked(), s.menu.edit.filter(|_| selected)) {
+            (Some((text, _)), true, _) => {
                 spans.push(span(VALUE_AT, text.clone(), Tone::Fixed));
                 spans.push(span(
                     WHEN_AT,
@@ -1228,7 +1250,7 @@ fn show_classic(s: &State) {
                     Tone::Fixed,
                 ));
             }
-            (None, Some(e)) => {
+            (_, _, Some(e)) => {
                 spans.push(span(
                     VALUE_AT,
                     format!("< {} >", opt.display_text(pick(e))),
@@ -1237,7 +1259,12 @@ fn show_classic(s: &State) {
                 let (w, t) = when_text(opt.when(s.live));
                 spans.push(span(WHEN_AT, w, t));
             }
-            (None, None) => {
+            (Some((text, _)), false, None) => {
+                spans.push(span(VALUE_AT, text.clone(), Tone::Value));
+                let (w, t) = when_text(opt.when(s.live));
+                spans.push(span(WHEN_AT, w, t));
+            }
+            (None, _, None) => {
                 spans.push(span(VALUE_AT, opt.display_text(opt.wanted), Tone::Value));
                 let (w, t) = when_text(opt.when(s.live));
                 spans.push(span(WHEN_AT, w, t));
@@ -1269,7 +1296,7 @@ fn show_classic(s: &State) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
     }
     let (effect, effect_tone, state_line) = match selected {
-        Some(o) => match (&o.env, o.def.env) {
+        Some(o) => match (o.env.as_ref().filter(|_| o.is_env_locked()), o.def.env) {
             (Some((text, _)), Some(var)) => (
                 larp_core::i18n::format("menu.effect.env", &[&var, text]),
                 Tone::Fixed,

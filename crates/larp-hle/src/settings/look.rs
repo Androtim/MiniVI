@@ -214,16 +214,16 @@ fn t(key: &str) -> &str {
 /// the help lists them; none for a row whose value is not chosen here.
 fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
     match *item {
-        Item::Opt(o) if s.opts[o].env.is_none() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
+        Item::Opt(o) if !s.opts[o].is_env_locked() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
         Item::Style => Some((2, usize::from(menu::classic(s)))),
         Item::Text => Some((TEXTS.len(), TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0))),
         Item::Heap => {
             let now = super::extra::asked().or(super::extra::heap().flatten());
             Some((super::extra::HEAPS.len(), super::extra::HEAPS.iter().position(|&mb| Some(mb) == now).unwrap_or(0)))
         }
-        Item::Start(i) if !super::extra::fixed(i) => Some((super::extra::STARTS[i].values.len(), super::extra::current(s, i))),
+        Item::Start(i) if !super::extra::fixed(s, i) => Some((super::extra::STARTS[i].values.len(), super::extra::current(s, i))),
         Item::See => Some((menu::SEES.len(), menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(0))),
-        Item::Console if !menu::console_fixed() => Some((2, usize::from(menu::series_s(s)))),
+        Item::Console if !menu::console_fixed(s) => Some((2, usize::from(menu::series_s(s)))),
         _ => None,
     }
 }
@@ -232,7 +232,7 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
 fn set_to(s: &mut State, item: Item, to: usize) {
     match item {
         Item::Opt(o) => {
-            if menu::index(s.opts[o].wanted) != to {
+            if menu::index(s.opts[o].wanted) != to || s.opts[o].env.is_some() {
                 menu::change(s, o, menu::pick(to));
             }
         }
@@ -280,7 +280,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
         if act & CONFIRM != 0 {
             for item in &list {
                 if let Item::Opt(o) = *item
-                    && s.opts[o].env.is_none()
+                    && !s.opts[o].is_env_locked()
                 {
                     menu::change(s, o, None);
                 }
@@ -361,7 +361,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     }
                 }
             }
-            Some(&Item::Start(i)) if super::extra::fixed(i) => {
+            Some(&Item::Start(i)) if super::extra::fixed(s, i) => {
                 s.menu.note = Some(t("look.start.fixed").to_owned());
             }
             Some(&Item::Start(i)) => {
@@ -380,7 +380,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 };
                 menu::set_see(s, to);
             }
-            Some(Item::Console) if menu::console_fixed() => {
+            Some(Item::Console) if menu::console_fixed(s) => {
                 s.menu.note = Some(t("look.console.cli").to_owned());
             }
             Some(Item::Console) => {
@@ -388,7 +388,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     menu::switch_console(s);
                 }
             }
-            Some(&Item::Opt(o)) => match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
+            Some(&Item::Opt(o)) => match s.opts[o].def.env.filter(|_| s.opts[o].is_env_locked()) {
                 Some(var) => s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var])),
                 None if act & RESET != 0 => menu::change(s, o, None),
                 None => {
@@ -542,7 +542,7 @@ fn view(s: &State) -> View {
                 Item::Start(i) => {
                     let o = &super::extra::STARTS[i];
                     let at = super::extra::selection(s, i);
-                    let fixed = super::extra::fixed(i);
+                    let fixed = super::extra::fixed(s, i);
                     let values: Vec<String> = o.values.iter().map(|v| super::extra::name(v.1).to_owned()).collect();
                     let off_on = o.values.len() == 2 && o.values.iter().all(|v| v.1.starts_with("menu.choice.o"));
                     Line::Row {
@@ -565,22 +565,22 @@ fn view(s: &State) -> View {
                 Item::Console => {
                     let chosen = menu::series_s(s);
                     let running = crate::console::current() == crate::console::Console::SeriesS;
-                    let pending = !menu::console_fixed() && chosen != running;
+                    let pending = !menu::console_fixed(s) && chosen != running;
                     pending_any |= pending;
                     Line::Row {
                         label: t("look.console.label").to_owned(),
                         value: console_words[usize::from(chosen)].clone(),
                         values: console_words.to_vec(),
                         control: Control::Choice,
-                        dim: menu::console_fixed(),
+                        dim: menu::console_fixed(s),
                         pending,
                     }
                 }
                 Item::Opt(o) => {
                     let opt = &s.opts[o];
                     let label = menu::setting_label(opt.def).to_owned();
-                    match &opt.env {
-                        Some((text, _)) => Line::Row {
+                    match (opt.is_env_locked(), &opt.env) {
+                        (true, Some((text, _))) => Line::Row {
                             label,
                             value: text.clone(),
                             values: vec![text.clone()],
@@ -588,19 +588,22 @@ fn view(s: &State) -> View {
                             dim: true,
                             pending: false,
                         },
-                        None => {
+                        (_, env_unmatched) => {
                             let values: Vec<String> = std::iter::once(opt.display_text(None))
                                 .chain((0..opt.def.choices.len()).map(|i| opt.display_text(Some(i))))
                                 .collect();
                             let texts: Vec<&str> = opt.def.choices.iter().map(|c| c.text).collect();
                             let control = match opt.wanted {
-                                Some(i) if texts == ["off", "on"] => Control::Switch(i == 1),
+                                Some(i) if env_unmatched.is_none() && texts == ["off", "on"] => Control::Switch(i == 1),
                                 _ => Control::Choice,
                             };
                             let pending = opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_));
                             pending_any |= pending;
                             let values: Vec<String> = values.into_iter().enumerate().map(|(j, v)| with_size(s, opt, j.checked_sub(1), v)).collect();
-                            let value = with_size(s, opt, opt.wanted, opt.display_text(opt.wanted));
+                            let value = match env_unmatched {
+                                Some((text, _)) => text.clone(),
+                                None => with_size(s, opt, opt.wanted, opt.display_text(opt.wanted)),
+                            };
                             Line::Row { label, value, values, control, dim: unused(s, opt), pending }
                         }
                     }
@@ -651,7 +654,7 @@ fn view(s: &State) -> View {
             } else {
                 vec![t("look.console.next").to_owned()]
             };
-            if super::extra::fixed(i) {
+            if super::extra::fixed(s, i) {
                 notes.push(larp_core::i18n::format("look.start.fixed_by", &[&o.first.unwrap_or("")]));
             }
             (
@@ -671,7 +674,7 @@ fn view(s: &State) -> View {
             let chosen = menu::series_s(s);
             let running = crate::console::current() == crate::console::Console::SeriesS;
             let mut notes = vec![t("look.console.next").to_owned()];
-            if menu::console_fixed() {
+            if menu::console_fixed(s) {
                 notes.push(t("look.console.cli").to_owned());
             }
             notes.push(format!("\t{}", larp_core::i18n::format("menu.status.this_run", &[&console_name(running)])));
@@ -705,7 +708,7 @@ fn view(s: &State) -> View {
                     notes.push(t(if opt.def.key == "scaling_mode" { "look.res.unused_upscaler" } else { "look.res.needs_upscaler" }).to_owned());
                 }
             }
-            match (&opt.env, opt.def.env) {
+            match (opt.env.as_ref().filter(|_| opt.is_env_locked()), opt.def.env) {
                 (Some((text, _)), Some(var)) => notes.push(larp_core::i18n::format("menu.effect.env", &[&var, text])),
                 _ => {
                     let when = opt.when(s.live);
@@ -719,7 +722,7 @@ fn view(s: &State) -> View {
                     notes.push(format!("{}\t{running}", super::file::when_localized(when)));
                 }
             }
-            if opt.env.is_none() {
+            if !opt.is_env_locked() {
                 // What the first value, the default, is.
                 let key = if opt.def.target.layer_default().is_some() { "look.default.layer" } else { "look.default.title" };
                 notes.push(format!("	{}", t(key)));
@@ -1667,6 +1670,7 @@ mod tests {
             file: super::super::file::File::parse(""),
             opts: Vec::new(),
             menu: menu::Menu::default(),
+            sync: super::super::sync::SyncLog::new(std::path::Path::new(""), false),
             manager: None,
             live: false,
             applied: false,
