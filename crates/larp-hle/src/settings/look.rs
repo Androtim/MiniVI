@@ -89,7 +89,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     ),
     (
         "look.tab.hud",
-        &[("look.section.indicators", &["+perf_overlay", "+advisor"])],
+        &[("look.section.indicators", &["+perf_overlay", "+perf_overlay_corner", "+advisor"])],
     ),
     (
         "look.tab.memory",

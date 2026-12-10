@@ -126,7 +126,23 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("LARP_HAPTICS_GAIN_DB"),
     },
     Start { key: "mfg_unlocker", store: Store::Menu, values: OFF_ON, first: Some("LARP_MFG_UNLOCKER") },
-    Start { key: "perf_overlay", store: Store::Menu, values: OFF_ON, first: Some("LARP_PERF_OVERLAY") },
+    Start {
+        key: "perf_overlay",
+        store: Store::Menu,
+        values: &[("0", "menu.choice.off"), ("1", "look.perf.full"), ("mini", "look.perf.mini")],
+        first: Some("LARP_PERF_OVERLAY"),
+    },
+    Start {
+        key: "perf_overlay_corner",
+        store: Store::Menu,
+        values: &[
+            ("top-left", "look.corner.top_left"),
+            ("top-right", "look.corner.top_right"),
+            ("bottom-left", "look.corner.bottom_left"),
+            ("bottom-right", "look.corner.bottom_right"),
+        ],
+        first: Some("LARP_PERF_OVERLAY_CORNER"),
+    },
     Start { key: "advisor", store: Store::Menu, values: ON_OFF, first: Some("LARP_NO_ADVISOR") },
     Start {
         key: "display_mode",
@@ -167,7 +183,7 @@ pub(super) fn live_now(o: &Start) -> bool {
         Store::MouseCamera => false,
         Store::Menu => matches!(
             o.key,
-            "display_mode" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain"
+            "display_mode" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain" | "perf_overlay" | "perf_overlay_corner"
         ) || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live()),
     }
 }
@@ -203,9 +219,19 @@ pub(super) fn selection(s: &State, i: usize) -> Selection {
             o.values.iter().position(|&(v, _)| v == value).unwrap_or(0)
         }
         Store::MouseCamera => usize::from(!mouse::mouse_camera_direct()),
-        Store::Menu => menu::value(s, o.key)
-            .and_then(|k| o.values.iter().position(|(v, _)| *v == k))
-            .unwrap_or(0),
+        Store::Menu => match o.key {
+            "perf_overlay" => {
+                let live = larp_gpu::overlay::perf::mode().as_str();
+                o.values.iter().position(|(v, _)| *v == live).unwrap_or(0)
+            }
+            "perf_overlay_corner" => {
+                let live = larp_gpu::overlay::corner().as_str();
+                o.values.iter().position(|(v, _)| *v == live).unwrap_or(0)
+            }
+            _ => menu::value(s, o.key)
+                .and_then(|k| o.values.iter().position(|(v, _)| *v == k))
+                .unwrap_or(0),
+        },
     };
     Selection { index, custom: None }
 }
@@ -293,6 +319,18 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
             crate::modules::gameinput::set_dualsense_haptics_gain_db(db);
         }
         println!("settings       menu: haptics_gain -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "perf_overlay" {
+        larp_gpu::overlay::perf::set_mode(larp_gpu::overlay::perf::Mode::parse(value));
+        println!("settings       menu: perf_overlay -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "perf_overlay_corner" {
+        if let Some(corner) = larp_gpu::overlay::Corner::parse(value) {
+            larp_gpu::overlay::set_corner(corner);
+        }
+        println!("settings       menu: perf_overlay_corner -> {}", name(o.values[to].1));
         return;
     }
     println!("settings       menu: {} at the next start -> {}", o.key, name(o.values[to].1));

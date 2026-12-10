@@ -21,10 +21,10 @@
 //! frame line's per-second figures ([`second`]) and the system's memory
 //! and process-time queries; no lock of the submission path is taken.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::OnceLock;
 
-/// Optional build version stamp shown in the performance overlay (`MiniXS v2.1.0 (<sha>)`).
+/// Optional build version stamp shown in the performance overlay (`MiniXS v2.1.x (<sha>)`).
 static BUILD_LABEL: OnceLock<String> = OnceLock::new();
 
 /// Sets the build stamp displayed inside the F3 performance overlay. Later calls are ignored.
@@ -32,31 +32,93 @@ pub fn set_build_label(label: impl Into<String>) {
     let _ = BUILD_LABEL.set(label.into());
 }
 
-/// Toggles of the panel so far, odd while it shows; [`UNREAD`] until the
-/// environment was read.
-static TOGGLES: AtomicU32 = AtomicU32::new(UNREAD);
-const UNREAD: u32 = u32::MAX;
-
-/// [`TOGGLES`], read from the environment the first time.
-fn toggles() -> u32 {
-    let t = TOGGLES.load(Ordering::Acquire);
-    if t != UNREAD {
-        return t;
-    }
-    let on = std::env::var("LARP_PERF_OVERLAY").is_ok_and(|v| !matches!(v.trim(), "" | "0"));
-    let _ = TOGGLES.compare_exchange(UNREAD, u32::from(on), Ordering::AcqRel, Ordering::Acquire);
-    TOGGLES.load(Ordering::Acquire)
+/// Display mode for the F3 performance overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Mode {
+    Off = 0,
+    Full = 1,
+    Mini = 2,
 }
 
-/// Shows the panel if it is hidden, hides it if it shows.
-pub fn toggle() {
-    toggles();
-    // Under the sampler's lock, so that a panel being made as it is hidden
-    // is not shown after.
-    let _sampler = sampler::lock();
-    if TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1) % 2 == 0 {
-        super::hide_corner();
+impl Mode {
+    /// Parses `LARP_PERF_OVERLAY` / `settings.ini` values.
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "0" | "off" | "false" | "none" => Self::Off,
+            "mini" | "small" | "compact" | "simple" | "2" => Self::Mini,
+            _ => Self::Full,
+        }
     }
+
+    /// Canonical config value (`"0"`, `"1"`, `"mini"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "0",
+            Self::Full => "1",
+            Self::Mini => "mini",
+        }
+    }
+
+    /// Next mode in the `F3` cycle: `Off -> Full -> Mini -> Off`.
+    pub const fn next_cycle(self) -> Self {
+        match self {
+            Self::Off => Self::Full,
+            Self::Full => Self::Mini,
+            Self::Mini => Self::Off,
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Full,
+            2 => Self::Mini,
+            _ => Self::Off,
+        }
+    }
+}
+
+const MODE_UNREAD: u8 = u8::MAX;
+static MODE: AtomicU8 = AtomicU8::new(MODE_UNREAD);
+/// Bumped each time the panel transitions from hidden (`Off`) to visible so the
+/// sampler resets stale frame times cleanly.
+static EPOCH: AtomicU32 = AtomicU32::new(1);
+
+/// Active overlay mode, lazily initialized from `LARP_PERF_OVERLAY`.
+pub fn mode() -> Mode {
+    let m = MODE.load(Ordering::Acquire);
+    if m != MODE_UNREAD {
+        return Mode::from_u8(m);
+    }
+    let initial = std::env::var("LARP_PERF_OVERLAY")
+        .ok()
+        .map_or(Mode::Off, |v| Mode::parse(&v));
+    let _ = MODE.compare_exchange(MODE_UNREAD, initial as u8, Ordering::AcqRel, Ordering::Acquire);
+    Mode::from_u8(MODE.load(Ordering::Acquire))
+}
+
+/// Switches the performance overlay directly to `next` (used by the F10 menu).
+pub fn set_mode(next: Mode) {
+    let _ = mode();
+    let mut held = sampler::lock();
+    let prev = Mode::from_u8(MODE.swap(next as u8, Ordering::AcqRel));
+    match next {
+        Mode::Off => super::hide_corner(),
+        Mode::Full | Mode::Mini => {
+            if prev == Mode::Off {
+                EPOCH.fetch_add(1, Ordering::AcqRel);
+            } else if let Some(s) = held.as_mut() {
+                // Force immediate redraw on the next present when switching Full <-> Mini.
+                s.force_refresh();
+            }
+        }
+    }
+}
+
+/// Cycles the performance overlay: `Off -> Full -> Mini -> Off`.
+pub fn toggle() {
+    let next = mode().next_cycle();
+    set_mode(next);
 }
 
 /// Swap chain presents so far, on either path (the title's frames, and
@@ -91,7 +153,7 @@ mod sampler {
 
     use super::super::{Band, Panel, Row, Span, Tone};
     use crate::hostmem::{Place, Pool};
-    use super::{BUSY, COPIED, Ordering, PREP_MS, PRESENTS, TOGGLES, toggles};
+    use super::{BUSY, COPIED, EPOCH, MODE, Mode, Ordering, PREP_MS, PRESENTS, mode};
 
     /// The panel's width in characters. The graph has a bar for each three
     /// pixels of it before scaling ([`GRAPH`] frames).
@@ -111,8 +173,8 @@ mod sampler {
 
     /// What the panel is made from, kept while it shows.
     pub(super) struct Sampler {
-        /// The [`TOGGLES`] it was started at: shown again, it starts anew.
-        toggles: u32,
+        /// The [`EPOCH`] it was started at: shown again after being hidden, it starts anew.
+        epoch: u32,
         last: Instant,
         /// The last frames' times, milliseconds, oldest first.
         times: VecDeque<f32>,
@@ -121,11 +183,19 @@ mod sampler {
         minute: VecDeque<f32>,
         minute_ms: f32,
         refreshed: Option<Instant>,
+        /// Forces the next present to redraw immediately (e.g. Full <-> Mini switch).
+        dirty: bool,
         /// The presents' count at the last refreshes, oldest first.
         presents: VecDeque<(Instant, u64)>,
         times_scratch: Vec<f32>,
         minute_scratch: Vec<f32>,
         cpu: CpuMeter,
+    }
+
+    impl Sampler {
+        pub(super) fn force_refresh(&mut self) {
+            self.dirty = true;
+        }
     }
 
     /// Process CPU utilization sampler (total `GetProcessTimes` kernel+user
@@ -214,23 +284,25 @@ mod sampler {
     /// One of the title's frames reached the host's present (on either
     /// path).
     pub(crate) fn frame() {
-        if toggles() % 2 == 0 {
+        if mode() == Mode::Off {
             return;
         }
         let mut held = lock();
-        let t = TOGGLES.load(Ordering::Acquire);
-        if t % 2 == 0 {
+        let active = Mode::from_u8(MODE.load(Ordering::Acquire));
+        if active == Mode::Off {
             return;
         }
+        let epoch = EPOCH.load(Ordering::Acquire);
         let now = Instant::now();
-        if held.as_ref().is_none_or(|s| s.toggles != t) {
+        if held.as_ref().is_none_or(|s| s.epoch != epoch) {
             *held = Some(Sampler {
-                toggles: t,
+                epoch,
                 last: now,
                 times: VecDeque::with_capacity(GRAPH + 1),
                 minute: VecDeque::new(),
                 minute_ms: 0.0,
                 refreshed: None,
+                dirty: true,
                 presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
                 times_scratch: Vec::with_capacity(GRAPH + 1),
                 minute_scratch: Vec::new(),
@@ -251,15 +323,20 @@ mod sampler {
             }
         }
         s.last = now;
-        if s.refreshed.is_some_and(|at| now.duration_since(at) < REFRESH) {
+        if !s.dirty && s.refreshed.is_some_and(|at| now.duration_since(at) < REFRESH) {
             return;
         }
+        s.dirty = false;
         s.refreshed = Some(now);
         s.presents.push_back((now, PRESENTS.load(Ordering::Relaxed)));
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
-        super::super::show_in_corner(s.panel(now));
+        let panel = match active {
+            Mode::Mini => s.mini_panel(),
+            Mode::Full | Mode::Off => s.panel(now),
+        };
+        super::super::show_in_corner(panel);
     }
 
     fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
@@ -480,7 +557,113 @@ mod sampler {
         }
     }
 
+    fn format_mini_memory_row(vram: Option<[u64; 4]>, resident_bytes: u64) -> Row {
+        let ram_text = format!("RAM {:.1}G", gb(resident_bytes));
+        let mut spans = Vec::with_capacity(2);
+        if let Some(g) = vram {
+            let tone = if g[1] > g[0] { Tone::Fixed } else { Tone::Value };
+            spans.push(span(0, format!("VRAM {:.1}/{:.1}G", gb(g[1]), gb(g[0])), tone));
+        } else {
+            spans.push(span(0, "VRAM -", Tone::Dim));
+        }
+        spans.push(right(ram_text, Tone::Value));
+        Row { band: Band::Plain, spans }
+    }
+
     impl Sampler {
+        /// Compact 3-row performance HUD (`LARP_PERF_OVERLAY=mini` or second F3 tap):
+        /// FPS (+ FG) & ms, 1% low & bottleneck, VRAM & RAM (plus shaders if compiling).
+        fn mini_panel(&mut self) -> Panel {
+            let each = crate::dlssfg::generated_each();
+            let xess = crate::xefg::status().map(|(_, shown_each)| shown_each);
+            let shown = match (self.presents.front(), self.presents.back()) {
+                (Some(&(t0, c0)), Some(&(t1, c1))) if (each > 0 || xess.is_some()) && t1 > t0 => {
+                    let rate = (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64();
+                    Some(match xess {
+                        Some(shown_each) => rate * f64::from(shown_each),
+                        None => rate,
+                    })
+                }
+                _ => None,
+            };
+            let (mut n, mut sum) = (0u32, 0.0f32);
+            for &ms in self.times.iter().rev() {
+                if sum >= RATE_OVER_MS {
+                    break;
+                }
+                (n, sum) = (n + 1, sum + ms);
+            }
+            let mut head = Vec::new();
+            if n > 0 {
+                let rate = format!("{:.0}", n as f32 * 1000.0 / sum);
+                let mut after = rate.chars().count() as u16 * 2 + 1;
+                head.push(span(0, rate, Tone::Heading));
+                if let Some(shown) = shown {
+                    let shown = format!("({shown:.0})");
+                    let width = shown.chars().count() as u16;
+                    head.push(span(after, shown, Tone::Rgb(GENERATED)));
+                    after += width + 1;
+                }
+                head.push(span(after, "fps", Tone::Dim));
+                head.push(right(format!("{:.1} ms", sum / n as f32), Tone::Value));
+            } else {
+                head.push(span(0, "-", Tone::Dim));
+                head.push(span(3, "fps", Tone::Dim));
+            }
+            let mut rows = vec![Row { band: Band::Head, spans: head }];
+
+            // Row 2: 1% low (left) + active bottleneck (right).
+            self.minute_scratch.clear();
+            self.minute_scratch.extend(self.minute.iter().copied());
+            let count = self.minute_scratch.len();
+            let low_text = if count >= LOWS_LEAST {
+                let k01 = ((count as f32 * 0.01).ceil() as usize).max(1).min(count);
+                self.minute_scratch.select_nth_unstable_by(k01 - 1, |a, b| b.total_cmp(a));
+                let low_1 = self.minute_scratch[..k01].iter().sum::<f32>() / k01 as f32;
+                format!("1% {:>3.0} fps", 1000.0 / low_1.max(0.001))
+            } else {
+                "1%  -".to_owned()
+            };
+            let [_, _, making, waiting] = crate::pipeline::host_counts();
+            let busy = f32::from_bits(BUSY.load(Ordering::Relaxed));
+            let vram = crate::host::host().and_then(|h| h.video_memory_groups());
+            let target = vram.map(|g| crate::cardmem::figures().map_or(g[0][0], |f| f.target()));
+            let dyn_stage = crate::cardmem::dynamic_stage();
+            let fps = (n > 0 && sum > 0.0).then(|| n as f32 * 1000.0 / sum);
+            let (limit_label, limit_tone) = classify_bottleneck(BottleneckInput {
+                vram_used: vram.map_or(0, |g| g[0][1]),
+                vram_target: target.unwrap_or(0),
+                vram_budget: vram.map_or(0, |g| g[0][0]),
+                shared_used: vram.map_or(0, |g| g[1][1]),
+                dynamic_stage: dyn_stage,
+                pipelines_making: making.max(waiting),
+                fps,
+                cap_fps: crate::frame::cap_fps(),
+                gpu_busy: busy,
+            });
+            rows.push(Row {
+                band: Band::Plain,
+                spans: vec![span(0, low_text, Tone::Dim), right(limit_label, limit_tone)],
+            });
+
+            // Row 3: VRAM & RAM.
+            rows.push(format_mini_memory_row(
+                vram.map(|g| g[0]),
+                crate::host::private_resident(),
+            ));
+
+            // Optional Row 4: shader compilation indicator while active.
+            if waiting > 0 {
+                let queued = waiting.saturating_sub(making);
+                rows.push(line(
+                    larp_core::i18n::text("perf.compiling"),
+                    larp_core::i18n::format("perf.compiling_detail", &[&making, &queued]),
+                    Tone::Fixed,
+                ));
+            }
+            Panel { columns: COLUMNS, rows }
+        }
+
         fn panel(&mut self, now: Instant) -> Panel {
             // The title's frames: the last second's rate, large, and its
             // frame time; after the rate, in brackets, what the swap chain
@@ -834,6 +1017,31 @@ mod sampler {
                 assert!(row.spans[1].column > row.spans[0].text.len() as u16);
                 assert_eq!(row.spans[1].column as usize + row.spans[1].text.len(), COLUMNS as usize);
             }
+        }
+
+        #[test]
+        fn mode_parsing_and_three_state_cycle_and_mini_row_fit() {
+            assert_eq!(Mode::parse(""), Mode::Off);
+            assert_eq!(Mode::parse("0"), Mode::Off);
+            assert_eq!(Mode::parse("off"), Mode::Off);
+            assert_eq!(Mode::parse("1"), Mode::Full);
+            assert_eq!(Mode::parse("full"), Mode::Full);
+            assert_eq!(Mode::parse("mini"), Mode::Mini);
+            assert_eq!(Mode::parse("small"), Mode::Mini);
+            assert_eq!(Mode::parse("compact"), Mode::Mini);
+            assert_eq!(Mode::parse("2"), Mode::Mini);
+
+            assert_eq!(Mode::Off.next_cycle(), Mode::Full);
+            assert_eq!(Mode::Full.next_cycle(), Mode::Mini);
+            assert_eq!(Mode::Mini.next_cycle(), Mode::Off);
+
+            const GB: u64 = 1 << 30;
+            let row = format_mini_memory_row(Some([8 * GB, 6 * GB, 0, 0]), 12 * GB);
+            assert_eq!(row.spans.len(), 2);
+            assert_eq!(row.spans[0].text, "VRAM 6.0/8.0G");
+            assert_eq!(row.spans[1].text, "RAM 12.0G");
+            assert!(row.spans[1].column > row.spans[0].text.len() as u16);
+            assert_eq!(row.spans[1].column as usize + row.spans[1].text.len(), COLUMNS as usize);
         }
     }
 }
