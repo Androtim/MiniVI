@@ -232,9 +232,10 @@ pub fn run(
     if std::env::var("LARP_HW_RT").as_deref() != Ok("0") {
         bvh_builder(&image, &hash)?;
     } else {
-        larp_core::logging::out_line(
-            "ray tracing    disabled (LARP_HW_RT=0; ambient fallback active, LARP_AMBIENT=0 disables)",
-        );
+        larp_core::logging::out_line(&format!(
+            "ray tracing    disabled (LARP_HW_RT=0; {})",
+            larp_gpu::ambient_rt_off_note()
+        ));
     }
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());

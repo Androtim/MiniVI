@@ -20,6 +20,7 @@ mod foldsends;
 pub mod framewaits;
 mod adapter;
 mod ambient;
+pub use ambient::rt_off_note as ambient_rt_off_note;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
