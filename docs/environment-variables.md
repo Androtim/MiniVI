@@ -179,6 +179,8 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_DYNAMIC_VRAM` | `0`/`off`/`false`/`no` to disable, `1` | `1` (on) | 4-stage graduated DXGI VRAM pressure governor: steps smoothly (`2048px -> 1024px -> 1024px + -1 band -> 512px + -2 bands`) when VRAM exceeds budget (`>= 2 s`) or target (`>= 5 s`), holds steady in the neutral band, and recovers after `>= 15 s` with sufficient headroom. Respects user texture detail (`F10` / `settings.ini`) as a floor (`max(user, auto)`) and `LARP_MAX_TEX_DIM` as a ceiling (`min`). |
 | `LARP_HOST_RAM_FLOOR_MB` | `<MiB>`, `0` | `768` | Least free physical RAM (MiB) for making a new card-side shadow copy; below it copies stay on the host instead (`0` disables). Uploads returning host memory are never gated. |
 | `LARP_DXC_JOBS` | `1..16` | `min(cores, 4)` | Build-time worker cap for parallel `dxc` replacement shader compilation (`> 150 KiB` heavy shaders remain serialized). |
+| `LARP_EMPTY_TLAS_FALLBACK` | `0`, `1` | auto (`0` on native Windows AMD, `1` on NVIDIA/Intel/Wine) | Controls whether ray-query shaders bind a lightweight 0-instance empty TLAS when `LARP_HW_RT=0`. Defaulting off on native Windows AMD matches upstream RT-off dispatch dropping and avoids `0x887A0006` hangs while `ambient.rs` stand-ins remain active. |
+| `LARP_COPY_ENHANCED_BARRIER` | `0`, `1` | auto (`0` on AMD, `1` on NVIDIA/Intel) | Controls whether overlapping copy-queue runs use a single command list with `D3D12_BARRIER_TYPE_GLOBAL` enhanced barriers (`0` falls back to separate `ExecuteCommandLists` submissions per run, avoiding AMD SDMA `0x887A0006` hangs). |
 
 ### Weather, Seasons & Progression
 | Variable | Values | Default | Description |

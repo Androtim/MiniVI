@@ -1789,9 +1789,26 @@ struct Span<T = crate::shadow::Shadow> {
 /// Monotonic per-frame gate for [`State::heap_buffers`]: `0` means no pass has
 /// run yet and `frame + 1` stamps `frame`, so out-of-order recorder arrivals
 /// (`11, 10, 11`) cannot regress the gate and re-admit a frame.
-fn admit_heap_pass_frame(last_stamp: &AtomicU64, frame: u64) -> bool {
-    let stamp = frame.saturating_add(1);
-    last_stamp.fetch_max(stamp, Ordering::AcqRel) < stamp
+/// Publish the stamp after recording all descriptor updates and refresh requests.
+struct HeapPass<'a> {
+    completed: &'a AtomicU64,
+    stamp: u64,
+    _lock: std::sync::MutexGuard<'a, ()>,
+}
+
+impl<'a> HeapPass<'a> {
+    fn begin(completed: &'a AtomicU64, lock: &'a Mutex<()>, frame: u64) -> Option<Self> {
+        let stamp = frame.saturating_add(1);
+        if completed.load(Ordering::Acquire) >= stamp {
+            return None;
+        }
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        (completed.load(Ordering::Relaxed) < stamp).then_some(Self { completed, stamp, _lock: guard })
+    }
+
+    fn finish(self) {
+        self.completed.store(self.stamp, Ordering::Release);
+    }
 }
 
 impl<T> Picks<T> {
@@ -3831,15 +3848,9 @@ impl State {
         static FRAME: AtomicU64 = AtomicU64::new(0);
         static WHOLE_PASS: Mutex<()> = Mutex::new(());
         let frame = crate::frame::current();
-        if FRAME.load(Ordering::Acquire) >= frame.saturating_add(1) {
+        let Some(pass) = HeapPass::begin(&FRAME, &WHOLE_PASS, frame) else {
             return Some(gpu);
-        }
-        // Serialize admitted passes through refresh so a later frame cannot
-        // overtake an earlier frame's copies.
-        let _pass = WHOLE_PASS.lock().unwrap_or_else(|e| e.into_inner());
-        if !admit_heap_pass_frame(&FRAME, frame) {
-            return Some(gpu);
-        }
+        };
         let started = std::time::Instant::now();
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::HeapPass);
@@ -4042,7 +4053,7 @@ impl State {
             }
             shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
         }
-        drop(_pass);
+        pass.finish();
         let span_count = spans.len() as u64;
         HEAP_PASS_VIEWS[0].fetch_add(slot_count, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(span_count, Ordering::Relaxed);
@@ -8436,7 +8447,7 @@ mod heap_pick_cleanup_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{KEPT_HEAP_PICKS, Picked, Picks, admit_heap_pass_frame, forget_heap};
+    use super::{HeapPass, KEPT_HEAP_PICKS, Mutex, Picked, Picks, forget_heap};
 
     #[test]
     fn forget_heap_evicts_destroyed_heap_picks() {
@@ -8479,10 +8490,28 @@ mod heap_pick_cleanup_tests {
     }
 
     #[test]
+    fn heap_pass_publishes_only_after_refresh() {
+        let completed = AtomicU64::new(0);
+        let lock = Mutex::new(());
+        let pass = HeapPass::begin(&completed, &lock, 0).unwrap();
+        assert_eq!(completed.load(Ordering::Acquire), 0);
+        pass.finish();
+        assert_eq!(completed.load(Ordering::Acquire), 1);
+        assert!(HeapPass::begin(&completed, &lock, 0).is_none());
+    }
+
+    fn run_heap_pass(gate: &AtomicU64, lock: &Mutex<()>, frame: u64) -> bool {
+        let Some(pass) = HeapPass::begin(gate, lock, frame) else { return false };
+        pass.finish();
+        true
+    }
+
+    #[test]
     fn heap_pass_frame_gate_rejects_out_of_order_and_duplicate_frames() {
         let gate = AtomicU64::new(0);
+        let lock = Mutex::new(());
         let frames = [0u64, 0, 11, 10, 11, 12];
-        let admitted: Vec<bool> = frames.iter().map(|&f| admit_heap_pass_frame(&gate, f)).collect();
+        let admitted: Vec<bool> = frames.iter().map(|&f| run_heap_pass(&gate, &lock, f)).collect();
         assert_eq!(admitted, vec![true, false, true, false, false, true]);
         assert_eq!(gate.load(Ordering::Relaxed), 13);
     }

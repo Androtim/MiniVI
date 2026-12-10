@@ -102,10 +102,13 @@ Licensed under **GPL-3.0-or-later** — see [`LICENSE`](LICENSE) and [`NOTICE`](
   - [`wizard369op/wizardslop`](https://github.com/wizard369op/wizardslop) — AMD RDNA float fast paths, partial 64-lane reductions, RDNA 2/4 detection, RX 9000 pipeline skip defaults, and low-4 GiB placeholder reservation.
   - [`hawttawtyprincess/CNF-KittyGasm`](https://github.com/hawttawtyprincess/CNF-KittyGasm) — staged descriptor slot nulling on drop and scoping AMD PSO warmup caps strictly to RDNA 4 (`v2.1` branch).
   - [`JustNowaa/JustCity`](https://github.com/JustNowaa/JustCity) — non-`TIME_CRITICAL` title thread-priority clamping (`LARP_TITLE_PRIORITY_MAX`).
+  - [`Praisser/DarlingLucia`](https://github.com/Praisser/DarlingLucia) — Streamline Frame Generation integration & pacing inspiration.
+  - [`sov87/larp-weather-fix`](https://github.com/sov87/larp-weather-fix) & `maxdoorman` (`larpcity/larp#3715`) — opt-in dynamic weather & season clock fixes (`LARP_WEATHER_FIX=1`).
   - [`Tim-van-Oudheusden/VIctory-xmem-RDNA3`](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3), [`ReTerryDavis/ReVIctory`](https://github.com/ReTerryDavis/ReVIctory), and [`lobomfz/VIctory-xmem`](https://github.com/lobomfz/VIctory-xmem) — APU/DSP audio offloading, RT-off ambient lighting fallback foundations, and DualSense haptics integration.
   - [`Zelbrad/VIda-LARP`](https://github.com/Zelbrad/VIda-LARP) — per-run `LARP_SET_<KEY>` environment overrides.
+  - **[Kelvaroq](https://kelvaroq.eu)** — crowdsourced pipeline-hash catalogue concept that inspired MiniXS Playability's zero-quota pipeline warmup catalogue.
   - **Gimzzy contributors** — clean-room design inspiration for unity DSP IFFT normalization and stuck-pipeline safeguards.
-  - **Community testers & contributors:** **Sott** (DXR 1.1 `TMin`/`rsqrt` & empty-mesh guards on `v2.1`) and everyone submitting logs, crash reports, and hardware telemetry in Fluxer & GitHub Issues.
+  - **Community testers & contributors:** **`arthurvanl`** (static CRT packaging, RT-OFF diagnostics, missing title DLL reporting, `XMemFreeDefault` sentinel guard, gamepad display-timeout fix, and playability crash-cluster triage), **Sott** (DXR 1.1 `TMin`/`rsqrt` & empty-mesh guards on `v2.1`), and everyone submitting logs, crash reports, and hardware telemetry in Fluxer & GitHub Issues.
 - **Historical MiniVI v1 (`main` archive):** `trustno1-coder/VIctory-NVIDIA`, `readmet3xt-lab/foxhound`, `Marvisak/VIctory`, `fxceless/victory-fork`, `codec-d/cool_fox`, `avatarmanz/VIctory-7900XTX`, `Belobug/VIctory-Belobug-AMD`, `HUAXIANs/VIctory-RTX`, and `DexNom/VIctory`.
 - **Bundled third-party libraries:** AMD Direct3D 12 Memory Allocator (`D3D12MA`, MIT) and Microsoft `mimalloc` (MIT).
 ---

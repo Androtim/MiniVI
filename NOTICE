@@ -883,6 +883,25 @@ Upstream Foundations & Attributions
         `apps/larp/src/run.rs`, `crates/larp-game/src/hooks.rs`,
         `docs/environment-variables.md`).
 
+41. larpcity/larp (`323edde`, `db1f46b`, `e221ce2`, `7d8c67e`, `e40a9eb`, `d4592b3`, `6ba21c8`, `f22954e`, `b0d219e`, `06f513b`, `e9ff69c`, `a844865`, `fcf0591`, and PR #2593)
+    - License: GPL-3.0-or-later
+    - Repository: https://github.com/larpcity/larp
+    - Contributions (`v2.1.2-rc.3`):
+      * `323edde` (#5466): Ignore read-lock unlocks in `wcheap.rs` so active write locks stay intact.
+      * `db1f46b` (#5470): Retire removed/replaced shadows outside `BUFFERS.write()` (`shadow.rs`).
+      * `e221ce2` (#5473): Read stream shader `Bytecode` unaligned in `create_stream` (`pipeline.rs`).
+      * `7d8c67e` (#5484): Pre-copy UAV barrier on destination AS and positions pool before `rt::copied` (`rt.rs`).
+      * `e40a9eb` (#5488): Keep backing `ID3D12Resource` alive inside descriptor `Shifts` (`descriptor/host.rs`).
+      * `d4592b3` (#5490): Retain completion `Queue` and callback before publishing status (`xasync.rs`).
+      * `6ba21c8` (#5497): Mark read-only layer root SRVs (`SLOT_STRIDES`, `SLOT_SHIFTS`) `DATA_STATIC_WHILE_SET_AT_EXECUTE` (`pipeline/host.rs`).
+      * `b0d219e` (#5499): Commit streamed geometry buffers whole in VRAM on `>= 14 GiB` GPUs (`sparse.rs`).
+      * `f22954e` (#5504): Publish `HeapPass` completion stamp after recording refreshes (`draw.rs`).
+      * `06f513b` (#5507): Order cross-queue RT writes against RT reads/writes in `Touch::meet` (`host.rs`, `rt.rs`).
+      * `e9ff69c` (#5522): Allow typed buffer views to reach 4 KiB past their last element (`descriptor/host.rs`).
+      * `a844865` (#5524): Keep LMB/RMB triggers active in radial wheel while driving (`gameinput/mouse.rs`).
+      * `fcf0591` (#5538): Synchronize `WINDOWS` updates and snapshots against torn reads (`streamed.rs`).
+      * PR #2593: Skip `COPY`-queue `D3D12_BARRIER_TYPE_GLOBAL` enhanced barriers on AMD by default (`LARP_COPY_ENHANCED_BARRIER`, `host.rs`).
+
 Third-Party Code Included in Source Tree
 ----------------------------------------
 
