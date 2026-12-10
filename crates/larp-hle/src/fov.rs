@@ -145,10 +145,13 @@ fn adjusted(fov: f32) -> f32 {
 unsafe extern "C" fn making_viewport(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved registers.
     let frame = unsafe { (*regs).rdx } as usize;
-    if frame == 0 {
+    if frame < 0x1_0000 || (frame >> 47) != 0 {
         return;
     }
-    let at = (frame + FRAME_FOV) as *mut f32;
+    let Some(at_addr) = frame.checked_add(FRAME_FOV) else {
+        return;
+    };
+    let at = at_addr as *mut f32;
     // SAFETY: the call's second argument, the title's local copy of the camera frame.
     let fov = unsafe { at.read_unaligned() };
     if let Ok(made) = std::panic::catch_unwind(|| adjusted(fov))

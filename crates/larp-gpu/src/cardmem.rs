@@ -559,7 +559,7 @@ impl Pressure {
         let pressed = s.refused > 0 || card_pressed;
         if pressed {
             self.calm = 0;
-            self.hot += 1;
+            self.hot = self.hot.saturating_add(1);
             if self.hot >= RAISE_FRAMES && self.level < MOST_PRESSURE {
                 self.hot = 0;
                 if self.since_lower <= BOUNCE_FRAMES {
@@ -575,7 +575,7 @@ impl Pressure {
             self.calm = 0;
             return None;
         }
-        self.calm += 1;
+        self.calm = self.calm.saturating_add(1);
         if self.level > 0 && self.calm >= LOWER_FRAMES << self.bounces {
             self.calm = 0;
             self.level -= 1;

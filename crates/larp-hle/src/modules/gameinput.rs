@@ -989,12 +989,9 @@ pub struct Hub {
     source: Mutex<Box<dyn Source>>,
     /// Sets motor speeds on the host; taken by the rumble thread alone.
     rumbler: Mutex<Rumbler>,
-    /// The motor levels the title asked for last on each pad and the rumble
-    /// thread has not set yet: [`RUMBLE_SET`], the low motor's level << 16,
-    /// the high's.
-    rumble: [AtomicU64; PADS],
-    /// Trigger motor levels packed the same way (`left_trigger << 16 | right_trigger`).
-    rumble_triggers: [AtomicU64; PADS],
+    /// The motor levels `(low, high, left_trigger, right_trigger)` the title asked
+    /// for last on each pad and the rumble thread has not set yet.
+    pending_rumble: Mutex<[Option<(u16, u16, u16, u16)>; PADS]>,
     prompts: Mutex<InputPromptTracker>,
     state: Mutex<State>,
     /// A device callback returned.
@@ -1027,8 +1024,7 @@ impl Hub {
             },
             devices: std::array::from_fn(Device::new),
             rumbler: Mutex::new(source.rumbler()),
-            rumble: [const { AtomicU64::new(0) }; PADS],
-            rumble_triggers: [const { AtomicU64::new(0) }; PADS],
+            pending_rumble: Mutex::new([None; PADS]),
             prompts: Mutex::new(InputPromptTracker::default()),
             source: Mutex::new(source),
             state: Mutex::new(State {
@@ -1094,19 +1090,12 @@ impl Hub {
     }
 
     /// Sets on the host the motor levels the title asked for since the last
-    /// time, the newest per pad.
+    /// time, the newest per pad, atomically across all four motors.
     fn rumble(&self) {
-        for slot in 0..PADS {
-            let main = self.rumble[slot].swap(0, Ordering::Relaxed);
-            let trig = self.rumble_triggers[slot].swap(0, Ordering::Relaxed);
-            if (main | trig) & RUMBLE_SET != 0 {
-                (lock(&self.rumbler))(
-                    slot,
-                    (main >> 16) as u16,
-                    main as u16,
-                    (trig >> 16) as u16,
-                    trig as u16,
-                );
+        let pending = std::mem::take(&mut *lock(&self.pending_rumble));
+        for (slot, speeds) in pending.into_iter().enumerate() {
+            if let Some((low, high, left_trigger, right_trigger)) = speeds {
+                (lock(&self.rumbler))(slot, low, high, left_trigger, right_trigger);
             }
         }
     }
@@ -1742,14 +1731,15 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // this from its input update; the host's call can block, and under the
     // source's lock it held up the readings as well.
     let asked = Instant::now();
-    let wanted = RUMBLE_SET | u64::from(speed(low)) << 16 | u64::from(speed(high));
-    let triggers = RUMBLE_SET | u64::from(speed(left_trigger)) << 16 | u64::from(speed(right_trigger));
-    device.hub().rumble_triggers[device.index].store(triggers, Ordering::Relaxed);
-    device.hub().rumble[device.index].store(wanted, Ordering::Relaxed);
+    lock(&device.hub().pending_rumble)[device.index] = Some((
+        speed(low),
+        speed(high),
+        speed(left_trigger),
+        speed(right_trigger),
+    ));
     stats::rumble(asked.elapsed());
 }
 
-const RUMBLE_SET: u64 = 1 << 32;
 extern "system" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
     tracing::warn!(
         slot = format_args!("{SLOT:#x}"),

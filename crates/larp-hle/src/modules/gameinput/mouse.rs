@@ -146,13 +146,12 @@ const LETTER_POSITIONS: &[(u32, u8)] = &[
 ];
 
 fn physical_letter_vk(scan_code: u32) -> Option<u8> {
-    if scan_code == 0 {
+    if scan_code == 0 || (scan_code & 0xFFFF_FF00) != 0 {
         return None;
     }
-    let sc = scan_code & 0xFF;
     LETTER_POSITIONS
         .iter()
-        .find_map(|&(s, vk)| (s == sc).then_some(vk))
+        .find_map(|&(s, vk)| (s == scan_code).then_some(vk))
 }
 
 fn layout_fallback_vk(vk: u8, layout: KeyboardLayout) -> u8 {
@@ -1684,16 +1683,18 @@ pub(crate) fn rebind_control(control_key: &str, raw_vk: u8) -> Result<(String, P
         .find(|m| m.key == control_key)
         .ok_or_else(|| format!("unknown control: {control_key}"))?;
     let vk = normalize_rebind_vk(raw_vk);
-    let name = vk_name(vk);
+    let ini_name = vk_name(vk);
+    let mut display = ini_name.clone();
     let path = mutate_and_save(|s| {
+        display = display_vk_for_layout(vk, s.keyboard_layout);
         for &alias in meta.aliases {
             s.entries.remove(alias);
         }
-        s.entries.insert(meta.key.to_owned(), name.clone());
-        s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, &name);
+        s.entries.insert(meta.key.to_owned(), ini_name.clone());
+        s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, &ini_name);
         mark_custom(s);
     })?;
-    Ok((name, path))
+    Ok((display, path))
 }
 
 pub(crate) fn clear_control(control_key: &str) -> Result<PathBuf, String> {
@@ -3757,15 +3758,18 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let mut right_trigger =
         trigger_for_seat(keys, mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
 
-    // A zooming scope takes the wheel. The seat and the weapon are read only
-    // while aim is held.
-    let aiming = left_trigger > 0.5
+    // A zooming scope takes the wheel. Check the toggle first so we skip game-memory
+    // reads when disabled, and read seat/weapon only while aim is held.
+    let zooming = if SCOPE_WHEEL_ZOOM.load(Ordering::Relaxed)
+        && left_trigger > 0.5
         && !wheel_open
         && !map_open
-        && crate::vehicle::seat() == crate::vehicle::Seat::None;
-    let weapon = if aiming { crate::vehicle::equipped_weapon_hash() } else { None };
-    let zooming = SCOPE_WHEEL_ZOOM.load(Ordering::Relaxed)
-        && weapon.is_some_and(crate::vehicle::is_scoped_rifle);
+        && crate::vehicle::seat() == crate::vehicle::Seat::None
+    {
+        crate::vehicle::equipped_weapon_hash().is_some_and(crate::vehicle::is_scoped_rifle)
+    } else {
+        false
+    };
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
     buttons |= wheel_buttons(
         &mut SCOPE_ZOOM.lock().unwrap_or_else(|e| e.into_inner()),
@@ -5820,6 +5824,13 @@ mod tests {
         assert_eq!(display_vk_for_layout(b'A', KeyboardLayout::Azerty), "Q");
         assert_eq!(display_vk_for_layout(b'Q', KeyboardLayout::Azerty), "A");
         assert_eq!(display_vk_for_layout(b'Y', KeyboardLayout::Qwertz), "Z");
+        // Extended 0xE0xx scancodes (Volume Mute/Down, Prev Track, Play/Pause) must NEVER
+        // alias letter scancodes (0x20=D, 0x2E=C, 0x10=Q, 0x22=G).
+        assert!(!key_held_with_layout(&[key(0xE020, 0xAD)], b'D', KeyboardLayout::Auto));
+        assert!(!key_held_with_layout(&[key(0xE02E, 0xAE)], b'C', KeyboardLayout::Auto));
+        assert!(!key_held_with_layout(&[key(0xE010, 0xB1)], b'Q', KeyboardLayout::Auto));
+        assert!(!key_held_with_layout(&[key(0xE022, 0xB3)], b'G', KeyboardLayout::Auto));
+        assert_eq!(effective_vk(&key(0xE020, 0xAD), KeyboardLayout::Auto), 0xAD);
     }
 
     #[test]

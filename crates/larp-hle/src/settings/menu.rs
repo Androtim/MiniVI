@@ -787,18 +787,40 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
             })
         }
         ControlRow::ResetDefaults => match idx {
-            1 => mouse::reset_defaults().map(|p| {
-                format!(
-                    "Reset all controls to Standard PC defaults ({}).",
-                    p.file_name().unwrap_or_default().to_string_lossy()
-                )
-            }),
-            2 => mouse::reset_standard_fps().map(|p| {
-                format!(
-                    "Applied Standard FPS preset (crouch=Shift, sprint=Ctrl; {}).",
-                    p.file_name().unwrap_or_default().to_string_lossy()
-                )
-            }),
+            1 => {
+                let r = mouse::reset_defaults().map(|p| {
+                    format!(
+                        "Reset all controls to Standard PC defaults ({}).",
+                        p.file_name().unwrap_or_default().to_string_lossy()
+                    )
+                });
+                if r.is_ok() {
+                    s.sync.record("sensitivity", "1.00");
+                    s.sync.record("invert_y", "0");
+                    s.sync.record("wheel_invert", "0");
+                    s.sync.record("scroll_scope_zoom", "1");
+                    s.sync.record("keyboard_layout", "auto");
+                    s.sync.record("vehicle_auto_center", "auto");
+                }
+                r
+            }
+            2 => {
+                let r = mouse::reset_standard_fps().map(|p| {
+                    format!(
+                        "Applied Standard FPS preset (crouch=Shift, sprint=Ctrl; {}).",
+                        p.file_name().unwrap_or_default().to_string_lossy()
+                    )
+                });
+                if r.is_ok() {
+                    s.sync.record("sensitivity", "1.00");
+                    s.sync.record("invert_y", "0");
+                    s.sync.record("wheel_invert", "0");
+                    s.sync.record("scroll_scope_zoom", "1");
+                    s.sync.record("keyboard_layout", "auto");
+                    s.sync.record("vehicle_auto_center", "auto");
+                }
+                r
+            }
             _ => return,
         },
         ControlRow::Bind(_) => return,

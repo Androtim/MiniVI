@@ -1503,10 +1503,10 @@ fn add(i: usize, n: u64) {
 /// bytes. `None` before the arena is open (the title's counters are not known
 /// yet).
 pub(crate) fn pressure_sample() -> Option<(u64, u64, u64)> {
-    if ARENA[1].load(Relaxed) == 0 {
+    if ARENA[1].load(Acquire) == 0 {
         return None;
     }
-    let t = title();
+    let t = TITLE.get()?;
     // SAFETY: the title's counters, eight bytes each in its image; read
     // without its lock, for the per-frame pressure sample.
     let (used, budget) =

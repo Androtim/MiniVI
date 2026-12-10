@@ -203,19 +203,27 @@ type Export = unsafe extern "system" fn() -> isize;
 
 /// The SDL functions used, with their signatures from SDL 3.4's headers.
 macro_rules! api {
-    ($($field:ident: $name:literal => $ty:ty,)*) => {
+    ($($field:ident: $name:literal => $ty:ty,)* ; opt $($opt_field:ident: $opt_name:literal => $opt_ty:ty,)*) => {
         struct Api {
             $($field: $ty,)*
+            $($opt_field: Option<$opt_ty>,)*
         }
 
         impl Api {
-            fn bind(find: impl Fn(&CStr) -> Result<Export, String>) -> Result<Api, String> {
+            fn bind(
+                find: impl Fn(&CStr) -> Result<Export, String>,
+                find_opt: impl Fn(&CStr) -> Option<Export>,
+            ) -> Result<Api, String> {
                 Ok(Api {
                     $($field: {
                         let f = find($name)?;
                         // SAFETY: SDL's export of that name, of that signature.
                         unsafe { std::mem::transmute::<Export, $ty>(f) }
                     },)*
+                    $($opt_field: find_opt($opt_name).map(|f| {
+                        // SAFETY: SDL's export of that name, of that signature.
+                        unsafe { std::mem::transmute::<Export, $opt_ty>(f) }
+                    }),)*
                 })
             }
         }
@@ -250,6 +258,7 @@ api! {
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
+    ; opt
     rumble_gamepad_triggers: c"SDL_RumbleGamepadTriggers" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
 }
 
@@ -276,11 +285,17 @@ impl Api {
                 std::io::Error::last_os_error()
             ));
         }
-        let api = Api::bind(|name| {
-            // SAFETY: a loaded module and a terminated name.
-            unsafe { GetProcAddress(module, name.as_ptr().cast()) }
-                .ok_or_else(|| format!("{} has no {}", path.display(), name.to_string_lossy()))
-        })?;
+        let api = Api::bind(
+            |name| {
+                // SAFETY: a loaded module and a terminated name.
+                unsafe { GetProcAddress(module, name.as_ptr().cast()) }
+                    .ok_or_else(|| format!("{} has no {}", path.display(), name.to_string_lossy()))
+            },
+            |name| {
+                // SAFETY: a loaded module and a terminated name.
+                unsafe { GetProcAddress(module, name.as_ptr().cast()) }
+            },
+        )?;
         Ok((api, path))
     }
 
@@ -694,15 +709,17 @@ impl Thread<'_> {
             }
             // Drive Xbox impulse-trigger motors via SDL3 on pads that support them;
             // non-impulse pads (e.g. DualShock 4 / generic) silently return false.
-            // SAFETY: an open gamepad.
-            let _ = unsafe {
-                (self.api.rumble_gamepad_triggers)(
-                    pad.gamepad,
-                    left_trigger,
-                    right_trigger,
-                    if stop_triggers { 0 } else { RUMBLE_HOLD_MS },
-                )
-            };
+            if let Some(rumble_triggers) = self.api.rumble_gamepad_triggers {
+                // SAFETY: an open gamepad.
+                let _ = unsafe {
+                    rumble_triggers(
+                        pad.gamepad,
+                        left_trigger,
+                        right_trigger,
+                        if stop_triggers { 0 } else { RUMBLE_HOLD_MS },
+                    )
+                };
+            }
             let stop_all = stop_main && stop_triggers;
             pad.rumble = (!stop_all).then(|| (speeds, Instant::now()));
         }

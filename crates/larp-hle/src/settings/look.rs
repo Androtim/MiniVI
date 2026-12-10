@@ -379,6 +379,12 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     } else {
                         match crate::modules::gameinput::mouse::reset_defaults() {
                             Ok(path) => {
+                                s.sync.record("sensitivity", "1.00");
+                                s.sync.record("invert_y", "0");
+                                s.sync.record("wheel_invert", "0");
+                                s.sync.record("scroll_scope_zoom", "1");
+                                s.sync.record("keyboard_layout", "auto");
+                                s.sync.record("vehicle_auto_center", "auto");
                                 s.menu.note = Some(format!(
                                     "Reset all controls to defaults ({}).",
                                     path.file_name().unwrap_or_default().to_string_lossy()
