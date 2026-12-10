@@ -6,3 +6,10 @@ xtask = "run --quiet --package xtask --"
 # layer asks for none, and on Windows their set-up loads every module's
 # symbols through DbgHelp and changes `_NT_SYMBOL_PATH`.
 TRACY_CLIENT_SYS_CXXFLAGS = "-DTRACY_NO_CALLSTACK"
+
+# The C runtime inside `MiniXS.exe`, not `vcruntime140.dll`, `vcruntime140_1.dll` and
+# `msvcp140.dll` beside it: a Windows without the Visual C++ redistributable ends every
+# command at once with 0xC0000135 (STATUS_DLL_NOT_FOUND, -1073741515) and no word (#538).
+# `cc` builds D3D12 Memory Allocator to match (`/MT`).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

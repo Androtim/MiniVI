@@ -11,6 +11,7 @@ Use this guide to diagnose startup errors, exit codes, and device removals using
 | **`-2005270523`** | `0x887A0005` | `DXGI_ERROR_DEVICE_REMOVED` (GPU hung / driver reset) | **NVIDIA:** Run `MiniXS.exe nv-profile --mb 2048 --exe MiniXS.exe` (or `1024`) as Admin.<br>**AMD / Low VRAM:** Use `--series-s`, set `--stream-budget 2500`, clear cache. |
 | **`-1073741819`** | `0xC0000005` | Access Violation (e.g. during driver shader compilation) | Clear the shader cache directory after driver updates and relaunch. |
 | **`-1073740791`** | `0xC0000409` | Intentional abort (`WaterTarget: no host copy of the texture; stopping`) | **Laptops / Dual-GPU:** Force `MiniXS.exe` to **High Performance GPU** in Windows Graphics Settings.<br>**8 GB GPUs:** Use `--series-s` and `--stream-budget 2500`. |
+| **`-1073741515`** | `0xC0000135` | `STATUS_DLL_NOT_FOUND`: Windows could not start the program, a DLL it needs is not installed (any command, `get-d3d12` included; nothing is logged) | Install the [Visual C++ 2015-2022 x64 redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe). Builds up to `v2.1.1` need `vcruntime140.dll`, `vcruntime140_1.dll` and `msvcp140.dll` from it to start at all; later ones carry their C runtime, and the redistributable serves only what the title imports of it. Also check the launcher's build points at `MiniXS.exe`, not the title's executable. |
 | **`-2147483645`** | `0x80000003` | Title assertion / breakpoint (`int3`) | Check the offset in `<data_dir>\<TitleId>\crashes.log` and Section 3 below. |
 
 ---
