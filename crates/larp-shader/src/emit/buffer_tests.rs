@@ -369,6 +369,39 @@ mod lower_tests {
 
 #[cfg(windows)]
 mod gpu {
+    mod lds_meet_all_tests {
+        /// Restores the previous `LARP_LDS_MEET_ALL` test override on drop.
+        struct ResetMeetAll(Option<bool>);
+        impl Drop for ResetMeetAll {
+            fn drop(&mut self) {
+                crate::emit::lower::set_test_lds_meet_all(self.0);
+            }
+        }
+
+        /// The test seam drives `lds_meet_all_enabled`, so translation tests can force the flag
+        /// on or off without touching the process environment (its `OnceLock` reads the env once).
+        #[test]
+        fn test_seam_overrides_enabled() {
+            let prev = crate::emit::lower::set_test_lds_meet_all(Some(true));
+            let _guard = ResetMeetAll(prev);
+            assert!(crate::emit::lower::lds_meet_all_enabled());
+            crate::emit::lower::set_test_lds_meet_all(Some(false));
+            assert!(!crate::emit::lower::lds_meet_all_enabled());
+        }
+
+        /// `LARP_LDS_MEET_ALL` changes translation output, so it must be in `SWITCHES`: that is
+        /// what folds it into the shader-cache key (`shader_cache`'s `build_key`). Without it, a
+        /// warm cache serves DXIL translated under the other setting and toggling the flag does
+        /// nothing until caches are cleared.
+        #[test]
+        fn in_switches_so_cache_key_covers_it() {
+            assert!(
+                crate::SWITCHES.contains(&"LARP_LDS_MEET_ALL"),
+                "LARP_LDS_MEET_ALL must stay in SWITCHES or a warm cache serves stale DXIL when it is toggled",
+            );
+        }
+    }
+
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
