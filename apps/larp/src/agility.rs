@@ -76,35 +76,66 @@ fn os_runtime() -> u32 {
 
 /// The `D3D12SDKVersion` a `D3D12Core.dll` exports (a PE32+ data export).
 fn exported_sdk_version(dll: &[u8]) -> Option<u32> {
-    let u16_at = |at: usize| Some(u16::from_le_bytes(dll.get(at..at + 2)?.try_into().ok()?));
-    let u32_at = |at: usize| Some(u32::from_le_bytes(dll.get(at..at + 4)?.try_into().ok()?));
-    let pe = u32_at(0x3c)? as usize;
-    (dll.get(pe..pe + 4)? == b"PE\0\0").then_some(())?;
-    let sections = usize::from(u16_at(pe + 6)?);
-    let optional = pe + 24;
-    let table = optional + usize::from(u16_at(pe + 20)?);
-    // PE32+ only: the export directory is the first data directory, at 112.
-    (u16_at(optional)? == 0x20b).then_some(())?;
-    let offset = |rva: u32| -> Option<usize> {
+    let u16_in = |bytes: &[u8], at: usize| Some(u16::from_le_bytes(bytes.get(at..at.checked_add(2)?)?.try_into().ok()?));
+    let u32_in = |bytes: &[u8], at: usize| Some(u32::from_le_bytes(bytes.get(at..at.checked_add(4)?)?.try_into().ok()?));
+    let pe = u32_in(dll, 0x3c)? as usize;
+    (dll.get(pe..pe.checked_add(4)?)? == b"PE\0\0").then_some(())?;
+    let sections = usize::from(u16_in(dll, pe.checked_add(6)?)?);
+    let optional = pe.checked_add(24)?;
+    // PE32+ only: the export directory is the first of its data directories.
+    (u16_in(dll, optional)? == 0x20b).then_some(())?;
+    let header = usize::from(u16_in(dll, pe.checked_add(20)?)?);
+    let table = optional.checked_add(header)?;
+    (header >= 120).then_some(())?;
+    (u32_in(dll, optional.checked_add(108)?)? >= 1).then_some(())?;
+    let (exports_rva, exports_size) =
+        (u32_in(dll, optional.checked_add(112)?)?, u32_in(dll, optional.checked_add(116)?)?);
+    (exports_rva != 0 && exports_size != 0).then_some(())?;
+    let sections = sections.min(dll.len().saturating_sub(table) / 40);
+    let slice_at = |rva: u32| -> Option<&[u8]> {
         (0..sections).find_map(|i| {
             let s = table + i * 40;
-            let (size, va, raw_size, raw) = (u32_at(s + 8)?, u32_at(s + 12)?, u32_at(s + 16)?, u32_at(s + 20)?);
-            (va <= rva && rva < va + size.max(raw_size)).then(|| (rva - va + raw) as usize)
+            let (size, va, raw_size, raw) = (
+                u32_in(dll, s + 8)?,
+                u32_in(dll, s + 12)?,
+                u32_in(dll, s + 16)?,
+                u32_in(dll, s + 20)?,
+            );
+            let _ = va.checked_add(size.max(raw_size))?;
+            let backed = if size != 0 { size.min(raw_size) } else { raw_size };
+            let delta = rva.checked_sub(va)?;
+            if delta >= backed {
+                return None;
+            }
+            let start = usize::try_from(raw.checked_add(delta)?).ok()?;
+            let len = usize::try_from(backed - delta).ok()?;
+            dll.get(start..start.checked_add(len)?)
         })
     };
-    let exports = offset(u32_at(optional + 112)?)?;
-    // NumberOfNames, AddressOfFunctions, AddressOfNames, AddressOfNameOrdinals.
-    let count = u32_at(exports + 24)? as usize;
-    let functions_at = offset(u32_at(exports + 28)?)?;
-    let names_at = offset(u32_at(exports + 32)?)?;
-    let ordinals_at = offset(u32_at(exports + 36)?)?;
+    let exports = slice_at(exports_rva)?;
+    exports.get(..40)?;
+    let functions = u32_in(exports, 20)? as usize;
+    let raw_count = u32_in(exports, 24)? as usize;
+    let functions_table = slice_at(u32_in(exports, 28)?)?;
+    let names_table = slice_at(u32_in(exports, 32)?)?;
+    let ordinals_table = slice_at(u32_in(exports, 36)?)?;
+    let count = raw_count.min(names_table.len() / 4).min(ordinals_table.len() / 2);
+    let forwarders = exports_rva.checked_add(exports_size)?;
+    let forwarded = |rva: u32| (exports_rva..forwarders).contains(&rva);
     (0..count).find_map(|i| {
-        let name = offset(u32_at(names_at + 4 * i)?)?;
-        if dll.get(name..name + 16)? != b"D3D12SDKVersion\0" {
+        let name = slice_at(u32_in(names_table, 4 * i)?)?;
+        if name.get(..16)? != b"D3D12SDKVersion\0" {
             return None;
         }
-        let ordinal = usize::from(u16_at(ordinals_at + 2 * i)?);
-        u32_at(offset(u32_at(functions_at + 4 * ordinal)?)?)
+        let ordinal = usize::from(u16_in(ordinals_table, 2 * i)?);
+        if ordinal >= functions {
+            return None;
+        }
+        let target = u32_in(functions_table, ordinal.checked_mul(4)?)?;
+        if forwarded(target) {
+            return None;
+        }
+        u32_in(slice_at(target)?, 0)
     })
 }
 

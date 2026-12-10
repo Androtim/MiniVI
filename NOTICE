@@ -902,6 +902,24 @@ Upstream Foundations & Attributions
       * `fcf0591` (#5538): Synchronize `WINDOWS` updates and snapshots against torn reads (`streamed.rs`).
       * PR #2593: Skip `COPY`-queue `D3D12_BARRIER_TYPE_GLOBAL` enhanced barriers on AMD by default (`LARP_COPY_ENHANCED_BARRIER`, `host.rs`).
 
+42. larpcity/larp (`a0820f3`, `bf9ae05`, `c9aa30a`, `d540178`, `1af474e`, `3ca3bab`, `1a0ed80`, `17ee07f`, `d2341a2`, `bbebd79`) and VictoryX-dev/Revive (`2b176f0`, `4087b70`)
+    - License: GPL-3.0-or-later
+    - Repositories:
+      * https://github.com/larpcity/larp
+      * https://github.com/VictoryX-dev/Revive
+    - Contributions (`v2.1.2-rc.4`):
+      * `larpcity/larp@a0820f3` (#5553): Validate C++ throw metadata, instruction bytes, and breakpoint TLS slots with `readable()` before dereferencing in crash reports (`crates/larp-loader/src/crash.rs`).
+      * `larpcity/larp@bf9ae05` (#5556): Guard `tablefill.rs` descriptor-table fill ranges against invalid offsets and overflows (`crates/larp-gpu/src/tablefill.rs`).
+      * `larpcity/larp@c9aa30a` (#5557): Saturate subresource bounds in `Layouts::{new, ranges, stated}` (`crates/larp-gpu/src/resource.rs`).
+      * `larpcity/larp@d540178` (#5559): Replace faulting immediate `insertq` instructions on non-SSE4a (Intel) CPUs with native SSE2 thunks registered with unwind data (`LARP_PATCH_INSERTQ`, `crates/larp-loader/src/{console_insn.rs,console_insn/insertq_thunk.rs,crash.rs}`).
+      * `larpcity/larp@1af474e` (#5561): Harden shadow buffer lifecycle and bounds handling (`crates/larp-gpu/src/shadow.rs`).
+      * `larpcity/larp@3ca3bab` (#5567): Reject inverted/short/overflowing ranges and branches targeting displaced entry bytes in `replay::displaced` (`crates/larp-loader/src/replay.rs`).
+      * `larpcity/larp@1a0ed80` (#5573): Per-thread affine command-allocator LIFO pools (`Home`) combined with MiniXS's bounded free-allocator trim registry (`crates/larp-gpu/src/allocators.rs`).
+      * `larpcity/larp@17ee07f` (#5576): Host queue/lifecycle hardening (`crates/larp-gpu/src/host.rs`).
+      * `larpcity/larp@d2341a2` (#5584): Bound PE export name table walks and section spans in Agility SDK verification (`apps/larp/src/agility.rs`).
+      * `larpcity/larp@bbebd79` (#5591): Harden write-combined heap and buffer object handling (`crates/larp-gpu/src/{bufobj.rs,wcheap.rs}`).
+      * `VictoryX-dev/Revive@{2b176f0,4087b70}` (`Szabolcs05`, #67 & #86): D3D12 Tight Alignment (`D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT` / `D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT`) for eligible non-RT/non-DS, single-sample placed textures with `LARP_TIGHT_ALIGNMENT=0` opt-out (`crates/larp-gpu/d3d12ma/shim.cpp`, `crates/larp-gpu/src/texheap.rs`).
+
 Third-Party Code Included in Source Tree
 ----------------------------------------
 
