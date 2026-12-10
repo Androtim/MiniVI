@@ -145,6 +145,10 @@ static GIVEN: AtomicU8 = AtomicU8::new(NONE);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 const NONE: u8 = u8::MAX;
 
+/// Live pre-tick Reflex sleep state: `0` = uninitialized (read `LARP_REFLEX_SLEEP`),
+/// `1` = off (skip sleep, keep markers active), `2` = on.
+static SLEEP_STATE: AtomicU8 = AtomicU8::new(0);
+
 /// Parses `LARP_REFLEX_SLEEP`: enabled by default; `0`/`off`/`false`/`no` skips
 /// the pre-tick Reflex sleep while keeping Reflex mode and PCL/NVAPI markers
 /// active for Streamline frame generation.
@@ -154,10 +158,24 @@ fn parse_reflex_sleep_env(value: Option<&str>) -> bool {
 }
 
 /// Whether `tick_begin` calls `slfg::reflex_sleep` / `NvAPI_D3D_Sleep` before
-/// each game tick (`LARP_REFLEX_SLEEP=0` keeps markers active without sleeping).
-fn sleep_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| parse_reflex_sleep_env(std::env::var("LARP_REFLEX_SLEEP").ok().as_deref()))
+/// each game tick (`LARP_REFLEX_SLEEP=0` or F10 toggle keeps markers active
+/// without sleeping).
+pub fn sleep_enabled() -> bool {
+    let state = SLEEP_STATE.load(Relaxed);
+    if state != 0 {
+        return state == 2;
+    }
+    let from_env = parse_reflex_sleep_env(std::env::var("LARP_REFLEX_SLEEP").ok().as_deref());
+    let encoded = if from_env { 2 } else { 1 };
+    match SLEEP_STATE.compare_exchange(0, encoded, Relaxed, Relaxed) {
+        Ok(_) => from_env,
+        Err(existing) => existing == 2,
+    }
+}
+
+/// Updates pre-tick Reflex sleep live from the F10 settings menu.
+pub fn set_sleep_enabled(on: bool) {
+    SLEEP_STATE.store(if on { 2 } else { 1 }, Relaxed);
 }
 
 /// Asks for `mode`, from any thread at any time.
@@ -515,7 +533,7 @@ pub(crate) fn line() {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_reflex_sleep_env;
+    use super::{parse_reflex_sleep_env, set_sleep_enabled, sleep_enabled};
 
     #[test]
     fn reflex_sleep_env_defaults_on_and_honors_off_values() {
@@ -529,5 +547,13 @@ mod tests {
         assert!(!parse_reflex_sleep_env(Some("off")));
         assert!(!parse_reflex_sleep_env(Some("FALSE")));
         assert!(!parse_reflex_sleep_env(Some("No")));
+    }
+
+    #[test]
+    fn reflex_sleep_live_toggle_updates_state() {
+        set_sleep_enabled(false);
+        assert!(!sleep_enabled());
+        set_sleep_enabled(true);
+        assert!(sleep_enabled());
     }
 }
