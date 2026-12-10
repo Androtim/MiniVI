@@ -179,3 +179,15 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_DYNAMIC_VRAM` | `0`/`off`/`false`/`no` to disable, `1` | `1` (on) | 4-stage graduated DXGI VRAM pressure governor: steps smoothly (`2048px -> 1024px -> 1024px + -1 band -> 512px + -2 bands`) when VRAM exceeds budget (`>= 2 s`) or target (`>= 5 s`), holds steady in the neutral band, and recovers after `>= 15 s` with sufficient headroom. Respects user texture detail (`F10` / `settings.ini`) as a floor (`max(user, auto)`) and `LARP_MAX_TEX_DIM` as a ceiling (`min`). |
 | `LARP_HOST_RAM_FLOOR_MB` | `<MiB>`, `0` | `768` | Least free physical RAM (MiB) for making a new card-side shadow copy; below it copies stay on the host instead (`0` disables). Uploads returning host memory are never gated. |
 | `LARP_DXC_JOBS` | `1..16` | `min(cores, 4)` | Build-time worker cap for parallel `dxc` replacement shader compilation (`> 150 KiB` heavy shaders remain serialized). |
+
+### Native-resolution capture bursts
+
+Set `LARP_CAPTURE` to an existing capture folder and `LARP_CAPTURE_NATIVE=1` to save
+on-demand numbered PNGs at the presented image's native pixel dimensions. For example,
+set `LARP_CAPTURE_FRAMES=8`, then create an empty file named `now` inside the capture
+folder during the session. The runtime consumes the file and saves the eight numbered
+frames in the burst. This preserves one-pixel details for frame-to-frame comparisons.
+
+Routine numbered captures and render-target dumps keep their half dimensions. F12
+screenshots use their existing path. At a given source resolution, a native burst
+samples four times as many pixels per frame as an even-sized half-resolution capture.
