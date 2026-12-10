@@ -360,8 +360,24 @@ fn in_play(base: usize) -> bool {
     }
 }
 
+/// Lets [`seat`], [`playing`] and [`is_cinematic_camera_active`] read the
+/// image at `base` for a reader that is not one of this module's options
+/// (`crate::fov`).
+///
+/// # Safety
+/// `base` is the mapped supported build image.
+pub unsafe fn know_image(base: usize) {
+    BASE.store(base, Ordering::Release);
+}
+
+/// The title is in play: no front end, pause or map.
+pub fn playing() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    base != 0 && in_play(base)
+}
+
 /// Where the local player sits: none on foot, out of play, or when neither
-/// feature is on.
+/// feature nor another reader ([`know_image`]) is on.
 pub fn seat() -> Seat {
     static LAST: AtomicU8 = AtomicU8::new(0);
     let base = BASE.load(Ordering::Acquire);
@@ -684,6 +700,18 @@ pub fn equipped_weapon_hash() -> Option<u32> {
     unsafe { equipped_weapon_hash_in(base) }
 }
 
+/// The rifles whose scope has a zoom of its own, by name hash: the sniper
+/// rifle, the heavy sniper and its Mk II, the marksman rifle and its Mk II,
+/// and `0x26ce0483`, a scoped rifle of the supported build whose scope zooms
+/// from 18 to under 9 degrees.
+const SCOPED_RIFLES: [u32; 6] =
+    [0x05fc_3c11, 0x0c47_2fe2, 0x0a91_4799, 0xc734_385a, 0x6a6c_02e0, 0x26ce_0483];
+
+/// Whether `weapon` ([`equipped_weapon_hash`]) is one of [`SCOPED_RIFLES`].
+pub fn is_scoped_rifle(weapon: u32) -> bool {
+    SCOPED_RIFLES.contains(&weapon)
+}
+
 /// Returns `Some(true)` when the local player is unarmed (`WEAPON_UNARMED`),
 /// `Some(false)` when holding a weapon, or `None` when unknown / out of play.
 pub fn is_unarmed() -> Option<bool> {
@@ -806,6 +834,34 @@ mod tests {
             write_u64(&mut arena, CAM_CINEMATIC_ALT_DIRECTOR, 0x100);
             write_u64(&mut arena, CAM_DOMINANT_DIRECTOR, 0x100);
             assert!(!cinematic_camera_active_in(base).0);
+        }
+    }
+
+    #[test]
+    fn scoped_rifles_are_the_named_weapons() {
+        let joaat = |name: &str| {
+            let mut h = 0u32;
+            for c in name.bytes() {
+                h = h.wrapping_add(u32::from(c.to_ascii_lowercase()));
+                h = h.wrapping_add(h << 10);
+                h ^= h >> 6;
+            }
+            h = h.wrapping_add(h << 3);
+            h ^= h >> 11;
+            h.wrapping_add(h << 15)
+        };
+        for name in [
+            "WEAPON_SNIPERRIFLE",
+            "WEAPON_HEAVYSNIPER",
+            "WEAPON_HEAVYSNIPER_MK2",
+            "WEAPON_MARKSMANRIFLE",
+            "WEAPON_MARKSMANRIFLE_MK2",
+        ] {
+            assert!(is_scoped_rifle(joaat(name)), "{name}");
+        }
+        assert!(is_scoped_rifle(0x26ce_0483), "the rifle seen zooming in play");
+        for name in ["WEAPON_UNARMED", "WEAPON_PISTOL", "WEAPON_CARBINERIFLE", "WEAPON_PRECISIONRIFLE"] {
+            assert!(!is_scoped_rifle(joaat(name)), "{name}");
         }
     }
 

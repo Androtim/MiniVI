@@ -27,6 +27,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | Variable | Values | Default | Description |
 |---|---|---|---|
 | `LARP_CONTROLS` | `auto`, `mnk`, `pad` | `auto` | `mnk` forces PC Mouse & Keyboard mode; `pad` disables Raw Input mouse capture; `auto` uses KB+M until a gamepad is used. |
+| `LARP_KEYBOARD_LAYOUT` | `auto`, `qwerty`, `azerty`, `qwertz` | `auto` | Keyboard layout mode (`auto` matches physical key scancodes so WASD works cleanly on AZERTY/QWERTZ without key overlap; `azerty` / `qwertz` also show matching keycap labels in `F10 -> Controls`). Also editable live in `F10 -> Controls` and `controls.ini`. |
 | `LARP_MOUSE_SENS` | float (e.g. `1.0`, `1.5`) | `1.0` | Mouse look sensitivity multiplier (can also be set in `controls.ini`). |
 | `LARP_MOUSE_INVERT_Y` | `0`, `1` | `0` | Inverts vertical mouse look when `1`. |
 | `LARP_WHEEL_SCROLL_INVERT` | `0`, `1` | `0` | Inverts scroll-wheel weapon/radio cycling direction. |

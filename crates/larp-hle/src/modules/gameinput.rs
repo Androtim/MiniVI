@@ -29,6 +29,7 @@ mod haptics;
 mod taps;
 mod playstation;
 mod ps5_trigger;
+mod scopezoom;
 mod script;
 mod sdl;
 mod stats;
@@ -385,7 +386,8 @@ trait Source: Send {
     fn rumbler(&self) -> Rumbler;
 }
 
-type Rumbler = Box<dyn FnMut(usize, u16, u16) + Send>;
+/// Sets the host's motor speeds for a slot (`(slot, low, high, left_trigger, right_trigger)`).
+type Rumbler = Box<dyn FnMut(usize, u16, u16, u16, u16) + Send>;
 
 fn fallback(keys: &[KeyState]) -> PadState {
     if mouse::mnk_enabled() {
@@ -569,7 +571,7 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
             }
         }
     }
-    let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+    let raw_vks: Vec<u8> = keys.iter().map(mouse::canonical_rebind_vk).collect();
     let pad_buttons = pads.iter().flatten().fold(0u32, |all, p| all | p.buttons);
     (held, pad_buttons, raw_vks)
 }
@@ -991,6 +993,8 @@ pub struct Hub {
     /// thread has not set yet: [`RUMBLE_SET`], the low motor's level << 16,
     /// the high's.
     rumble: [AtomicU64; PADS],
+    /// Trigger motor levels packed the same way (`left_trigger << 16 | right_trigger`).
+    rumble_triggers: [AtomicU64; PADS],
     prompts: Mutex<InputPromptTracker>,
     state: Mutex<State>,
     /// A device callback returned.
@@ -1024,6 +1028,7 @@ impl Hub {
             devices: std::array::from_fn(Device::new),
             rumbler: Mutex::new(source.rumbler()),
             rumble: [const { AtomicU64::new(0) }; PADS],
+            rumble_triggers: [const { AtomicU64::new(0) }; PADS],
             prompts: Mutex::new(InputPromptTracker::default()),
             source: Mutex::new(source),
             state: Mutex::new(State {
@@ -1091,10 +1096,17 @@ impl Hub {
     /// Sets on the host the motor levels the title asked for since the last
     /// time, the newest per pad.
     fn rumble(&self) {
-        for (slot, wanted) in self.rumble.iter().enumerate() {
-            let wanted = wanted.swap(0, Ordering::Relaxed);
-            if wanted & RUMBLE_SET != 0 {
-                (lock(&self.rumbler))(slot, (wanted >> 16) as u16, wanted as u16);
+        for slot in 0..PADS {
+            let main = self.rumble[slot].swap(0, Ordering::Relaxed);
+            let trig = self.rumble_triggers[slot].swap(0, Ordering::Relaxed);
+            if (main | trig) & RUMBLE_SET != 0 {
+                (lock(&self.rumbler))(
+                    slot,
+                    (main >> 16) as u16,
+                    main as u16,
+                    (trig >> 16) as u16,
+                    trig as u16,
+                );
             }
         }
     }
@@ -1706,9 +1718,9 @@ extern "system" fn device_status(this: *const Device) -> u32 {
         0
     }
 }
-// shortcut: trigger motors are dropped. XInput has none; SDL drives them
-// (`SDL_RumbleGamepadTriggers`) on pads that have them, and is not asked to.
-// The title sends trigger levels in slot 0x50.
+// XInput has only low/high motors; SDL3 drives all four (`SDL_RumbleGamepad` +
+// `SDL_RumbleGamepadTriggers`) on Xbox impulse-trigger pads, and PlayStation
+// pads receive native adaptive-trigger levels via `playstation::set_levels`.
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
@@ -1731,6 +1743,8 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // source's lock it held up the readings as well.
     let asked = Instant::now();
     let wanted = RUMBLE_SET | u64::from(speed(low)) << 16 | u64::from(speed(high));
+    let triggers = RUMBLE_SET | u64::from(speed(left_trigger)) << 16 | u64::from(speed(right_trigger));
+    device.hub().rumble_triggers[device.index].store(triggers, Ordering::Relaxed);
     device.hub().rumble[device.index].store(wanted, Ordering::Relaxed);
     stats::rumble(asked.elapsed());
 }
@@ -2050,7 +2064,7 @@ mod host {
         }
 
         fn rumbler(&self) -> Rumbler {
-            Box::new(|slot, low, high| {
+            Box::new(|slot, low, high, _left_trigger, _right_trigger| {
                 let ps_id = PS_SLOT_IDS[slot].load(Ordering::Relaxed);
                 if ps_id != u64::MAX {
                     super::playstation::rumble(ps_id, low, high);

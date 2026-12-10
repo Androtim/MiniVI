@@ -11,6 +11,8 @@ pub const NT_SIGNATURE_SIZE: usize = 4;
 /// Size of `IMAGE_FILE_HEADER`.
 pub const FILE_HEADER_SIZE: usize = 20;
 
+/// `IMAGE_FILE_HEADER::SizeOfOptionalHeader` (u16).
+pub const FILE_HEADER_SIZE_OF_OPTIONAL_HEADER: usize = 16;
 /// `IMAGE_FILE_HEADER::Characteristics` (u16).
 pub const FILE_HEADER_CHARACTERISTICS: usize = 18;
 
@@ -66,14 +68,22 @@ pub mod subsystem {
 
 /// Offset of the optional header from the start of the file.
 pub fn optional_header_offset(data: &[u8]) -> Option<usize> {
-    let lfanew = read_u32(data, DOS_E_LFANEW)? as usize;
-    lfanew.checked_add(NT_SIGNATURE_SIZE + FILE_HEADER_SIZE)
+    let file = file_header_offset(data)?;
+    let size = read_u16(data, file.checked_add(FILE_HEADER_SIZE_OF_OPTIONAL_HEADER)?)? as usize;
+    let optional = file.checked_add(FILE_HEADER_SIZE)?;
+    data.get(optional..optional.checked_add(size)?)?;
+    Some(optional)
 }
 
 /// Offset of the file header from the start of the file.
 pub fn file_header_offset(data: &[u8]) -> Option<usize> {
     let lfanew = read_u32(data, DOS_E_LFANEW)? as usize;
-    lfanew.checked_add(NT_SIGNATURE_SIZE)
+    if read_u32(data, lfanew)? != u32::from_le_bytes(*b"PE\0\0") {
+        return None;
+    }
+    let file = lfanew.checked_add(NT_SIGNATURE_SIZE)?;
+    data.get(lfanew..file.checked_add(FILE_HEADER_SIZE)?)?;
+    Some(file)
 }
 
 /// Offset of data directory `index` from the start of the file.
@@ -87,6 +97,11 @@ pub fn data_directory_offset(data: &[u8], index: usize) -> Option<usize> {
         .checked_add(index.checked_mul(DATA_DIRECTORY_SIZE)?)
 }
 
+pub fn read_u16(data: &[u8], at: usize) -> Option<u16> {
+    let end = at.checked_add(2)?;
+    Some(u16::from_le_bytes(data.get(at..end)?.try_into().ok()?))
+}
+
 pub fn read_u32(data: &[u8], at: usize) -> Option<u32> {
     let end = at.checked_add(4)?;
     Some(u32::from_le_bytes(data.get(at..end)?.try_into().ok()?))
@@ -95,4 +110,49 @@ pub fn read_u32(data: &[u8], at: usize) -> Option<u32> {
 pub fn read_u64(data: &[u8], at: usize) -> Option<u64> {
     let end = at.checked_add(8)?;
     Some(u64::from_le_bytes(data.get(at..end)?.try_into().ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_pe_header(size_of_opt: u16, num_dirs: u32, total_len: usize) -> Vec<u8> {
+        let mut buf = vec![0u8; total_len];
+        let lfanew: u32 = 0x40;
+        buf[DOS_E_LFANEW..DOS_E_LFANEW + 4].copy_from_slice(&lfanew.to_le_bytes());
+        buf[lfanew as usize..lfanew as usize + NT_SIGNATURE_SIZE].copy_from_slice(b"PE\0\0");
+        let file = lfanew as usize + NT_SIGNATURE_SIZE;
+        buf[file + FILE_HEADER_SIZE_OF_OPTIONAL_HEADER..file + FILE_HEADER_SIZE_OF_OPTIONAL_HEADER + 2]
+            .copy_from_slice(&size_of_opt.to_le_bytes());
+        let opt = file + FILE_HEADER_SIZE;
+        if opt + OPT_NUMBER_OF_RVA_AND_SIZES + 4 <= buf.len() {
+            buf[opt + OPT_NUMBER_OF_RVA_AND_SIZES..opt + OPT_NUMBER_OF_RVA_AND_SIZES + 4]
+                .copy_from_slice(&num_dirs.to_le_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn rejects_missing_or_truncated_nt_headers() {
+        let mut buf = vec![0u8; DOS_E_LFANEW + 4];
+        buf[DOS_E_LFANEW..DOS_E_LFANEW + 4].copy_from_slice(&0x40u32.to_le_bytes());
+        assert_eq!(file_header_offset(&buf), None);
+        assert_eq!(optional_header_offset(&buf), None);
+
+        let mut buf = vec![0u8; 0x40 + NT_SIGNATURE_SIZE + FILE_HEADER_SIZE];
+        buf[DOS_E_LFANEW..DOS_E_LFANEW + 4].copy_from_slice(&0x40u32.to_le_bytes());
+        buf[0x40..0x44].copy_from_slice(b"NOPE");
+        assert_eq!(file_header_offset(&buf), None);
+        assert_eq!(optional_header_offset(&buf), None);
+    }
+
+    #[test]
+    fn rejects_an_optional_header_truncated_by_the_file_end() {
+        let size_of_opt = (OPT_DATA_DIRECTORY + DATA_DIRECTORY_SIZE) as u16;
+        let opt = 0x40 + NT_SIGNATURE_SIZE + FILE_HEADER_SIZE;
+        let buf = minimal_pe_header(size_of_opt, 1, opt + size_of_opt as usize - 1);
+        assert_eq!(optional_header_offset(&buf), None);
+        let ok = minimal_pe_header(size_of_opt, 1, opt + size_of_opt as usize);
+        assert_eq!(optional_header_offset(&ok), Some(opt));
+    }
 }

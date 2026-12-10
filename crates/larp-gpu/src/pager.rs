@@ -304,7 +304,10 @@ pub fn compute_auto_stream_budget_bytes(
     const BASE_FIXED: u128 = 2200 * MIB;
     const RT_OVERHEAD: u128 = 450 * MIB;
     const SAFETY_MARGIN: u128 = 512 * MIB;
-    const MIN_POOL: u128 = 1024 * MIB;
+    /// Minimum auto stream-pool floor (`2400 MiB`, matching `larpcity/larp#5690`):
+    /// below ~2200 MiB on 6 GB cards, the title refuses millions of loads/min,
+    /// leaves roads/faces unloaded, and crashes at `+0x2279daa`.
+    const MIN_POOL: u128 = 2400 * MIB;
     const DEFAULT_PIXELS: u128 = 1920 * 1080;
 
     let eff_pixels = if pixels == 0 {
@@ -1482,11 +1485,33 @@ const COUNTS: usize = 27;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static BREACHES: AtomicU64 = AtomicU64::new(0);
+/// Hand-outs refused since the start, for budget or arena room: never reset,
+/// so `crate::cardmem`'s streaming pressure takes per-frame differences.
+static REFUSED_TOTAL: AtomicU64 = AtomicU64::new(0);
 /// Bytes of the arena committed now.
 static COMMITTED: AtomicU64 = AtomicU64::new(0);
 
 fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
+    if i == REFUSED_BUDGET || i == REFUSED_ROOM {
+        REFUSED_TOTAL.fetch_add(n, Relaxed);
+    }
+}
+
+/// The streamed pool as `crate::cardmem`'s streaming pressure reads it:
+/// hand-outs refused since the start, and the title's pool use and budget in
+/// bytes. `None` before the arena is open (the title's counters are not known
+/// yet).
+pub(crate) fn pressure_sample() -> Option<(u64, u64, u64)> {
+    if ARENA[1].load(Relaxed) == 0 {
+        return None;
+    }
+    let t = title();
+    // SAFETY: the title's counters, eight bytes each in its image; read
+    // without its lock, for the per-frame pressure sample.
+    let (used, budget) =
+        unsafe { ((t.used as *const u64).read_volatile(), (t.budget as *const u64).read_volatile()) };
+    Some((REFUSED_TOTAL.load(Relaxed), used, budget))
 }
 
 /// The allocator's frame line, in every build, beside the line of changes
@@ -1565,10 +1590,10 @@ mod tests {
         let px_1440 = 2560 * 1440;
         let px_4k = 3840 * 2160;
 
-        // 6 GB @ 1080p RT-Off (process = 5100 MiB) -> 1517 MiB
+        // 6 GB @ 1080p RT-Off (process = 5100 MiB) -> floored at 2400 MiB (prevents +0x2279daa starvation)
         let b_6g = compute_auto_stream_budget_bytes(5100 * MIB, false, px_1080);
         assert_eq!(b_6g & 0xFFFF, 0);
-        assert_eq!(b_6g >> 20, 1517);
+        assert_eq!(b_6g >> 20, 2400);
 
         // 8 GB @ 1080p / 1440p / 4K RT-Off (process = 6678 MiB)
         let b_8g_1080 = compute_auto_stream_budget_bytes(6678 * MIB, false, px_1080);
@@ -1576,14 +1601,14 @@ mod tests {
         let b_8g_4k = compute_auto_stream_budget_bytes(6678 * MIB, false, px_4k);
         assert_eq!(b_8g_1080 >> 20, 2653);
         assert_eq!(b_8g_1440 >> 20, 2497);
-        assert_eq!(b_8g_4k >> 20, 2049);
+        assert_eq!(b_8g_4k >> 20, 2400);
         assert!(b_8g_1080 > b_8g_1440 && b_8g_1440 > b_8g_4k);
 
         // 8 GB live DXGI (7181 MiB) @ 1080p / 4K RT-On stays well above city/building starvation floors
         let b_8g_1080_rt = compute_auto_stream_budget_bytes(7181 * MIB, true, px_1080);
         let b_8g_4k_rt = compute_auto_stream_budget_bytes(7181 * MIB, true, px_4k);
         assert_eq!(b_8g_1080_rt >> 20, 2692);
-        assert_eq!(b_8g_4k_rt >> 20, 2087);
+        assert_eq!(b_8g_4k_rt >> 20, 2400);
 
         // 12 GB @ 4K RT-On (process = 10591 MiB, 450 MiB RT overhead) -> 4542 MiB
         let b_12g_4k_rt = compute_auto_stream_budget_bytes(10591 * MIB, true, px_4k);
@@ -1594,9 +1619,9 @@ mod tests {
         assert_eq!(b_16g_4k_rt >> 20, 7573);
         assert!(b_16g_4k_rt >= 6236 * MIB);
 
-        // Unknown pixels (`0`) defaults to 1080p; extreme pressure floors at 1024 MiB; no u64::MAX overflow.
+        // Unknown pixels (`0`) defaults to 1080p; extreme pressure floors at 2400 MiB; no u64::MAX overflow.
         assert_eq!(compute_auto_stream_budget_bytes(6678 * MIB, false, 0), b_8g_1080);
-        assert_eq!(compute_auto_stream_budget_bytes(2000 * MIB, true, px_4k), 1024 * MIB);
+        assert_eq!(compute_auto_stream_budget_bytes(2000 * MIB, true, px_4k), 2400 * MIB);
         let max_b = compute_auto_stream_budget_bytes(u64::MAX, true, px_4k);
         assert!(max_b > 0 && (max_b & 0xFFFF) == 0);
     }
