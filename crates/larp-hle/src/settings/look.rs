@@ -76,6 +76,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.image", &["gamma", "exposure"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
+            ("look.section.fixes", &["+weather_fix"]),
             ("look.section.menu", &["*style", "*see", "*text", "*restart"]),
         ],
     ),
@@ -98,16 +99,16 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.upscaling",
         &[
-            ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening"]),
+            ("look.section.upscaler", &["upscaler", "+fsr_version", "scaling_mode", "upscaler_mode", "upscaler_sharpening"]),
             ("look.section.detail", &["taa", "texture_detail"]),
         ],
     ),
     (
         "look.tab.frames",
         &[
-            ("look.section.generation", &["frame_generation", "frame_generator"]),
+            ("look.section.generation", &["frame_generation", "frame_generator", "+fg_backend", "+fsr_fg_version"]),
             ("look.section.compat", &["+mfg_unlocker"]),
-            ("look.section.latency", &["reflex"]),
+            ("look.section.latency", &["reflex", "+reflex_sleep"]),
             ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
         ],
     ),

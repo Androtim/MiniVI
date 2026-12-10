@@ -126,6 +126,26 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("LARP_HAPTICS_GAIN_DB"),
     },
     Start { key: "mfg_unlocker", store: Store::Menu, values: OFF_ON, first: Some("LARP_MFG_UNLOCKER") },
+    Start { key: "weather_fix", store: Store::Menu, values: OFF_ON, first: Some("LARP_WEATHER_FIX") },
+    Start {
+        key: "fg_backend",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("ngx", "NGX"), ("streamline", "Streamline")],
+        first: Some("LARP_FG_BACKEND"),
+    },
+    Start {
+        key: "fsr_version",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("3.1", "FSR 3.1"), ("4.0", "FSR 4.0")],
+        first: Some("LARP_FSR_VERSION"),
+    },
+    Start {
+        key: "fsr_fg_version",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("3.1", "FSR 3.1"), ("4.0", "FSR 4.0")],
+        first: Some("LARP_FSR_FG_VERSION"),
+    },
+    Start { key: "reflex_sleep", store: Store::Menu, values: ON_OFF, first: Some("LARP_REFLEX_SLEEP") },
     Start {
         key: "perf_overlay",
         store: Store::Menu,
@@ -183,7 +203,7 @@ pub(super) fn live_now(o: &Start) -> bool {
         Store::MouseCamera => false,
         Store::Menu => matches!(
             o.key,
-            "display_mode" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain" | "perf_overlay" | "perf_overlay_corner"
+            "display_mode" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain" | "perf_overlay" | "perf_overlay_corner" | "reflex_sleep"
         ) || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live()),
     }
 }
@@ -253,6 +273,29 @@ fn startup_menu_index(o: &Start) -> Option<usize> {
             let off = matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes");
             if off { "0".to_owned() } else { "1".to_owned() }
         }),
+        "fsr_version" | "fsr_fg_version" => o
+            .first
+            .and_then(|var| std::env::var(var).ok())
+            .map(|v| {
+                let lower = v.trim().to_ascii_lowercase();
+                if lower.starts_with('4') {
+                    "4.0".to_owned()
+                } else if lower.starts_with('3') {
+                    "3.1".to_owned()
+                } else if lower == "default" || lower == "auto" {
+                    "auto".to_owned()
+                } else {
+                    v
+                }
+            }),
+        "fg_backend" => std::env::var("LARP_FG_BACKEND").ok().map(|v| {
+            let lower = v.trim().to_ascii_lowercase();
+            if lower == "default" || lower == "auto" {
+                "auto".to_owned()
+            } else {
+                lower
+            }
+        }),
         _ => o.first.filter(|f| !f.starts_with("--")).and_then(|var| std::env::var(var).ok()),
     }?;
     let trimmed = raw.trim();
@@ -298,13 +341,23 @@ pub(super) fn selection(s: &State, i: usize) -> Selection {
                 let live = larp_gpu::overlay::corner().as_str();
                 o.values.iter().position(|(v, _)| *v == live).unwrap_or(0)
             }
+            "reflex_sleep" => usize::from(!larp_gpu::reflex::sleep_enabled()),
             _ => {
                 if s.sync.active() && !s.menu.edited_starts.contains(o.key) {
                     if let Some(idx) = startup_menu_index(o) {
                         idx
                     } else if matches!(
                         o.key,
-                        "display_mode" | "hdr" | "mfg_unlocker" | "controls" | "prompts" | "stream_budget"
+                        "display_mode"
+                            | "hdr"
+                            | "mfg_unlocker"
+                            | "weather_fix"
+                            | "fg_backend"
+                            | "fsr_version"
+                            | "fsr_fg_version"
+                            | "controls"
+                            | "prompts"
+                            | "stream_budget"
                     ) {
                         0
                     } else {
@@ -424,6 +477,11 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
             larp_gpu::overlay::set_corner(corner);
         }
         println!("settings       menu: perf_overlay_corner -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "reflex_sleep" {
+        larp_gpu::reflex::set_sleep_enabled(value != "0");
+        println!("settings       menu: reflex_sleep -> {}", name(o.values[to].1));
         return;
     }
     println!("settings       menu: {} at the next start -> {}", o.key, name(o.values[to].1));
@@ -571,5 +629,30 @@ mod tests {
             ["8", "0", "4", "6", "10", "12", "14"]
         );
         assert_eq!(gain.first, Some("LARP_HAPTICS_GAIN_DB"));
+    }
+
+    #[test]
+    fn user_facing_feature_toggles_are_exposed_in_starts() {
+        let weather = &STARTS[start("weather_fix").expect("weather_fix")];
+        assert_eq!(weather.values, OFF_ON);
+        assert_eq!(weather.first, Some("LARP_WEATHER_FIX"));
+        assert!(!live_now(weather));
+
+        let fg_backend = &STARTS[start("fg_backend").expect("fg_backend")];
+        assert_eq!(fg_backend.values.iter().map(|v| v.0).collect::<Vec<_>>(), ["auto", "ngx", "streamline"]);
+        assert_eq!(fg_backend.first, Some("LARP_FG_BACKEND"));
+
+        let fsr_ver = &STARTS[start("fsr_version").expect("fsr_version")];
+        assert_eq!(fsr_ver.values.iter().map(|v| v.0).collect::<Vec<_>>(), ["auto", "3.1", "4.0"]);
+        assert_eq!(fsr_ver.first, Some("LARP_FSR_VERSION"));
+
+        let fsr_fg_ver = &STARTS[start("fsr_fg_version").expect("fsr_fg_version")];
+        assert_eq!(fsr_fg_ver.values.iter().map(|v| v.0).collect::<Vec<_>>(), ["auto", "3.1", "4.0"]);
+        assert_eq!(fsr_fg_ver.first, Some("LARP_FSR_FG_VERSION"));
+
+        let reflex_sleep = &STARTS[start("reflex_sleep").expect("reflex_sleep")];
+        assert_eq!(reflex_sleep.values, ON_OFF);
+        assert_eq!(reflex_sleep.first, Some("LARP_REFLEX_SLEEP"));
+        assert!(live_now(reflex_sleep));
     }
 }
