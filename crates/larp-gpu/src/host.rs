@@ -2473,7 +2473,7 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
             // submitting thread does. Collect DRED here too, or that first
             // failure loses the fault address and command-list breadcrumbs.
             if dred_on() && !has_dred_report(&text) {
-                text.push_str(&host.removal_data(&[]));
+                text.push_str(&host.removal_data_in_line());
             }
             log_removal_context();
         }
@@ -11414,6 +11414,25 @@ impl Host {
     /// at and what the draws and dispatches in flight there run (the whole
     /// command in a diagnostics build, the program in one without; or, in
     /// lists that never started, the pipelines they bind).
+    /// [`Host::removal_data`] for a thread that finds the removal outside a
+    /// submission ([`fail`]): the lists are those of the flights still in
+    /// the line, so a list that stopped is matched to its markers. Without
+    /// them every list read `None` and every command `no marker`. Not
+    /// waited for if another thread holds the line: no list is named then.
+    fn removal_data_in_line(&self) -> String {
+        let line = match LINE.try_lock() {
+            Ok(line) => Some(line),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        };
+        let flights = line.as_deref().map(flights_of).unwrap_or_default();
+        let runs: Vec<&HostList> = flights
+            .iter()
+            .flat_map(|f| f.order.iter().filter_map(|&i| f.lists.get(i).map(crate::list::Detached::host)))
+            .collect();
+        self.removal_data(&runs)
+    }
+
     fn removal_data(&self, runs: &[&HostList]) -> String {
         if !dred_on() {
             return dred_next_start().to_owned();
@@ -16311,11 +16330,14 @@ fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
 
 /// The commands that may have been running where a list stopped at
 /// command `done`: those between the barriers around it (work between
-/// barriers overlaps on the GPU), by kind, and what the markers just
+/// barriers overlaps on the GPU; a barrier of either kind, as the host
+/// lists record the newer one), by kind, and what the markers just
 /// before them say (`HostList::note_op`, `HostList::note_program`: with
 /// device-removed data on).
 fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], done: usize) -> String {
-    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER;
+    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| {
+        *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER || *op == D3D12_AUTO_BREADCRUMB_OP_BARRIER
+    };
     let from = history[..done].iter().rposition(barrier).map_or(0, |b| b + 1);
     let to = history[done..]
         .iter()
@@ -17054,5 +17076,35 @@ mod mips_retire_batch_tests {
         let (empty, empty_bytes) = dedup_buffers_by_key(Vec::<Buf>::new(), |b| b.ptr, |b| b.bytes);
         assert!(empty.is_empty());
         assert_eq!(empty_bytes, 0);
+    }
+}
+
+#[cfg(test)]
+mod in_flight_tests {
+    use super::*;
+
+    /// A compute list as the host records one: a marker, the command, a
+    /// barrier of the newer kind.
+    #[test]
+    fn the_newer_barrier_bounds_the_commands_in_flight() {
+        const MARKER: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_SETMARKER;
+        const BARRIER: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_BARRIER;
+        let history = [
+            MARKER,
+            D3D12_AUTO_BREADCRUMB_OP_DISPATCH,
+            BARRIER,
+            MARKER,
+            D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT,
+            BARRIER,
+            MARKER,
+            D3D12_AUTO_BREADCRUMB_OP_DISPATCH,
+            BARRIER,
+        ];
+        let markers = [(0, "first".to_owned()), (3, "second".to_owned()), (6, "third".to_owned())];
+        // Stopped at the barrier behind the indirect execution.
+        let text = in_flight(&history, &markers, 5);
+        assert!(text.starts_with(", commands 3..6 between its barriers:"), "{text}");
+        assert!(text.contains("command 4 (op 5): second"), "{text}");
+        assert!(!text.contains("first") && !text.contains("third"), "{text}");
     }
 }
