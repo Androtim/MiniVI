@@ -444,6 +444,131 @@ pub(crate) struct Input {
 const RECTANGLES: i32 = 19;
 const QUADS: i32 = 32;
 
+/// How a `RECTANGLES` (`TOPO(19)`) pipeline turns each 3-vertex console
+/// rectangle into two triangles on the host.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum RectMode {
+    /// Not a rectangle pipeline, or falls back to CPU vertex-buffer expansion.
+    None,
+    /// Completed in a host geometry stage (`larp_shader::emit::rect_list_gs`):
+    /// draws go out as 3 vertices per rectangle.
+    GeometryShader,
+    /// Completed directly in a zero-GS vertex shader replacement: no GS stage
+    /// is attached and `draw` / `indirect` expand counts `3 -> 6` vertices per
+    /// rectangle into a native `TRIANGLELIST`.
+    ExpandTriangles,
+}
+
+/// Vertex shader hashes whose replacement (`shaders/replace/<hash>.vertex.hlsl`)
+/// expands each console 3-vertex rectangle into 6 triangle-list vertices without
+/// a geometry shader, reading only system values (`SV_VertexID`/`SV_InstanceID`).
+/// Sorted for binary search.
+const ZERO_GS_RECT_VS: &[&str] = &[
+    "1d7b30217b395cd8", // tiled-lighting TOPO(19) VS
+    "23f70fe3863757dc", // tiled-lighting TOPO(19) VS
+    "25ebc92075b62822", // tiled-lighting TOPO(19) VS
+    "72c739b61097456d", // tiled-lighting TOPO(19) VS
+    "e732a8b4bea4c0dd", // VS_TileGridDefaultPass (DoF composite)
+];
+
+/// Parsed DXBC `ISG1`/`OSG1` signature element for zero-GS compatibility checks.
+struct DxbcSigElem<'a> {
+    name: &'a [u8],
+    index: u32,
+    sys_val: u32,
+    mask: u8,
+    rw_mask: u8,
+}
+
+/// Parses a DXBC `ISG1`/`OSG1` part into its signature elements.
+fn parse_dxbc_sig(part: &[u8]) -> Option<Vec<DxbcSigElem<'_>>> {
+    let u32_at = |at: usize| -> Option<u32> {
+        let bytes: [u8; 4] = part.get(at..at + 4)?.try_into().ok()?;
+        Some(u32::from_le_bytes(bytes))
+    };
+    let count = u32_at(0)? as usize;
+    let base = u32_at(4)? as usize;
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let at = base.checked_add(32usize.checked_mul(i)?)?;
+        let name_at = u32_at(at + 4)? as usize;
+        let name = part.get(name_at..)?.split(|&b| b == 0).next()?;
+        out.push(DxbcSigElem {
+            name,
+            index: u32_at(at + 8)?,
+            sys_val: u32_at(at + 12)?,
+            mask: *part.get(at + 24)?,
+            rw_mask: *part.get(at + 25)?,
+        });
+    }
+    Some(out)
+}
+
+/// Whether a `RECTANGLES` (`TOPO(19)`) pipeline can bypass `rect_list_gs` and
+/// run in `RectMode::ExpandTriangles`.
+fn zero_gs_rect_eligible(vs_hash: &str, vs_replaced: bool, vs_dxil: &[u8], ps_dxil: Option<&[u8]>) -> bool {
+    if !vs_replaced || ZERO_GS_RECT_VS.binary_search(&vs_hash).is_err() {
+        return false;
+    }
+    let Ok(vs) = larp_shader::Container::parse(vs_dxil) else {
+        return false;
+    };
+    if let Some(isg) = vs.part(larp_shader::FourCC::ISG1) {
+        let Some(inputs) = parse_dxbc_sig(isg.data) else {
+            return false;
+        };
+        if inputs.iter().any(|e| e.sys_val == 0) {
+            return false;
+        }
+    }
+    let Some(osg) = vs.part(larp_shader::FourCC::OSG1).and_then(|p| parse_dxbc_sig(p.data)) else {
+        return false;
+    };
+    // D3D_NAME_POSITION == 1.
+    if !osg.iter().any(|e| e.sys_val == 1) {
+        return false;
+    }
+    let Some(ps_bytes) = ps_dxil else {
+        return true;
+    };
+    let Ok(ps) = larp_shader::Container::parse(ps_bytes) else {
+        return false;
+    };
+    // D3D_SHADER_REQUIRES_BARYCENTRICS (covers SV_Barycentrics and AttributeAtVertex).
+    const D3D_SHADER_REQUIRES_BARYCENTRICS: u32 = 0x2_0000;
+    if let Some(sfi) = ps.part(larp_shader::FourCC::SFI0) {
+        let Some(flags) = sfi.data.get(0..4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes) else {
+            return false;
+        };
+        if flags & D3D_SHADER_REQUIRES_BARYCENTRICS != 0 {
+            return false;
+        }
+    }
+    if let Some(isg) = ps.part(larp_shader::FourCC::ISG1) {
+        let Some(inputs) = parse_dxbc_sig(isg.data) else {
+            return false;
+        };
+        for inp in inputs {
+            // Reject SV_PrimitiveID (7) and SV_Barycentrics (23).
+            if inp.sys_val == 7 || inp.sys_val == 23 {
+                return false;
+            }
+            if inp.sys_val == 0 && inp.rw_mask != 0 {
+                let matched = osg.iter().any(|o| {
+                    o.sys_val == 0
+                        && o.index == inp.index
+                        && o.name.eq_ignore_ascii_case(inp.name)
+                        && (o.mask & inp.mask) == inp.mask
+                });
+                if !matched {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
@@ -633,10 +758,10 @@ pub(crate) struct HostPipeline {
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
     pub(crate) inputs: Vec<Input>,
-    /// Has the geometry stage that completes the console's rectangles
-    /// (`larp_shader::emit::rect_list_gs`): its rectangle draws go out
-    /// as the title gives them, three vertices a rectangle.
-    pub(crate) rects: bool,
+    /// How this pipeline completes `RECTANGLES` (`TOPO(19)`): via a host
+    /// geometry stage (`rect_list_gs`), zero-GS vertex expansion
+    /// (`RectMode::ExpandTriangles`), or CPU vertex-buffer fallback (`None`).
+    pub(crate) rects: RectMode,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: String,
     /// Its depth, stencil, cull and blend state in short, for the frame
@@ -1016,7 +1141,7 @@ impl HostPipeline {
                 name: format!("{shaders:?}"),
                 slots: 0,
                 inputs: Vec::new(),
-                rects: false,
+                rects: RectMode::None,
                 state: String::new(),
                 samples: 1,
                 sample_mask: u32::MAX,
@@ -1078,7 +1203,7 @@ impl HostPipeline {
                 name: format!("{shaders:?}"),
                 slots: 0,
                 inputs: Vec::new(),
-                rects: false,
+                rects: RectMode::None,
                 state: String::new(),
                 samples: g.samples.Count.max(1),
                 sample_mask: g.sample_mask,
@@ -1087,12 +1212,22 @@ impl HostPipeline {
             });
         }
 
-        // A pipeline the title makes for rectangles gets a geometry stage
-        // that completes each one from the three vertices the vertex
-        // shader made. Without it (refused here or by the host) the draws
-        // fall back on what `draw` does for rectangles.
+        // A pipeline the title makes for rectangles either bypasses GS via a
+        // zero-GS vertex replacement (`RectMode::ExpandTriangles`), or gets a
+        // geometry stage that completes each rectangle from three vertices.
+        let zero_gs_rect = g.topology.0 == RECTANGLES
+            && stages.first().is_some_and(|&(vs_shader, _, vs_quad)| {
+                let Some(vs_t) = translation(vs_shader, vs_quad) else {
+                    return false;
+                };
+                let Some(vs_dxil) = dxils.first().and_then(|o| o.as_deref()) else {
+                    return false;
+                };
+                let ps_dxil = dxils.get(1).and_then(|o| o.as_deref());
+                zero_gs_rect_eligible(&vs_shader.hash, vs_t.replaced, vs_dxil, ps_dxil)
+            });
         let mut rect_gs: Option<Arc<[u8]>> = None;
-        if g.topology.0 == RECTANGLES {
+        if g.topology.0 == RECTANGLES && !zero_gs_rect {
             let vs_t = stages[0].0.translated()?;
             let ps_stage = stages.get(1).and_then(|&(s, _, quad)| Some((s, translation(s, quad)?)));
             let replaced = vs_t.replaced || ps_stage.as_ref().is_some_and(|(_, t)| t.replaced);
@@ -1123,6 +1258,8 @@ impl HostPipeline {
                     Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
                 }
             }
+        } else if zero_gs_rect {
+            tracing::debug!(?shaders, "host pipeline: zero-GS TOPO(19) bypass active");
         }
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
@@ -1139,9 +1276,16 @@ impl HostPipeline {
             SampleMask: sample_mask,
             RasterizerState: g.rasterizer,
             DepthStencilState: g.depth,
-            InputLayout: D3D12_INPUT_LAYOUT_DESC {
-                pInputElementDescs: g.inputs.as_ptr(),
-                NumElements: g.inputs.len() as u32,
+            InputLayout: if zero_gs_rect {
+                D3D12_INPUT_LAYOUT_DESC {
+                    pInputElementDescs: std::ptr::null(),
+                    NumElements: 0,
+                }
+            } else {
+                D3D12_INPUT_LAYOUT_DESC {
+                    pInputElementDescs: g.inputs.as_ptr(),
+                    NumElements: g.inputs.len() as u32,
+                }
             },
             IBStripCutValue: g.strip_cut,
             // The console's rectangle and quad types draw as triangles on
@@ -1156,13 +1300,19 @@ impl HostPipeline {
             SampleDesc: g.samples,
             ..Default::default()
         };
-        // A pipeline with the geometry stage has a name of its own on
-        // disk; the others keep theirs.
+        // A pipeline with the geometry stage or zero-GS bypass has a name of its
+        // own on disk; the others keep theirs.
         let name = |gs: Option<&Arc<[u8]>>| match gs {
             Some(gs) => super::blobs::name(
                 "graphics rectangles",
                 &root_blob_key,
                 &[code_slice(&code(0)), code_slice(&code(1)), &gs[..]],
+                &state,
+            ),
+            None if zero_gs_rect => super::blobs::name(
+                "graphics zero-gs rectangles",
+                &root_blob_key,
+                &[code_slice(&code(0)), code_slice(&code(1))],
                 &state,
             ),
             None => super::blobs::name(
@@ -1237,9 +1387,15 @@ impl HostPipeline {
             root,
             stages: bound,
             name: format!("{shaders:?}"),
-            slots: g.slots(),
-            inputs: g.elements(),
-            rects: rect_gs.is_some(),
+            slots: if zero_gs_rect { 0 } else { g.slots() },
+            inputs: if zero_gs_rect { Vec::new() } else { g.elements() },
+            rects: if zero_gs_rect {
+                RectMode::ExpandTriangles
+            } else if rect_gs.is_some() {
+                RectMode::GeometryShader
+            } else {
+                RectMode::None
+            },
             samples: g.samples.Count.max(1),
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),

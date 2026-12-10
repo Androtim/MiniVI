@@ -3049,6 +3049,24 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
     Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
 }
 
+/// `LARP_RT_FAST_TRACE` (default on; set `0` or `off` to disable): promote
+/// TLAS and immutable BLAS builds from `PREFER_FAST_BUILD` to `PREFER_FAST_TRACE`
+/// for faster hardware ray traversal (ported from `skuza-oss/vodka`).
+fn fast_trace_flags(top: bool, flags: u32) -> u32 {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    let enabled = *ENABLED.get_or_init(|| {
+        !std::env::var("LARP_RT_FAST_TRACE").is_ok_and(|v| matches!(v.trim(), "0" | "off"))
+    });
+    let allow_update = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+    if enabled && (top || flags & allow_update == 0) {
+        let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+        let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+        (flags & !fast_build) | fast_trace
+    } else {
+        flags
+    }
+}
+
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top level, `geometries`
 /// for a bottom level. The prebuild and the build make theirs here.
 fn host_inputs(
@@ -3064,7 +3082,7 @@ fn host_inputs(
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
         },
-        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(flags as i32),
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(fast_trace_flags(top, flags) as i32),
         NumDescs: if top { count } else { geometries.len() as u32 },
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
         Anonymous: if top {

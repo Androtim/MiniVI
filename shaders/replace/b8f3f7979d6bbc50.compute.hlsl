@@ -130,8 +130,8 @@ uint view_shift(uint e) { return view_shifts.Load(min(e, 2097151u) << 2u); }
 // (0x6c-0x74), the quotient (0x78) and two corrections (0x98-0xc4).
 void divide(uint n, uint d, out uint q, out uint r)
 {
-    precise float rd = 1.0f / float(d);
-    precise float rds = 4294966784.0f * rd;
+    float rd = 1.0f / float(d);
+    float rds = 4294966784.0f * rd;
     uint e = uint(rds);
     q = uint((uint64_t(n) * uint64_t(e + uint((uint64_t(e) * uint64_t((0u - d) * e)) >> 32ull))) >> 32ull);
     r = n - q * d;

@@ -38,6 +38,8 @@
 // Bindings: the user data's 8 dwords (the two table words are dwords 4 and 5), the table lists (t252) and the
 // views' shifts (t253), as the translation.
 
+#include "view_heap_layout.hlsli"
+
 #define P precise
 
 cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
@@ -45,8 +47,6 @@ cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
 ByteAddressBuffer table_lists : register(t252, space1);
 ByteAddressBuffer view_shifts : register(t253, space1);
 
-static const uint NULL_SLOT = 999999u;
-static const uint HEAP_VIEW_SLOT = 606783u;
 static const uint MAX_BYTE = 2147483584u;
 static const uint MAX_ELEMENT = 134217727u;
 

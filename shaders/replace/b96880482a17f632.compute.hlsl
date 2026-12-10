@@ -87,7 +87,7 @@ uint4 table_cbv(uint e, uint row)
     return b.Load4((placed ? (e << 4u) : 0u) + (row << 4u));
 }
 
-float mul_legacy(float a, float b) { precise float p = a * b; return (a == 0.0f || b == 0.0f) ? 0.0f : p; }
+float mul_legacy(float a, float b) { float p = a * b; return (a == 0.0f || b == 0.0f) ? 0.0f : p; }
 
 // The descriptors of table 0 (user-data dword 4) and table 1 (dword 5) the program reads, and the
 // constants. Group-uniform.
@@ -150,24 +150,25 @@ float3 vertex_position(Vertices v, uint i)
     if (fmt == 3u) return asfloat(b.Load3(at(v.slot, off)));
     if (fmt != 2u) return float3(0.0f, 0.0f, 0.0f);
     uint2 r = b.Load2(at(v.slot, off));
-    precise float x = mad(float(r.x >> 8u), v.qscale.x, v.qbase.x);
-    precise float y = mad(float((r.x & 0xffu) | ((r.y & 0xffffu) << 8u)), v.qscale.y, v.qbase.y); // v_perm_b32 0x0c060500
-    precise float z = mad(float(r.y >> 16u), v.qscale.z, v.qbase.z);
-    precise float3 p = float3(x, y, z);
+    float x = mad(float(r.x >> 8u), v.qscale.x, v.qbase.x);
+    float y = mad(float((r.x & 0xffu) | ((r.y & 0xffffu) << 8u)), v.qscale.y, v.qbase.y); // v_perm_b32 0x0c060500
+    float z = mad(float(r.y >> 16u), v.qscale.z, v.qbase.z);
+    float3 p = float3(x, y, z);
     if (v.qorder == 1u) p = float3(x, z, y);
     else if (v.qorder != 0u) p = float3(z, y, x);
     return p.zyx;
 }
 
 // 0x8a8-0x9b8: octahedral decode of x, y in [-1, 1], normalised.
-float3 octahedral(precise float x, precise float y)
+float3 octahedral(float x, float y)
 {
-    precise float z = (1.0f - abs(x)) - abs(y);
-    precise float t = saturate(-z);
-    precise float y2 = ((0.0f <= y) ? -t : t) + y;
-    precise float x2 = ((0.0f <= x) ? -t : t) + x;
-    precise float l = mad(z, z, mad(x2, x2, mul_legacy(y2, y2)));
-    precise float r = rsqrt(max(l, 1e-12f));
+    float z = (1.0f - abs(x)) - abs(y);
+    float t = saturate(-z);
+    float y2 = ((0.0f <= y) ? -t : t) + y;
+    float x2 = ((0.0f <= x) ? -t : t) + x;
+    float l = mad(z, z, mad(x2, x2, mul_legacy(y2, y2)));
+    float r = (l > 0.0f && isfinite(l)) ? rsqrt(l) : 0.0f;
+    if (!isfinite(r)) r = 0.0f;
     return float3(mul_legacy(x2, r), mul_legacy(y2, r), mul_legacy(r, z));
 }
 
@@ -195,26 +196,26 @@ bool pixel_hit(Bindings g, uint px, uint py, uint tile_texture)
     // 0xec: the visibility texel: x the triangle (19 bits), y the instance (high 16) and object + 1
     // (low 16), z and w two barycentrics (24 bits each).
     uint4 vis = asuint(tex(tile_texture).Load(int3(px, py, 0)));
-    if (vis.y == 0u) return false;
+    bool has_obj = (vis.y & 0xffffu) != 0u;
+    if (vis.y == 0u || !has_obj) return false;
 
     // 0x110-0x1b8.
-    bool has_obj = (vis.y & 0xffffu) != 0u;
-    uint obj = has_obj ? ((vis.y & 0xffffu) - 1u) : 0u;
+    uint obj = (vis.y & 0xffffu) - 1u;
     uint key = srv(g.instances).Load(at(g.instances, (vis.y >> 16u) * 48u + 32u)) & 0xffffu;
-    uint fields = has_obj ? uav(g.objects).Load(at(g.objects, obj * 12u + 8u)) : 0u;
+    uint fields = uav(g.objects).Load(at(g.objects, obj * 12u + 8u));
     uint view = srv(g.key_views).Load(at(g.key_views, key * 8u));
     uint mask_set = (fields & g.c1.x) >> (firstbitlow(g.c1.x) & 31u);
     if (!(key != 0u && view != 0xffffffffu && mask_set < 64u)) return false;
 
     // 0x1bc-0x238.
-    uint w0 = has_obj ? uav(g.objects).Load(at(g.objects, obj * 12u)) : 0u;
-    uint w1 = has_obj ? uav(g.objects).Load(at(g.objects, obj * 12u + 4u)) : 0u;
+    uint w0 = uav(g.objects).Load(at(g.objects, obj * 12u));
+    uint w1 = uav(g.objects).Load(at(g.objects, obj * 12u + 4u));
     const float k24 = asfloat(0x33800001u);
-    precise float bz = float(vis.z & 0xffffffu);
-    precise float bw = float(vis.w & 0xffffffu);
-    precise float b1 = saturate(mul_legacy(k24, bw));                   // v4
-    precise float b0 = saturate(mul_legacy(k24, bz));                   // v6
-    precise float b2 = saturate(mul_legacy(-bz, k24) + 1.0f) - b1;      // v3: v_mad_legacy_f32 clamp, then v_sub
+    float bz = float(vis.z & 0xffffffu);
+    float bw = float(vis.w & 0xffffffu);
+    float b1 = saturate(mul_legacy(k24, bw));                   // v4
+    float b0 = saturate(mul_legacy(k24, bz));                   // v6
+    float b2 = saturate(mul_legacy(-bz, k24) + 1.0f) - b1;      // v3: v_mad_legacy_f32 clamp, then v_sub
     uint decal_part = (fields & g.c1.y) >> (firstbitlow(g.c1.y) & 31u);
 
     uint3 idx = triangle_indices(w0, vis.x & 0x7ffffu);
@@ -234,7 +235,7 @@ bool pixel_hit(Bindings g, uint px, uint py, uint tile_texture)
     // 0x13ec-0x1490: position and normal at the pixel.
     float3 p0 = vertex_position(v, idx.x), p1 = vertex_position(v, idx.y), p2 = vertex_position(v, idx.z);
     float3 n0 = vertex_normal(v, idx.x), n1 = vertex_normal(v, idx.y), n2 = vertex_normal(v, idx.z);
-    precise float3 pos, nrm;
+    float3 pos, nrm;
     [unroll] for (uint c = 0u; c < 3u; c++) {
         pos[c] = mad(p2[c], b2, mad(p1[c], b1, mul_legacy(p0[c], b0)));
         nrm[c] = mad(n2[c], b2, mad(n1[c], b1, mul_legacy(n0[c], b0)));
@@ -248,8 +249,8 @@ bool pixel_hit(Bindings g, uint px, uint py, uint tile_texture)
     float3 origin = asfloat(views.Load3(at(g.views, vr + 128u)));
     float3 extent = asfloat(views.Load3(at(g.views, vr + 144u)));
     uint first_decal = views.Load(at(g.views, vr + 160u));
-    precise float3 rel = pos - origin;
-    precise float3 cell = float3(mul_legacy(extent.x, asfloat(0x3a001002u)),   // 1 / 2047
+    float3 rel = pos - origin;
+    float3 cell = float3(mul_legacy(extent.x, asfloat(0x3a001002u)),   // 1 / 2047
                                  mul_legacy(extent.y, asfloat(0x3a802008u)),   // 1 / 1023
                                  mul_legacy(extent.z, asfloat(0x3a001002u)));
     uint part = 0xc0u + 0x5cu * decal_part;
@@ -265,18 +266,18 @@ bool pixel_hit(Bindings g, uint px, uint py, uint tile_texture)
             uint r = (bit + first_decal + (word << 5u)) * 420u;
             int bx = int(asfloat(decals.Load(at(g.decals, r))));
             uint half_word = decals.Load(at(g.decals, r + part));
-            precise float scale = asfloat(decals.Load(at(g.decals, r + 12u)));
-            precise float rad = mad(f16tof32(half_word), scale, 0.0f);
-            precise float inv = (rad == 0.0f) ? asfloat(0x7f800000u) : (1.0f / rad);   // v_fma_mix_f32, v_rcp_f32
+            float scale = asfloat(decals.Load(at(g.decals, r + 12u)));
+            float rad = mad(f16tof32(half_word), scale, 0.0f);
+            float inv = (rad == 0.0f) ? asfloat(0x7f800000u) : (1.0f / rad);   // v_fma_mix_f32, v_rcp_f32
             uint box = asuint(boxes.Load(int3(bx, view, 0)).x);
-            precise float dy = mul_legacy(mad(float((box >> 11u) & 0x3ffu) + 0.5f, -cell.y, rel.y), inv);
-            precise float dx = mul_legacy(mad(float(box >> 21u) + 0.5f, -cell.x, rel.x), inv);
-            precise float dz = mul_legacy(mad(float(box & 0x7ffu) + 0.5f, -cell.z, rel.z), inv);
-            precise float d2 = mad(dz, dz, mad(dx, dx, mul_legacy(dy, dy)));
+            float dy = mul_legacy(mad(float((box >> 11u) & 0x3ffu) + 0.5f, -cell.y, rel.y), inv);
+            float dx = mul_legacy(mad(float(box >> 21u) + 0.5f, -cell.x, rel.x), inv);
+            float dz = mul_legacy(mad(float(box & 0x7ffu) + 0.5f, -cell.z, rel.z), inv);
+            float d2 = mad(dz, dz, mad(dx, dx, mul_legacy(dy, dy)));
             if (1.0f > d2) {
                 float3 dir = asfloat(decals.Load3(at(g.decals, r + 16u)));
-                precise float facing = mad(dir.z, nrm.z, mad(dir.x, nrm.x, mul_legacy(dir.y, nrm.y)));
-                precise bool faces = !(0.0f >= facing);   // v_cmp_nge_f32: a NaN is a hit
+                float facing = mad(dir.z, nrm.z, mad(dir.x, nrm.x, mul_legacy(dir.y, nrm.y)));
+                bool faces = !(0.0f >= facing);   // v_cmp_nge_f32: a NaN is a hit
                 if (faces) return true;
             }
         }

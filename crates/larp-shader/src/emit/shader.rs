@@ -144,6 +144,37 @@ pub fn loop_report_read(d: [u32; 4]) -> Option<(u64, u32)> {
     (d[3] == d[0] ^ d[1] ^ d[2] ^ LOOP_REPORT_MARK).then(|| (u64::from(d[0]) << 32 | u64::from(d[1]), d[2]))
 }
 
+/// Buckets of the mesh count report's buffer ([`mesh_report_slot`]): a
+/// group adds to bucket `group id & 63`, which keeps the atomics apart.
+pub const MESH_REPORT_BUCKETS: u32 = 64;
+/// Dwords of one bucket of the mesh count report: the cells of
+/// [`mesh_report_cell`], the rest unused.
+pub const MESH_REPORT_DWORDS: u32 = 16;
+
+/// The cells of a bucket of the mesh count report (`LARP_MESH_EXACT=report`
+/// or `verify`, [`super::mesh_exact`]): dword offsets in the bucket, each a
+/// running sum (u32, wrapping) the host reads and differences.
+pub mod mesh_report_cell {
+    pub const GROUPS: u32 = 0;
+    pub const VERTICES: u32 = 1;
+    pub const VERTICES_DECLARED: u32 = 2;
+    pub const PRIMITIVES: u32 = 3;
+    pub const PRIMITIVES_DECLARED: u32 = 4;
+    pub const OVER_MAX: u32 = 5;
+    pub const UNEQUAL: u32 = 6;
+    pub const CUT_PRIMITIVES: u32 = 7;
+    pub const CUT_VERTICES: u32 = 8;
+    pub const CUT_INDICES: u32 = 9;
+    pub const FALLBACK_GROUPS: u32 = 10;
+    pub const USED: u32 = 11;
+}
+
+/// The view-heap slot of the mesh count report's buffer: two past
+/// [`heap_view_slot`] (the slot after the loop report's).
+pub fn mesh_report_slot() -> u32 {
+    heap_view_slot() + 2
+}
+
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,
 /// descriptors and other memory (the ray-tracing structure builder and the
@@ -491,7 +522,8 @@ impl Shader {
                 let at = if opcode == 78 { 2 } else { 1 };
                 let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
                 let i32t = self.t.i32;
-                if args.len() > at && self.m.type_of(args[at]) == i32t {
+                let sentinel_oob = opcode == 69 && self.m.int_value(args[at]) == Some(-1);
+                if args.len() > at && self.m.type_of(args[at]) == i32t && !sentinel_oob {
                     let last = self.m.i32(most);
                     let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
                     if args.len() <= bounded_stack.len() {
@@ -801,6 +833,18 @@ impl Shader {
         self.op(block, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[h, at, undef, d0, d1, d2, d3, all, align]);
     }
 
+    /// The mesh count report's buffer ([`mesh_report_slot`]) as a writable
+    /// raw buffer, made in `block`.
+    pub fn mesh_report_handle(&mut self, block: usize) -> V {
+        let slot = self.m.i32(mesh_report_slot());
+        let (s, n) = (self.m.bool(false), self.m.bool(false));
+        let h = self.op(block, "createHandleFromHeap", Attr::ReadNone, self.t.handle, 218, &[slot, s, n]);
+        // (a raw buffer, writable)
+        let h = self.annotate(block, h, 11 | 0x1000, 0);
+        self.flags |= flags::RESOURCE_HEAP | flags::RAW_BUFFERS;
+        h
+    }
+
     /// Kills the pixel in `block` when its bit of `mask` (a [`USER_QUAD_MASK`]
     /// dword) is clear: bit `(x & 1) | (y & 1) << 1` of its window position,
     /// read from input element `position` (`SV_Position`, the pixel's
@@ -886,11 +930,23 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
+        let fast_fp = super::shader_opt() & super::FAST_FP != 0;
+        self.m.set_fast_fp(fast_fp);
+        let strict_outputs: Vec<u32> = self
+            .outputs
+            .iter()
+            .enumerate()
+            .filter(|(_, el)| matches!(el.kind, 3 | 4 | 5 | 17 | 18 | 19))
+            .map(|(id, _)| id as u32)
+            .collect();
+        self.m.set_strict_outputs(strict_outputs);
+        self.m.set_allow_fmad_contract(fast_fp);
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
             let used = self.m.usage();
             for (flag, used) in [
+                (flags::ROVS, used.rovs),
                 (flags::WAVE_OPS, used.wave_ops),
                 (flags::INT64, used.int64),
                 (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
@@ -901,6 +957,9 @@ impl Shader {
                 if !used {
                     self.flags &= !flag;
                 }
+            }
+            if used.wave_ops {
+                self.flags |= flags::WAVE_OPS;
             }
         }
         // Adaptive Wave32 Mesh LocalSize=32 folding (must run after optimise() and before
@@ -1272,8 +1331,8 @@ impl Shader {
             features |= 0x10_0000;
         }
         let sfi0 = features.to_le_bytes();
-        let isg1 = container::signature(&self.inputs, true);
-        let osg1 = container::signature(&self.outputs, false);
+        let isg1 = program_signature(&self.inputs, true);
+        let osg1 = program_signature(&self.outputs, false);
         let flag = if self.pixel {
             self.outputs.iter().any(|o| (17..=19).contains(&o.kind))
         } else {
@@ -1292,7 +1351,7 @@ impl Shader {
             wave_size: self.wave_size,
         });
         let hash = [0u8; 20];
-        let psg1 = container::signature(&self.prims, false);
+        let psg1 = program_signature(&self.prims, false);
         let mut parts: Vec<(&[u8; 4], &[u8])> =
             vec![(b"SFI0", &sfi0), (b"ISG1", &isg1), (b"OSG1", &osg1)];
         if self.mesh.is_some() {
@@ -1350,6 +1409,23 @@ impl Shader {
         }
         Some(self.m.md_node(list))
     }
+}
+
+fn program_signature(elements: &[SigElement], input: bool) -> Vec<u8> {
+    let mut signature = container::signature(elements, input);
+    const HEADER_SIZE: usize = 8;
+    const ROW_SIZE: usize = 32;
+    let rows = &mut signature[HEADER_SIZE..HEADER_SIZE + elements.len() * ROW_SIZE];
+    let (rows, []) = rows.as_chunks_mut::<ROW_SIZE>() else {
+        unreachable!()
+    };
+    // The validator orders elements packed in the same register by their
+    // semantic-name offsets. The names themselves stay in metadata order.
+    rows.sort_by_key(|row| {
+        let field = |start| u32::from_le_bytes(row[start..start + 4].try_into().unwrap());
+        (field(20), field(4))
+    });
+    signature
 }
 
 #[cfg(test)]

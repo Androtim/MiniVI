@@ -106,10 +106,13 @@ pub use by_hash::{code_key, rules_for};
 pub mod sites;
 mod container;
 mod counted;
+mod f16native;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
+mod interphigh;
 mod lower;
 mod made;
+mod meshexact;
 mod own_bits;
 mod rect;
 mod sampler;
@@ -137,6 +140,15 @@ pub use shader::{
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
+pub use shader::{MESH_REPORT_BUCKETS, MESH_REPORT_DWORDS, mesh_report_cell, mesh_report_slot};
+pub use f16native::{
+    F16Native, f16_native, f16_native_live, f16_native_setting,
+    program_lines as f16_native_programs, summary as f16_native_summary,
+};
+pub use interphigh::{
+    InterpHigh, interp_high_half, interp_high_half_setting, summary as interp_high_half_summary,
+};
+pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -342,9 +354,63 @@ pub fn mesh_ls32() -> MeshLs32 {
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
+/// Use the host's float multiply for the legacy multiply family.
+pub(crate) const FAST_MUL_LEGACY: u32 = 256;
+
+/// Enable LLVM/DXIL fast-math flags (`fast`) on non-strict f32 arithmetic and
+/// lower f32/f16 max/min, med3, fract, f32-to-f16, and mad/mac to direct
+/// hardware DXIL intrinsics (default ON on NVIDIA, opt-in via `LARP_FAST_FP=1`
+/// or `LARP_SHADER_OPT` on AMD/Intel for `amdxc64` compiler safety).
+pub(crate) const FAST_FP: u32 = 512;
+
+/// `LARP_SHADER_OPT` + `LARP_FAST_FP`: active DXIL optimization bitmask.
+///
+/// Vendor safety gate:
+/// - **NVIDIA**: defaults to the full VODKA optimization stack
+///   (`ALL | FAST_MUL_LEGACY | FAST_FP`).
+/// - **AMD / Intel / unknown**: defaults to the proven-safe subset
+///   (`SAFE_ALL`), avoiding aggressive passes known to crash AMD `amdxc64`.
+///   Overridable via `LARP_SHADER_OPT` and/or `LARP_FAST_FP=0|1`.
+///
+/// Part of the translation: the shader cache keys on it (`larp-gpu`'s
+/// does).
 pub fn shader_opt() -> u32 {
-    static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
+    static ENV_OPT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    static ENV_FAST_FP: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let all = bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_FP;
+    let opt = *ENV_OPT.get_or_init(|| {
+        std::env::var("LARP_SHADER_OPT")
+            .ok()
+            .as_deref()
+            .and_then(|v| parse_shader_opt_raw(v, all))
+    });
+    let mut mask = opt.unwrap_or_else(|| default_shader_opt_for_vendor(host_nvidia()));
+    if let Some(fast_fp) = *ENV_FAST_FP.get_or_init(|| lower::parse_bool_env("LARP_FAST_FP")) {
+        if fast_fp {
+            mask |= FAST_FP;
+        } else {
+            mask &= !FAST_FP;
+        }
+    }
+    mask
+}
+
+/// Default `shader_opt()` bitmask for the active GPU vendor when `LARP_SHADER_OPT` is unset.
+fn default_shader_opt_for_vendor(nvidia: bool) -> u32 {
+    if nvidia {
+        bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_FP
+    } else {
+        bitcode::opt::SAFE_ALL
+    }
+}
+
+fn parse_shader_opt_raw(value: &str, all: u32) -> Option<u32> {
+    let trimmed = value.trim();
+    let parsed = match trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => trimmed.parse().ok(),
+    };
+    parsed.map(|n| n & all)
 }
 
 /// On an AMD RDNA host ([`set_host_rdna`]): which console float instructions are emitted as
@@ -389,16 +455,14 @@ fn parse_set(value: Option<&str>, unset: u32, all: u32) -> u32 {
     parsed.map_or(unset, |n| n & all)
 }
 
-/// `LARP_SHADER_OPT`'s value; every pass when it is unset or
-/// unreadable.
+/// `LARP_SHADER_OPT`'s value for a given vendor; vendor default when unset or unreadable.
+#[cfg(test)]
+#[allow(dead_code)]
 fn parse_shader_opt(value: Option<&str>) -> u32 {
-    let parsed = value
-        .map(str::trim)
-        .and_then(|v| match v.strip_prefix("0x") {
-            Some(hex) => u32::from_str_radix(hex, 16).ok(),
-            None => v.parse().ok(),
-        });
-    parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::ALL)
+    let all = bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_FP;
+    value
+        .and_then(|v| parse_shader_opt_raw(v, all))
+        .unwrap_or_else(|| default_shader_opt_for_vendor(host_nvidia()))
 }
 
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,

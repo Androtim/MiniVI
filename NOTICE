@@ -883,6 +883,22 @@ Upstream Foundations & Attributions
         `apps/larp/src/run.rs`, `crates/larp-game/src/hooks.rs`,
         `docs/environment-variables.md`).
 
+41. skuza-oss/vodka (`v0.4.15`, commit `3fa1cdd`)
+    - Author: skuza and VODKA contributors
+    - License: GPL-3.0-or-later
+    - Repository: https://github.com/skuza-oss/vodka
+    - Contributions (`exp/minixs-x-vodka`):
+      * 107 optimized HLSL replacement shaders + shared `.hlsli` headers,
+        `.views`, and `.interface` files (`shaders/replace/`).
+      * Zero-GS `TOPO(19)` rectangle expansion (`RectMode::ExpandTriangles`,
+        `ZERO_GS_RECT_VS`, `indirect::expand_rect_draw`, `emit/rect.rs`
+        4-vertex strip optimization).
+      * DXIL bitcode optimizer passes (`INT_RANGE`, `IDIOMS`, `GUARDS`, `WIDE`,
+        `DOM_LOADS`), native f16 narrowing (`emit/f16native.rs`, `FAST_FP`),
+        and `interphigh` / `meshcounts` / `meshexact` passes
+        (`crates/larp-shader/src/`), gated by GPU vendor safety defaults.
+      * Cache-safe D3D12 GPU submission optimizations (`crates/larp-gpu/src/`).
+
 Third-Party Code Included in Source Tree
 ----------------------------------------
 

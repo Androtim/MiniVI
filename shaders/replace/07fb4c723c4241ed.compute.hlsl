@@ -122,82 +122,79 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
     uint row = tile >> 16u;                     // 0x9c
     uint y = (row << 4u) + tid.y;               // 0xa8
     uint x = ((tile << 4u) & 0xffff0u) + tid.x; // 0x98, 0xa0, 0xb0
-    uint w, h, levels;
-    facing_tex.GetDimensions(0u, w, h, levels);
-    w = ((w - 1u) & 0xffffu) + 1u;              // 0xdc, 0xe8, 0xf8, 0x100, 0x10c, 0x114
-    h = ((h - 1u) & 0xffffu) + 1u;              // 0xe0, 0xf4, 0xfc
 
-    if (w > x && h > y)
+    ByteAddressBuffer vols = ResourceDescriptorHeap[min(ve, NULL_SLOT)];
+    uint vs = view_shifts.Load(min(ve, 2097151u) << 2u);
+    uint n = vols.Load(vs);                     // 0xb4
+    uint facing = asuint(facing_tex.Load(int3(uint2(x, y), 0)).x);                      // 0xbc
+
+    uint t;
+    if (n == 0u)                                // 0xc8
     {
-        ByteAddressBuffer vols = ResourceDescriptorHeap[min(ve, NULL_SLOT)];
-        uint vs = view_shifts.Load(min(ve, 2097151u) << 2u);
-        uint n = vols.Load(vs);                 // 0xb4
-        uint facing = asuint(facing_tex.Load(int3(uint2(x, y), 0)).x);                  // 0xbc
-
-        uint t;
-        if (n == 0u)                            // 0xc8
-        {
-            t = 0u;                             // 0x258
-        }
-        else
-        {
-            float fy = float(y);                // 0x110
-            float fx = float(x);                // 0x118
-            precise float rh = 1.0f / float(h); // 0x120
-            precise float rw = 1.0f / float(w); // 0x128
-            uint cm = table_entry(0xc0u);       // 0xd4
-            ByteAddressBuffer mv = cbv_view(cm);
-            uint mb = cbv_base(cm);
-            float4 r0 = asfloat(mv.Load4(min(mb, MAX_BYTE)));           // 0x130
-            float4 r1 = asfloat(mv.Load4(min(mb + 16u, MAX_BYTE)));
-            float4 r2 = asfloat(mv.Load4(min(mb + 32u, MAX_BYTE)));
-            float4 r3 = asfloat(mv.Load4(min(mb + 48u, MAX_BYTE)));
-            precise float sy = fy * rh;         // 0x138
-            precise float sx = fx * rw;         // 0x13c
-            float v = mad(sy, -2.0f, 1.0f);     // 0x140
-            float u = mad(sx, 2.0f, -1.0f);     // 0x148
-            float px = mad(r3.w, mad(r0.x, u, mad(r0.y, v, r0.z)), r3.x);               // 0x154-0x188
-            float py = mad(r3.w, mad(r1.x, u, mad(r1.y, v, r1.z)), r3.y);
-            float pz = mad(r3.w, mad(r2.x, u, mad(r2.y, v, r2.z)), r3.z);
-
-            t = 0u;                             // 0x24c
-            for (uint k = 1u;; ++k)             // 0x194, 0x198
-            {
-                uint o = k * 44u;               // 0x19c
-                uint d0 = shifted_load(vols, vs, o);                                    // 0x1a0
-                uint d1 = shifted_load(vols, vs, o + 4u);
-                uint d2 = shifted_load(vols, vs, o + 8u);
-                float d3 = asfloat(shifted_load(vols, vs, o + 12u));
-                float d4 = asfloat(shifted_load(vols, vs, o + 16u));
-                uint d5 = shifted_load(vols, vs, o + 20u);
-                float d6 = asfloat(shifted_load(vols, vs, o + 24u));
-                uint d7 = shifted_load(vols, vs, o + 28u);
-                float d8 = asfloat(shifted_load(vols, vs, o + 32u));                    // 0x1ac
-                uint d9 = shifted_load(vols, vs, o + 36u);
-                float d10 = asfloat(shifted_load(vols, vs, o + 40u));
-                float pa = mad(f16tof32(d0 >> 16u), px, mad(f16tof32(d1 >> 16u), py, mad(f16tof32(d2 >> 16u), pz, d3)));   // 0x1b8, 0x1d8, 0x1f0
-                float pb = mad(f16tof32(d0), px, mad(f16tof32(d1), py, mad(f16tof32(d2), pz, d4)));                         // 0x1c0, 0x1e0, 0x1f8
-                float pc = mad(f16tof32(d5 >> 16u), px, mad(f16tof32(d5), py, d6));      // 0x1c8, 0x1e8
-                float pd = mad(f16tof32(d7 >> 16u), px, mad(f16tof32(d7), py, d8));      // 0x1d0, 0x208
-                float pe = mad(f16tof32(d9 >> 16u), px, mad(f16tof32(d9), py, d10));     // 0x210, 0x21c
-                if (int(asuint(pb) & asuint(pa) & asuint(pc) & asuint(pd) & asuint(pe)) < 0)   // 0x204-0x22c
-                {
-                    t = 1u;                     // 0x230
-                    break;
-                }
-                if (k >= n)                     // 0x244, 0x248
-                    break;
-            }
-        }
-
-        // 0x264-0x290
-        uint high = facing >> 16u;
-        uint low = (facing << 16u) >> 16u;
-        uint bit = ((t + low) != high) ? 1u : 0u;
-        uint s = tid.y & 31u;
-        InterlockedOr(words[tid.x + 16u], bit << s);    // 0x288
-        InterlockedOr(words[tid.x], t << s);            // 0x290
+        t = 0u;                                 // 0x258
     }
+    else
+    {
+        uint w, h, levels;
+        facing_tex.GetDimensions(0u, w, h, levels);
+        w = ((w - 1u) & 0xffffu) + 1u;          // 0xdc, 0xe8, 0xf8, 0x100, 0x10c, 0x114
+        h = ((h - 1u) & 0xffffu) + 1u;          // 0xe0, 0xf4, 0xfc
+        float fy = float(y);                    // 0x110
+        float fx = float(x);                    // 0x118
+        float rh = 1.0f / float(h);     // 0x120
+        float rw = 1.0f / float(w);     // 0x128
+        uint cm = table_entry(0xc0u);           // 0xd4
+        ByteAddressBuffer mv = cbv_view(cm);
+        uint mb = cbv_base(cm);
+        float4 r0 = asfloat(mv.Load4(min(mb, MAX_BYTE)));           // 0x130
+        float4 r1 = asfloat(mv.Load4(min(mb + 16u, MAX_BYTE)));
+        float4 r2 = asfloat(mv.Load4(min(mb + 32u, MAX_BYTE)));
+        float4 r3 = asfloat(mv.Load4(min(mb + 48u, MAX_BYTE)));
+        float sy = fy * rh;             // 0x138
+        float sx = fx * rw;             // 0x13c
+        float v = mad(sy, -2.0f, 1.0f);         // 0x140
+        float u = mad(sx, 2.0f, -1.0f);         // 0x148
+        float px = mad(r3.w, mad(r0.x, u, mad(r0.y, v, r0.z)), r3.x);                   // 0x154-0x188
+        float py = mad(r3.w, mad(r1.x, u, mad(r1.y, v, r1.z)), r3.y);
+        float pz = mad(r3.w, mad(r2.x, u, mad(r2.y, v, r2.z)), r3.z);
+
+        t = 0u;                                 // 0x24c
+        for (uint k = 1u;; ++k)                 // 0x194, 0x198
+        {
+            uint o = k * 44u;                   // 0x19c
+            uint d0 = shifted_load(vols, vs, o);                                        // 0x1a0
+            uint d1 = shifted_load(vols, vs, o + 4u);
+            uint d2 = shifted_load(vols, vs, o + 8u);
+            float d3 = asfloat(shifted_load(vols, vs, o + 12u));
+            float d4 = asfloat(shifted_load(vols, vs, o + 16u));
+            uint d5 = shifted_load(vols, vs, o + 20u);
+            float d6 = asfloat(shifted_load(vols, vs, o + 24u));
+            uint d7 = shifted_load(vols, vs, o + 28u);
+            float d8 = asfloat(shifted_load(vols, vs, o + 32u));                        // 0x1ac
+            uint d9 = shifted_load(vols, vs, o + 36u);
+            float d10 = asfloat(shifted_load(vols, vs, o + 40u));
+            float pa = mad(f16tof32(d0 >> 16u), px, mad(f16tof32(d1 >> 16u), py, mad(f16tof32(d2 >> 16u), pz, d3)));   // 0x1b8, 0x1d8, 0x1f0
+            float pb = mad(f16tof32(d0), px, mad(f16tof32(d1), py, mad(f16tof32(d2), pz, d4)));                         // 0x1c0, 0x1e0, 0x1f8
+            float pc = mad(f16tof32(d5 >> 16u), px, mad(f16tof32(d5), py, d6));          // 0x1c8, 0x1e8
+            float pd = mad(f16tof32(d7 >> 16u), px, mad(f16tof32(d7), py, d8));          // 0x1d0, 0x208
+            float pe = mad(f16tof32(d9 >> 16u), px, mad(f16tof32(d9), py, d10));         // 0x210, 0x21c
+            if (int(asuint(pb) & asuint(pa) & asuint(pc) & asuint(pd) & asuint(pe)) < 0)   // 0x204-0x22c
+            {
+                t = 1u;                         // 0x230
+                break;
+            }
+            if (k >= n)                         // 0x244, 0x248
+                break;
+        }
+    }
+
+    // 0x264-0x290
+    uint high = facing >> 16u;
+    uint low = (facing << 16u) >> 16u;
+    uint bit = ((t + low) != high) ? 1u : 0u;
+    uint s = tid.y & 31u;
+    InterlockedOr(words[tid.x + 16u], bit << s);    // 0x288
+    InterlockedOr(words[tid.x], t << s);            // 0x290
     GroupMemoryBarrierWithGroupSync();              // 0x298, 0x29c
 
     if (first_row)                                  // 0x2a0

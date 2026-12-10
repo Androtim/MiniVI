@@ -113,7 +113,7 @@ uint cbv_slot(uint e) { return min((e >> 31u) != 0u ? HEAP_VIEW_SLOT : e, NULL_S
 uint cbv_byte(uint e) { return (e >> 31u) != 0u ? e << 4u : 0u; }
 
 // v_mul_legacy_f32: 0 times anything is +0.
-float legacy(float a, float b) { precise float p = a * b; return (a == 0.0f || b == 0.0f) ? 0.0f : p; }
+float legacy(float a, float b) { float p = a * b; return (a == 0.0f || b == 0.0f) ? 0.0f : p; }
 // v_min_f32 / v_max_f32 with -0 below +0.
 float min0(float a, float b) { uint o = asuint(a) | asuint(b); return (o & 0x7FFFFFFFu) == 0u ? asfloat(o) : min(a, b); }
 float max0(float a, float b)
@@ -125,9 +125,9 @@ float max0(float a, float b)
 // A clip-space point through table +0x80's rows (0x1a8-0x2cc).
 float3 to_world(float nx, float ny, float3 r0, float3 r1, float3 r2, float4 r3)
 {
-    precise float x = r0.z + mad(r0.x, nx, legacy(r0.y, ny));
-    precise float y = r1.z + mad(r1.x, nx, legacy(r1.y, ny));
-    precise float z = r2.z + mad(r2.x, nx, legacy(r2.y, ny));
+    float x = r0.z + mad(r0.x, nx, legacy(r0.y, ny));
+    float y = r1.z + mad(r1.x, nx, legacy(r1.y, ny));
+    float z = r2.z + mad(r2.x, nx, legacy(r2.y, ny));
     return float3(mad(r3.w, x, r3.x), mad(r3.w, y, r3.y), mad(r3.w, z, r3.z));
 }
 
@@ -152,9 +152,9 @@ Volume load_volume(ByteAddressBuffer records, uint shift, uint r)
 }
 
 // A plane in x and y at (x, y): fma(a, x, legacy(b, y)) + c (0x5a8-0x638, 0xc18-0xcac).
-float plane2(float3 p, float x, float y) { precise float s = mad(p.x, x, legacy(p.y, y)) + p.z; return s; }
+float plane2(float3 p, float x, float y) { float s = mad(p.x, x, legacy(p.y, y)) + p.z; return s; }
 // A plane in x, y and z: fma(a, x, legacy(b, y)) + fma(c, z, d) (0x644-0x6c0).
-float plane3(float4 p, float x, float y, float z) { precise float s = mad(p.x, x, legacy(p.y, y)) + mad(p.z, z, p.w); return s; }
+float plane3(float4 p, float x, float y, float z) { float s = mad(p.x, x, legacy(p.y, y)) + mad(p.z, z, p.w); return s; }
 
 uint sign_all(float a, float b, float c) { return (asuint(a) & asuint(b) & asuint(c)) >> 31u; }
 
@@ -176,24 +176,24 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     uint tx = cb0.x + t % cb0.z;                                 // v1, 0xa8-0x148
 
     // 0x14c-0x1a0: the tile's edges in clip space.
-    precise float rw = 1.0f / float(cb1.x);
-    precise float rh = 1.0f / float(cb1.y);
+    float rw = 1.0f / float(cb1.x);
+    float rh = 1.0f / float(cb1.y);
     uint px = tx << 4u, py = ty << 4u;
     float fx0 = float(px), fy0 = float(py);
-    float fx1 = float(min(px | 15u, cb1.x - 1u)), fy1 = float(min(py | 15u, cb1.y - 1u));
+    float fx1 = float(px | 15u), fy1 = float(py | 15u);
     float xl = mad(legacy(fx0, rw), 2.0f, -1.0f);
     float yt = mad(legacy(fy0, rh), -2.0f, 1.0f);
-    precise float sx1 = fx1 * rw, sy1 = fy1 * rh;               // 0x184, 0x188: legacy multiplies, see the header
+    float sx1 = fx1 * rw, sy1 = fy1 * rh;               // 0x184, 0x188: legacy multiplies, see the header
     float xr = mad(sx1, 2.0f, -1.0f);
     float yb = mad(sy1, -2.0f, 1.0f);
 
     uint me = table_entry(0x80u);                                // 0xac
-    ByteAddressBuffer mat_buf = ResourceDescriptorHeap[cbv_slot(me)];
+    ByteAddressBuffer matrix = ResourceDescriptorHeap[cbv_slot(me)];
     uint mb = cbv_byte(me);
-    float3 r0 = asfloat(mat_buf.Load3(min(mb, MAX_BYTE)));        // 0xd8
-    float3 r1 = asfloat(mat_buf.Load3(min(mb + 16u, MAX_BYTE)));
-    float3 r2 = asfloat(mat_buf.Load3(min(mb + 32u, MAX_BYTE)));
-    float4 r3 = asfloat(mat_buf.Load4(min(mb + 48u, MAX_BYTE)));
+    float3 r0 = asfloat(matrix.Load3(min(mb, MAX_BYTE)));        // 0xd8
+    float3 r1 = asfloat(matrix.Load3(min(mb + 16u, MAX_BYTE)));
+    float3 r2 = asfloat(matrix.Load3(min(mb + 32u, MAX_BYTE)));
+    float4 r3 = asfloat(matrix.Load4(min(mb + 48u, MAX_BYTE)));
     float3 lt = to_world(xl, yt, r0, r1, r2, r3);
     float3 rt = to_world(xr, yt, r0, r1, r2, r3);
     float3 rb = to_world(xr, yb, r0, r1, r2, r3);
@@ -292,7 +292,7 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
         cls = c;
         if (c == 2u || bm != bn)                                // 0x408-0x41c
         {
-            precise float dz = maxz - minz;                     // 0x30c
+            float dz = maxz - minz;                     // 0x30c
             uint count = records.Load(rs);                      // 0x420
             uint inside[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
             if (count != 0u)
@@ -308,7 +308,7 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
                     // min z + (k & 4 ? max z - min z : 0)).
                     [unroll] for (uint k = 0u; k < 8u; ++k)
                     {
-                        precise float z = (((k >> 2u) & 1u) != 0u ? dz : 0.0f) + minz;
+                        float z = (((k >> 2u) & 1u) != 0u ? dz : 0.0f) + minz;
                         float x = (k & 1u) != 0u ? maxx : minx;
                         float y = (k & 2u) != 0u ? maxy : miny;
                         uint in2 = (k & 3u) == 0u ? sign_all(a00, b00, c00)

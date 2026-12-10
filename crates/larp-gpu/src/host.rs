@@ -2909,9 +2909,18 @@ fn create() -> windows::core::Result<Host> {
         let card = adapter_desc.map(|d| (d.VendorId, d.DeviceId));
         // NVIDIA's graphics stages read user data at rows the driver cannot know
         // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen.
-        larp_shader::emit::set_host_nvidia(card.is_some_and(|(vendor, _)| vendor == 0x10de));
+        let is_nvidia = card.is_some_and(|(vendor, _)| vendor == 0x10de);
+        larp_shader::emit::set_host_nvidia(is_nvidia);
         let is_amd = card.is_some_and(|(vendor, _)| vendor == 0x1002);
         larp_shader::emit::set_host_amd(is_amd);
+        let shader_opt = larp_shader::emit::shader_opt();
+        tracing::info!(
+            nvidia = is_nvidia,
+            amd = is_amd,
+            shader_opt = %format_args!("{shader_opt:#x}"),
+            fast_fp = (shader_opt & 512) != 0,
+            "shader optimizer: vendor safety profile active"
+        );
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
@@ -3206,6 +3215,10 @@ pub(crate) struct HostList {
     /// Moved wherever `Deferred::refreshed` is emptied while the list
     /// records: with [`HostList::id`], [`HostList::refresh_key`].
     refresh_epoch: std::sync::atomic::AtomicU64,
+    /// Moved whenever a command recorded into this list may modify or barrier
+    /// indirect argument buffers; used to cache zero-GS `TOPO(19)` expanded
+    /// indirect argument records across back-to-back tiled-lighting draws.
+    indirect_epoch: std::sync::atomic::AtomicU64,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The title's occlusion queries recorded into it (`crate::query`).
@@ -7721,6 +7734,7 @@ impl Host {
                 card_closed: Mutex::default(),
                 id: std::sync::atomic::AtomicU64::new(fresh_id()),
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
+                indirect_epoch: std::sync::atomic::AtomicU64::new(0),
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
@@ -11865,6 +11879,7 @@ impl HostList {
     fn clear(&self) {
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
+        self.indirect_epoch.store(0, Ordering::Relaxed);
         {
             let mut deferred = self.deferred();
             deferred.clear();
@@ -13031,6 +13046,18 @@ impl HostList {
     /// the list asked for is in `refreshed`.
     pub(crate) fn refresh_key(&self) -> (u64, u64) {
         (self.id(), self.refresh_epoch.load(Ordering::Relaxed))
+    }
+
+    /// Advances the list's indirect-argument epoch whenever a barrier, copy,
+    /// dispatch, or storing draw may invalidate cached expanded indirect
+    /// argument records on this list.
+    pub(crate) fn bump_indirect_epoch(&self) {
+        self.indirect_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Current indirect-argument epoch of this list.
+    pub(crate) fn indirect_epoch(&self) -> u64 {
+        self.indirect_epoch.load(Ordering::Relaxed)
     }
 
     /// Diagnostics (the repeat check): whether the list asked a refresh of

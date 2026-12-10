@@ -57,7 +57,7 @@ struct SPIRV_Cross_Input
     uint gl_LocalInvocationIndex : SV_GroupIndex;
 };
 
-static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> _241;
+static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _241;
 
 uint spvPackHalf2x16(float2 value)
 {
@@ -133,7 +133,7 @@ void comp_main()
             _251 = false;
             _253 = 0.0f;
         }
-        precise float _259 = 0.039999999105930328369140625f + asfloat(_251 ? asuint(_253) : asuint(_157));
+        float _259 = 0.039999999105930328369140625f + asfloat(_251 ? asuint(_253) : asuint(_157));
         _264 = (0u != uint(_251)) ? asuint(_259) : 2139095039u;
     }
     else

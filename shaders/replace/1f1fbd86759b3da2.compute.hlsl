@@ -165,7 +165,7 @@ uint2 table_cbv2(uint e, uint row)
     return b.Load2(min((placed ? (e << 4u) : 0u) + (row << 4u), MAX_BYTE));
 }
 
-float mul_legacy(float a, float b) { precise float p = a * b; return (a == 0.0f || b == 0.0f) ? 0.0f : p; }
+float mul_legacy(float a, float b) { float p = a * b; return (a == 0.0f || b == 0.0f) ? 0.0f : p; }
 
 // The three vertex indices of triangle `tri` of the object whose index descriptor is `w0`.
 uint3 triangle_indices(uint w0, uint tri)
@@ -214,10 +214,10 @@ float3 vertex_position(Vertices v, uint i)
     if (fmt == 3u) return asfloat(b.Load3(at(v.view, off)));
     if (fmt != 2u) return float3(0.0f, 0.0f, 0.0f);
     uint2 r = b.Load2(at(v.view, off));
-    precise float x = mad(float(r.x >> 8u), v.qscale.x, v.qbase.x);
-    precise float y = mad(float((r.x & 0xffu) | ((r.y & 0xffffu) << 8u)), v.qscale.y, v.qbase.y); // v_perm_b32 0x0c060500
-    precise float z = mad(float(r.y >> 16u), v.qscale.z, v.qbase.z);
-    precise float3 p = float3(x, y, z);
+    float x = mad(float(r.x >> 8u), v.qscale.x, v.qbase.x);
+    float y = mad(float((r.x & 0xffu) | ((r.y & 0xffffu) << 8u)), v.qscale.y, v.qbase.y); // v_perm_b32 0x0c060500
+    float z = mad(float(r.y >> 16u), v.qscale.z, v.qbase.z);
+    float3 p = float3(x, y, z);
     if (v.qorder == 1u) p = float3(x, z, y);
     else if (v.qorder != 0u) p = float3(z, y, x);
     return p.zyx;
@@ -258,11 +258,11 @@ bool pixel_position(uint table0, uint table1, uint consts, uint px, uint py, out
         w1 = ob.Load(near(objects, obj * 12u + 4u));
     }
     const float k24 = asfloat(0x33800001u);
-    precise float bz = float(vis.z & 0xffffffu);
-    precise float bw = float(vis.w & 0xffffffu);
-    precise float b1 = saturate(k24 * bw);                   // v6
-    precise float b0 = saturate(k24 * bz);                   // v8
-    precise float b2 = saturate(-bz * k24 + 1.0f) - b1;      // v7: v_mad_legacy_f32 clamp, then v_sub
+    float bz = float(vis.z & 0xffffffu);
+    float bw = float(vis.w & 0xffffffu);
+    float b1 = saturate(k24 * bw);                   // v6
+    float b0 = saturate(k24 * bz);                   // v8
+    float b2 = saturate(-bz * k24 + 1.0f) - b1;      // v7: v_mad_legacy_f32 clamp, then v_sub
     uint decal_part = (fields & c1.y) >> (firstbitlow(c1.y) & 31u);
 
     uint3 idx = triangle_indices(w0, vis.x & 0x7ffffu);
@@ -281,7 +281,7 @@ bool pixel_position(uint table0, uint table1, uint consts, uint px, uint py, out
 
     // 0xe9c-0xec0: the position at the pixel.
     float3 p0 = vertex_position(v, idx.x), p1 = vertex_position(v, idx.y), p2 = vertex_position(v, idx.z);
-    precise float3 p;
+    float3 p;
     [unroll] for (uint c = 0u; c < 3u; c++) p[c] = mad(p2[c], b2, mad(p1[c], b1, mul_legacy(p0[c], b0)));
     pos = p;
     part = uint4(mask_set, view, decal_part, 0u);
@@ -300,23 +300,23 @@ groupshared uint mask_words[4];
 // matter, only the grouping).
 float3 tree_sum()
 {
-    precise float3 s8[8];
+    float3 s8[8];
     [unroll] for (uint g = 0u; g < 8u; g++) {
-        precise float3 x[8];
+        float3 x[8];
         [unroll] for (uint k = 0u; k < 8u; k++) x[k] = asfloat(lane_pos[8u * g + k].xyz);
         s8[g] = ((x[0] + x[1]) + (x[2] + x[3])) + ((x[4] + x[5]) + (x[6] + x[7]));
     }
-    precise float3 r = ((s8[0] + s8[1]) + (s8[2] + s8[3])) + ((s8[4] + s8[5]) + (s8[6] + s8[7]));
+    float3 r = ((s8[0] + s8[1]) + (s8[2] + s8[3])) + ((s8[4] + s8[5]) + (s8[6] + s8[7]));
     return r;
 }
 
 // 0xfcc-0xfe0: a valid lane's squared distance from the mean.
 float squared_distance(float3 p, float3 mean)
 {
-    precise float dy = p.y - mean.y;
-    precise float dx = p.x - mean.x;
-    precise float dz = p.z - mean.z;
-    precise float d2 = mad(dz, dz, mad(dx, dx, dy * dy));
+    float dy = p.y - mean.y;
+    float dx = p.x - mean.x;
+    float dz = p.z - mean.z;
+    float d2 = mad(dz, dz, mad(dx, dx, dy * dy));
     return d2;
 }
 
@@ -364,15 +364,15 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
         if (count != 0u) {
             // 0xec4-0xfc8: the mean position.
             float3 sum = tree_sum();
-            precise float rc = 1.0f / float(count & 0xffu);   // v_cvt_f32_ubyte0, v_rcp_iflag_f32
-            precise float3 mean = sum * rc;
+            float rc = 1.0f / float(count & 0xffu);   // v_cvt_f32_ubyte0, v_rcp_iflag_f32
+            float3 mean = sum * rc;
             // 0xfcc-0x1038, 0x1058: the radius, the largest distance of a valid lane from the mean.
-            precise float far2 = asfloat(0xff800000u);
+            float far2 = asfloat(0xff800000u);
             [loop] for (uint k = 0u; k < 64u; k++) {
                 uint4 r = lane_pos[k];
                 if (r.w != 0u) far2 = max(far2, squared_distance(asfloat(r.xyz), mean));
             }
-            precise float radius = sqrt(far2);
+            float radius = sqrt(far2);
             // 0x1060-0x1068: the first valid lane's mask set, view and decal part.
             uint4 fp = lane_part[first];
             uint mask_set = fp.x, view = fp.y, decal_part = fp.z;
@@ -389,10 +389,10 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
             View decals = view_of(table_slot(table0, 544u));
             ByteAddressBuffer dc = srv(decals.slot);
             Texture2D<float4> boxes = tex(table_slot(table0, 1888u));
-            precise float3 cell = float3(asfloat(0x3a001002u) * extent.x,   // 1 / 2047
+            float3 cell = float3(asfloat(0x3a001002u) * extent.x,   // 1 / 2047
                                          asfloat(0x3a802008u) * extent.y,   // 1 / 1023
                                          asfloat(0x3a001002u) * extent.z);
-            precise float3 rel = mean - origin;
+            float3 rel = mean - origin;
             uint half_at = 0xc0u + 0x5cu * decal_part;
 
             // 0x1190-0x12cc: decals t and t + 64; a decal of the mask whose sphere (the half at
@@ -405,15 +405,15 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
                     uint r = (first_decal + i) * 420u;
                     int bx = int(asfloat(dc.Load(at(decals, r))));
                     uint half_word = dc.Load(at(decals, r + half_at));
-                    precise float scale = asfloat(dc.Load(at(decals, r + 12u)));
-                    precise float reach = mad(f16tof32(half_word), scale, radius);  // v_fma_mix_f32
-                    precise float reach2 = reach * reach;
+                    float scale = asfloat(dc.Load(at(decals, r + 12u)));
+                    float reach = mad(f16tof32(half_word), scale, radius);  // v_fma_mix_f32
+                    float reach2 = reach * reach;
                     uint box = asuint(boxes.Load(int3(bx, view, 0)).x);
-                    precise float dy = mad(float((box >> 11u) & 0x3ffu) + 0.5f, -cell.y, rel.y);
-                    precise float dx = mad(float(box >> 21u) + 0.5f, -cell.x, rel.x);
-                    precise float dz = mad(float(box & 0x7ffu) + 0.5f, -cell.z, rel.z);
-                    precise float d2 = mad(dz, dz, mad(dx, dx, dy * dy));
-                    precise bool hit = d2 <= reach2;   // 0x1284 v_cmp_le_f32: false for NaN
+                    float dy = mad(float((box >> 11u) & 0x3ffu) + 0.5f, -cell.y, rel.y);
+                    float dx = mad(float(box >> 21u) + 0.5f, -cell.x, rel.x);
+                    float dz = mad(float(box & 0x7ffu) + 0.5f, -cell.z, rel.z);
+                    float d2 = mad(dz, dz, mad(dx, dx, dy * dy));
+                    bool hit = d2 <= reach2;   // 0x1284 v_cmp_le_f32: false for NaN
                     if (hit) InterlockedOr(mask_words[i >> 5u], bit);
                 }
                 i += 64u;

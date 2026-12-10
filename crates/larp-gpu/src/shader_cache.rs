@@ -60,7 +60,9 @@ const SHADER_CACHE_ENCODE_VERSION: u32 = 1;
 /// Bump ONLY to force-invalidate translated shader caches across releases;
 /// Cargo package version bumps must NOT wipe cached shaders when the translator
 /// sources and settings have not changed.
-const SHADER_CACHE_EPOCH: u32 = 1;
+/// Epoch 2 (`vodka-v1`): VODKA DXIL optimizer stack (`INT_RANGE | IDIOMS | GUARDS | WIDE | DOM_LOADS`),
+/// `FAST_FP`, `f16native`, and `meshexact` with GPU vendor safety gating.
+const SHADER_CACHE_EPOCH: u32 = 2;
 
 struct BuildInputs<'a> {
     sources: &'a [&'a str],

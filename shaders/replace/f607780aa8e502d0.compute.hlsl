@@ -68,8 +68,8 @@ struct SPIRV_Cross_Input
 };
 
 groupshared uint _42[512];
-static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> _619;
-static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES> _715;
+static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _619;
+static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _715;
 
 void comp_main()
 {
@@ -96,8 +96,8 @@ void comp_main()
             bool _150 = (_147 >> 31u) != 0u;
             uint _156 = min((_150 ? 606783u : _147), 999999u);
             uint _171 = asuint(asfloat(uint2(_162, heap_ByteAddressBuffer(_156).Load<uint>(((min(((_150 ? (_147 << 4u) : 0u) + 16u), 2147483584u) >> 2u) + 1u) * 4 + 0))).y);
-            precise float _174 = 1.0f / float(_171);
-            precise float _176 = 4294966784.0f * _174;
+            float _174 = 1.0f / float(_171);
+            float _176 = 4294966784.0f * _174;
             uint _182 = WaveReadLaneFirst(uint((_174 == 0.0f) ? 0.0f : _176));
             uint _196 = uint((uint64_t(_137) * uint64_t(_182 + uint((uint64_t(_182) * uint64_t((-_171) * _182)) >> 32ull))) >> 32ull);
             uint _199 = _137 - (_196 * _171);
@@ -127,17 +127,17 @@ void comp_main()
         uint _301 = 1520u + _230;
         uint _303 = _301 + _246;
         uint _312 = _266 * _256;
-        precise float _313 = 0.699999988079071044921875f * _275;
+        float _313 = 0.699999988079071044921875f * _275;
         float _316 = (_275 == 0.0f) ? 0.0f : _313;
-        precise float _319 = 1.0f / float(_266);
-        precise float _322 = 1.0f / float(_312);
-        precise float _323 = _316 * _316;
+        float _319 = 1.0f / float(_266);
+        float _322 = 1.0f / float(_312);
+        float _323 = _316 * _316;
         float _325 = (_316 == 0.0f) ? 0.0f : _323;
-        precise float _327 = 1.0f / float(_256);
-        precise float _328 = 4294966784.0f * _319;
+        float _327 = 1.0f / float(_256);
+        float _328 = 4294966784.0f * _319;
         bool _329 = _319 == 0.0f;
-        precise float _331 = 4294966784.0f * _322;
-        precise float _335 = 4294966784.0f * _327;
+        float _331 = 4294966784.0f * _322;
+        float _335 = 4294966784.0f * _327;
         bool _336 = _327 == 0.0f;
         uint _338 = WaveReadLaneFirst(uint(_329 ? 0.0f : _328));
         uint _342 = WaveReadLaneFirst(uint((_322 == 0.0f) ? 0.0f : _331));
@@ -154,18 +154,18 @@ void comp_main()
         bool _386 = _266 <= _382;
         uint _387 = _383 ? (1u + _372) : _372;
         uint _390 = _386 ? (1u + _381) : _381;
-        precise float _403 = 0.5f + float(_386 ? (_382 - _266) : _382);
-        precise float _405 = 0.5f + float((_312 <= (_383 ? (_380 - _312) : _380)) ? (1u + _387) : _387);
-        precise float _406 = _403 * _319;
+        float _403 = 0.5f + float(_386 ? (_382 - _266) : _382);
+        float _405 = 0.5f + float((_312 <= (_383 ? (_380 - _312) : _380)) ? (1u + _387) : _387);
+        float _406 = _403 * _319;
         uint _410 = _390 - (uint((uint64_t(_390) * uint64_t(_348 + uint((uint64_t(_348) * uint64_t((-_256) * _348)) >> 32ull))) >> 32ull) * _256);
-        precise float _411 = _405 * _327;
+        float _411 = _405 * _327;
         uint _421 = (_256 <= _410) ? (_410 - _256) : _410;
-        precise float _426 = 0.5f + float((_256 <= _421) ? (_421 - _256) : _421);
-        precise float _427 = _426 * _327;
+        float _426 = 0.5f + float((_256 <= _421) ? (_421 - _256) : _421);
+        float _427 = _426 * _327;
         float _432 = mad(_300, mad(((_426 == 0.0f) || _336) ? 0.0f : _427, 2.0f, -1.0f), _295.y);
         float _433 = mad(_300, mad(((_405 == 0.0f) || _336) ? 0.0f : _411, 2.0f, -1.0f), _295.x);
         float _434 = mad(asfloat(heap_ByteAddressBuffer(_236).Load<uint>((min(((_303 < _246) ? _301 : _303), 2147483584u) >> 2u) * 4 + 0)), mad(((_403 == 0.0f) || _329) ? 0.0f : _406, 2.0f, -1.0f), _298);
-        precise float _435 = _432 * _432;
+        float _435 = _432 * _432;
         bool _436 = _432 == 0.0f;
         float _439 = mad(_434, _434, mad(_433, _433, _436 ? 0.0f : _435));
         bool _440 = _439 < _325;
@@ -179,13 +179,13 @@ void comp_main()
             uint _465 = 276u + _455;
             float _473 = asfloat(heap_ByteAddressBuffer(_446).Load<uint>((min(((_465 < _455) ? 276u : _465), 2147483584u) >> 2u) * 4 + 0));
             uint _474 = 280u + _455;
-            precise float _483 = _325 - _439;
-            precise float _484 = _473 * _432;
-            precise float _488 = (-0.0f) - asfloat(heap_ByteAddressBuffer(_446).Load<uint>((min(((_456 < _455) ? 272u : _456), 2147483584u) >> 2u) * 4 + 0));
-            precise float _490 = (-0.0f) - (((_473 == 0.0f) || _436) ? 0.0f : _484);
-            precise float _492 = (-0.0f) - _434;
+            float _483 = _325 - _439;
+            float _484 = _473 * _432;
+            float _488 = (-0.0f) - asfloat(heap_ByteAddressBuffer(_446).Load<uint>((min(((_456 < _455) ? 272u : _456), 2147483584u) >> 2u) * 4 + 0));
+            float _490 = (-0.0f) - (((_473 == 0.0f) || _436) ? 0.0f : _484);
+            float _492 = (-0.0f) - _434;
             float _493 = mad(_492, asfloat(heap_ByteAddressBuffer(_446).Load<uint>((min(((_474 < _455) ? 280u : _474), 2147483584u) >> 2u) * 4 + 0)), mad(_433, _488, _490));
-            precise float _496 = sqrt(mad(_493, _493, _483)) - _493;
+            float _496 = sqrt(mad(_493, _493, _483)) - _493;
             _504 = asuint(((asuint(_496) & 2147483647u) == 0u) ? 0.0f : max(0.0f, _496));
         }
         else
@@ -204,9 +204,9 @@ void comp_main()
         uint _560 = min((_556 ? 606783u : _554), 999999u);
         float2 _569 = asfloat(uint2(_162, heap_ByteAddressBuffer(_560).Load<uint>(((min(((_556 ? (_554 << 4u) : 0u) + 64u), 2147483584u) >> 2u) + 1u) * 4 + 0)));
         float _570 = _569.y;
-        precise float _580 = 0.0f - asfloat(heap_ByteAddressBuffer(_512).Load<uint>((min(((_530 < _521) ? 276u : _530), 2147483584u) >> 2u) * 4 + 0));
-        precise float _581 = 0.0f - asfloat(heap_ByteAddressBuffer(_512).Load<uint>((min(((_522 < _521) ? 272u : _522), 2147483584u) >> 2u) * 4 + 0));
-        precise float _582 = 0.0f - asfloat(heap_ByteAddressBuffer(_512).Load<uint>((min(((_538 < _521) ? 280u : _538), 2147483584u) >> 2u) * 4 + 0));
+        float _580 = 0.0f - asfloat(heap_ByteAddressBuffer(_512).Load<uint>((min(((_530 < _521) ? 276u : _530), 2147483584u) >> 2u) * 4 + 0));
+        float _581 = 0.0f - asfloat(heap_ByteAddressBuffer(_512).Load<uint>((min(((_522 < _521) ? 272u : _522), 2147483584u) >> 2u) * 4 + 0));
+        float _582 = 0.0f - asfloat(heap_ByteAddressBuffer(_512).Load<uint>((min(((_538 < _521) ? 280u : _538), 2147483584u) >> 2u) * 4 + 0));
         uint _583 = (countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u;
         _42[_583] = 4294967295u;
         bool _626;
@@ -229,7 +229,7 @@ void comp_main()
         }
         uint _628 = uint(_626);
         float _629 = asfloat((!_440) ? 0u : _504);
-        precise float _630 = _570 - _629;
+        float _630 = _570 - _629;
         uint _724;
         if ((0u == _628) ? (!(0.0f < _630)) : true)
         {
@@ -247,15 +247,15 @@ void comp_main()
             uint _667 = 280u + _650;
             float _674 = asfloat(heap_ByteAddressBuffer(_641).Load<uint>((min(((_667 < _650) ? 280u : _667), 2147483584u) >> 2u) * 4 + 0));
             _42[_583] = 4294967295u;
-            precise float _675 = (-0.0f) - _658;
+            float _675 = (-0.0f) - _658;
             float _676 = mad(_675, _629, _433);
-            precise float _677 = (-0.0f) - _666;
+            float _677 = (-0.0f) - _666;
             float _678 = mad(_677, _629, _432);
-            precise float _679 = (-0.0f) - _674;
+            float _679 = (-0.0f) - _674;
             float _680 = mad(_679, _629, _434);
-            precise float _681 = 0.0f - _674;
-            precise float _682 = 0.0f - _658;
-            precise float _683 = 0.0f - _666;
+            float _681 = 0.0f - _674;
+            float _682 = 0.0f - _658;
+            float _683 = 0.0f - _666;
             bool _722;
             if (((((((0.0f <= _630) && (!(isnan(_676) || isnan(_676)))) && (!(isnan(_678) || isnan(_678)))) && (!(isnan(_680) || isnan(_680)))) && (!(isnan(_682) || isnan(_682)))) && (!(isnan(_683) || isnan(_683)))) && (!(isnan(_681) || isnan(_681))))
             {
