@@ -830,6 +830,15 @@ Upstream Foundations & Attributions
         lock-free per-shadow `Shadow::whole_due`, and monotonic `heap_buffers`
         frame gate (`crates/larp-gpu/src/draw.rs`, `crates/larp-gpu/src/shadow.rs`).
 
+38. gamingwithhomie/larp (`aa24b01` / PR #5264)
+    - License: GPL-3.0-or-later
+    - Repository: https://github.com/gamingwithhomie/larp
+    - Contributions (`exp/moonshot-v3`):
+      * `gamingwithhomie/larp@aa24b01` (PR #5264): Write and verify a `blobs`
+        u32 LE blob-count guard beside each XGameSave `manifest` so a torn
+        manifest truncated at a string boundary never displaces the last
+        complete save (`crates/larp-hle/src/modules/xgamesave.rs`).
+
 Third-Party Code Included in Source Tree
 ----------------------------------------
 
