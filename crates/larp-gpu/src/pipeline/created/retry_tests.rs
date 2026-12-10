@@ -45,9 +45,9 @@ fn check_containers(bytes: &[u8], expected: &[&Arc<Shader>]) -> u64 {
             .next()
             .expect("unexpected or duplicate shader record");
         assert_eq!(&hash.to_hex()[..16], shader.hash.as_str());
-        assert_eq!(body.len(), shader.container.len());
+        assert_eq!(body.len(), shader.container_vec().len());
         assert!(
-            body == shader.container.as_slice(),
+            body == shader.container_vec().as_slice(),
             "wrong bytes for shader {}",
             shader.hash
         );
@@ -81,8 +81,8 @@ fn retry_replaces_a_partial_shader_write_before_publishing_recipes() {
 
     note_shader(&noted, &first);
     note_shader(&noted, &second);
-    let through_first = 4 + first.container.len();
-    let fail_after = through_first + 4 + second.container.len() / 2;
+    let through_first = 4 + first.container_vec().len();
+    let fail_after = through_first + 4 + second.container_vec().len() / 2;
     let failed = save_to(dir, &mut disk, &noted, |path, whole, shaders| {
         assert_eq!(whole, shaders_before.len() as u64);
         let file = FailAfter {
@@ -94,7 +94,7 @@ fn retry_replaces_a_partial_shader_write_before_publishing_recipes() {
             &mut out,
             whole,
             SHADERS_TAG,
-            shaders.iter().map(|shader| shader.container.as_slice()),
+            shaders.iter().map(|shader| shader.container_vec()).collect::<Vec<_>>().iter().map(Vec::as_slice),
         )?;
         out.flush()?;
         Ok(whole)

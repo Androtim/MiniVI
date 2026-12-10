@@ -842,7 +842,11 @@ Upstream Foundations & Attributions
         complete save (`crates/larp-hle/src/modules/xgamesave.rs`).
       * `Praisser/DarlingLucia@03ad2d8`: mimalloc v3 `purge_delay=200` and
         `page_commit_on_demand=1` default tuning (`apps/larp/src/main.rs`,
-        `apps/larp/src/bin/larp.rs`).
+        `apps/larp/src/bin/larp.rs`), post-warmup DXIL shedding
+        (`LARP_SHED_DXIL`, `crates/larp-gpu/src/pipeline.rs`,
+        `pipeline/host.rs`, `pipeline/make.rs`), and shader-container
+        shedding with on-demand `created-shaders.bin` reload
+        (`crates/larp-gpu/src/pipeline/created.rs`).
 
 Third-Party Code Included in Source Tree
 ----------------------------------------

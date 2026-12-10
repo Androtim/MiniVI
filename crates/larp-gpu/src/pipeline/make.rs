@@ -375,7 +375,10 @@ impl Pending {
         let named: Vec<String> = self
             .shaders
             .iter()
-            .map(|s| format!("{} {} {}", s.stage, s.hash, entry_name(&s.container).unwrap_or("?")))
+            .map(|s| {
+                let name = s.container_bytes().and_then(|b| entry_name(&b).map(str::to_owned));
+                format!("{} {} {}", s.stage, s.hash, name.as_deref().unwrap_or("?"))
+            })
             .collect();
         named.join(", ")
     }
@@ -1868,6 +1871,7 @@ fn release_hold() {
         AVAILABLE.notify_all();
     }
     crate::drivercache::trim_now();
+    super::shed_dxil();
 }
 
 fn preload_active() -> bool {
@@ -4006,7 +4010,7 @@ mod tests {
             stage,
             hash: name.to_owned(),
             full_hash: *blake3::hash(name.as_bytes()).as_bytes(),
-            container: Vec::new(),
+            container: super::super::ContainerSlot::empty(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
             ambient: None,
@@ -4468,7 +4472,7 @@ mod tests {
             stage,
             hash: name.to_owned(),
             full_hash: *blake3::hash(name.as_bytes()).as_bytes(),
-            container: Vec::new(),
+            container: super::super::ContainerSlot::empty(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
             ambient: None,
