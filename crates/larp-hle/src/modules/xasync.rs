@@ -65,25 +65,40 @@ impl Mode {
     }
 }
 
+/// A queued callback (either a task-queue callback or an async completion routine).
+#[derive(Clone, Copy)]
+enum TaskCallback {
+    Queue(Callback),
+    Completion(CompletionRoutine),
+}
+
 /// A title callback and its context (addresses, so tasks can cross threads).
 #[derive(Clone, Copy)]
 struct Task {
     context: usize,
-    callback: usize,
+    callback: TaskCallback,
 }
 
 impl Task {
     fn new(context: *mut c_void, callback: Callback) -> Task {
         Task {
             context: context as usize,
-            callback: callback as usize,
+            callback: TaskCallback::Queue(callback),
+        }
+    }
+
+    fn completion(block: *mut AsyncBlock, routine: CompletionRoutine) -> Task {
+        Task {
+            context: block as usize,
+            callback: TaskCallback::Completion(routine),
         }
     }
 
     fn run(self, canceled: bool) {
-        // SAFETY: built from a `Callback` in `new`.
-        let callback: Callback = unsafe { std::mem::transmute(self.callback) };
-        callback(self.context as *mut c_void, canceled);
+        match self.callback {
+            TaskCallback::Queue(callback) => callback(self.context as *mut c_void, canceled),
+            TaskCallback::Completion(routine) => routine(self.context as *mut AsyncBlock),
+        }
     }
 }
 
@@ -789,13 +804,6 @@ pub fn XAsyncSchedule(block: *mut AsyncBlock, delay_ms: u32) -> HRESULT {
 /// Records the result (the first one wins), wakes waiters and queues the
 /// completion routine on the block's completion port.
 pub fn XAsyncComplete(block: *mut AsyncBlock, result: HRESULT, required_size: usize) {
-    extern "system" fn complete(block: *mut c_void, _canceled: bool) {
-        let block = block.cast::<AsyncBlock>();
-        // SAFETY: read before the status was published; see below.
-        if let Some(routine) = unsafe { (*block).callback } {
-            routine(block);
-        }
-    }
     let Some(call) = call(block) else { return };
     if result == E_PENDING {
         return;
@@ -804,10 +812,14 @@ pub fn XAsyncComplete(block: *mut AsyncBlock, result: HRESULT, required_size: us
     if *done {
         return;
     }
-    // Read before publishing: once the status is set, the title may free
-    // the block.
+    // Read and retain before publishing: once the status is set, the title may
+    // free or reuse the block and close its queue handle.
     // SAFETY: a block in flight is valid.
-    let (handle, routine) = unsafe { ((*block).queue, (*block).callback) };
+    let (completion_queue, routine) = unsafe {
+        let routine = (*block).callback;
+        let q = routine.and_then(|_| queue((*block).queue));
+        (q, routine)
+    };
     let (status, size) = words(block);
     if result < 0 || required_size == 0 {
         release(block);
@@ -817,9 +829,9 @@ pub fn XAsyncComplete(block: *mut AsyncBlock, result: HRESULT, required_size: us
     *done = true;
     call.finished.notify_all();
     drop(done);
-    if routine.is_some() {
-        let task = Task::new(block.cast(), complete);
-        match queue(handle) {
+    if let Some(routine) = routine {
+        let task = Task::completion(block, routine);
+        match completion_queue {
             Some(queue) if queue.submit(COMPLETION, 0, task) == S_OK => {}
             _ => task.run(true),
         }
@@ -1452,5 +1464,39 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         assert!(*done && !res.timed_out());
         assert_eq!(leaked_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn complete_call_uses_captured_callback_after_block_callback_is_cleared() {
+        extern "system" fn noop_provider(_op: u32, _data: *const ProviderData) -> HRESULT {
+            S_OK
+        }
+        extern "system" fn on_complete(block: *mut AsyncBlock) {
+            // SAFETY: `context` points to `hits` for the duration of this test.
+            let hits = unsafe { &*(*block).context.cast::<AtomicUsize>() };
+            hits.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let hits = AtomicUsize::new(0);
+        let mut q: *const Queue = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(0, 0, &mut q), S_OK);
+        let mut block = Box::new(AsyncBlock {
+            queue: q,
+            context: (&raw const hits).cast_mut().cast(),
+            callback: Some(on_complete),
+            internal: [0; 4],
+        });
+        assert_eq!(
+            XAsyncBegin(&mut *block, std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), Some(noop_provider)),
+            S_OK
+        );
+        XAsyncComplete(&mut *block, S_OK, 0);
+        assert_eq!(XAsyncGetStatus(&mut *block, true), S_OK);
+
+        block.callback = None;
+        assert!(XTaskQueueDispatch(q, COMPLETION, 0));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        XTaskQueueCloseHandle(q);
     }
 }

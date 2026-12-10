@@ -310,9 +310,41 @@ fn empty_backing() -> Option<(&'static ID3D12Resource, u64)> {
     empty_fallback().map(|fb| (&fb.empty, fb.empty_gpu))
 }
 
+/// Whether the lightweight RT-OFF empty-TLAS fallback (`EmptyFallback`) is enabled.
+///
+/// Explicit `LARP_EMPTY_TLAS_FALLBACK=1|0` always overrides. When unset, defaults to
+/// `false` on native Windows AMD GPUs (`is_amd && !on_wine`) so ray-query dispatches
+/// are cleanly dropped when `LARP_HW_RT=0` (matching upstream and avoiding Windows AMD
+/// `0x887A0006` device hangs on empty-TLAS / unbuilt-BVH dispatches while `ambient.rs`
+/// stand-ins still light the scene), and `true` on NVIDIA, Intel, and Wine/Proton (RADV).
+fn empty_tlas_fallback_enabled_for(asked: Option<bool>, is_amd: bool, on_wine: bool) -> bool {
+    asked.unwrap_or(!(is_amd && !on_wine))
+}
+
+fn parse_empty_tlas_fallback_env() -> Option<bool> {
+    std::env::var_os("LARP_EMPTY_TLAS_FALLBACK").and_then(|v| {
+        let s = v.to_string_lossy();
+        match s.trim().to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => Some(true),
+            "0" | "off" | "false" | "no" => Some(false),
+            _ => None,
+        }
+    })
+}
+
 fn make_empty_fallback(host: &'static crate::host::Host) -> Option<EmptyFallback> {
     if host.is_software() {
         tracing::info!("host ray tracing: empty-TLAS fallback skipped (software adapter)");
+        return None;
+    }
+    let is_amd = host.is_amd();
+    let on_wine = crate::host::on_wine();
+    if !empty_tlas_fallback_enabled_for(parse_empty_tlas_fallback_env(), is_amd, on_wine) {
+        tracing::info!(
+            is_amd,
+            on_wine,
+            "host ray tracing: empty-TLAS fallback skipped (Windows AMD RT-off guard; LARP_EMPTY_TLAS_FALLBACK=1 overrides)"
+        );
         return None;
     }
     let tier = query_dxr_tier(&host.device);
@@ -1568,15 +1600,18 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
                 }
                 None => pool,
             };
+            list.note_rt_read();
             count(hash, P_BOUND_HOST);
             return Some((s.gpu, array));
         }
         list.keep(&ready.empty);
+        list.note_rt_read();
         count(hash, P_BOUND_EMPTY);
         return Some((ready.empty_gpu, pool));
     }
     if let Some(fb) = empty_fallback() {
         list.keep(&fb.empty);
+        list.note_rt_read();
         count(hash, P_BOUND_EMPTY);
         return Some((fb.empty_gpu, fb.pool_gpu));
     }
@@ -2259,6 +2294,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         return false;
     }
     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
+    list.note_rt_read();
     if let Some(fb) = fallback {
         list.keep(&fb.empty);
     }
@@ -2721,10 +2757,19 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
         };
+        let copy_positions = !shared_immutable && from_range.is_some() && range.is_some();
+        let (pre_targets, pre_len) = pre_copy_uav_targets(
+            &from_resource,
+            &resource,
+            copy_positions.then_some(&ready.copies.pool),
+        );
+        let pre_barriers = pre_targets.map(uav_barrier_for);
+        l.note_rt_write();
         l.noted_barrier();
-        // SAFETY: an open list; both structures live while the list holds them.
+        // SAFETY: an open list; both structures (and the process-lifetime positions pool)
+        // live while the list holds them.
         unsafe {
-            l4.ResourceBarrier(&[uav_barrier_for(&from_resource)]);
+            l4.ResourceBarrier(&pre_barriers[..pre_len]);
             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
         }
         if !shared_immutable
@@ -3776,6 +3821,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     // SAFETY: an open list; the post-build buffer is new, in the common state.
     unsafe { l4.ResourceBarrier(&before) };
+    l.note_rt_write();
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
@@ -4102,6 +4148,26 @@ fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
             }),
         },
     }
+}
+
+/// Deduplicated resources that need a UAV barrier ahead of
+/// `CopyRaytracingAccelerationStructure` and its accompanying positions-pool
+/// copy dispatch in [`copied`]: always `from`, `dest` when distinct from `from`,
+/// and `pool` when the positions copy dispatch runs.
+fn pre_copy_uav_targets<T: Copy + Eq>(from: T, dest: T, pool: Option<T>) -> ([T; 3], usize) {
+    let mut out = [from; 3];
+    let mut len = 1;
+    if dest != from {
+        out[len] = dest;
+        len += 1;
+    }
+    if let Some(p) = pool
+        && !out[..len].contains(&p)
+    {
+        out[len] = p;
+        len += 1;
+    }
+    (out, len)
 }
 
 // ---- our passes ----
@@ -5567,11 +5633,47 @@ mod triangles_tests {
     }
 
     #[test]
+    fn empty_tlas_fallback_defaults_off_on_native_windows_amd_and_honors_override() {
+        use super::empty_tlas_fallback_enabled_for;
+
+        assert!(!empty_tlas_fallback_enabled_for(None, true, false));
+        assert!(empty_tlas_fallback_enabled_for(None, true, true));
+        assert!(empty_tlas_fallback_enabled_for(None, false, false));
+        assert!(empty_tlas_fallback_enabled_for(None, false, true));
+        assert!(empty_tlas_fallback_enabled_for(Some(true), true, false));
+        assert!(!empty_tlas_fallback_enabled_for(Some(false), false, false));
+    }
+
+    #[test]
+    fn pre_copy_uav_targets_includes_dest_and_positions_pool_without_duplicates() {
+        use super::pre_copy_uav_targets;
+
+        let (targets, len) = pre_copy_uav_targets(1u32, 2, Some(3));
+        assert_eq!(&targets[..len], &[1, 2, 3]);
+
+        let (targets, len) = pre_copy_uav_targets(1u32, 2, None);
+        assert_eq!(&targets[..len], &[1, 2]);
+
+        let (targets, len) = pre_copy_uav_targets(1u32, 1, Some(3));
+        assert_eq!(&targets[..len], &[1, 3]);
+
+        let (targets, len) = pre_copy_uav_targets(1u32, 1, None);
+        assert_eq!(&targets[..len], &[1]);
+    }
+
+    #[test]
     fn empty_fallback_initializes_on_hardware_host() {
         let Some(host) = crate::host::host() else {
             return;
         };
-        if host.is_software() || !super::supports_dxr_1_1(super::query_dxr_tier(&host.device)) {
+        if host.is_software()
+            || !super::supports_dxr_1_1(super::query_dxr_tier(&host.device))
+            || !super::empty_tlas_fallback_enabled_for(
+                super::parse_empty_tlas_fallback_env(),
+                host.is_amd(),
+                crate::host::on_wine(),
+            )
+        {
             return;
         }
         assert!(super::empty_fallback().is_some());
