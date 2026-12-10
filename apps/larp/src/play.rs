@@ -299,9 +299,13 @@ static LIVE_FILE_PATH: OnceLock<PathBuf> = OnceLock::new();
 /// Active play session summary written into `LARP_LIVE_FILE` heartbeats.
 static LIVE_HEADER: OnceLock<String> = OnceLock::new();
 
-/// Returns `"MiniXS v2.1.0 (<short-sha>)"` compiled into this binary.
+/// Returns `"MiniXS v<version> (<short-sha>)"` compiled into this binary.
 pub fn build_stamp() -> String {
-    format!("MiniXS v2.1.0 ({})", env!("MINIXS_GIT_SHA"))
+    format!(
+        "MiniXS v{} ({})",
+        env!("MINIXS_VERSION"),
+        env!("MINIXS_GIT_SHA")
+    )
 }
 
 /// Applies `VICTORY_*` -> `LARP_*` translations for non-`play` invocations too.
@@ -2368,5 +2372,14 @@ mod tests {
         assert!(open_unique_play_log(&file_as_dir, ts).is_err());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn build_stamp_uses_dynamic_version_without_double_v() {
+        let stamp = build_stamp();
+        assert!(stamp.starts_with("MiniXS v"), "unexpected stamp: {stamp}");
+        assert!(!stamp.starts_with("MiniXS vv"), "double v prefix: {stamp}");
+        assert!(stamp.contains(env!("MINIXS_VERSION")), "missing version: {stamp}");
+        assert!(stamp.contains(env!("MINIXS_GIT_SHA")), "missing sha: {stamp}");
     }
 }

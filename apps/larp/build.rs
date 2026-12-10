@@ -18,6 +18,9 @@ fn main() {
     println!("cargo:rerun-if-changed=agility-gnu.def");
     println!("cargo:rerun-if-env-changed=MINIXS_GIT_SHA");
     println!("cargo:rerun-if-env-changed=MINIVI_GIT_SHA");
+    println!("cargo:rerun-if-env-changed=MINIXS_VERSION");
+    println!("cargo:rerun-if-env-changed=GITHUB_REF");
+    println!("cargo:rerun-if-env-changed=GITHUB_REF_NAME");
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV");
     if target_env.as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
@@ -65,6 +68,50 @@ fn emit_git_sha() {
         .unwrap_or_else(|| "dev".to_owned());
     println!("cargo:rustc-env=MINIXS_GIT_SHA={sha}");
     println!("cargo:rustc-env=MINIVI_GIT_SHA={sha}");
+
+    let raw_ver = std::env::var("MINIXS_VERSION")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let is_tag = std::env::var("GITHUB_REF")
+                .ok()
+                .is_some_and(|r| r.starts_with("refs/tags/v"));
+            if !is_tag {
+                return None;
+            }
+            std::env::var("GITHUB_REF_NAME")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            Command::new("git")
+                .args(["describe", "--tags", "--exact-match", "--match", "v[0-9]*", "HEAD"])
+                .current_dir(&repo)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            Command::new("git")
+                .args(["describe", "--tags", "--abbrev=0", "--match", "v[0-9]*", "HEAD"])
+                .current_dir(&repo)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "2.1.2".to_owned());
+    let ver = raw_ver
+        .strip_prefix('v')
+        .or_else(|| raw_ver.strip_prefix('V'))
+        .unwrap_or(&raw_ver);
+    let ver = if ver.is_empty() { "2.1.2" } else { ver };
+    println!("cargo:rustc-env=MINIXS_VERSION={ver}");
 }
 
 /// A replacement's stage names and dxc's target profiles.
