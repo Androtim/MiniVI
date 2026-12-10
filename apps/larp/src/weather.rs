@@ -14,7 +14,7 @@
 //! build has a weather hook table (`larp_game::hooks::Hooks::weather`). They
 //! are not installed, and no state of theirs is armed, otherwise.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -65,10 +65,9 @@ static SEASON_MAP: OnceLock<RuntimeSeasonMap> = OnceLock::new();
 // Diagnostic counters (logged at powers of two / milestones).
 static DAY0_WRAPS_FIXED: AtomicU32 = AtomicU32::new(0);
 
-// Game-thread state.
-static PENDING_SEASON_SYNC: AtomicBool = AtomicBool::new(true);
-
+// Game-thread state (guarded by `WATCHDOG`).
 struct WatchdogState {
+    pending_season_sync: bool,
     last_story_rank: i32,
     prev_on_mission: u8,
     prev_active_presets: u32,
@@ -85,6 +84,7 @@ struct WatchdogState {
 impl Default for WatchdogState {
     fn default() -> Self {
         Self {
+            pending_season_sync: true,
             last_story_rank: -2,
             prev_on_mission: 0,
             prev_active_presets: 0,
@@ -556,14 +556,13 @@ extern "system" fn hook_find_weather_in_season(type_idx: i32, out_day_off: *mut 
             let sets = get::<*const SetEntry>(t.g(g.weather_sets_ptr));
             let num_days = i32::from((*(*sets.add(ci)).cycles.add(si)).count);
             if num_days > 0 {
-                let mut day_off = *out_day_off;
-                while day_off < 0 {
-                    day_off += num_days;
-                }
+                let mut day_off = (*out_day_off).rem_euclid(num_days);
                 let clk = get::<DateTime>(t.g(g.clock));
-                let raw_days = t.days_since_year(&clk, 1970);
-                if raw_days + day_off <= 0 && *out_time_off < 0.0 {
-                    day_off += num_days;
+                if clock_is_valid(&clk) {
+                    let raw_days = t.days_since_year(&clk, 1970);
+                    if raw_days + day_off <= 0 && *out_time_off < 0.0 {
+                        day_off += num_days;
+                    }
                 }
                 *out_day_off = day_off;
             }
@@ -607,8 +606,11 @@ extern "system" fn hook_clear_weather_persist() {
             tracing::debug!("weather: cleared mid-overtime persist flag for type #{over}");
         }
     }
-    let orig: extern "system" fn() =
-        unsafe { std::mem::transmute(ORIG_CLEAR_WEATHER_PERSIST.load(Ordering::Acquire)) };
+    let orig_addr = match ORIG_CLEAR_WEATHER_PERSIST.load(Ordering::Acquire) {
+        0 => t.f(t.w.clear_weather_persist.rva),
+        addr => addr,
+    };
+    let orig: extern "system" fn() = unsafe { std::mem::transmute(orig_addr) };
     orig();
 }
 
@@ -683,7 +685,7 @@ extern "system" fn hook_get_prev_day_pattern(state: *const SeasonDayState) -> us
                 tracing::debug!("weather: day-0 previous-day wraparound prevented ({n}x)");
             }
         }
-        let prev_idx = (s.day_idx + num_days - 1) % num_days;
+        let prev_idx = ((s.day_idx % num_days) + num_days - 1) % num_days;
         let pat_idx = *cyc.days.add(prev_idx as usize) as usize;
         let pat_count = usize::from(get::<u16>(t.g(g.day_patterns_count)));
         if pat_idx >= pat_count {
@@ -719,7 +721,7 @@ extern "system" fn hook_update_overtime(allow_complete: u8) -> u8 {
 
         // Guard against 0/0 NaN if duration <= 0 or NaN.
         let mut dur_ms = get::<f32>(t.g(g.over_dur_ms));
-        if !(dur_ms > 0.0) {
+        if !dur_ms.is_finite() || dur_ms <= 0.0 {
             dur_ms = 1.0;
             put::<f32>(t.g(g.over_dur_ms), dur_ms);
             put::<f32>(t.g(g.over_rem_ms), 0.0);
@@ -740,8 +742,11 @@ extern "system" fn hook_update_overtime(allow_complete: u8) -> u8 {
                 && get::<i32>(t.g(g.force_type_idx)) >= 0
                 && get::<i32>(t.g(g.over_type_idx)) == -1
             {
-                let handoff: extern "system" fn(i32, u8) =
-                    std::mem::transmute(ORIG_HANDOFF_TO_DYNAMIC.load(Ordering::Acquire));
+                let handoff_addr = match ORIG_HANDOFF_TO_DYNAMIC.load(Ordering::Acquire) {
+                    0 => t.f(t.w.handoff_to_dynamic.rva),
+                    addr => addr,
+                };
+                let handoff: extern "system" fn(i32, u8) = std::mem::transmute(handoff_addr);
                 handoff(over_before, 1);
                 if get::<i32>(t.g(g.force_type_idx)) >= 0 && get::<i32>(t.g(g.over_type_idx)) == -1 {
                     t.clear_forced_weather();
@@ -855,8 +860,8 @@ extern "system" fn hook_weather_clock_load(save_buf: usize) -> u64 {
     let orig: extern "system" fn(usize) -> u64 =
         unsafe { std::mem::transmute(ORIG_WEATHER_CLOCK_LOAD.load(Ordering::Acquire)) };
     let ret = orig(save_buf);
-    PENDING_SEASON_SYNC.store(true, Ordering::Release);
     if let Ok(mut wd) = watchdog().lock() {
+        wd.pending_season_sync = true;
         wd.lock_accum_sec = 0.0;
         wd.mission_ended_at = None;
     }
@@ -1012,15 +1017,15 @@ extern "system" fn hook_update_dynamic() {
 
             if story_min_rank != wd.last_story_rank {
                 if wd.last_story_rank >= 0 && story_min_rank > wd.last_story_rank {
-                    PENDING_SEASON_SYNC.store(true, Ordering::Release);
+                    wd.pending_season_sync = true;
                 }
                 wd.last_story_rank = story_min_rank;
             }
 
             // Fix 6: Monotonic season reconciliation (never demotes subseasons).
-            if PENDING_SEASON_SYNC.load(Ordering::Acquire) {
+            if wd.pending_season_sync {
                 if story_min_rank <= cur_rank {
-                    PENDING_SEASON_SYNC.store(false, Ordering::Release);
+                    wd.pending_season_sync = false;
                 } else if on_mission == 0
                     && active_presets == 0
                     && force_type < 0
@@ -1028,7 +1033,7 @@ extern "system" fn hook_update_dynamic() {
                     && over_type == -1
                     && !script_trans_active
                 {
-                    PENDING_SEASON_SYNC.store(false, Ordering::Release);
+                    wd.pending_season_sync = false;
                     sync_target = Some(story_min_rank);
                 }
             }

@@ -342,6 +342,9 @@ fn apply_runtime_sdk_discovery() {
             dlss_candidates.push(dir.join("streamline"));
             dlss_candidates.push(dir.join("nvidia-sdk").join("Streamline").join("bin").join("x64"));
         }
+        if let Some(dlss) = std::env::var_os("LARP_DLSS_PATH").filter(|v| !v.is_empty()) {
+            dlss_candidates.push(PathBuf::from(dlss));
+        }
         if let Some(ref home) = vhome {
             dlss_candidates.push(home.join("nvidia-sdk").join("Streamline").join("bin").join("x64"));
         }
