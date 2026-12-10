@@ -127,6 +127,52 @@ extern "system" fn close_deferral(_: This, handle: *mut c_void) {
     }
 }
 
+/// How often pad input is passed on to Windows as activity; its shortest
+/// display timeout is a minute.
+const PAD_ACTIVITY_EVERY_MS: u64 = 10_000;
+
+/// Whether pad input at `now` is passed on, `last` being when it last was
+/// (`u64::MAX`: never).
+fn pad_activity_due(last: u64, now: u64) -> bool {
+    last == u64::MAX || now.saturating_sub(last) >= PAD_ACTIVITY_EVERY_MS
+}
+
+/// Pad input counts as activity, as on the console: Windows counts only
+/// keyboard and mouse input, so without this the display turns off after its
+/// timeout in the middle of play with a pad (the title asks for a deferral
+/// only where it expects no input). Restarts the display and sleep timers
+/// while a window of ours is in front; holds nothing, so both run again from
+/// the last input.
+pub(super) fn pad_activity() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use windows_sys::Win32::System::Power::{
+        ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+    };
+    use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+    static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+    // SAFETY: no preconditions.
+    let now = unsafe { GetTickCount64() };
+    if !pad_activity_due(LAST.load(Ordering::Relaxed), now) {
+        return;
+    }
+    let mut process = 0;
+    // SAFETY: a window handle from the system (or null, which gives 0) and a
+    // valid out pointer.
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
+    // SAFETY: no preconditions.
+    if process != unsafe { GetCurrentProcessId() } {
+        return;
+    }
+    LAST.store(now, Ordering::Relaxed);
+    // SAFETY: no preconditions; without ES_CONTINUOUS this only restarts the
+    // idle timers.
+    unsafe { SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) };
+}
+
 fn last_error() -> HRESULT {
     // SAFETY: no preconditions.
     let code = unsafe { windows_sys::Win32::Foundation::GetLastError() };
@@ -167,3 +213,18 @@ static CAPTURE_VTABLE: Methods<6> = Methods([
     missing::<4> as *const (),    // 0x20 diagnostic clip
     take_screenshot as *const (), // 0x28
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pad_activity_is_passed_on_at_first_and_then_every_so_often() {
+        assert!(pad_activity_due(u64::MAX, 0));
+        assert!(!pad_activity_due(5_000, 5_001));
+        assert!(!pad_activity_due(5_000, 5_000 + PAD_ACTIVITY_EVERY_MS - 1));
+        assert!(pad_activity_due(5_000, 5_000 + PAD_ACTIVITY_EVERY_MS));
+        // A tick count behind the last one is no reason to pass it on.
+        assert!(!pad_activity_due(5_000, 4_000));
+    }
+}
