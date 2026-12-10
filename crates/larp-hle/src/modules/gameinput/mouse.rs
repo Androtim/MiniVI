@@ -166,6 +166,53 @@ static RIGHT_STICK_MOUSE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MAP_OPEN_HINT: AtomicBool = AtomicBool::new(false);
 static LAST_MAP_POLL_US: AtomicU64 = AtomicU64::new(0);
 const MAP_HINT_MAX_AGE_US: u64 = 50_000;
+/// True while active gamepad/DualSense input is hiding the OS cursor inside the
+/// game window's client area (without touching `ShowCursor` refcounts or non-client areas).
+static GAMEPAD_CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+/// Packed `(x, y)` client anchor when gamepad hid the cursor so tiny 1–3 px optical
+/// jitter does not falsely restore the arrow; real movement >= 4 px restores it immediately.
+static GAMEPAD_CURSOR_ANCHOR: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Most recently active game window HWND observed on the window thread (even when
+/// KB+M is disabled), so gamepad input can post a cursor-hide sync immediately.
+static LAST_WINDOW_HWND: AtomicUsize = AtomicUsize::new(0);
+const GAMEPAD_CURSOR_WAKE_PX: i32 = 4;
+
+fn gamepad_hide_cursor_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("LARP_GAMEPAD_HIDE_CURSOR")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            != Some("0")
+    })
+}
+
+/// Called from the input poll thread whenever a DualSense, DualShock, or XInput
+/// gamepad registers a button press or stick/trigger deflection. Hides the OS
+/// cursor over the game window's client area until real mouse movement, a click,
+/// F10 settings menu open, or window focus loss restores it.
+pub(super) fn on_gamepad_activity() {
+    #[cfg(windows)]
+    {
+        if !gamepad_hide_cursor_enabled() || crate::settings::is_open() || is_captured() {
+            return;
+        }
+        if !GAMEPAD_CURSOR_HIDDEN.swap(true, Ordering::AcqRel) {
+            GAMEPAD_CURSOR_ANCHOR.store(u64::MAX, Ordering::Relaxed);
+            let hwnd = LAST_WINDOW_HWND.load(Ordering::Acquire);
+            if hwnd != 0 {
+                os_post_cursor_sync(hwnd);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn clear_gamepad_cursor_hidden() {
+    GAMEPAD_CURSOR_HIDDEN.store(false, Ordering::Release);
+    GAMEPAD_CURSOR_ANCHOR.store(u64::MAX, Ordering::Relaxed);
+}
 
 pub fn right_stick_mouse_active() -> bool {
     RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed)
@@ -2154,6 +2201,7 @@ enum MockOsOp {
     ShowCursor,
     Unclip,
     PostCursorSync(usize),
+    SetNullCursor,
 }
 
 #[cfg(all(windows, test))]
@@ -2256,6 +2304,148 @@ fn os_unclip() {
     use windows_sys::Win32::UI::WindowsAndMessaging::ClipCursor;
     unsafe {
         ClipCursor(std::ptr::null());
+    }
+}
+
+#[cfg(windows)]
+fn os_set_null_cursor() {
+    #[cfg(test)]
+    if with_mock_os(|mock| mock.ops.push(MockOsOp::SetNullCursor)).is_some() {
+        return;
+    }
+    use windows_sys::Win32::UI::WindowsAndMessaging::SetCursor;
+    // SAFETY: passing null hides the cursor on the window's own thread until the next WM_SETCURSOR.
+    unsafe {
+        let _ = SetCursor(std::ptr::null_mut());
+    }
+}
+
+#[cfg(windows)]
+fn os_cursor_in_focused_client(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    #[cfg(test)]
+    if with_mock_os(|_| ()).is_some() {
+        return !hwnd.is_null();
+    }
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, GetCursorPos, GetForegroundWindow,
+    };
+    if hwnd.is_null() {
+        return false;
+    }
+    // SAFETY: standard Win32 queries on a live window handle.
+    unsafe {
+        if GetForegroundWindow() != hwnd {
+            return false;
+        }
+        let mut pt = POINT { x: 0, y: 0 };
+        if GetCursorPos(&mut pt) == 0 {
+            return false;
+        }
+        let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        if GetClientRect(hwnd, &mut rc) == 0 {
+            return false;
+        }
+        if ScreenToClient(hwnd, &mut pt) == 0 {
+            return false;
+        }
+        pt.x >= rc.left && pt.x < rc.right && pt.y >= rc.top && pt.y < rc.bottom
+    }
+}
+
+#[cfg(windows)]
+fn handle_gamepad_cursor_message(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    let target = hwnd as usize;
+    match message {
+        wm::WM_DESTROY | wm::WM_NCDESTROY => {
+            if target != 0
+                && LAST_WINDOW_HWND
+                    .compare_exchange(target, 0, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                clear_gamepad_cursor_hidden();
+            }
+            return false;
+        }
+        wm::WM_KILLFOCUS => {
+            if target != 0 && LAST_WINDOW_HWND.load(Ordering::Acquire) == target {
+                clear_gamepad_cursor_hidden();
+            }
+            return false;
+        }
+        wm::WM_ACTIVATE => {
+            if (wparam & 0xFFFF) == 0 {
+                if target != 0 && LAST_WINDOW_HWND.load(Ordering::Acquire) == target {
+                    clear_gamepad_cursor_hidden();
+                }
+            } else if target != 0 {
+                LAST_WINDOW_HWND.store(target, Ordering::Release);
+            }
+            return false;
+        }
+        wm::WM_SETFOCUS | wm::WM_SETCURSOR | wm::WM_MOUSEMOVE | wm::WM_LBUTTONDOWN => {
+            if target != 0 {
+                LAST_WINDOW_HWND.store(target, Ordering::Release);
+            }
+        }
+        _ => {}
+    }
+
+    if is_captured() || crate::settings::is_open() {
+        clear_gamepad_cursor_hidden();
+        return false;
+    }
+
+    if !GAMEPAD_CURSOR_HIDDEN.load(Ordering::Acquire) {
+        return false;
+    }
+
+    match message {
+        wm::WM_LBUTTONDOWN
+        | wm::WM_RBUTTONDOWN
+        | wm::WM_MBUTTONDOWN
+        | wm::WM_XBUTTONDOWN
+        | wm::WM_MOUSEWHEEL => {
+            clear_gamepad_cursor_hidden();
+            false
+        }
+        wm::WM_MOUSEMOVE => {
+            let (x, y) = ((lparam as i16) as i32, ((lparam >> 16) as i16) as i32);
+            let packed = ((x as u32 as u64) << 32) | (y as u32 as u64);
+            let prev = GAMEPAD_CURSOR_ANCHOR.load(Ordering::Relaxed);
+            if prev == u64::MAX {
+                GAMEPAD_CURSOR_ANCHOR.store(packed, Ordering::Relaxed);
+            } else {
+                let px = (prev >> 32) as u32 as i32;
+                let py = prev as u32 as i32;
+                if x.saturating_sub(px)
+                    .abs()
+                    .max(y.saturating_sub(py).abs())
+                    >= GAMEPAD_CURSOR_WAKE_PX
+                {
+                    clear_gamepad_cursor_hidden();
+                }
+            }
+            false
+        }
+        wm::WM_SETCURSOR if (lparam as u16) == wm::HTCLIENT as u16 => {
+            os_set_null_cursor();
+            true
+        }
+        wm::WM_NULL => {
+            if os_cursor_in_focused_client(hwnd) {
+                os_set_null_cursor();
+            }
+            false
+        }
+        _ => false,
     }
 }
 
@@ -2564,6 +2754,10 @@ pub fn handle_window_message(
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
     reconcile_thread_cursor();
+
+    if handle_gamepad_cursor_message(hwnd, message, wparam, lparam) {
+        return true;
+    }
 
     let target = hwnd as usize;
     let cleared_raw_target = if matches!(message, wm::WM_DESTROY | wm::WM_NCDESTROY) {
@@ -4384,6 +4578,9 @@ mod tests {
         raw_dx: i32,
         raw_dy: i32,
         wheel_accum: i32,
+        gamepad_cursor_hidden: bool,
+        gamepad_cursor_anchor: u64,
+        last_window_hwnd: usize,
     }
 
     #[cfg(windows)]
@@ -4417,6 +4614,9 @@ mod tests {
                 raw_dx: RAW_DX.load(Ordering::Relaxed),
                 raw_dy: RAW_DY.load(Ordering::Relaxed),
                 wheel_accum: WHEEL_ACCUM.load(Ordering::Relaxed),
+                gamepad_cursor_hidden: GAMEPAD_CURSOR_HIDDEN.load(Ordering::Relaxed),
+                gamepad_cursor_anchor: GAMEPAD_CURSOR_ANCHOR.load(Ordering::Relaxed),
+                last_window_hwnd: LAST_WINDOW_HWND.load(Ordering::Relaxed),
             };
             MNK_LIVE_ENABLED.store(true, Ordering::Relaxed);
             REBIND_CAPTURING.store(false, Ordering::Relaxed);
@@ -4433,6 +4633,8 @@ mod tests {
             RAW_DX.store(0, Ordering::Relaxed);
             RAW_DY.store(0, Ordering::Relaxed);
             WHEEL_ACCUM.store(0, Ordering::Relaxed);
+            clear_gamepad_cursor_hidden();
+            LAST_WINDOW_HWND.store(0, Ordering::Relaxed);
             saved
         }
     }
@@ -4453,6 +4655,9 @@ mod tests {
             crate::settings::set_menu_open_for_test(self.menu_open);
             MENU_CAPTURE.store(self.menu_capture, Ordering::Relaxed);
             MOUSE_BUTTONS.store(self.mouse_buttons, Ordering::Relaxed);
+            GAMEPAD_CURSOR_HIDDEN.store(self.gamepad_cursor_hidden, Ordering::Relaxed);
+            GAMEPAD_CURSOR_ANCHOR.store(self.gamepad_cursor_anchor, Ordering::Relaxed);
+            LAST_WINDOW_HWND.store(self.last_window_hwnd, Ordering::Relaxed);
             MOUSE_CLICKED.store(self.mouse_clicked, Ordering::Relaxed);
             MOUSE_DX.store(self.mouse_dx, Ordering::Relaxed);
             MOUSE_DY.store(self.mouse_dy, Ordering::Relaxed);
@@ -5212,5 +5417,64 @@ mod tests {
         assert_eq!(ijkl_right_stick(&[ks(b'J')], true, &cfg.flight), (0.0, 0.0));
         assert_eq!(ijkl_right_stick(&[ks(b'K')], true, &cfg.flight), (0.0, 0.0));
         assert_eq!(ijkl_right_stick(&[ks(b'L')], true, &cfg.flight), (0.0, 0.0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn gamepad_activity_hides_client_cursor_and_mouse_or_menu_restores_it() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        let _lock = MOUSE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = CaptureStateReset::save_and_reset(false);
+        let _mock = MockOsGuard::install();
+
+        // Works even when KB+M is disabled (controller-only players).
+        MNK_LIVE_ENABLED.store(false, Ordering::Relaxed);
+        const HWND_GAME: usize = 0x5555;
+        let hwnd = HWND_GAME as windows_sys::Win32::Foundation::HWND;
+
+        // Window receives focus -> records LAST_WINDOW_HWND.
+        assert!(!handle_window_message(hwnd, wm::WM_SETFOCUS, 0, 0));
+        assert!(MockOsGuard::take_ops().is_empty());
+
+        // DualSense / gamepad activity sets hidden flag and posts WM_NULL cursor sync once.
+        on_gamepad_activity();
+        on_gamepad_activity();
+        assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::PostCursorSync(HWND_GAME)]);
+
+        // Window thread handles posted WM_NULL and immediately hides stationary cursor.
+        assert!(!handle_window_message(hwnd, wm::WM_NULL, 0, 0));
+        assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::SetNullCursor]);
+
+        // WM_SETCURSOR over client area keeps cursor hidden; non-client (title bar) lets Windows draw it.
+        assert!(handle_window_message(hwnd, wm::WM_SETCURSOR, 0, wm::HTCLIENT as isize));
+        assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::SetNullCursor]);
+        assert!(!handle_window_message(hwnd, wm::WM_SETCURSOR, 0, wm::HTCAPTION as isize));
+        assert!(MockOsGuard::take_ops().is_empty());
+
+        // First synthetic WM_MOUSEMOVE anchors position; tiny 2 px jitter stays hidden.
+        let pack = |x: i16, y: i16| (((y as u16 as usize) << 16) | (x as u16 as usize)) as isize;
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, pack(100, 100)));
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, pack(102, 101)));
+        assert!(handle_window_message(hwnd, wm::WM_SETCURSOR, 0, wm::HTCLIENT as isize));
+        assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::SetNullCursor]);
+
+        // Real mouse movement (>= 4 px) restores normal cursor on next WM_SETCURSOR.
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, pack(120, 100)));
+        assert!(!handle_window_message(hwnd, wm::WM_SETCURSOR, 0, wm::HTCLIENT as isize));
+        assert!(MockOsGuard::take_ops().is_empty());
+
+        // Opening F10 menu or losing focus also restores cursor cleanly.
+        on_gamepad_activity();
+        let _ = MockOsGuard::take_ops();
+        crate::settings::set_menu_open_for_test(true);
+        assert!(!handle_window_message(hwnd, wm::WM_SETCURSOR, 0, wm::HTCLIENT as isize));
+        assert!(MockOsGuard::take_ops().is_empty());
+        crate::settings::set_menu_open_for_test(false);
+
+        on_gamepad_activity();
+        let _ = MockOsGuard::take_ops();
+        assert!(!handle_window_message(hwnd, wm::WM_KILLFOCUS, 0, 0));
+        assert!(!handle_window_message(hwnd, wm::WM_SETCURSOR, 0, wm::HTCLIENT as isize));
+        assert!(MockOsGuard::take_ops().is_empty());
     }
 }
