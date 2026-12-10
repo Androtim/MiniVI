@@ -22,6 +22,7 @@
 // The piece is the texture's private data, so it goes back to the allocator when the host destroys
 // the texture, whoever held it last.
 #include "D3D12MemAlloc.h"
+#include <cctype>
 #include <cstdlib>
 #include <cstring>
 
@@ -51,9 +52,17 @@ struct LarpTightAlignmentFeature {
 static bool tight_alignment_disabled_by_env() {
     const char* v = std::getenv("LARP_TIGHT_ALIGNMENT");
     if (!v) return false;
-    return std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "OFF") == 0 ||
-           std::strcmp(v, "false") == 0 || std::strcmp(v, "FALSE") == 0 || std::strcmp(v, "no") == 0 ||
-           std::strcmp(v, "NO") == 0;
+    while (*v && std::isspace(static_cast<unsigned char>(*v))) ++v;
+    const char* end = v + std::strlen(v);
+    while (end > v && std::isspace(static_cast<unsigned char>(*(end - 1)))) --end;
+    const size_t len = static_cast<size_t>(end - v);
+    if (len == 0 || len > 5) return false;
+    char lower[6] = {};
+    for (size_t i = 0; i < len; ++i) {
+        lower[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(v[i])));
+    }
+    return std::strcmp(lower, "0") == 0 || std::strcmp(lower, "off") == 0 ||
+           std::strcmp(lower, "false") == 0 || std::strcmp(lower, "no") == 0;
 }
 
 static bool probe_tight_alignment(ID3D12Device* device) {

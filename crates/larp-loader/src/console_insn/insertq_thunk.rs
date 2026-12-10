@@ -182,7 +182,7 @@ mod host {
     };
     use windows_sys::Win32::System::Memory::{
         MEM_IMAGE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
-        PAGE_EXECUTE_WRITECOPY, PAGE_READWRITE, VirtualProtect, VirtualQuery,
+        PAGE_EXECUTE_WRITECOPY, VirtualProtect, VirtualQuery,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -208,6 +208,10 @@ mod host {
             .map(|s| s.load(Relaxed))
             .find(|v| v >> 1 == at)
             .map(|v| v & 1 == 1)
+    }
+
+    fn has_free_slot() -> bool {
+        TRIED.iter().any(|s| s.load(Relaxed) == 0)
     }
 
     fn remember(at: u64, patched: bool) -> bool {
@@ -258,7 +262,9 @@ mod host {
                     "console instruction: insertq calls a native thunk"
                 ),
                 Err(why) => {
-                    remember(at, false);
+                    if tried(at).is_none() {
+                        remember(at, false);
+                    }
                     tracing::debug!(
                         at = format_args!("{at:#x}"),
                         "console instruction: insertq left to emulation: {why}"
@@ -279,6 +285,9 @@ mod host {
         index: u8,
     ) -> Result<(), &'static str> {
         let n = next.wrapping_sub(at) as usize;
+        if n != 6 && n != 7 {
+            return Err("not 6 or 7 bytes");
+        }
         let (start, width) = span(at, n).ok_or("its bytes cross a 16-byte boundary")?;
         if width == 16 && !std::arch::is_x86_feature_detected!("cmpxchg16b") {
             return Err("no 16-byte compare-exchange");
@@ -287,6 +296,9 @@ mod host {
             return Err("not code of a mapped image");
         }
         let slot = layout(dst, src, len, index).ok_or("a field past bit 63")?;
+        if !has_free_slot() {
+            return Err("no slot left to remember it");
+        }
         // SAFETY: this thread holds `REPLACING`.
         let thunk = unsafe { place(at, &slot) }?;
         let rel =
@@ -364,7 +376,9 @@ mod host {
         // SAFETY: our page; the slot from `used` on is unused, and
         // `functions` is 4-aligned within it.
         unsafe {
-            if VirtualProtect(page as _, 4096, PAGE_READWRITE, &mut was) == 0 {
+            // Keep EXECUTE set while writing the new slot so concurrent threads
+            // already executing earlier slots on this shared 4 KiB page never hit NX.
+            if VirtualProtect(page as _, 4096, PAGE_EXECUTE_READWRITE, &mut was) == 0 {
                 return Err("its thunk page cannot be written");
             }
             std::ptr::copy_nonoverlapping(slot.bytes.as_ptr(), thunk as *mut u8, slot.bytes.len());

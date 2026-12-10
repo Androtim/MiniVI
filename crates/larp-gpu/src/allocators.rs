@@ -36,21 +36,29 @@ pub(crate) const DIRECT: usize = 0;
 pub(crate) const COPY: usize = 1;
 const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY];
 
+struct HomeInner<T> {
+    by_kind: [Vec<T>; 2],
+    closed: bool,
+}
+
 /// One thread's reset-and-free allocators, by kind (LIFO for hot reuse).
 struct Home<T> {
-    by_kind: Mutex<[Vec<T>; 2]>,
+    inner: Mutex<HomeInner<T>>,
 }
 
 impl<T> Home<T> {
     fn new() -> Self {
-        Self { by_kind: Mutex::new([Vec::new(), Vec::new()]) }
+        Self { inner: Mutex::new(HomeInner { by_kind: [Vec::new(), Vec::new()], closed: false }) }
     }
 
     fn push_capped(&self, kind: usize, item: T, max: usize, free_count: &AtomicUsize) -> Vec<T> {
-        let mut by_kind = self.by_kind.lock().unwrap_or_else(|e| e.into_inner());
-        by_kind[kind].push(item);
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.closed {
+            return vec![item];
+        }
+        inner.by_kind[kind].push(item);
         free_count.fetch_add(1, Relaxed);
-        let excess = trim_pool_to(&mut by_kind[kind], max);
+        let excess = trim_pool_to(&mut inner.by_kind[kind], max);
         if !excess.is_empty() {
             free_count.fetch_sub(excess.len(), Relaxed);
         }
@@ -58,7 +66,7 @@ impl<T> Home<T> {
     }
 
     fn pop(&self, kind: usize, free_count: &AtomicUsize) -> Option<T> {
-        let item = self.by_kind.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
+        let item = self.inner.lock().unwrap_or_else(|e| e.into_inner()).by_kind[kind].pop();
         if item.is_some() {
             free_count.fetch_sub(1, Relaxed);
         }
@@ -66,9 +74,9 @@ impl<T> Home<T> {
     }
 
     fn trim_to(&self, keep: usize, free_count: &AtomicUsize) -> Vec<T> {
-        let mut by_kind = self.by_kind.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out = trim_pool_to(&mut by_kind[DIRECT], keep);
-        out.extend(trim_pool_to(&mut by_kind[COPY], keep));
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = trim_pool_to(&mut inner.by_kind[DIRECT], keep);
+        out.extend(trim_pool_to(&mut inner.by_kind[COPY], keep));
         if !out.is_empty() {
             free_count.fetch_sub(out.len(), Relaxed);
         }
@@ -76,9 +84,10 @@ impl<T> Home<T> {
     }
 
     fn drain_all(&self, free_count: &AtomicUsize) -> Vec<T> {
-        let mut by_kind = self.by_kind.lock().unwrap_or_else(|e| e.into_inner());
-        let mut drained = Vec::with_capacity(by_kind[DIRECT].len() + by_kind[COPY].len());
-        for q in &mut *by_kind {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.closed = true;
+        let mut drained = Vec::with_capacity(inner.by_kind[DIRECT].len() + inner.by_kind[COPY].len());
+        for q in &mut inner.by_kind {
             free_count.fetch_sub(q.len(), Relaxed);
             drained.append(q);
         }
