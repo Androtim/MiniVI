@@ -847,6 +847,16 @@ Upstream Foundations & Attributions
         `pipeline/host.rs`, `pipeline/make.rs`), and shader-container
         shedding with on-demand `created-shaders.bin` reload
         (`crates/larp-gpu/src/pipeline/created.rs`).
+      * `gamingwithhomie/larp` PR #3072 (`muffincobra` / `chris`): Skip unused
+        root slots at list end (`SlotTable::used`), skip empty `viewed` scans,
+        and cache `is_texture` on `Kept`/`Framed` views
+        (`crates/larp-gpu/src/descriptor/stage.rs`, `crates/larp-gpu/src/draw.rs`).
+      * `gamingwithhomie/larp` PR #3035 (`Anon0ne`): Skip repeated submit-side
+        mip store trims within the same title frame (`crates/larp-gpu/src/mips.rs`).
+      * `gamingwithhomie/larp` PR #3987 (`ZerefDragnee1l`): Short-circuit empty
+        `shadow::let_go_idle` LOOSE scans, query memory figures outside `LOOSE.lock()`,
+        and batch `retire_release` handoffs into `<= 16 MiB` chunks
+        (`crates/larp-gpu/src/shadow.rs`).
 
 Third-Party Code Included in Source Tree
 ----------------------------------------
