@@ -69,6 +69,7 @@ unsafe extern "C" {
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64, spare: *mut u64);
     fn larp_d3d12ma_spares(heaps: *mut c_void, count: u64, max_release: u64) -> i32;
+    fn larp_d3d12ma_tight_alignment(heaps: *mut c_void) -> i32;
 }
 
 /// Default size of a heap of the pools' (`64 MiB`): used on adapters with
@@ -201,9 +202,12 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
             };
             match made {
                 Ok(allocator) => {
+                    // SAFETY: `allocator.0` was just created and lives for the process.
+                    let tight_alignment = unsafe { larp_d3d12ma_tight_alignment(allocator.0) != 0 };
                     tracing::info!(
+                        tight_alignment,
                         "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
-                         layer's pools, a heap made while the card's budget allows",
+                         layer's pools, a heap made while the card's budget allows (LARP_TIGHT_ALIGNMENT=0 to disable tight alignment)",
                         block >> 20
                     );
                     Some(allocator)

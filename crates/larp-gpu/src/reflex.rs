@@ -145,6 +145,21 @@ static GIVEN: AtomicU8 = AtomicU8::new(NONE);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 const NONE: u8 = u8::MAX;
 
+/// Parses `LARP_REFLEX_SLEEP`: enabled by default; `0`/`off`/`false`/`no` skips
+/// the pre-tick Reflex sleep while keeping Reflex mode and PCL/NVAPI markers
+/// active for Streamline frame generation.
+fn parse_reflex_sleep_env(value: Option<&str>) -> bool {
+    let Some(raw) = value else { return true };
+    !matches!(raw.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+}
+
+/// Whether `tick_begin` calls `slfg::reflex_sleep` / `NvAPI_D3D_Sleep` before
+/// each game tick (`LARP_REFLEX_SLEEP=0` keeps markers active without sleeping).
+fn sleep_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| parse_reflex_sleep_env(std::env::var("LARP_REFLEX_SLEEP").ok().as_deref()))
+}
+
 /// Asks for `mode`, from any thread at any time.
 pub fn set(mode: Mode) {
     WANTED.store(mode as u8, Relaxed);
@@ -224,10 +239,18 @@ fn give(wanted: u8) {
                 tracing::warn!(status, "Reflex: NvAPI_D3D_SetSleepMode refused the low latency mode (status -3: the driver has none)");
                 false
             } else if on {
-                tracing::info!(
-                    boost,
-                    "Reflex: low latency mode on; the update thread sleeps before each game tick for as long as the driver says"
-                );
+                let sleep = sleep_enabled();
+                if sleep {
+                    tracing::info!(
+                        boost,
+                        "Reflex: low latency mode on; the update thread sleeps before each game tick for as long as the driver says"
+                    );
+                } else {
+                    tracing::info!(
+                        boost,
+                        "Reflex: low latency mode on (LARP_REFLEX_SLEEP=0: pre-tick sleep skipped; Reflex/PCL markers stay active)"
+                    );
+                }
                 true
             } else {
                 tracing::info!("Reflex: low latency mode off");
@@ -365,7 +388,7 @@ fn mark(api: &Api, frame: u64, kind: Kind) {
 pub fn tick_begin() {
     let Some(api) = api() else { return };
     let frame = number();
-    {
+    if sleep_enabled() {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
         let refused = if api.streamline {
@@ -488,4 +511,23 @@ pub(crate) fn line() {
         NOT_RUN.swap(0, Relaxed),
         REFUSED.swap(0, Relaxed),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_reflex_sleep_env;
+
+    #[test]
+    fn reflex_sleep_env_defaults_on_and_honors_off_values() {
+        assert!(parse_reflex_sleep_env(None));
+        assert!(parse_reflex_sleep_env(Some("")));
+        assert!(parse_reflex_sleep_env(Some("1")));
+        assert!(parse_reflex_sleep_env(Some("on")));
+        assert!(parse_reflex_sleep_env(Some("true")));
+        assert!(!parse_reflex_sleep_env(Some("0")));
+        assert!(!parse_reflex_sleep_env(Some(" 0 ")));
+        assert!(!parse_reflex_sleep_env(Some("off")));
+        assert!(!parse_reflex_sleep_env(Some("FALSE")));
+        assert!(!parse_reflex_sleep_env(Some("No")));
+    }
 }

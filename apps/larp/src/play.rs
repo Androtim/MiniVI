@@ -1176,8 +1176,28 @@ fn open_unique_play_log_with(
     Ok(pid_fallback)
 }
 
+/// Returns the first component of `dir` (checking `dir` and its ancestors)
+/// that already exists on disk as a regular file instead of a directory.
+fn blocking_file_in_path(dir: &Path) -> Option<PathBuf> {
+    dir.ancestors()
+        .find(|p| !p.as_os_str().is_empty() && p.is_file())
+        .map(Path::to_path_buf)
+}
+
 fn open_unique_play_log(log_dir: &Path, ts: LocalTimestamp) -> std::io::Result<PathBuf> {
-    std::fs::create_dir_all(log_dir)?;
+    if let Err(err) = std::fs::create_dir_all(log_dir) {
+        if let Some(blocker) = blocking_file_in_path(log_dir) {
+            return Err(std::io::Error::new(
+                err.kind(),
+                format!(
+                    "cannot create log folder {} because {} exists as a file (rename or delete that file): {err}",
+                    log_dir.display(),
+                    blocker.display()
+                ),
+            ));
+        }
+        return Err(err);
+    }
     open_unique_play_log_with(log_dir, ts, larp_core::logging::open_log_file)
 }
 
@@ -2403,17 +2423,25 @@ mod tests {
         assert_eq!(third, base.join("minixs-play-20261209-162704-3.log"));
         assert!(second.exists() && third.exists());
 
-        // If `log_dir` is a regular file, `create_dir_all` must fail immediately,
-        // while `open_play_log_with_fallback` recovers cleanly into the fallback dir.
+        // If `log_dir` or an ancestor is a regular file, `create_dir_all` must fail
+        // immediately with a clear diagnostic naming the blocking file, while
+        // `open_play_log_with_fallback` recovers cleanly into the fallback dir.
         let file_as_dir = base.join("not-a-dir");
         std::fs::write(&file_as_dir, "blocker").unwrap();
-        assert!(open_unique_play_log(&file_as_dir, ts).is_err());
+        let err = open_unique_play_log(&file_as_dir, ts).unwrap_err();
+        assert!(err.to_string().contains("exists as a file"), "unexpected err: {err}");
+        let nested_under_file = file_as_dir.join("logs");
+        let nested_err = open_unique_play_log(&nested_under_file, ts).unwrap_err();
+        assert!(
+            nested_err.to_string().contains(&file_as_dir.display().to_string()),
+            "missing blocking ancestor path in err: {nested_err}"
+        );
 
         let fallback_dir = base.join("fallback-logs");
         let (recovered, note) = open_play_log_with_fallback(&file_as_dir, &fallback_dir, ts).unwrap();
         assert!(recovered.starts_with(&fallback_dir));
         assert!(recovered.exists());
-        assert!(note.as_deref().is_some_and(|n| n.contains("using fallback")));
+        assert!(note.as_deref().is_some_and(|n| n.contains("using fallback") && n.contains("exists as a file")));
 
         let _ = std::fs::remove_dir_all(&base);
     }
