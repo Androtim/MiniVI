@@ -18,7 +18,7 @@ mod font;
 pub mod perf;
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 /// The colour of a span of text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,7 +162,88 @@ pub fn hide() {
     take_away(Place::Middle);
 }
 
-/// Shows `panel` in the top left corner from the next present on, in place
+/// Which screen corner hosts the performance overlay (`Place::Corner`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Corner {
+    TopLeft = 0,
+    TopRight = 1,
+    BottomLeft = 2,
+    BottomRight = 3,
+}
+
+impl Corner {
+    /// Parses a corner name from `LARP_PERF_OVERLAY_CORNER` / `settings.ini`.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "top-left" | "topleft" | "top_left" | "tl" => Some(Self::TopLeft),
+            "top-right" | "topright" | "top_right" | "tr" => Some(Self::TopRight),
+            "bottom-left" | "bottomleft" | "bottom_left" | "botleft" | "bot-left" | "bl" => Some(Self::BottomLeft),
+            "bottom-right" | "bottomright" | "bottom_right" | "botright" | "bot-right" | "br" => {
+                Some(Self::BottomRight)
+            }
+            _ => None,
+        }
+    }
+
+    /// Canonical config value (`"top-left"`, `"top-right"`, `"bottom-left"`, `"bottom-right"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TopLeft => "top-left",
+            Self::TopRight => "top-right",
+            Self::BottomLeft => "bottom-left",
+            Self::BottomRight => "bottom-right",
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::TopRight,
+            2 => Self::BottomLeft,
+            3 => Self::BottomRight,
+            _ => Self::TopLeft,
+        }
+    }
+
+    /// Computes `(x, y)` inside a `width` x `height` back buffer for a `panel_w` x `panel_h`
+    /// corner overlay with edge padding `inset`.
+    pub(crate) fn position(self, width: u32, height: u32, panel_w: u32, panel_h: u32, inset: u32) -> (u32, u32) {
+        let right = width.saturating_sub(panel_w.saturating_add(inset));
+        let bottom = height.saturating_sub(panel_h.saturating_add(inset));
+        match self {
+            Self::TopLeft => (inset, inset),
+            Self::TopRight => (right, inset),
+            Self::BottomLeft => (inset, bottom),
+            Self::BottomRight => (right, bottom),
+        }
+    }
+}
+
+const CORNER_UNREAD: u8 = u8::MAX;
+static CORNER: AtomicU8 = AtomicU8::new(CORNER_UNREAD);
+
+/// Current screen corner for the performance overlay, lazily initialized from
+/// `LARP_PERF_OVERLAY_CORNER` (or `LARP_OVERLAY_CORNER`), defaulting to [`Corner::TopLeft`].
+pub fn corner() -> Corner {
+    let v = CORNER.load(Ordering::Acquire);
+    if v != CORNER_UNREAD {
+        return Corner::from_u8(v);
+    }
+    let parsed = std::env::var("LARP_PERF_OVERLAY_CORNER")
+        .ok()
+        .and_then(|s| Corner::parse(&s))
+        .or_else(|| std::env::var("LARP_OVERLAY_CORNER").ok().and_then(|s| Corner::parse(&s)))
+        .unwrap_or(Corner::TopLeft);
+    let _ = CORNER.compare_exchange(CORNER_UNREAD, parsed as u8, Ordering::AcqRel, Ordering::Acquire);
+    Corner::from_u8(CORNER.load(Ordering::Acquire))
+}
+
+/// Moves the performance overlay to `corner` from the next present on.
+pub fn set_corner(corner: Corner) {
+    CORNER.store(corner as u8, Ordering::Release);
+}
+
+/// Shows `panel` in the configured corner from the next present on, in place
 /// of the one shown there.
 pub(crate) fn show_in_corner(panel: Panel) {
     put(Place::Corner, panel);
@@ -1009,7 +1090,7 @@ mod copy {
         }
         let (x, y) = match place {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => (inset, inset),
+            Place::Corner => super::corner().position(width, height, f.Width, f.Height, inset),
             Place::Top => ((width - f.Width) / 2, inset),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
@@ -1049,5 +1130,43 @@ mod copy {
         let at = ((width - f.Width) / 2, (height - f.Height) / 2);
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
             .then(|| buffer.clone())
+    }
+}
+
+#[cfg(test)]
+mod corner_tests {
+    use super::Corner;
+
+    #[test]
+    fn parses_all_corner_aliases() {
+        for (raw, expected) in [
+            ("top-left", Some(Corner::TopLeft)),
+            ("topleft", Some(Corner::TopLeft)),
+            ("TL", Some(Corner::TopLeft)),
+            ("top-right", Some(Corner::TopRight)),
+            ("topright", Some(Corner::TopRight)),
+            ("tr", Some(Corner::TopRight)),
+            ("bottom-left", Some(Corner::BottomLeft)),
+            ("botleft", Some(Corner::BottomLeft)),
+            ("bl", Some(Corner::BottomLeft)),
+            ("bottom-right", Some(Corner::BottomRight)),
+            ("botright", Some(Corner::BottomRight)),
+            ("br", Some(Corner::BottomRight)),
+            ("center", None),
+            ("", None),
+        ] {
+            assert_eq!(Corner::parse(raw), expected, "raw={raw:?}");
+        }
+    }
+
+    #[test]
+    fn computes_all_four_corner_positions_within_bounds() {
+        let (w, h, pw, ph, inset) = (1920, 1080, 300, 180, 16);
+        assert_eq!(Corner::TopLeft.position(w, h, pw, ph, inset), (16, 16));
+        assert_eq!(Corner::TopRight.position(w, h, pw, ph, inset), (1604, 16));
+        assert_eq!(Corner::BottomLeft.position(w, h, pw, ph, inset), (16, 884));
+        assert_eq!(Corner::BottomRight.position(w, h, pw, ph, inset), (1604, 884));
+        // Tight output saturates safely at 0 without underflow.
+        assert_eq!(Corner::BottomRight.position(200, 100, 300, 180, 16), (0, 0));
     }
 }

@@ -949,6 +949,9 @@ impl InputPromptTracker {
         } else {
             false
         };
+        if active_pad.is_some() {
+            mouse::on_gamepad_activity();
+        }
         let next = match (self.current, active_pad, key_edge || mouse_edge) {
             (_, Some(s), false) => {
                 self.motion = None;

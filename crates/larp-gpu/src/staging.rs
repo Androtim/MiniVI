@@ -191,10 +191,17 @@ impl Staging {
     /// submission `number`: the arena is used again once that one has
     /// finished. Nothing for a buffer of its own.
     pub(crate) fn taken(&mut self, arena: Option<usize>, number: u64) {
+        self.taken_n(arena, 1, number);
+    }
+
+    /// `count` coalesced pieces cut from arena `arena` are taken by
+    /// submission `number`: decrements `waiting` by `count` so arena reuse
+    /// accounting matches every underlying cut.
+    pub(crate) fn taken_n(&mut self, arena: Option<usize>, count: u32, number: u64) {
         if let Some(i) = arena
             && let Some(a) = self.arenas.get_mut(i).and_then(Option::as_mut)
         {
-            a.usage.waiting = a.usage.waiting.saturating_sub(1);
+            a.usage.waiting = a.usage.waiting.saturating_sub(count);
             a.usage.sent_in = a.usage.sent_in.max(number);
         }
     }

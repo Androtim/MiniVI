@@ -830,6 +830,42 @@ Upstream Foundations & Attributions
         lock-free per-shadow `Shadow::whole_due`, and monotonic `heap_buffers`
         frame gate (`crates/larp-gpu/src/draw.rs`, `crates/larp-gpu/src/shadow.rs`).
 
+38. gamingwithhomie/larp (`aa24b01` / PR #5264) & Praisser/DarlingLucia (`03ad2d8`)
+    - License: GPL-3.0-or-later
+    - Repositories:
+      * https://github.com/gamingwithhomie/larp
+      * https://github.com/Praisser/DarlingLucia
+    - Contributions (`exp/moonshot-v3`):
+      * `gamingwithhomie/larp@aa24b01` (PR #5264): Write and verify a `blobs`
+        u32 LE blob-count guard beside each XGameSave `manifest` so a torn
+        manifest truncated at a string boundary never displaces the last
+        complete save (`crates/larp-hle/src/modules/xgamesave.rs`).
+      * `Praisser/DarlingLucia@03ad2d8`: mimalloc v3 `purge_delay=200` and
+        `page_commit_on_demand=1` default tuning (`apps/larp/src/main.rs`,
+        `apps/larp/src/bin/larp.rs`), post-warmup DXIL shedding
+        (`LARP_SHED_DXIL`, `crates/larp-gpu/src/pipeline.rs`,
+        `pipeline/host.rs`, `pipeline/make.rs`), and shader-container
+        shedding with on-demand `created-shaders.bin` reload
+        (`crates/larp-gpu/src/pipeline/created.rs`).
+      * `gamingwithhomie/larp` PR #3072 (`muffincobra` / `chris`): Skip unused
+        root slots at list end (`SlotTable::used`), skip empty `viewed` scans,
+        and cache `is_texture` on `Kept`/`Framed` views
+        (`crates/larp-gpu/src/descriptor/stage.rs`, `crates/larp-gpu/src/draw.rs`).
+      * `gamingwithhomie/larp` PR #3035 (`Anon0ne`): Skip repeated submit-side
+        mip store trims within the same title frame (`crates/larp-gpu/src/mips.rs`).
+      * `gamingwithhomie/larp` PR #3987 (`ZerefDragnee1l`): Short-circuit empty
+        `shadow::let_go_idle` LOOSE scans, query memory figures outside `LOOSE.lock()`,
+        and batch `retire_release` handoffs into `<= 16 MiB` chunks
+        (`crates/larp-gpu/src/shadow.rs`).
+
+39. gamingwithhomie/larp (`14f5212` / PR #5414)
+    - License: GPL-3.0-or-later
+    - Repository: https://github.com/gamingwithhomie/larp
+    - Contribution (`v2.1.2-rc.1`): Under Wine, inspect committed regions via
+      `VirtualQuery` (`Piece`, `block_runs`, `protect_views`) before write-watch
+      guarding so non-view committed memory (thread stacks / heaps) is left
+      writable (`crates/larp-gpu/src/watch.rs`).
+
 Third-Party Code Included in Source Tree
 ----------------------------------------
 

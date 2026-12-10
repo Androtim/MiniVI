@@ -299,9 +299,13 @@ static LIVE_FILE_PATH: OnceLock<PathBuf> = OnceLock::new();
 /// Active play session summary written into `LARP_LIVE_FILE` heartbeats.
 static LIVE_HEADER: OnceLock<String> = OnceLock::new();
 
-/// Returns `"MiniXS v2.1.0 (<short-sha>)"` compiled into this binary.
+/// Returns `"MiniXS v<version> (<short-sha>)"` compiled into this binary.
 pub fn build_stamp() -> String {
-    format!("MiniXS v2.1.0 ({})", env!("MINIXS_GIT_SHA"))
+    format!(
+        "MiniXS v{} ({})",
+        env!("MINIXS_VERSION"),
+        env!("MINIXS_GIT_SHA")
+    )
 }
 
 /// Applies `VICTORY_*` -> `LARP_*` translations for non-`play` invocations too.
@@ -393,8 +397,13 @@ pub fn prepare_before_logging(args: &PlayArgs) -> Result<PlayPlan> {
     apply_runtime_sdk_discovery();
 
     let log_dir = resolve_log_dir(&plan.updates, &base);
-    let log_path = open_unique_play_log(&log_dir, local_timestamp())
-        .with_context(|| format!("opening session log in {}", log_dir.display()))?;
+    let fallback_dir = std::env::temp_dir().join("minixs-logs");
+    let (log_path, log_fallback_note) =
+        open_play_log_with_fallback(&log_dir, &fallback_dir, local_timestamp())
+            .with_context(|| format!("opening session log in {}", log_dir.display()))?;
+    if let Some(note) = &log_fallback_note {
+        println!("{note}");
+    }
 
     let stamp = build_stamp();
     let console_label = if matches!(plan.console, Some(Console::SeriesS)) {
@@ -1162,6 +1171,30 @@ fn open_unique_play_log_with(
 fn open_unique_play_log(log_dir: &Path, ts: LocalTimestamp) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(log_dir)?;
     open_unique_play_log_with(log_dir, ts, larp_core::logging::open_log_file)
+}
+
+/// Opens a unique session log in `primary_dir`, falling back to `fallback_dir`
+/// (e.g. `%TEMP%\minixs-logs`) when `primary_dir` cannot be created or written
+/// (for instance `os error 183` when a stray file or broken symlink blocks
+/// `%LOCALAPPDATA%\victory\logs`).
+fn open_play_log_with_fallback(
+    primary_dir: &Path,
+    fallback_dir: &Path,
+    ts: LocalTimestamp,
+) -> std::io::Result<(PathBuf, Option<String>)> {
+    match open_unique_play_log(primary_dir, ts) {
+        Ok(path) => Ok((path, None)),
+        Err(primary_err) if fallback_dir != primary_dir => {
+            let path = open_unique_play_log(fallback_dir, ts)?;
+            let note = format!(
+                "play: warning: could not open session log in {} ({primary_err}); using fallback {}",
+                primary_dir.display(),
+                path.display()
+            );
+            Ok((path, Some(note)))
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2362,11 +2395,27 @@ mod tests {
         assert_eq!(third, base.join("minixs-play-20261209-162704-3.log"));
         assert!(second.exists() && third.exists());
 
-        // If `log_dir` is a regular file, `create_dir_all` must fail immediately.
+        // If `log_dir` is a regular file, `create_dir_all` must fail immediately,
+        // while `open_play_log_with_fallback` recovers cleanly into the fallback dir.
         let file_as_dir = base.join("not-a-dir");
         std::fs::write(&file_as_dir, "blocker").unwrap();
         assert!(open_unique_play_log(&file_as_dir, ts).is_err());
 
+        let fallback_dir = base.join("fallback-logs");
+        let (recovered, note) = open_play_log_with_fallback(&file_as_dir, &fallback_dir, ts).unwrap();
+        assert!(recovered.starts_with(&fallback_dir));
+        assert!(recovered.exists());
+        assert!(note.as_deref().is_some_and(|n| n.contains("using fallback")));
+
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn build_stamp_uses_dynamic_version_without_double_v() {
+        let stamp = build_stamp();
+        assert!(stamp.starts_with("MiniXS v"), "unexpected stamp: {stamp}");
+        assert!(!stamp.starts_with("MiniXS vv"), "double v prefix: {stamp}");
+        assert!(stamp.contains(env!("MINIXS_VERSION")), "missing version: {stamp}");
+        assert!(stamp.contains(env!("MINIXS_GIT_SHA")), "missing sha: {stamp}");
     }
 }

@@ -349,9 +349,27 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
 /// detoured to the FidelityFX path. Everything is checked first (the build's
 /// hooks, the imports, NGX, AMD's runtime and DittoSR's on the host device);
 /// each one missing is said, and with none the title is left as it is.
+fn guard_shipping_fsr4_non_1080p(hash: &str, image: &larp_loader::LoadedImage) {
+    let Some((w, h)) = larp_hle::settings::requested_resolution() else {
+        return;
+    };
+    if (w, h) == (1920, 1080) {
+        return;
+    }
+    let Some(mode) = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode) else {
+        return;
+    };
+    if crate::hooks::upscaler_mode_shipping_fsr4_guard(image.base(), &mode) {
+        larp_core::logging::out_line(&format!(
+            "upscaler       shipping FSR4 guard active at {w}x{h} (Series S non-1080p falls back to title TAA2)"
+        ));
+    }
+}
+
 fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     use larp_hle::dlss;
     if !dlss::wanted() {
+        guard_shipping_fsr4_non_1080p(hash, image);
         return Ok(());
     }
     let not_used = |why: &str| {
@@ -371,6 +389,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     ];
     if let Some((missing, _)) = imports.iter().find(|(symbol, _)| image.bound_import(DLL, symbol).is_none()) {
         not_used(&format!("no import {missing}"));
+        guard_shipping_fsr4_non_1080p(hash, image);
         return Ok(());
     }
     // Each upscaler readied by itself: one missing leaves the other.
@@ -394,6 +413,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     }
     if !ready {
         not_used("neither DLSS, FSR nor DittoSR is there");
+        guard_shipping_fsr4_non_1080p(hash, image);
         return Ok(());
     }
     // The imports first: only the FidelityFX path calls them, and it is not
@@ -696,7 +716,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 13] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 14] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -745,7 +765,18 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             _ => None,
         }),
         ("mfg_unlocker", "LARP_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
-        ("perf_overlay", "LARP_PERF_OVERLAY", |v| (v == "1").then_some("1")),
+        ("perf_overlay", "LARP_PERF_OVERLAY", |v| match v {
+            "1" => Some("1"),
+            "mini" => Some("mini"),
+            _ => None,
+        }),
+        ("perf_overlay_corner", "LARP_PERF_OVERLAY_CORNER", |v| match v {
+            "top-left" => Some("top-left"),
+            "top-right" => Some("top-right"),
+            "bottom-left" => Some("bottom-left"),
+            "bottom-right" => Some("bottom-right"),
+            _ => None,
+        }),
         ("advisor", "LARP_NO_ADVISOR", |v| (v == "0").then_some("1")),
         ("stretch", "LARP_STRETCH", |v| (v == "1").then_some("1")),
         ("display_mode", "LARP_DISPLAY_MODE", |v| (v == "borderless").then_some("borderless")),

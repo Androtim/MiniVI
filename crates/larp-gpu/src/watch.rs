@@ -2032,10 +2032,116 @@ fn is_view(start: usize, end: usize) -> bool {
     }
 }
 
+/// What a piece of a run to guard is, as the system tells it. In order: of
+/// two that share a block, the later one here names the block.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Piece {
+    /// Nothing committed there. [`protect_run`] notes it absent.
+    Hole,
+    /// A mapped view: ours to guard.
+    View,
+    /// Committed and no view: other memory's (a thread's stack, a heap).
+    Other,
+}
+
+/// What a region with this state and type is to the guards.
+fn piece_of(state: u32, kind: u32) -> Piece {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_MAPPED};
+    if state != MEM_COMMIT {
+        Piece::Hole
+    } else if kind == MEM_MAPPED {
+        Piece::View
+    } else {
+        Piece::Other
+    }
+}
+
+/// Blocks `[from, to)` in runs of one kind, in order, from the system's
+/// `regions` there (first byte, end, kind). Regions end on 4 KiB pages and
+/// blocks are 64 KiB: a block two regions share is the kind that is later
+/// in [`Piece`], so a block with any page of other memory in it is not
+/// touched. Blocks no region names are holes.
+fn block_runs(from: usize, to: usize, regions: &[(usize, usize, Piece)]) -> Vec<(usize, usize, Piece)> {
+    let mut kinds = vec![Piece::Hole; to.saturating_sub(from)];
+    for &(start, end, kind) in regions {
+        let (a, b) = ((start / BLOCK).max(from), end.div_ceil(BLOCK).min(to));
+        for block in a..b {
+            kinds[block - from] = kinds[block - from].max(kind);
+        }
+    }
+    let mut out: Vec<(usize, usize, Piece)> = Vec::new();
+    for (i, &kind) in kinds.iter().enumerate() {
+        match out.last_mut() {
+            Some(last) if last.2 == kind => last.1 = from + i + 1,
+            _ => out.push((from + i, from + i + 1, kind)),
+        }
+    }
+    out
+}
+
+/// Blocks `[from, to)` in runs of one kind ([`block_runs`]): one question
+/// to the system for each of its regions there. Where it gives no answer
+/// the rest counts as other memory: left alone.
+fn pieces(from: usize, to: usize) -> Vec<(usize, usize, Piece)> {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let mut regions: Vec<(usize, usize, Piece)> = Vec::new();
+    let (mut at, end) = (from * BLOCK, to * BLOCK);
+    while at < end {
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let n = crate::vmcalls::timed(
+            || unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) },
+            |_| crate::vmcalls::Vm::Query,
+        );
+        let next = (info.BaseAddress as usize).saturating_add(info.RegionSize).min(end);
+        if n == 0 || next <= at {
+            regions.push((at, end, Piece::Other));
+            break;
+        }
+        regions.push((at, next, piece_of(info.State, info.Type)));
+        at = next;
+    }
+    block_runs(from, to, &regions)
+}
+
+/// [`protect_run`] for the blocks of `[from, to)` that are a view or a
+/// hole; committed memory that is no view is left as it is.
+fn protect_views(g: &mut Guards, from: usize, to: usize) {
+    for (a, b, kind) in pieces(from, to) {
+        if kind == Piece::Other {
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+                tracing::warn!(
+                    "write watch: {:#x}..{:#x} is committed and no view, left unguarded (in a run to guard {:#x}..{:#x}; said 4 times)",
+                    a * BLOCK,
+                    b * BLOCK,
+                    from * BLOCK,
+                    to * BLOCK,
+                );
+            }
+            continue;
+        }
+        protect_run(g, a, b);
+    }
+}
+
+/// Makes blocks `[from, to)` read-only ([`protect_run`]). Under Wine the
+/// system is asked first what is there ([`protect_views`]) so committed
+/// non-view memory (e.g. a thread stack or heap reusing a freed address)
+/// is never made read-only.
+fn protect(g: &mut Guards, from: usize, to: usize) {
+    if crate::host::on_wine() {
+        protect_views(g, from, to);
+    } else {
+        protect_run(g, from, to);
+    }
+}
+
 /// Makes blocks `[from, to)` read-only and notes them guarded and clean;
 /// block by block if they span views, leaving out any that fail, and
 /// noting those not committed (unmapped) absent.
-fn protect(g: &mut Guards, from: usize, to: usize) {
+fn protect_run(g: &mut Guards, from: usize, to: usize) {
     let _zone = larp_tracy::zone!("guards: protect blocks");
     wait_off_lock_open_range(from, to);
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
@@ -3720,5 +3826,47 @@ mod watch_tests {
         });
         h.join().expect("backoff helper thread panicked");
         assert!(polls >= 1);
+    }
+
+    #[test]
+    fn piece_of_and_block_runs_leave_other_memory_unguarded() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_FREE, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, MEM_RESERVE,
+        };
+        assert_eq!(piece_of(MEM_COMMIT, MEM_MAPPED), Piece::View);
+        assert_eq!(piece_of(MEM_COMMIT, MEM_PRIVATE), Piece::Other);
+        assert_eq!(piece_of(MEM_COMMIT, MEM_IMAGE), Piece::Other);
+        assert_eq!(piece_of(MEM_RESERVE, MEM_MAPPED), Piece::Hole);
+        assert_eq!(piece_of(MEM_RESERVE, MEM_PRIVATE), Piece::Hole);
+        assert_eq!(piece_of(MEM_FREE, 0), Piece::Hole);
+
+        let b = BLOCK;
+        let regions = [
+            (10 * b, 12 * b, Piece::View),
+            (12 * b, 14 * b, Piece::Other),
+            (14 * b, 16 * b, Piece::View),
+        ];
+        assert_eq!(
+            block_runs(10, 16, &regions),
+            [(10, 12, Piece::View), (12, 14, Piece::Other), (14, 16, Piece::View)]
+        );
+        let regions = [
+            (10 * b, 11 * b + 4096, Piece::View),
+            (11 * b + 4096, 13 * b, Piece::Other),
+        ];
+        assert_eq!(
+            block_runs(10, 13, &regions),
+            [(10, 11, Piece::View), (11, 13, Piece::Other)]
+        );
+        let regions = [
+            (10 * b, 10 * b + 4096, Piece::Hole),
+            (10 * b + 4096, 11 * b, Piece::View),
+        ];
+        assert_eq!(
+            block_runs(10, 12, &regions),
+            [(10, 11, Piece::View), (11, 12, Piece::Hole)]
+        );
+        assert_eq!(block_runs(10, 12, &[(0, 100 * b, Piece::View)]), [(10, 12, Piece::View)]);
+        assert_eq!(block_runs(10, 10, &[]), []);
     }
 }

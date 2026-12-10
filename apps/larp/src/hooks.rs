@@ -1872,6 +1872,28 @@ static UPSCALER_CAPS: AtomicUsize = AtomicUsize::new(0);
 /// its Series S branch (0x40), read after the call (it fills them on first
 /// use), while the settings have DLSS or FSR as the title last took them
 /// (`larp_gpu::dlss` `answers`). FidelityFX is then answered by that.
+fn resolve_upscaler_mode_pick(
+    picked: u32,
+    caps: u8,
+    answers: bool,
+    requested_res: Option<(u32, u32)>,
+) -> u32 {
+    if picked == 6 && caps & 0x40 != 0 && answers {
+        7
+    } else if picked == 7
+        && !answers
+        && matches!(requested_res, Some((w, h)) if (w, h) != (1920, 1080))
+    {
+        // The title's shipping console FSR4 DLL hard-asserts
+        // `maxUpscaleSize == 1920x1080` on Series S; when our host upscaler
+        // is not answering (e.g. `LARP_UPSCALER=off`) at another output size
+        // such as `1280x720`, fall back to the title's own TAA2 (mode 6).
+        6
+    } else {
+        picked
+    }
+}
+
 extern "system" fn upscaler_mode_picked() -> u32 {
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was, which takes nothing and returns the mode in eax.
@@ -1879,7 +1901,19 @@ extern "system" fn upscaler_mode_picked() -> u32 {
     let picked = original();
     // SAFETY: the title's global, a byte in its mapped image.
     let caps = unsafe { (UPSCALER_CAPS.load(Ordering::Relaxed) as *const u8).read_volatile() };
-    let answered = if picked == 6 && caps & 0x40 != 0 && larp_hle::dlss::answers() { 7 } else { picked };
+    let requested_res = larp_hle::settings::requested_resolution();
+    let answered = resolve_upscaler_mode_pick(picked, caps, larp_hle::dlss::answers(), requested_res);
+    if picked == 7 && answered == 6 {
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            let (w, h) = requested_res.unwrap_or((0, 0));
+            tracing::info!(
+                width = w,
+                height = h,
+                "upscaler: routing Series S shipping FSR4 pick to title TAA2 at non-1080p output to avoid maxUpscaleSize mismatch"
+            );
+        }
+    }
     larp_hle::dlss::mode_picked(picked, answered);
     answered
 }
@@ -2051,6 +2085,34 @@ pub fn upscaler_mode(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool
         Err(e) => {
             println!("dlss           not used: frame_upscaler_pick_mode at title+{:#x} not placed: {e}", f.rva);
             larp_hle::dlss::not_used("a hook of the title's upscaler was not placed");
+            false
+        }
+    }
+}
+
+/// Minimal detour of `frame_upscaler_pick_mode` alone when host upscalers are
+/// disabled or unavailable (`LARP_UPSCALER=off`), so a non-1080p Series S
+/// launch (such as `1280x720`) does not hit the shipping console FSR4
+/// `maxUpscaleSize must be 1920x1080` configuration mismatch.
+pub fn upscaler_mode_shipping_fsr4_guard(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool {
+    UPSCALER_CAPS.store(base + mode.caps, Ordering::Relaxed);
+    let f = &mode.pick;
+    let entry = upscaler_mode_picked as *const () as usize;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`,
+    // and no title code runs yet.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &PICK_MODE) } {
+        Ok(()) => {
+            tracing::debug!(
+                "hook: frame_upscaler_pick_mode at title+{:#x}: shipping FSR4 non-1080p guard active",
+                f.rva
+            );
+            true
+        }
+        Err(e) => {
+            tracing::warn!(
+                "upscaler: shipping FSR4 non-1080p guard at title+{:#x} not placed: {e}",
+                f.rva
+            );
             false
         }
     }
@@ -2857,7 +2919,7 @@ pub fn speech(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::fence_reached;
+    use super::{fence_reached, resolve_upscaler_mode_pick};
 
     #[test]
     fn fence_wait_uses_the_titles_wrapping_comparison() {
@@ -2865,5 +2927,20 @@ mod tests {
         assert!(!fence_reached(41, 42));
         assert!(fence_reached(1, u64::MAX - 1));
         assert!(!fence_reached(0x0080_0000_0000_0000, 0));
+    }
+
+    #[test]
+    fn shipping_fsr4_guard_routes_non_1080p_series_s_to_taa2_when_upscaler_off() {
+        // Series S 720p with LARP_UPSCALER=off (answers=false): 7 -> 6 (TAA2)
+        assert_eq!(resolve_upscaler_mode_pick(7, 0x40, false, Some((1280, 720))), 6);
+        // Series S 1440p with LARP_UPSCALER=off: 7 -> 6 (TAA2)
+        assert_eq!(resolve_upscaler_mode_pick(7, 0x40, false, Some((2560, 1440))), 6);
+        // Series S 1080p with LARP_UPSCALER=off: stays 7 (unchanged)
+        assert_eq!(resolve_upscaler_mode_pick(7, 0x40, false, Some((1920, 1080))), 7);
+        assert_eq!(resolve_upscaler_mode_pick(7, 0x40, false, None), 7);
+        // Host upscaler answering (DLSS/FSR): 6 -> 7 and 7 -> 7 at any resolution
+        assert_eq!(resolve_upscaler_mode_pick(6, 0x40, true, Some((1280, 720))), 7);
+        assert_eq!(resolve_upscaler_mode_pick(7, 0x40, true, Some((1280, 720))), 7);
+        assert_eq!(resolve_upscaler_mode_pick(6, 0x00, true, Some((1280, 720))), 6);
     }
 }

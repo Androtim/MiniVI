@@ -571,9 +571,9 @@ pub fn preload(_paths: Vec<PathBuf>, _jobs: Option<usize>) -> Result<()> {
 /// `MiniXS.exe warm`: compatibility no-op for `MiniVI-Launcher` v1 upgrade migrations.
 pub fn warm(used: bool) -> Result<()> {
     if used {
-        println!("MiniXS v2.1.0 caches individual GPU pipeline blobs automatically on demand; `warm --used` is not required.");
+        println!("MiniXS v2.1 caches individual GPU pipeline blobs automatically on demand; `warm --used` is not required.");
     } else {
-        println!("MiniXS v2.1.0 caches individual GPU pipeline blobs automatically on demand; `warm` is not required.");
+        println!("MiniXS v2.1 caches individual GPU pipeline blobs automatically on demand; `warm` is not required.");
     }
     Ok(())
 }

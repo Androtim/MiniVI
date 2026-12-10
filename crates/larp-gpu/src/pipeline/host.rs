@@ -948,12 +948,28 @@ impl HostPipeline {
         } else {
             Cow::Owned([&*root_blob, places.as_slice()].concat())
         };
+        let dxils: Vec<Option<Arc<[u8]>>> = stages.iter().map(|&(s, _, quad)| s.dxil_bytes(quad)).collect();
+        if dxils.iter().any(Option::is_none) {
+            tracing::warn!(?shaders, "host pipeline: shader DXIL unavailable");
+            return None;
+        }
+        struct ShedAfter<'a>(&'a [(&'a Arc<Shader>, D3D12_SHADER_VISIBILITY, bool)]);
+        impl Drop for ShedAfter<'_> {
+            fn drop(&mut self) {
+                if super::warmup_shed_active() {
+                    for &(s, _, quad) in self.0 {
+                        let _ = s.shed_dxil_if_safe(quad);
+                    }
+                }
+            }
+        }
+        let _shed_after = ShedAfter(&stages);
         let code = |i: usize| {
-            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
+            dxils.get(i).and_then(|o| o.as_deref()).map_or(
                 D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
+                |bytes| D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: bytes.as_ptr().cast(),
+                    BytecodeLength: bytes.len(),
                 },
             )
         };
@@ -1091,8 +1107,8 @@ impl HostPipeline {
                 rect_gs = Some(cached);
             } else {
                 match larp_shader::emit::rect_list_gs(
-                    &vs_t.host.dxil,
-                    ps_stage.as_ref().map(|(_, t)| &t.host.dxil[..]),
+                    dxils[0].as_deref()?,
+                    dxils.get(1).and_then(|o| o.as_deref()),
                 ) {
                     Ok(gs) => {
                         let gs: Arc<[u8]> = Arc::from(gs);
