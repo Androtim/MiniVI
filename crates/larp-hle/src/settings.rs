@@ -22,6 +22,7 @@ mod extra;
 mod file;
 mod look;
 mod menu;
+mod sync;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -55,12 +56,21 @@ struct Opt {
     /// The title's own value as its blocks carry it where ours is not in
     /// them (read at its first apply for every option).
     title: Option<f64>,
-    /// The environment's value, when a variable fixes the option: its text
+    /// The environment's value, when a variable sets the option: its text
     /// and the number.
     env: Option<(String, f64)>,
+    /// True when `env` locks the option in F10 (standalone CLI env override).
+    /// False under `LARP_LAUNCHER_SYNC=1`, where the launcher's value seeds
+    /// F10 without locking it and F10 edits sync back via `f10-sync.json`.
+    env_locked: bool,
 }
 
 impl Opt {
+    /// Whether this option is locked read-only in the F1/F10 overlay.
+    pub(super) fn is_env_locked(&self) -> bool {
+        self.env.is_some() && self.env_locked
+    }
+
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
         self.env
@@ -137,6 +147,7 @@ struct State {
     file: file::File,
     opts: Vec<Opt>,
     menu: menu::Menu,
+    sync: sync::SyncLog,
     /// The title's settings manager as the hooks found it, and whether its
     /// update is hooked (changes at once).
     manager: Option<&'static SettingsManager>,
@@ -471,15 +482,21 @@ pub fn load(path: PathBuf) {
         }
     };
     let file = file::File::parse(&text);
+    let sync_on = sync::enabled();
     let mut opts: Vec<Opt> = SETTINGS
         .iter()
-        .map(|def| Opt {
-            def,
-            wanted: None,
-            running: None,
-            queued: None,
-            title: None,
-            env: env(def),
+        .map(|def| {
+            let env_val = env(def);
+            let env_locked = env_val.is_some() && !sync_on;
+            Opt {
+                def,
+                wanted: None,
+                running: None,
+                queued: None,
+                title: None,
+                env: env_val,
+                env_locked,
+            }
         })
         .collect();
     for line in file.strays() {
@@ -511,7 +528,18 @@ pub fn load(path: PathBuf) {
         }
     }
     for o in &mut opts {
-        o.running = o.wanted;
+        if sync_on && let Some((_, val)) = o.env {
+            let tol = if o.def.target == Target::UpscalerScale { 1e-3 } else { 1e-4 };
+            if let Some(idx) = o.def.choices.iter().position(|c| (c.value - val).abs() < tol) {
+                o.wanted = Some(idx);
+                o.running = Some(idx);
+                o.env = None;
+            } else {
+                o.running = o.wanted;
+            }
+        } else {
+            o.running = o.wanted;
+        }
         if o.def.target != Target::Language || o.written().is_some() {
             ours(o.def.target, o.written());
         }
@@ -564,11 +592,13 @@ pub fn load(path: PathBuf) {
         };
         println!("resolution     the title's output size this run: {given}");
     }
+    let sync = sync::SyncLog::new(&path, sync_on);
     *state() = Some(State {
         path,
         file,
         opts,
         menu: menu::Menu::default(),
+        sync,
         manager: None,
         live: false,
         applied: false,
@@ -944,11 +974,11 @@ fn thread() -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use larp_game::settings::{BLOCK_SIZE, SETTINGS, Target};
 
-    use super::{Opt, Pick, State, applying, env_override, file, get, menu, put, state};
+    use super::{Opt, Pick, State, applying, env_override, file, get, menu, put, state, sync};
 
     /// The title's first [`applying`] of a block holding its own `taa`:
     /// with `taa` at default the block keeps the title's value (nothing of
@@ -978,8 +1008,10 @@ mod tests {
                     queued: None,
                     title: None,
                     env: None,
+                    env_locked: false,
                 }],
                 menu: menu::Menu::default(),
+                sync: sync::SyncLog::new(Path::new(""), false),
                 manager: None,
                 live: false,
                 applied: false,
@@ -1032,5 +1064,68 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn launcher_sync_unlocks_env_seeded_opt_and_writes_f10_sync_json() {
+        let fg = SETTINGS
+            .iter()
+            .find(|s| s.key == "frame_generation")
+            .expect("frame_generation setting");
+        let idx_2x = fg.choices.iter().position(|c| c.text == "2x").expect("2x choice");
+        let idx_4x = fg.choices.iter().position(|c| c.text == "4x").expect("4x choice");
+
+        let dir = std::env::temp_dir().join(format!(
+            "minixs-settings-sync-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let settings_path = dir.join("title").join("settings.ini");
+        std::fs::create_dir_all(settings_path.parent().unwrap()).expect("create test title dir");
+        let sync_path = dir.join("f10-sync.json");
+
+        // Legacy (env_locked = true): locked by env.
+        let locked_opt = Opt {
+            def: fg,
+            wanted: None,
+            running: None,
+            queued: None,
+            title: None,
+            env: Some(("2x".to_owned(), fg.choices[idx_2x].value)),
+            env_locked: true,
+        };
+        assert!(locked_opt.is_env_locked());
+
+        // Launcher sync (env_locked = false): seeded from env, editable in F10, writes f10-sync.json.
+        let mut s = State {
+            path: settings_path.clone(),
+            file: file::File::parse(""),
+            opts: vec![Opt {
+                def: fg,
+                wanted: Some(idx_2x),
+                running: Some(idx_2x),
+                queued: None,
+                title: None,
+                env: Some(("2x".to_owned(), fg.choices[idx_2x].value)),
+                env_locked: false,
+            }],
+            menu: menu::Menu::default(),
+            sync: sync::SyncLog::with_path(sync_path.clone(), true),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        assert!(!s.opts[0].is_env_locked());
+        menu::change(&mut s, 0, Some(idx_4x));
+        assert!(s.opts[0].env.is_none());
+        assert_eq!(s.opts[0].wanted, Some(idx_4x));
+        let ini = std::fs::read_to_string(&settings_path).expect("settings.ini written");
+        assert!(ini.contains("frame_generation = 4x"), "unexpected ini: {ini}");
+        let json = std::fs::read_to_string(&sync_path).expect("f10-sync.json written");
+        assert!(json.contains("\"version\": 1"), "unexpected json: {json}");
+        assert!(json.contains("\"frame_generation\": \"4x\""), "unexpected json: {json}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

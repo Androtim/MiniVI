@@ -200,6 +200,76 @@ impl Selection {
     }
 }
 
+/// Reads the startup env/CLI value for a `Store::Menu` start row so F10 reflects
+/// what the launcher configured before the user edits the row in-game.
+fn startup_menu_index(o: &Start) -> Option<usize> {
+    let raw = match o.key {
+        "display_mode" => std::env::var("LARP_DISPLAY_MODE")
+            .ok()
+            .map(|v| {
+                if v.trim().eq_ignore_ascii_case("fullscreen") {
+                    "borderless".to_owned()
+                } else {
+                    v
+                }
+            })
+            .or_else(|| {
+                std::env::var("VICTORY_FULLSCREEN")
+                    .ok()
+                    .filter(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+                    .map(|_| "borderless".to_owned())
+            }),
+        "stream_budget" => {
+            let mut args = std::env::args();
+            let mut from_arg = None;
+            while let Some(a) = args.next() {
+                if a == "--stream-budget" {
+                    from_arg = args.next();
+                    break;
+                }
+                if let Some(rest) = a.strip_prefix("--stream-budget=") {
+                    from_arg = Some(rest.to_owned());
+                    break;
+                }
+            }
+            from_arg.or_else(|| std::env::var("LARP_STREAM_BUDGET").ok())
+        }
+        "card_budget" => {
+            let mut args = std::env::args();
+            let mut from_arg = None;
+            while let Some(a) = args.next() {
+                if a == "--card-budget" {
+                    from_arg = args.next();
+                    break;
+                }
+                if let Some(rest) = a.strip_prefix("--card-budget=") {
+                    from_arg = Some(rest.to_owned());
+                    break;
+                }
+            }
+            from_arg
+        }
+        "advisor" => std::env::var("LARP_NO_ADVISOR").ok().map(|v| {
+            let off = matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes");
+            if off { "0".to_owned() } else { "1".to_owned() }
+        }),
+        _ => o.first.filter(|f| !f.starts_with("--")).and_then(|var| std::env::var(var).ok()),
+    }?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(idx) = o.values.iter().position(|(v, _)| v.eq_ignore_ascii_case(trimmed)) {
+        return Some(idx);
+    }
+    let normalized = match trimmed.to_ascii_lowercase().as_str() {
+        "true" | "on" | "yes" => Some("1"),
+        "false" | "off" | "no" => Some("0"),
+        _ => None,
+    };
+    normalized.and_then(|n| o.values.iter().position(|(v, _)| *v == n))
+}
+
 /// Read the active value once for both the label and the chooser.
 pub(super) fn selection(s: &State, i: usize) -> Selection {
     let o = &STARTS[i];
@@ -228,9 +298,26 @@ pub(super) fn selection(s: &State, i: usize) -> Selection {
                 let live = larp_gpu::overlay::corner().as_str();
                 o.values.iter().position(|(v, _)| *v == live).unwrap_or(0)
             }
-            _ => menu::value(s, o.key)
-                .and_then(|k| o.values.iter().position(|(v, _)| *v == k))
-                .unwrap_or(0),
+            _ => {
+                if s.sync.active() && !s.menu.edited_starts.contains(o.key) {
+                    if let Some(idx) = startup_menu_index(o) {
+                        idx
+                    } else if matches!(
+                        o.key,
+                        "display_mode" | "hdr" | "mfg_unlocker" | "controls" | "prompts" | "stream_budget"
+                    ) {
+                        0
+                    } else {
+                        menu::value(s, o.key)
+                            .and_then(|k| o.values.iter().position(|(v, _)| *v == k))
+                            .unwrap_or(0)
+                    }
+                } else {
+                    menu::value(s, o.key)
+                        .and_then(|k| o.values.iter().position(|(v, _)| *v == k))
+                        .unwrap_or(0)
+                }
+            }
         },
     };
     Selection { index, custom: None }
@@ -242,7 +329,10 @@ pub(super) fn current(s: &State, i: usize) -> usize {
 }
 
 /// Whether what goes first (the environment, the command line) fixes the option.
-pub(super) fn fixed(i: usize) -> bool {
+pub(super) fn fixed(s: &State, i: usize) -> bool {
+    if s.sync.active() {
+        return false;
+    }
     match STARTS[i].first {
         Some(first) if first.starts_with("--") => std::env::args().any(|a| a == first || a.starts_with(&format!("{first}="))),
         Some(var) => std::env::var_os(var).is_some_and(|v| !v.is_empty()) && !SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).contains(&var),
@@ -273,6 +363,7 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         Store::Menu => None,
     };
     if let Some(result) = saved {
+        s.sync.record(o.key, value);
         match result {
             Ok(_) => println!(
                 "settings       menu: {} -> {}{}",
@@ -288,7 +379,9 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         }
         return;
     }
+    s.menu.edited_starts.insert(o.key);
     menu::set_value(s, o.key, (to != 0 && !value.is_empty()).then_some(value));
+    s.sync.record(o.key, value);
     if o.key == "display_mode" {
         // Also at once, as Alt+Enter does.
         let now = larp_gpu::set_borderless(value == "borderless");

@@ -920,6 +920,14 @@ Upstream Foundations & Attributions
       * `larpcity/larp@bbebd79` (#5591): Harden write-combined heap and buffer object handling (`crates/larp-gpu/src/{bufobj.rs,wcheap.rs}`).
       * `VictoryX-dev/Revive@{2b176f0,4087b70}` (`Szabolcs05`, #67 & #86): D3D12 Tight Alignment (`D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT` / `D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT`) for eligible non-RT/non-DS, single-sample placed textures with `LARP_TIGHT_ALIGNMENT=0` opt-out (`crates/larp-gpu/d3d12ma/shim.cpp`, `crates/larp-gpu/src/texheap.rs`).
 
+43. larpcity/larp (`ef2e77c`, `25008a4`, `547da3b`)
+    - License: GPL-3.0-or-later
+    - Repository: https://github.com/larpcity/larp
+    - Contributions (`v2.1.2-rc.5`):
+      * `ef2e77c` (#5629): Closed-loop GPU-work-midpoint frame pacer for single-queue 2x frame generation (`LARP_FG_MIDFRAME`, default on under Wine/Proton, off on native Windows; `crates/larp-gpu/src/{dlssfg.rs,host.rs}`, `docs/environment-variables.md`).
+      * `25008a4` (#5594): Skip directory symlinks and NTFS junctions during package size enumeration (`crates/larp-hle/src/modules/xpackage.rs`).
+      * `547da3b` (#5635): Reject null output pointers in `XSystemGetAnalyticsInfo` (`crates/larp-hle/src/modules/xsystem.rs`).
+
 Third-Party Code Included in Source Tree
 ----------------------------------------
 

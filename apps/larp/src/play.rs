@@ -718,6 +718,15 @@ where
         updates.insert(k, v);
     }
 
+    // Enable Launcher <-> F10 two-way settings sync by default for `MiniXS play`
+    // unless the caller explicitly sets `LARP_LAUNCHER_SYNC` (e.g. `=0` for
+    // locked CLI/benchmark runs).
+    if !has_non_empty(base_env, "LARP_LAUNCHER_SYNC")
+        && !has_non_empty(&updates, "LARP_LAUNCHER_SYNC")
+    {
+        updates.insert("LARP_LAUNCHER_SYNC".to_owned(), "1".to_owned());
+    }
+
     // Resolve stream-budget: explicit `--stream-budget` or `LARP_STREAM_BUDGET`
     // (`VICTORY_STREAM_BUDGET` normalized above) / `LARP_STREAM_BUDGET_MB` ALWAYS
     // wins over VRAM auto-presets (`settings.ini` overrides auto-preset in `execute_run`).
@@ -2453,5 +2462,27 @@ mod tests {
         assert!(!stamp.starts_with("MiniXS vv"), "double v prefix: {stamp}");
         assert!(stamp.contains(env!("MINIXS_VERSION")), "missing version: {stamp}");
         assert!(stamp.contains(env!("MINIXS_GIT_SHA")), "missing sha: {stamp}");
+    }
+
+    #[test]
+    fn play_plan_enables_launcher_sync_by_default_and_respects_explicit_opt_out() {
+        let plan = build_play_plan_with_vram(&base_args(), &BTreeMap::new(), |_| None).expect("plan");
+        assert_eq!(
+            plan.updates.get("LARP_LAUNCHER_SYNC").map(String::as_str),
+            Some("1")
+        );
+
+        let mut env_off = BTreeMap::new();
+        env_off.insert("LARP_LAUNCHER_SYNC".to_owned(), "0".to_owned());
+        let plan_env_off = build_play_plan_with_vram(&base_args(), &env_off, |_| None).expect("plan");
+        assert!(!plan_env_off.updates.contains_key("LARP_LAUNCHER_SYNC"));
+
+        let mut args_off = base_args();
+        args_off.sets = vec!["LARP_LAUNCHER_SYNC=0".to_owned()];
+        let plan_set_off = build_play_plan_with_vram(&args_off, &BTreeMap::new(), |_| None).expect("plan");
+        assert_eq!(
+            plan_set_off.updates.get("LARP_LAUNCHER_SYNC").map(String::as_str),
+            Some("0")
+        );
     }
 }
