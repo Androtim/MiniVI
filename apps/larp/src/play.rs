@@ -345,18 +345,23 @@ fn apply_runtime_sdk_discovery() {
         if let Some(ref home) = vhome {
             dlss_candidates.push(home.join("nvidia-sdk").join("Streamline").join("bin").join("x64"));
         }
-        if let Some(found) = dlss_candidates.into_iter().find(|d| {
-            d.join("nvngx_dlss.dll").is_file()
-                || d.join("nvngx_dlssg.dll").is_file()
-                || d.join("sl.interposer.dll").is_file()
-        }) {
-            if is_unset("LARP_DLSS_PATH") {
+        if is_unset("LARP_DLSS_PATH") {
+            if let Some(found) = dlss_candidates.iter().find(|d| {
+                d.join("nvngx_dlss.dll").is_file()
+                    || d.join("nvngx_dlssg.dll").is_file()
+                    || d.join("sl.interposer.dll").is_file()
+            }) {
                 // SAFETY: invoked synchronously before worker threads read the environment.
-                unsafe { std::env::set_var("LARP_DLSS_PATH", &found) };
+                unsafe { std::env::set_var("LARP_DLSS_PATH", found) };
             }
-            if is_unset("LARP_STREAMLINE_DIR") && found.join("sl.interposer.dll").is_file() {
+        }
+        if is_unset("LARP_STREAMLINE_DIR") {
+            if let Some(found) = dlss_candidates
+                .iter()
+                .find(|d| d.join("sl.interposer.dll").is_file())
+            {
                 // SAFETY: invoked synchronously before worker threads read the environment.
-                unsafe { std::env::set_var("LARP_STREAMLINE_DIR", &found) };
+                unsafe { std::env::set_var("LARP_STREAMLINE_DIR", found) };
             }
         }
     }
