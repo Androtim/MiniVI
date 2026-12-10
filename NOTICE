@@ -858,6 +858,14 @@ Upstream Foundations & Attributions
         and batch `retire_release` handoffs into `<= 16 MiB` chunks
         (`crates/larp-gpu/src/shadow.rs`).
 
+39. gamingwithhomie/larp (`14f5212` / PR #5414)
+    - License: GPL-3.0-or-later
+    - Repository: https://github.com/gamingwithhomie/larp
+    - Contribution (`v2.1.2-rc.1`): Under Wine, inspect committed regions via
+      `VirtualQuery` (`Piece`, `block_runs`, `protect_views`) before write-watch
+      guarding so non-view committed memory (thread stacks / heaps) is left
+      writable (`crates/larp-gpu/src/watch.rs`).
+
 Third-Party Code Included in Source Tree
 ----------------------------------------
 
