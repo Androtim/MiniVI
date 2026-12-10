@@ -296,7 +296,7 @@ pub fn resetting() {
 /// DLSS or FSR answers in place of the title's own upscaler (for the
 /// detour of its pick): the layer answers the title's FidelityFX path.
 pub fn answers() -> bool {
-    upscaler_of(taken()) != OWN
+    wanted() && upscaler_of(taken()) != OWN
 }
 
 /// The render size on the path DLSS or FSR answers for an output of `width` x

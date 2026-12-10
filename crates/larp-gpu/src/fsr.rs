@@ -293,7 +293,38 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
     memory("right before the upscaler's FidelityFX context is made");
     // SAFETY: the runtime's call with a chain of our descriptions, alive
     // for the call.
-    let result = unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) };
+    let mut result = unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) };
+    // If default provider selection (e.g. FSR 4 at non-1080p like 1280x720) fails
+    // on AMD FidelityFX without an explicit LARP_FSR_VERSION override, retry once
+    // with the newest FSR 3.x provider before refusing the context.
+    if (result != ffx::OK || context.is_null())
+        && library == ffx::Library::Amd
+        && override_desc.is_none()
+    {
+        let versions = ffx::versions(library, ffx::CREATE_UPSCALE);
+        if let Some((id, fb_name)) = select_override_version("3", &versions) {
+            tracing::warn!(
+                result,
+                max_upscale = format_args!("{}x{}", title.max_upscale[0], title.max_upscale[1]),
+                fallback = fb_name,
+                "{name}: default FidelityFX upscaler provider refused context; retrying with FSR 3.x fallback"
+            );
+            let mut fb_override = ffx::OverrideVersion {
+                header: Header::new(ffx::OVERRIDE_VERSION),
+                version_id: id,
+            };
+            if version.is_some() {
+                version_desc.header.next = &raw mut fb_override.header;
+                backend.header.next = &raw mut version_desc.header;
+            } else {
+                backend.header.next = &raw mut fb_override.header;
+            }
+            create.header.next = &raw mut backend.header;
+            context = std::ptr::null_mut();
+            // SAFETY: valid chain with fallback override descriptor alive for the call.
+            result = unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) };
+        }
+    }
     memory("right after the upscaler's FidelityFX context is made");
     if result != ffx::OK || context.is_null() {
         return refused("the runtime refused it", result);
