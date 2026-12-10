@@ -135,7 +135,10 @@ jobs:
                   break
               dll = read_cstr(rva_to_off(name_rva)).lower()
               imports.append(dll)
-              ok = dll in allowed or dll.startswith("api-ms-win-") or dll.startswith("vcruntime140") or dll.startswith("msvcp140")
+              # The C runtime is linked in (`.cargo/config.toml`): an import of the Visual C++
+              # redistributable's DLLs would end the program at once (0xC0000135) where it is not installed.
+              assert not dll.startswith(("vcruntime", "msvcp")), f"Visual C++ redistributable import (crt-static lost?): {dll}"
+              ok = dll in allowed or dll.startswith("api-ms-win-")
               assert ok, f"unexpected non-system DLL import: {dll}"
               cursor += 20
 
