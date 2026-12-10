@@ -928,6 +928,25 @@ Upstream Foundations & Attributions
       * `25008a4` (#5594): Skip directory symlinks and NTFS junctions during package size enumeration (`crates/larp-hle/src/modules/xpackage.rs`).
       * `547da3b` (#5635): Reject null output pointers in `XSystemGetAnalyticsInfo` (`crates/larp-hle/src/modules/xsystem.rs`).
 
+44. larpcity/larp (`f5fb9e2`, `7605b88`, `7b6c3f9`, `5b7bb08`, `b5f7d57`, `30938fc`, `313c3ae`, PR #3929 `4f0b724`, PR #3931 `31d15c2`/`21e7e61`), iceboerg00/larp-amd (`42f2cf5`), and CaullenOmdahl/Boxon (issue #222)
+    - License: GPL-3.0-or-later
+    - Repositories:
+      * https://github.com/larpcity/larp
+      * https://github.com/iceboerg00/larp-amd
+      * https://github.com/CaullenOmdahl/Boxon
+    - Contributions (`v2.1.2-rc.7`):
+      * `larpcity/larp@f5fb9e2` (#5690, `Székely Dániel`): 6 GB card streaming fix — raise auto stream-pool floor to `2400 MiB`, tighten card target margin to `1/32` (min `160 MiB`), and step per-frame distance-based streaming pressure (`Pressure`, `pressure_tick`, `band_drop`) so far textures thin first while near geometry/roads/faces keep detail (`crates/larp-gpu/src/{cardmem.rs,frame.rs,pager.rs}`, `apps/larp/src/hooks.rs`).
+      * `larpcity/larp@7605b88` (#5664, `yaro`): Claim `HeapPass` frame atomically before `WHOLE_PASS` so same-frame sibling recorders do not stall (`crates/larp-gpu/src/draw.rs`).
+      * `larpcity/larp@7b6c3f9` (#5663, `Assaf112`): Checked arithmetic on PE base relocation offsets and TLS callback RVA (`crates/larp-loader/src/prepare.rs`).
+      * `larpcity/larp@5b7bb08` (#5681, `yaro`): Validate readback item subresource bounds and `GetCopyableFootprints` failure sentinels (`crates/larp-gpu/src/copyback/buffers.rs`).
+      * `larpcity/larp@b5f7d57` (#5676, `Assaf112`): Report `FlushInstructionCache` failures when sealing import stubs (`crates/larp-loader/src/thunks.rs`).
+      * `larpcity/larp@30938fc` (#5712, `Assaf112`): Reject non-null `reserved` pointers in `RegQueryValueExW` (`crates/larp-hle/src/modules/xsystem.rs`).
+      * `larpcity/larp@313c3ae` (#5710, `Assaf112`): Validate `PE\0\0` signature and bound raw PE file/optional header spans by file length (`crates/larp-pe/src/layout.rs`).
+      * `larpcity/larp` PR #3929 (`4f0b724`, `DrinkYourKoolAid` / `PsyX84`): Live gameplay FOV settings for third/first person on foot and in vehicles (`crates/larp-hle/src/fov.rs`, `crates/larp-game/src/settings.rs`, `crates/larp-hle/src/{settings.rs,settings/look.rs,vehicle.rs}`, `apps/larp/src/run.rs`, `locales/*.json`).
+      * `larpcity/larp` PR #3931 (`31d15c2`, `21e7e61`, `DrinkYourKoolAid` / `PsyX84`): Scroll-wheel sniper/marksman scope zoom (`crates/larp-hle/src/modules/gameinput/{scopezoom.rs,mouse.rs}`, `crates/larp-hle/src/{vehicle.rs,settings/extra.rs,settings/look.rs,settings/menu.rs}`, `locales/*.json`, `docs/controls.example.ini`).
+      * `iceboerg00/larp-amd@42f2cf5` (issue #741 inspiration): Physical-scancode matching by letter place only (preventing AZERTY `Q` from overlapping cover) plus explicit `Auto`/`QWERTY`/`AZERTY`/`QWERTZ` layout selector and keycap labels (`crates/larp-hle/src/modules/gameinput/mouse.rs`, `crates/larp-hle/src/settings/{extra.rs,look.rs,menu.rs}`).
+      * `CaullenOmdahl/Boxon#222` inspiration: Forward `IGameInputDevice::SetRumbleState` trigger motor levels to `SDL_RumbleGamepadTriggers` for Xbox Impulse Triggers (`crates/larp-hle/src/modules/gameinput.rs`, `crates/larp-hle/src/modules/gameinput/sdl.rs`).
+
 Third-Party Code Included in Source Tree
 ----------------------------------------
 

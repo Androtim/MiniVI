@@ -203,19 +203,27 @@ type Export = unsafe extern "system" fn() -> isize;
 
 /// The SDL functions used, with their signatures from SDL 3.4's headers.
 macro_rules! api {
-    ($($field:ident: $name:literal => $ty:ty,)*) => {
+    ($($field:ident: $name:literal => $ty:ty,)* ; opt $($opt_field:ident: $opt_name:literal => $opt_ty:ty,)*) => {
         struct Api {
             $($field: $ty,)*
+            $($opt_field: Option<$opt_ty>,)*
         }
 
         impl Api {
-            fn bind(find: impl Fn(&CStr) -> Result<Export, String>) -> Result<Api, String> {
+            fn bind(
+                find: impl Fn(&CStr) -> Result<Export, String>,
+                find_opt: impl Fn(&CStr) -> Option<Export>,
+            ) -> Result<Api, String> {
                 Ok(Api {
                     $($field: {
                         let f = find($name)?;
                         // SAFETY: SDL's export of that name, of that signature.
                         unsafe { std::mem::transmute::<Export, $ty>(f) }
                     },)*
+                    $($opt_field: find_opt($opt_name).map(|f| {
+                        // SAFETY: SDL's export of that name, of that signature.
+                        unsafe { std::mem::transmute::<Export, $opt_ty>(f) }
+                    }),)*
                 })
             }
         }
@@ -250,6 +258,8 @@ api! {
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
+    ; opt
+    rumble_gamepad_triggers: c"SDL_RumbleGamepadTriggers" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
 }
 
 impl Api {
@@ -275,11 +285,17 @@ impl Api {
                 std::io::Error::last_os_error()
             ));
         }
-        let api = Api::bind(|name| {
-            // SAFETY: a loaded module and a terminated name.
-            unsafe { GetProcAddress(module, name.as_ptr().cast()) }
-                .ok_or_else(|| format!("{} has no {}", path.display(), name.to_string_lossy()))
-        })?;
+        let api = Api::bind(
+            |name| {
+                // SAFETY: a loaded module and a terminated name.
+                unsafe { GetProcAddress(module, name.as_ptr().cast()) }
+                    .ok_or_else(|| format!("{} has no {}", path.display(), name.to_string_lossy()))
+            },
+            |name| {
+                // SAFETY: a loaded module and a terminated name.
+                unsafe { GetProcAddress(module, name.as_ptr().cast()) }
+            },
+        )?;
         Ok((api, path))
     }
 
@@ -333,9 +349,9 @@ struct Snapshot {
 /// Between the thread and the source.
 struct Shared {
     pads: Mutex<[Option<Snapshot>; PADS]>,
-    /// The motor speeds the title asked for last per slot (low, high) that
-    /// the thread has not sent yet.
-    rumble: Mutex<[Option<(u16, u16)>; PADS]>,
+    /// The motor speeds the title asked for last per slot
+    /// `(low, high, left_trigger, right_trigger)` that the thread has not sent yet.
+    rumble: Mutex<[Option<(u16, u16, u16, u16)>; PADS]>,
 }
 
 /// The source: SDL's pads, the keyboard as with XInput.
@@ -368,7 +384,9 @@ impl Source for Sdl {
     /// Leaves the speeds for the thread, which owns SDL.
     fn rumbler(&self) -> Rumbler {
         let shared = self.shared.clone();
-        Box::new(move |slot, low, high| lock(&shared.rumble)[slot] = Some((low, high)))
+        Box::new(move |slot, low, high, left_trigger, right_trigger| {
+            lock(&shared.rumble)[slot] = Some((low, high, left_trigger, right_trigger));
+        })
     }
 }
 
@@ -449,8 +467,8 @@ struct Pad {
     name: String,
     kind: PadKind,
     raw: Raw,
-    /// The speeds being held, and when they were last sent.
-    rumble: Option<((u16, u16), Instant)>,
+    /// The speeds being held `(low, high, left_trigger, right_trigger)`, and when they were last sent.
+    rumble: Option<((u16, u16, u16, u16), Instant)>,
 }
 
 /// A pad's state as SDL gives it: our button bits, the axes.
@@ -656,7 +674,7 @@ impl Thread<'_> {
     }
 
     /// Sends the speeds the title asked for, and again those held (a request
-    /// for an empty slot is dropped, as XInput's fails); 0, 0 stops.
+    /// for an empty slot is dropped, as XInput's fails); all zeros stop.
     fn rumble(&mut self) {
         let asked = std::mem::take(&mut *lock(&self.shared.rumble));
         for (slot, pad) in self.pads.iter_mut().enumerate() {
@@ -667,17 +685,18 @@ impl Thread<'_> {
                 .rumble
                 .filter(|(_, sent)| sent.elapsed() >= RUMBLE_RESEND)
                 .map(|(speeds, _)| speeds);
-            let Some(speeds @ (low, high)) = asked[slot].or(held) else {
+            let Some(speeds @ (low, high, left_trigger, right_trigger)) = asked[slot].or(held) else {
                 continue;
             };
-            let stop = speeds == (0, 0);
+            let stop_main = low == 0 && high == 0;
+            let stop_triggers = left_trigger == 0 && right_trigger == 0;
             // SAFETY: an open gamepad.
             let sent = unsafe {
                 (self.api.rumble_gamepad)(
                     pad.gamepad,
                     low,
                     high,
-                    if stop { 0 } else { RUMBLE_HOLD_MS },
+                    if stop_main { 0 } else { RUMBLE_HOLD_MS },
                 )
             };
             if !sent && !self.rumble_refused {
@@ -688,7 +707,21 @@ impl Thread<'_> {
                     self.api.error()
                 );
             }
-            pad.rumble = (!stop).then(|| (speeds, Instant::now()));
+            // Drive Xbox impulse-trigger motors via SDL3 on pads that support them;
+            // non-impulse pads (e.g. DualShock 4 / generic) silently return false.
+            if let Some(rumble_triggers) = self.api.rumble_gamepad_triggers {
+                // SAFETY: an open gamepad.
+                let _ = unsafe {
+                    rumble_triggers(
+                        pad.gamepad,
+                        left_trigger,
+                        right_trigger,
+                        if stop_triggers { 0 } else { RUMBLE_HOLD_MS },
+                    )
+                };
+            }
+            let stop_all = stop_main && stop_triggers;
+            pad.rumble = (!stop_all).then(|| (speeds, Instant::now()));
         }
     }
 

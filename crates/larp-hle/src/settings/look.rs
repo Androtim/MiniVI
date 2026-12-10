@@ -49,6 +49,10 @@ pub(super) enum Item {
     Heap,
     /// One of `super::extra::STARTS`.
     Start(usize),
+    /// A live key/mouse-button binding (`mouse::CONTROLS[idx]`).
+    Control(usize),
+    /// Resets all keyboard & mouse bindings to defaults (two presses).
+    ResetControls,
     /// Starts the game again (two presses).
     Restart,
 }
@@ -74,6 +78,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 &["*console", "+display_mode", "+hdr", "resolution", "frame_rate", "sync_interval"],
             ),
             ("look.section.image", &["gamma", "exposure"]),
+            ("look.section.fov", &["fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
             ("look.section.fixes", &["+weather_fix"]),
@@ -83,7 +88,8 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.controls",
         &[
-            ("look.section.mouse", &["+mouse_camera", "+sensitivity", "+invert_y", "+wheel_invert"]),
+            ("look.section.mouse", &["+mouse_camera", "+sensitivity", "+invert_y", "+wheel_invert", "+scroll_scope_zoom"]),
+            ("look.section.keyboard", &["+keyboard_layout"]),
             ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
             ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
         ],
@@ -186,6 +192,14 @@ fn tabs(s: &State) -> Vec<Tab> {
         .map(Item::Opt)
         .collect();
     tabs[0].sections.push(Section { title: "look.section.other", items: other });
+    // Interactive keybind rows in the Controls tab.
+    if let Some(controls_tab) = tabs.iter_mut().find(|t| t.name == "look.tab.controls") {
+        let mut binding_items: Vec<Item> = (0..crate::modules::gameinput::mouse::CONTROLS.len())
+            .map(Item::Control)
+            .collect();
+        binding_items.push(Item::ResetControls);
+        controls_tab.sections.push(Section { title: "look.section.bindings", items: binding_items });
+    }
     let mut untested: Vec<Vec<Item>> = vec![Vec::new(); UNTESTED_TABS.len()];
     for (o, opt) in s.opts.iter().enumerate() {
         if opt.def.page == Page::Untested {
@@ -261,7 +275,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
                 menu::switch_console(s);
             }
         }
-        Item::Restart => {}
+        Item::Control(_) | Item::ResetControls | Item::Restart => {}
     }
 }
 
@@ -275,6 +289,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     let list = rows(&tabs[tab]);
     let at = s.menu.look.row[tab].min(list.len().saturating_sub(1));
     let armed = s.menu.note.as_deref() == Some(t("look.restart.again"));
+    let armed_reset_controls = s.menu.note.as_deref() == Some(t("look.rebind.reset_again"));
     s.menu.note = None;
     // Reset the tab? Yes or no, nothing else.
     if s.menu.look.ask_reset {
@@ -334,6 +349,51 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                         s.menu.note = Some(t("look.restart.again").to_owned());
                     } else if !super::extra::restart() {
                         s.menu.note = Some(t("look.restart.failed").to_owned());
+                    }
+                }
+            }
+            Some(&Item::Control(idx)) => {
+                let meta = crate::modules::gameinput::mouse::CONTROLS[idx];
+                if act & CONFIRM != 0 {
+                    menu::start_rebind(s, idx);
+                    s.menu.note = Some(t("look.rebind.listening").to_owned());
+                } else if act & RESET != 0 {
+                    match crate::modules::gameinput::mouse::clear_control(meta.key) {
+                        Ok(path) => {
+                            s.menu.note = Some(format!(
+                                "Cleared {} (saved to {}).",
+                                meta.label,
+                                path.file_name().unwrap_or_default().to_string_lossy()
+                            ));
+                        }
+                        Err(e) => {
+                            s.menu.note = Some(format!("Cleared {} (save failed: {e}).", meta.label));
+                        }
+                    }
+                }
+            }
+            Some(Item::ResetControls) => {
+                if act & CONFIRM != 0 {
+                    if !armed_reset_controls {
+                        s.menu.note = Some(t("look.rebind.reset_again").to_owned());
+                    } else {
+                        match crate::modules::gameinput::mouse::reset_defaults() {
+                            Ok(path) => {
+                                s.sync.record("sensitivity", "1.00");
+                                s.sync.record("invert_y", "0");
+                                s.sync.record("wheel_invert", "0");
+                                s.sync.record("scroll_scope_zoom", "1");
+                                s.sync.record("keyboard_layout", "auto");
+                                s.sync.record("vehicle_auto_center", "auto");
+                                s.menu.note = Some(format!(
+                                    "Reset all controls to defaults ({}).",
+                                    path.file_name().unwrap_or_default().to_string_lossy()
+                                ));
+                            }
+                            Err(e) => {
+                                s.menu.note = Some(format!("Reset failed ({e})."));
+                            }
+                        }
                     }
                 }
             }
@@ -518,6 +578,31 @@ fn view(s: &State) -> View {
                     dim: false,
                     pending: false,
                 },
+                Item::Control(idx) => {
+                    let meta = crate::modules::gameinput::mouse::CONTROLS[idx];
+                    let listening = menu::rebinding_control(s) == Some(idx);
+                    let value = if listening {
+                        t("look.rebind.press").to_owned()
+                    } else {
+                        crate::modules::gameinput::mouse::format_binding(meta.key)
+                    };
+                    Line::Row {
+                        label: meta.label.to_owned(),
+                        value: value.clone(),
+                        values: vec![value],
+                        control: Control::Choice,
+                        dim: false,
+                        pending: listening,
+                    }
+                }
+                Item::ResetControls => Line::Row {
+                    label: t("look.rebind.reset_label").to_owned(),
+                    value: t("look.rebind.reset_value").to_owned(),
+                    values: vec![t("look.rebind.reset_value").to_owned()],
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
                 Item::Text => Line::Row {
                     label: t("look.text.label").to_owned(),
                     value: t(text_size(s).1).to_owned(),
@@ -622,6 +707,19 @@ fn view(s: &State) -> View {
         Some(Item::Restart) => (
             t("look.restart.label").to_owned(),
             t("look.restart.about").to_owned(),
+            Vec::new(),
+            Vec::new(),
+        ),
+        Some(&Item::Control(idx)) => {
+            let meta = crate::modules::gameinput::mouse::CONTROLS[idx];
+            let listening = menu::rebinding_control(s) == Some(idx);
+            let mut notes = vec![t(if listening { "look.rebind.listening" } else { "look.rebind.hint" }).to_owned()];
+            notes.push(format!("\t{}", crate::modules::gameinput::mouse::format_binding(meta.key)));
+            (meta.label.to_owned(), meta.about.to_owned(), Vec::new(), notes)
+        }
+        Some(Item::ResetControls) => (
+            t("look.rebind.reset_label").to_owned(),
+            t("look.rebind.reset_about").to_owned(),
             Vec::new(),
             Vec::new(),
         ),

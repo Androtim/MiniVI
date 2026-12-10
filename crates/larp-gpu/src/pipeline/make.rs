@@ -3857,13 +3857,13 @@ mod tests {
     }
 
     /// The card's memory guard trips at the layer's target, which keeps a
-    /// sixteenth of the budget (at least 256 MiB) free, and fails open when
+    /// thirty-second of the budget (at least 160 MiB) free, and fails open when
     /// figures are unavailable or report a zero budget.
     #[test]
     fn drawn_vram_guard_trips_at_the_cards_target_and_fails_open_without_figures() {
         let f = crate::cardmem::Figures { budget: 7 << 30, system: 7 << 30, used: 0 };
         let target = f.target();
-        assert_eq!(target, (7u64 << 30) - (7u64 << 30) / 16);
+        assert_eq!(target, (7u64 << 30) - (7u64 << 30) / 32);
         assert!(!drawn_vram_pressure(target - 1, target));
         assert!(drawn_vram_pressure(target, target));
         assert!(drawn_vram_pressure(8 << 30, target));
@@ -3873,7 +3873,7 @@ mod tests {
         assert!(!drawn_vram_guard_trips(None));
         assert!(!drawn_vram_guard_trips(Some(crate::cardmem::Figures { budget: 0, system: 0, used: 0 })));
         let small = crate::cardmem::Figures { budget: 2 << 30, system: 2 << 30, used: 0 };
-        assert_eq!(small.target(), (2u64 << 30) - (256 << 20));
+        assert_eq!(small.target(), (2u64 << 30) - (160 << 20));
     }
 
     #[test]

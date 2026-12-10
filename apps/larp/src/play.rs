@@ -2290,7 +2290,10 @@ mod tests {
             auto_stream_budget_for_vram_rt_res(8u64 << 30, true, Some(2560 * 1440))
         );
         assert!(plan_1440.auto_stream_budget);
-        assert!(plan_1440.stream_budget > plan_4k.stream_budget);
+        // Both 1440p and 4K RT-On on an 8 GB startup estimate stay floored at 2400 MiB
+        // to avoid title stream-pool starvation (+0x2279daa).
+        assert!(plan_1440.stream_budget >= plan_4k.stream_budget);
+        assert_eq!(plan_4k.stream_budget, Some(2400));
 
         let TestCmd::Play(args_uw) = TestCli::parse_from([
             "MiniXS",

@@ -20,6 +20,7 @@ use std::sync::atomic::{
 };
 use std::time::Instant;
 
+use super::scopezoom::ScopeZoom;
 use super::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK,
     UP, VIEW, X, Y, KeyState,
@@ -80,6 +81,135 @@ static CONFIG_REV: AtomicU64 = AtomicU64::new(0);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
 static WHEEL_INVERT: AtomicBool = AtomicBool::new(false);
+/// `scroll_scope_zoom` in `controls.ini` (on by default): through a sniper/marksman
+/// scope, wheel up/down sends D-pad Up/Down zoom notches (`super::scopezoom`).
+static SCOPE_WHEEL_ZOOM: AtomicBool = AtomicBool::new(true);
+static SCOPE_ZOOM: Mutex<ScopeZoom> = Mutex::new(ScopeZoom::new());
+/// Keyboard layout mode (`keyboard_layout` in `controls.ini` / `LARP_KEYBOARD_LAYOUT`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum KeyboardLayout {
+    /// Physical key positions by hardware scancode (`WASD` ergonomics on QWERTY, AZERTY, QWERTZ).
+    #[default]
+    Auto = 0,
+    /// Match OS virtual keys literally (standard QWERTY / custom OS layout).
+    Qwerty = 1,
+    /// French / Belgian AZERTY (physical scancodes + VK fallback + AZERTY keycap labels).
+    Azerty = 2,
+    /// German / Central European QWERTZ (physical scancodes + VK fallback + QWERTZ keycap labels).
+    Qwertz = 3,
+}
+
+impl KeyboardLayout {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Qwerty => "qwerty",
+            Self::Azerty => "azerty",
+            Self::Qwertz => "qwertz",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" | "physical" | "scancode" => Some(Self::Auto),
+            "qwerty" | "us" | "vk" => Some(Self::Qwerty),
+            "azerty" | "fr" | "french" => Some(Self::Azerty),
+            "qwertz" | "de" | "german" => Some(Self::Qwertz),
+            _ => None,
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Qwerty,
+            2 => Self::Azerty,
+            3 => Self::Qwertz,
+            _ => Self::Auto,
+        }
+    }
+}
+
+static KEYBOARD_LAYOUT: AtomicU8 = AtomicU8::new(KeyboardLayout::Auto as u8);
+
+/// Standard PS/2 Set-1 letter scancodes mapped to their US-QWERTY physical
+/// virtual-key position. Intentionally excludes `M` (`0x32` on US, `0x27` on
+/// AZERTY) so `M` (World Map) always follows the printed `M` key across
+/// QWERTY, AZERTY, and QWERTZ.
+const LETTER_POSITIONS: &[(u32, u8)] = &[
+    (0x10, b'Q'), (0x11, b'W'), (0x12, b'E'), (0x13, b'R'), (0x14, b'T'),
+    (0x15, b'Y'), (0x16, b'U'), (0x17, b'I'), (0x18, b'O'), (0x19, b'P'),
+    (0x1E, b'A'), (0x1F, b'S'), (0x20, b'D'), (0x21, b'F'), (0x22, b'G'),
+    (0x23, b'H'), (0x24, b'J'), (0x25, b'K'), (0x26, b'L'),
+    (0x2C, b'Z'), (0x2D, b'X'), (0x2E, b'C'), (0x2F, b'V'), (0x30, b'B'),
+    (0x31, b'N'),
+];
+
+fn physical_letter_vk(scan_code: u32) -> Option<u8> {
+    if scan_code == 0 || (scan_code & 0xFFFF_FF00) != 0 {
+        return None;
+    }
+    LETTER_POSITIONS
+        .iter()
+        .find_map(|&(s, vk)| (s == scan_code).then_some(vk))
+}
+
+fn layout_fallback_vk(vk: u8, layout: KeyboardLayout) -> u8 {
+    match layout {
+        KeyboardLayout::Azerty => match vk {
+            b'Z' => b'W',
+            b'Q' => b'A',
+            b'W' => b'Z',
+            b'A' => b'Q',
+            other => other,
+        },
+        KeyboardLayout::Qwertz => match vk {
+            b'Y' => b'Z',
+            b'Z' => b'Y',
+            other => other,
+        },
+        KeyboardLayout::Auto | KeyboardLayout::Qwerty => vk,
+    }
+}
+
+/// Maps a pressed `KeyState` to its canonical US-position virtual key under `layout`.
+/// Keys in `LETTER_POSITIONS` match by physical scancode ONLY (so on AZERTY the key
+/// printed `Q` at physical `A` (`0x1E`) moves left and never triggers `Q` cover).
+fn effective_vk(key: &KeyState, layout: KeyboardLayout) -> u8 {
+    if layout == KeyboardLayout::Qwerty {
+        return key.virtual_key;
+    }
+    if let Some(phys) = physical_letter_vk(key.scan_code) {
+        return phys;
+    }
+    layout_fallback_vk(key.virtual_key, layout)
+}
+
+/// Formats a canonical US-position VK for display under `layout` (e.g. `W` -> `Z` on AZERTY).
+fn display_vk_for_layout(vk: u8, layout: KeyboardLayout) -> String {
+    let shown = match layout {
+        KeyboardLayout::Azerty => match vk {
+            b'W' => b'Z',
+            b'A' => b'Q',
+            b'Q' => b'A',
+            b'Z' => b'W',
+            other => other,
+        },
+        KeyboardLayout::Qwertz => match vk {
+            b'Y' => b'Z',
+            b'Z' => b'Y',
+            other => other,
+        },
+        KeyboardLayout::Auto | KeyboardLayout::Qwerty => vk,
+    };
+    vk_name(shown)
+}
+
+/// Maps a captured `KeyState` during interactive F10 rebinding to the canonical VK
+/// stored in `controls.ini`, matching the active keyboard layout.
+pub(super) fn canonical_rebind_vk(key: &KeyState) -> u8 {
+    normalize_rebind_vk(effective_vk(key, keyboard_layout()))
+}
 /// Vehicle camera auto-center mode (`vehicle_auto_center` / `LARP_VEHICLE_AUTO_CENTER`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
@@ -807,15 +937,20 @@ fn decode_controls(bytes: &[u8]) -> String {
     }
 }
 
-fn key_held(keys: &[KeyState], vk: u8) -> bool {
+fn key_held_with_layout(keys: &[KeyState], vk: u8, layout: KeyboardLayout) -> bool {
     // `gameinput::host::keys()` intentionally omits generic VK_SHIFT/CONTROL/MENU
     // (0x10..=0x12) and reports left/right virtual keys (0xA0..=0xA5) instead.
     match vk {
         0x10 => keys.iter().any(|k| matches!(k.virtual_key, 0x10 | 0xA0 | 0xA1)),
         0x11 => keys.iter().any(|k| matches!(k.virtual_key, 0x11 | 0xA2 | 0xA3)),
         0x12 => keys.iter().any(|k| matches!(k.virtual_key, 0x12 | 0xA4 | 0xA5)),
-        _ => keys.iter().any(|k| k.virtual_key == vk),
+        _ => keys.iter().any(|k| effective_vk(k, layout) == vk),
     }
+}
+
+fn key_held(keys: &[KeyState], vk: u8) -> bool {
+    let layout = KeyboardLayout::from_u8(KEYBOARD_LAYOUT.load(Ordering::Relaxed));
+    key_held_with_layout(keys, vk, layout)
 }
 
 struct LiveStore {
@@ -827,6 +962,8 @@ struct LiveStore {
     sens: f32,
     invert_y: bool,
     wheel_invert: bool,
+    scope_wheel_zoom: bool,
+    keyboard_layout: KeyboardLayout,
     vehicle_auto_center: AutoCenterMode,
     mouse_camera_direct: bool,
     keyboard_driving: bool,
@@ -1083,6 +1220,8 @@ fn sync_atomics(s: &LiveStore) {
     SENS_BITS.store(s.sens.to_bits(), Ordering::Relaxed);
     INVERT_Y.store(s.invert_y, Ordering::Relaxed);
     WHEEL_INVERT.store(s.wheel_invert, Ordering::Relaxed);
+    SCOPE_WHEEL_ZOOM.store(s.scope_wheel_zoom, Ordering::Relaxed);
+    KEYBOARD_LAYOUT.store(s.keyboard_layout as u8, Ordering::Relaxed);
     VEHICLE_AUTO_CENTER_MODE.store(s.vehicle_auto_center as u8, Ordering::Relaxed);
     crate::vehicle::set_auto_center_mode(s.vehicle_auto_center);
     MOUSE_CAMERA_DIRECT_CONFIG.store(s.mouse_camera_direct, Ordering::Relaxed);
@@ -1284,10 +1423,18 @@ fn store() -> &'static Mutex<LiveStore> {
                 "mouse & keyboard: puzzle drag / pilot-seat flight keys"
             );
         }
+        let scope_wheel_zoom = custom.get("scroll_scope_zoom").is_none_or(|v| on_off(v));
+        let keyboard_layout = std::env::var("LARP_KEYBOARD_LAYOUT")
+            .ok()
+            .and_then(|v| KeyboardLayout::parse(&v))
+            .or_else(|| custom.get("keyboard_layout").and_then(|v| KeyboardLayout::parse(v)))
+            .unwrap_or(KeyboardLayout::Auto);
         tracing::info!(
             sensitivity = sens,
             invert_y,
             wheel_invert = wheel_inv,
+            scroll_scope_zoom = scope_wheel_zoom,
+            keyboard_layout = keyboard_layout.as_str(),
             binds = bindings.buttons.len(),
             profile = profile.as_str(),
             "mouse & keyboard config ready"
@@ -1302,6 +1449,8 @@ fn store() -> &'static Mutex<LiveStore> {
             sens,
             invert_y,
             wheel_invert: wheel_inv,
+            scope_wheel_zoom,
+            keyboard_layout,
             vehicle_auto_center: auto_center,
             mouse_camera_direct,
             keyboard_driving,
@@ -1427,6 +1576,34 @@ pub(crate) fn set_wheel_invert(on: bool) -> Result<PathBuf, String> {
     })
 }
 
+pub(crate) fn scope_wheel_zoom() -> bool {
+    let _ = load_config();
+    SCOPE_WHEEL_ZOOM.load(Ordering::Relaxed)
+}
+
+pub(crate) fn set_scope_wheel_zoom(on: bool) -> Result<PathBuf, String> {
+    mutate_and_save(|s| {
+        s.scope_wheel_zoom = on;
+        let val = if on { "1" } else { "0" };
+        s.entries.insert("scroll_scope_zoom".to_owned(), val.to_owned());
+        s.raw_text = upsert_ini_key(&s.raw_text, "scroll_scope_zoom", &[], val);
+    })
+}
+
+pub(crate) fn keyboard_layout() -> KeyboardLayout {
+    let _ = load_config();
+    KeyboardLayout::from_u8(KEYBOARD_LAYOUT.load(Ordering::Relaxed))
+}
+
+pub(crate) fn set_keyboard_layout(layout: KeyboardLayout) -> Result<PathBuf, String> {
+    mutate_and_save(|s| {
+        s.keyboard_layout = layout;
+        let val = layout.as_str();
+        s.entries.insert("keyboard_layout".to_owned(), val.to_owned());
+        s.raw_text = upsert_ini_key(&s.raw_text, "keyboard_layout", &[], val);
+    })
+}
+
 pub(crate) fn set_vehicle_auto_center_mode(mode: AutoCenterMode) -> Result<PathBuf, String> {
     mutate_and_save(|s| {
         s.vehicle_auto_center = mode;
@@ -1461,8 +1638,16 @@ pub(crate) fn set_mouse_camera_direct(direct: bool) -> Result<PathBuf, String> {
 
 pub(crate) fn format_binding(control_key: &str) -> String {
     let guard = store().lock().unwrap_or_else(|e| e.into_inner());
+    let layout = guard.keyboard_layout;
     let Some(meta) = CONTROLS.iter().find(|m| m.key == control_key) else {
         return "(unknown)".to_owned();
+    };
+    let fmt_list = |raw: &str| -> Option<String> {
+        let names: Vec<String> = raw
+            .split(',')
+            .filter_map(|p| parse_vk(p.trim()).map(|vk| display_vk_for_layout(vk, layout)))
+            .collect();
+        (!names.is_empty()).then(|| names.join(", "))
     };
     let lookup = std::iter::once(meta.key)
         .chain(meta.aliases.iter().copied())
@@ -1473,23 +1658,22 @@ pub(crate) fn format_binding(control_key: &str) -> String {
             if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("unbound") {
                 "(unbound)".to_owned()
             } else {
-                let names: Vec<String> = trimmed
-                    .split(',')
-                    .filter_map(|p| parse_vk(p.trim()).map(vk_name))
-                    .collect();
-                if names.is_empty() {
-                    meta.default_text.to_owned()
-                } else {
-                    names.join(", ")
-                }
+                fmt_list(trimmed)
+                    .or_else(|| fmt_list(meta.default_text))
+                    .unwrap_or_else(|| meta.default_text.to_owned())
             }
         }
         None if meta.key == "walk" => {
-            let names: Vec<String> = guard.bindings.walk_vks.iter().map(|&vk| vk_name(vk)).collect();
+            let names: Vec<String> = guard
+                .bindings
+                .walk_vks
+                .iter()
+                .map(|&vk| display_vk_for_layout(vk, layout))
+                .collect();
             if names.is_empty() { "(unbound)".to_owned() } else { names.join(", ") }
         }
         None if meta.default_text == "none" => "(unbound)".to_owned(),
-        None => meta.default_text.to_owned(),
+        None => fmt_list(meta.default_text).unwrap_or_else(|| meta.default_text.to_owned()),
     }
 }
 
@@ -1499,16 +1683,18 @@ pub(crate) fn rebind_control(control_key: &str, raw_vk: u8) -> Result<(String, P
         .find(|m| m.key == control_key)
         .ok_or_else(|| format!("unknown control: {control_key}"))?;
     let vk = normalize_rebind_vk(raw_vk);
-    let name = vk_name(vk);
+    let ini_name = vk_name(vk);
+    let mut display = ini_name.clone();
     let path = mutate_and_save(|s| {
+        display = display_vk_for_layout(vk, s.keyboard_layout);
         for &alias in meta.aliases {
             s.entries.remove(alias);
         }
-        s.entries.insert(meta.key.to_owned(), name.clone());
-        s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, &name);
+        s.entries.insert(meta.key.to_owned(), ini_name.clone());
+        s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, &ini_name);
         mark_custom(s);
     })?;
-    Ok((name, path))
+    Ok((display, path))
 }
 
 pub(crate) fn clear_control(control_key: &str) -> Result<PathBuf, String> {
@@ -1858,6 +2044,8 @@ fn default_controls_ini_text() -> String {
         "sensitivity = 1.00".to_owned(),
         "invert_y = 0".to_owned(),
         "wheel_invert = 0".to_owned(),
+        "scroll_scope_zoom = 1".to_owned(),
+        "keyboard_layout = auto".to_owned(),
         "vehicle_auto_center = auto".to_owned(),
     ];
     for m in CONTROLS.iter().filter(|m| m.default_text != "none") {
@@ -1884,6 +2072,8 @@ pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
         s.sens = 1.0;
         s.invert_y = false;
         s.wheel_invert = false;
+        s.scope_wheel_zoom = true;
+        s.keyboard_layout = KeyboardLayout::Auto;
         s.vehicle_auto_center = AutoCenterMode::Auto;
         s.enabled = controls_mode() != ControlsMode::Pad;
         set_profile_entry(s, Profile::Modern);
@@ -1908,6 +2098,8 @@ pub(crate) fn reset_standard_fps() -> Result<PathBuf, String> {
         s.sens = 1.0;
         s.invert_y = false;
         s.wheel_invert = false;
+        s.scope_wheel_zoom = true;
+        s.keyboard_layout = KeyboardLayout::Auto;
         s.vehicle_auto_center = AutoCenterMode::Auto;
         s.enabled = controls_mode() != ControlsMode::Pad;
         set_profile_entry(s, Profile::Custom);
@@ -2011,6 +2203,7 @@ pub(super) fn discard_motion() {
     // otherwise clears this. Leave it set and the Controls row (and `[` / `]`
     // adjustment) would read the ADS-scaled sensitivity.
     ARMED_AIMING.store(false, Ordering::Relaxed);
+    SCOPE_ZOOM.lock().unwrap_or_else(|e| e.into_inner()).reset();
     crate::mousehook::clear_motion();
     let mut f = LOOK_FILTER.lock().unwrap_or_else(|e| e.into_inner());
     f.vx = 0.0;
@@ -2049,11 +2242,31 @@ fn ads_multiplier() -> f32 {
     }
 }
 
-/// Whether the weapon-aware extras (`lmb_melee`, `ads_sensitivity`) want the
-/// equipped weapon read (`crate::vehicle::install`).
+/// Whether the weapon-aware extras (`lmb_melee`, `ads_sensitivity`, scope zoom)
+/// want the equipped weapon read (`crate::vehicle::install`).
 pub fn weapon_read_wanted() -> bool {
     let _ = load_config();
-    LMB_MELEE.load(Ordering::Relaxed) || ads_multiplier() != 1.0
+    LMB_MELEE.load(Ordering::Relaxed)
+        || ads_multiplier() != 1.0
+        || SCOPE_WHEEL_ZOOM.load(Ordering::Relaxed)
+}
+
+/// What the wheel's movement presses: the scope's zoom while `zooming`
+/// (D-pad Up / Down), else D-pad Left / Right.
+fn wheel_buttons(zoom: &mut ScopeZoom, wheel: i32, zooming: bool, now: u64) -> u32 {
+    if zooming {
+        return match zoom.poll(wheel, now) {
+            1 => UP,
+            -1 => DOWN,
+            _ => 0,
+        };
+    }
+    zoom.reset();
+    match wheel.signum() {
+        1 => LEFT,
+        -1 => RIGHT,
+        _ => 0,
+    }
 }
 
 /// On foot and unarmed, LMB also presses X (melee) when `lmb_melee` is on.
@@ -3536,13 +3749,6 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active)
     };
 
-    let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
-    if wheel > 0 {
-        buttons |= LEFT;
-    } else if wheel < 0 {
-        buttons |= RIGHT;
-    }
-
     // Triggers: a mouse-button bind (e.g. `rt = Mouse4`) is read from the
     // mouse buttons; the hard LMB/RMB claims only stand while that trigger
     // is not itself bound to a mouse button and, in the pilot's seat, while no
@@ -3551,6 +3757,26 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         trigger_for_seat(keys, mb, cfg.left_trigger_vk, MB_RIGHT, 0x02, flying, &cfg.flight);
     let mut right_trigger =
         trigger_for_seat(keys, mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
+
+    // A zooming scope takes the wheel. Check the toggle first so we skip game-memory
+    // reads when disabled, and read seat/weapon only while aim is held.
+    let zooming = if SCOPE_WHEEL_ZOOM.load(Ordering::Relaxed)
+        && left_trigger > 0.5
+        && !wheel_open
+        && !map_open
+        && crate::vehicle::seat() == crate::vehicle::Seat::None
+    {
+        crate::vehicle::equipped_weapon_hash().is_some_and(crate::vehicle::is_scoped_rifle)
+    } else {
+        false
+    };
+    let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
+    buttons |= wheel_buttons(
+        &mut SCOPE_ZOOM.lock().unwrap_or_else(|e| e.into_inner()),
+        wheel,
+        zooming,
+        super::now(),
+    );
     let mut left_y = on(cfg.move_up) - on(cfg.move_down);
     let mut left_x = on(cfg.move_right) - on(cfg.move_left);
     if driving {
@@ -5568,5 +5794,55 @@ mod tests {
         assert!(!handle_window_message(hwnd, wm::WM_SETCURSOR, 0, wm::HTCLIENT as isize));
         assert!(MockOsGuard::take_ops().is_empty());
         assert!(!GAMEPAD_CURSOR_HIDDEN.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn azerty_and_qwertz_keys_match_by_physical_place_without_bleeding() {
+        let key = |scan_code, vk: u8| KeyState { scan_code, virtual_key: vk, ..Default::default() };
+        // AZERTY hardware scancodes under Auto: printed Z at W (0x11) moves up;
+        // printed Q at A (0x1E) moves left and does NOT trigger Q (cover).
+        assert!(key_held_with_layout(&[key(0x11, b'Z')], b'W', KeyboardLayout::Auto));
+        assert!(!key_held_with_layout(&[key(0x11, b'Z')], b'Z', KeyboardLayout::Auto));
+        assert!(key_held_with_layout(&[key(0x1E, b'Q')], b'A', KeyboardLayout::Auto));
+        assert!(!key_held_with_layout(&[key(0x1E, b'Q')], b'Q', KeyboardLayout::Auto));
+        assert!(key_held_with_layout(&[key(0x10, b'A')], b'Q', KeyboardLayout::Auto));
+        // Printed M at AZERTY ';' (0x27) still opens Map; Shift matches either side.
+        assert!(key_held_with_layout(&[key(0x27, b'M')], b'M', KeyboardLayout::Auto));
+        assert!(key_held_with_layout(&[key(0x2A, 0xA0)], 0x10, KeyboardLayout::Auto));
+        // Explicit AZERTY fallback works even when scan_code == 0 (synthetic / Wine).
+        assert!(key_held_with_layout(&[key(0, b'Z')], b'W', KeyboardLayout::Azerty));
+        assert!(key_held_with_layout(&[key(0, b'Q')], b'A', KeyboardLayout::Azerty));
+        assert!(!key_held_with_layout(&[key(0, b'Q')], b'Q', KeyboardLayout::Azerty));
+        // QWERTZ swaps Y <-> Z.
+        assert!(key_held_with_layout(&[key(0x15, b'Z')], b'Y', KeyboardLayout::Auto));
+        assert!(key_held_with_layout(&[key(0, b'Y')], b'Z', KeyboardLayout::Qwertz));
+        // QWERTY mode uses literal OS virtual keys.
+        assert!(key_held_with_layout(&[key(0x1E, b'Q')], b'Q', KeyboardLayout::Qwerty));
+        assert!(!key_held_with_layout(&[key(0x1E, b'Q')], b'A', KeyboardLayout::Qwerty));
+        // Keycap display adapts cleanly for AZERTY & QWERTZ.
+        assert_eq!(display_vk_for_layout(b'W', KeyboardLayout::Azerty), "Z");
+        assert_eq!(display_vk_for_layout(b'A', KeyboardLayout::Azerty), "Q");
+        assert_eq!(display_vk_for_layout(b'Q', KeyboardLayout::Azerty), "A");
+        assert_eq!(display_vk_for_layout(b'Y', KeyboardLayout::Qwertz), "Z");
+        // Extended 0xE0xx scancodes (Volume Mute/Down, Prev Track, Play/Pause) must NEVER
+        // alias letter scancodes (0x20=D, 0x2E=C, 0x10=Q, 0x22=G).
+        assert!(!key_held_with_layout(&[key(0xE020, 0xAD)], b'D', KeyboardLayout::Auto));
+        assert!(!key_held_with_layout(&[key(0xE02E, 0xAE)], b'C', KeyboardLayout::Auto));
+        assert!(!key_held_with_layout(&[key(0xE010, 0xB1)], b'Q', KeyboardLayout::Auto));
+        assert!(!key_held_with_layout(&[key(0xE022, 0xB3)], b'G', KeyboardLayout::Auto));
+        assert_eq!(effective_vk(&key(0xE020, 0xAD), KeyboardLayout::Auto), 0xAD);
+    }
+
+    #[test]
+    fn wheel_zooms_through_a_scope_and_is_left_and_right_otherwise() {
+        let mut zoom = ScopeZoom::new();
+        assert_eq!(wheel_buttons(&mut zoom, 120, false, 1_000_000), LEFT);
+        assert_eq!(wheel_buttons(&mut zoom, -120, false, 1_000_000), RIGHT);
+        assert_eq!(wheel_buttons(&mut zoom, 0, false, 1_000_000), 0);
+        assert_eq!(wheel_buttons(&mut zoom, 0, true, 2_000_000), 0);
+        assert_eq!(wheel_buttons(&mut zoom, 120, true, 3_000_000), UP);
+        assert_eq!(wheel_buttons(&mut zoom, 0, false, 3_010_000), 0);
+        assert_eq!(wheel_buttons(&mut zoom, 0, true, 3_020_000), 0);
+        assert_eq!(wheel_buttons(&mut zoom, -120, true, 4_000_000), DOWN);
     }
 }
