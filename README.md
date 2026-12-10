@@ -108,7 +108,7 @@ Licensed under **GPL-3.0-or-later** — see [`LICENSE`](LICENSE) and [`NOTICE`](
   - [`Zelbrad/VIda-LARP`](https://github.com/Zelbrad/VIda-LARP) — per-run `LARP_SET_<KEY>` environment overrides.
   - **[Kelvaroq](https://kelvaroq.eu)** — crowdsourced pipeline-hash catalogue concept that inspired MiniXS Playability's zero-quota pipeline warmup catalogue.
   - **Gimzzy contributors** — clean-room design inspiration for unity DSP IFFT normalization and stuck-pipeline safeguards.
-  - **Community testers & contributors:** **`arthurvanl`** (static CRT packaging, RT-OFF diagnostics, missing title DLL reporting, `XMemFreeDefault` sentinel guard, gamepad display-timeout fix, and playability crash-cluster triage), **Sott** (DXR 1.1 `TMin`/`rsqrt` & empty-mesh guards on `v2.1`), and everyone submitting logs, crash reports, and hardware telemetry in Fluxer & GitHub Issues.
+  - **Community testers & contributors:** **`arthurvanl`** (static CRT packaging, RT-OFF diagnostics, missing title DLL reporting, `XMemFreeDefault` sentinel guard, gamepad display-timeout fix, and playability crash-cluster triage), **Sott** (DXR 1.1 `TMin`/`rsqrt` & empty-mesh guards on `v2.1`), **KittyCat** (MiniXS Launcher UX review & Play-tab/notification usability feedback), and everyone submitting logs, crash reports, and hardware telemetry in Fluxer & GitHub Issues.
 - **Historical MiniVI v1 (`main` archive):** `trustno1-coder/VIctory-NVIDIA`, `readmet3xt-lab/foxhound`, `Marvisak/VIctory`, `fxceless/victory-fork`, `codec-d/cool_fox`, `avatarmanz/VIctory-7900XTX`, `Belobug/VIctory-Belobug-AMD`, `HUAXIANs/VIctory-RTX`, and `DexNom/VIctory`.
 - **Bundled third-party libraries:** AMD Direct3D 12 Memory Allocator (`D3D12MA`, MIT) and Microsoft `mimalloc` (MIT).
 ---
