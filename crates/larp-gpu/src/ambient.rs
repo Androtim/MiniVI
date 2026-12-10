@@ -220,6 +220,28 @@ pub(crate) fn specular_on() -> bool {
     specular().is_some()
 }
 
+/// What the start-up line says of the stand-ins when ray tracing is off:
+/// which of the two is on, and the switch that turns each off. The diffuse
+/// one (`LARP_AMBIENT`) and the reflections' (`LARP_AMBIENT_SPECULAR`) are
+/// switched apart, and one alone keeps stand-ins being made ([`on`]).
+fn rt_off_note_for(diffuse: bool, specular: bool) -> &'static str {
+    match (diffuse, specular) {
+        (true, true) => "ambient fallback active; LARP_AMBIENT=0 and LARP_AMBIENT_SPECULAR=0 disable it",
+        (true, false) => {
+            "ambient fallback active, LARP_AMBIENT=0 disables; its reflections are off (LARP_AMBIENT_SPECULAR)"
+        }
+        (false, true) => {
+            "ambient fallback off (LARP_AMBIENT) but for reflections, LARP_AMBIENT_SPECULAR=0 disables those"
+        }
+        (false, false) => "ambient fallback off (LARP_AMBIENT, LARP_AMBIENT_SPECULAR)",
+    }
+}
+
+/// [`rt_off_note_for`] with this run's `LARP_AMBIENT` and `LARP_AMBIENT_SPECULAR`.
+pub fn rt_off_note() -> &'static str {
+    rt_off_note_for(set() != Set::Off, specular_on())
+}
+
 /// `LARP_AMBIENT_ONCE=1`: the estimate is one bounce of the light the
 /// title's own lighting put there, not of the stand-in's too.
 ///
@@ -2022,6 +2044,27 @@ mod tests {
         assert_eq!(parse("0.8"), Set::Estimate(0.8));
         assert_eq!(parse("constant:0.3"), Set::Constant(0.3));
         assert_eq!(parse("constant:nan"), Set::Off);
+    }
+
+    #[test]
+    fn rt_off_note_names_what_is_still_on() {
+        // `LARP_AMBIENT=0` alone leaves the reflections' stand-in: the note must not say all is off (#536).
+        let diffuse_off = rt_off_note_for(parse("0") != Set::Off, parse_specular("").is_some());
+        assert!(diffuse_off.contains("LARP_AMBIENT_SPECULAR=0 disables"), "{diffuse_off}");
+        assert!(!diffuse_off.contains("fallback active"), "{diffuse_off}");
+        let both_off = rt_off_note_for(parse("off") != Set::Off, parse_specular("0").is_some());
+        assert!(both_off.starts_with("ambient fallback off") && !both_off.contains("disable"), "{both_off}");
+        let unset = rt_off_note_for(parse("") != Set::Off, parse_specular("").is_some());
+        assert!(unset.contains("LARP_AMBIENT=0") && unset.contains("LARP_AMBIENT_SPECULAR=0"), "{unset}");
+        let reflections_off = rt_off_note_for(parse("0.8") != Set::Off, parse_specular("off").is_some());
+        assert!(reflections_off.contains("fallback active, LARP_AMBIENT=0 disables"), "{reflections_off}");
+        // A stand-in is made exactly when the note says something is on.
+        for (set, specular) in [("", ""), ("0", ""), ("", "0"), ("0", "0")] {
+            let (diffuse, specular) = (parse(set) != Set::Off, parse_specular(specular).is_some());
+            let made = standin_enabled(parse(set), specular, false);
+            assert_eq!(made, diffuse || specular);
+            assert_eq!(made, rt_off_note_for(diffuse, specular).contains("disable"));
+        }
     }
 
     #[test]
