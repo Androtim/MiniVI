@@ -126,7 +126,10 @@ pub fn run(
     // The title's Bink exports go through the movie skipper when
     // LARP_SKIP_BINK / LARP_SKIP_INTRO ask for it (bound as before otherwise).
     let with_dlls = larp_hle::modules::bink::SkipMovies { inner: &with_dlls };
-    let show = |name: &str, report: BindReport| {
+    // Owned: the closure outlives this function's borrows (the title's later `LoadLibrary`).
+    let (show_host, show_dir) = (resolver.host.clone(), title_dir.to_path_buf());
+    let show = move |name: &str, report: BindReport| {
+        let (wanted, title_dir) = (|dll: &str| title_dll(&show_host, dll), show_dir.as_path());
         larp_core::logging::out_line(&format!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
             report.hle,
@@ -136,6 +139,17 @@ pub fn run(
         ));
         for m in &report.missing {
             larp_core::logging::out_line(&format!("  missing      {}!{}", m.dll, m.symbol));
+        }
+        let dlls = report.missing.iter().map(|m| m.dll.as_str());
+        // A Windows DLL outside the host policy is no file of the title's.
+        let system = std::env::var_os("SystemRoot").map(|root| Path::new(&root).join("System32"));
+        let elsewhere = |dll: &str| title_dir.join(dll).is_file() || system.as_ref().is_some_and(|s| s.join(dll).is_file());
+        for (dll, imports) in absent_title_dlls(dlls, &wanted, &elsewhere) {
+            larp_core::logging::out_line(&format!(
+                "title files    incomplete: {dll} is not in {} ({imports} of {name}'s imports are left unbound, \
+                 and the title stops at the first it calls); restore the file from the title's own package",
+                title_dir.display()
+            ));
         }
     };
     for (name, dll) in &dlls {
@@ -286,7 +300,7 @@ pub fn run(
         lock: LoaderLock::default(),
     };
     larp_hle::runtime::set_title_dll_loader(Box::new(move |file| {
-        late.load(file, show).map_err(|e| format!("{e:#}"))
+        late.load(file, &show).map_err(|e| format!("{e:#}"))
     }));
     if std::env::var("LARP_NO_MODS").as_deref() != Ok("1") {
         crate::mods::title_mapped(image.base(), image.info().size_of_image as u64, exe);
@@ -441,6 +455,27 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
 fn diagnostics() {
     larp_loader::dump_stacks_on_schedule();
     larp_hle::modules::audio::timing_probe();
+}
+
+/// The title's own DLLs among an image's unbound imports whose file `found` does not see (in the
+/// title's folder, or Windows' own), each with the count of imports it leaves unbound, in the order first met. A copy of
+/// the title without one of its DLLs otherwise only shows as a list of `missing` symbols, then
+/// stops with "unimplemented import ... called" (the ray-tracing structure builder's: #513).
+fn absent_title_dlls<'a>(
+    missing: impl Iterator<Item = &'a str>,
+    wanted: &dyn Fn(&str) -> bool,
+    found: &dyn Fn(&str) -> bool,
+) -> Vec<(String, usize)> {
+    let mut absent: Vec<(String, usize)> = Vec::new();
+    for dll in missing {
+        let dll = dll.to_ascii_lowercase();
+        if let Some((_, imports)) = absent.iter_mut().find(|(name, _)| *name == dll) {
+            *imports += 1;
+        } else if wanted(&dll) && !found(&dll) {
+            absent.push((dll, 1));
+        }
+    }
+    absent
 }
 
 /// DLLs the host or our runtime provide are never taken from the title.
@@ -925,5 +960,27 @@ mod stream_budget_env_tests {
         assert_eq!(parse_stream_budget_value("1048576"), Some(crate::MAX_BUDGET_MB));
         assert_eq!((crate::MAX_BUDGET_MB).saturating_mul(1 << 20), crate::MAX_BUDGET_MB << 20);
         assert_eq!(u64::MAX.saturating_mul(1 << 20), u64::MAX);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absent_title_dlls_are_named_once_with_their_unbound_imports() {
+        let host = larp_hle::HostPolicy::default();
+        let wanted = |dll: &str| title_dll(&host, dll);
+        let missing = ["XboxBvhBuilder.dll", "OLEAUT32.dll", "xboxbvhbuilder.dll", "kernel32.dll", "bink2scarlett.dll"];
+        // The builder's file is gone; Bink's is there (an export it lacks, not a file), and
+        // `oleaut32.dll` is Windows' own.
+        let there = |dll: &str| dll == "bink2scarlett.dll" || dll == "oleaut32.dll";
+        assert_eq!(
+            absent_title_dlls(missing.into_iter(), &wanted, &there),
+            [("xboxbvhbuilder.dll".to_owned(), 2)],
+        );
+        // A DLL the host serves is never looked for in the title's folder.
+        assert!(absent_title_dlls(["KERNEL32.dll"].into_iter(), &wanted, &|_| false).is_empty());
+        assert!(absent_title_dlls([].into_iter(), &wanted, &|_| false).is_empty());
     }
 }
