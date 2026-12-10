@@ -114,7 +114,7 @@ pub type Painter = std::sync::Arc<dyn Fn(u32, u32) -> Option<(u32, u32, Vec<[u8;
 /// What a place shows: a panel of text, or a picture painted by its owner.
 #[derive(Clone)]
 enum Content {
-    Panel(Panel),
+    Panel(Panel, bool),
     Painted(Painter),
 }
 
@@ -127,7 +127,7 @@ static CHANGING: Mutex<()> = Mutex::new(());
 static NUMBER: AtomicU64 = AtomicU64::new(0);
 
 fn put(place: Place, panel: Panel) {
-    put_content(place, Content::Panel(panel));
+    put_content(place, Content::Panel(panel, false));
 }
 
 fn put_content(place: Place, panel: Content) {
@@ -164,8 +164,8 @@ pub fn hide() {
 
 /// Shows `panel` in the top left corner from the next present on, in place
 /// of the one shown there.
-pub(crate) fn show_in_corner(panel: Panel) {
-    put(Place::Corner, panel);
+pub(crate) fn show_in_corner(panel: Panel, translucent: bool) {
+    put_content(Place::Corner, Content::Panel(panel, translucent));
 }
 
 /// Shows no panel in the corner from the next present on.
@@ -563,8 +563,13 @@ fn picture(
         (*number, panel.clone())
     };
     match panel {
-        Content::Panel(panel) => {
-            let (picture, inset) = draw(&panel)?;
+        Content::Panel(panel, translucent) => {
+            let (mut picture, inset) = draw(&panel)?;
+            if translucent {
+                picture.rgba = Some(picture.pixels.iter().map(|&[r, g, b]| {
+                    [r, g, b, if [r, g, b] == BACKGROUND { 230 } else { 255 }]
+                }).collect());
+            }
             Some((number, picture, inset))
         }
         Content::Painted(paint) => {
@@ -973,9 +978,9 @@ mod copy {
                 };
                 d.buffer = Some((resource, footprint));
                 d.number = number;
-                d.inset = 0;
+                d.inset = inset;
                 d.blend = true;
-                return blended(host, list, back, format, width, height, d);
+                return blended(host, list, back, format, (width, height), place, d);
             }
             d.blend = false;
             let pitch = (picture.width as u64 * texel.bytes() as u64)
@@ -999,7 +1004,7 @@ mod copy {
             d.inset = inset;
         }
         if d.blend {
-            return blended(host, list, back, format, width, height, d);
+            return blended(host, list, back, format, (width, height), place, d);
         }
         let (buffer, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
@@ -1031,22 +1036,28 @@ mod copy {
         Some(buffer.clone())
     }
 
-    /// The painted picture in `d`, blended over the middle of the output.
+    /// Blends the picture over its place in the output.
     fn blended(
         host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
         back: &ID3D12Resource,
         format: DXGI_FORMAT,
-        width: u32,
-        height: u32,
+        (width, height): (u32, u32),
+        place: Place,
         d: &Drawn,
     ) -> Option<ID3D12Resource> {
         let (buffer, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
-        if f.Width > width || f.Height > height {
+        let inset = d.inset;
+        if f.Width + inset > width || f.Height + inset > height {
             return None;
         }
-        let at = ((width - f.Width) / 2, (height - f.Height) / 2);
+        let x = (width - f.Width) / 2;
+        let at = match place {
+            Place::Middle => (x, (height - f.Height) / 2),
+            Place::Corner => (inset, inset),
+            Place::Top => (x, inset),
+        };
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
             .then(|| buffer.clone())
     }

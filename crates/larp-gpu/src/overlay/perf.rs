@@ -32,8 +32,18 @@ pub fn set_build_label(label: impl Into<String>) {
     let _ = BUILD_LABEL.set(label.into());
 }
 
-/// Toggles of the panel so far, odd while it shows; [`UNREAD`] until the
-/// environment was read.
+const MODES: u32 = 3;
+const MINI: u32 = 2;
+
+fn startup_mode(value: &str) -> u32 {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "off" => 0,
+        "mini" | "small" => MINI,
+        _ => 1,
+    }
+}
+
+/// F3 presses plus the startup mode; [`UNREAD`] until the environment was read.
 static TOGGLES: AtomicU32 = AtomicU32::new(UNREAD);
 const UNREAD: u32 = u32::MAX;
 
@@ -43,18 +53,18 @@ fn toggles() -> u32 {
     if t != UNREAD {
         return t;
     }
-    let on = std::env::var("LARP_PERF_OVERLAY").is_ok_and(|v| !matches!(v.trim(), "" | "0"));
-    let _ = TOGGLES.compare_exchange(UNREAD, u32::from(on), Ordering::AcqRel, Ordering::Acquire);
+    let start = startup_mode(&std::env::var("LARP_PERF_OVERLAY").unwrap_or_default());
+    let _ = TOGGLES.compare_exchange(UNREAD, start, Ordering::AcqRel, Ordering::Acquire);
     TOGGLES.load(Ordering::Acquire)
 }
 
-/// Shows the panel if it is hidden, hides it if it shows.
+/// Cycles off → full → mini → off.
 pub fn toggle() {
     toggles();
     // Under the sampler's lock, so that a panel being made as it is hidden
     // is not shown after.
     let _sampler = sampler::lock();
-    if TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1) % 2 == 0 {
+    if TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1) % MODES == 0 {
         super::hide_corner();
     }
 }
@@ -91,7 +101,7 @@ mod sampler {
 
     use super::super::{Band, Panel, Row, Span, Tone};
     use crate::hostmem::{Place, Pool};
-    use super::{BUSY, COPIED, Ordering, PREP_MS, PRESENTS, TOGGLES, toggles};
+    use super::{BUSY, COPIED, MINI, MODES, Ordering, PREP_MS, PRESENTS, TOGGLES, toggles};
 
     /// The panel's width in characters. The graph has a bar for each three
     /// pixels of it before scaling ([`GRAPH`] frames).
@@ -111,7 +121,7 @@ mod sampler {
 
     /// What the panel is made from, kept while it shows.
     pub(super) struct Sampler {
-        /// The [`TOGGLES`] it was started at: shown again, it starts anew.
+        /// The last visible mode count. A new cycle starts a fresh sample history.
         toggles: u32,
         last: Instant,
         /// The last frames' times, milliseconds, oldest first.
@@ -210,20 +220,19 @@ mod sampler {
     pub(super) fn lock() -> MutexGuard<'static, Option<Sampler>> {
         SAMPLER.lock().unwrap_or_else(|e| e.into_inner())
     }
-
     /// One of the title's frames reached the host's present (on either
     /// path).
     pub(crate) fn frame() {
-        if toggles() % 2 == 0 {
+        if toggles() % MODES == 0 {
             return;
         }
         let mut held = lock();
         let t = TOGGLES.load(Ordering::Acquire);
-        if t % 2 == 0 {
+        if t % MODES == 0 {
             return;
         }
         let now = Instant::now();
-        if held.as_ref().is_none_or(|s| s.toggles != t) {
+        if held.as_ref().is_none_or(|s| s.toggles / MODES != t / MODES) {
             *held = Some(Sampler {
                 toggles: t,
                 last: now,
@@ -251,15 +260,17 @@ mod sampler {
             }
         }
         s.last = now;
-        if s.refreshed.is_some_and(|at| now.duration_since(at) < REFRESH) {
+        if s.toggles == t && s.refreshed.is_some_and(|at| now.duration_since(at) < REFRESH) {
             return;
         }
+        s.toggles = t;
         s.refreshed = Some(now);
         s.presents.push_back((now, PRESENTS.load(Ordering::Relaxed)));
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
-        super::super::show_in_corner(s.panel(now));
+        let mini = t % MODES == MINI;
+        super::super::show_in_corner(s.panel(now, mini), mini);
     }
 
     fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
@@ -481,7 +492,46 @@ mod sampler {
     }
 
     impl Sampler {
-        fn panel(&mut self, now: Instant) -> Panel {
+        fn one_percent_low(&mut self) -> Option<(usize, f32)> {
+            self.minute_scratch.clear();
+            self.minute_scratch.extend(self.minute.iter().copied());
+            let count = self.minute_scratch.len();
+            if count < LOWS_LEAST {
+                return None;
+            }
+            let k = count.div_ceil(100);
+            self.minute_scratch.select_nth_unstable_by(k - 1, |a, b| b.total_cmp(a));
+            Some((k, self.minute_scratch[..k].iter().sum::<f32>() / k as f32))
+        }
+
+        fn mini_panel(&mut self, n: u32, sum: f32) -> Panel {
+            let (rate, time) = if n > 0 {
+                (format!("{:.0}", n as f32 * 1000.0 / sum), format!("{:.1}", sum / n as f32))
+            } else {
+                ("-".into(), "-".into())
+            };
+            let low = self.one_percent_low().map_or_else(
+                || "-".into(),
+                |(_, ms)| format!("{:.0}", 1000.0 / ms.max(0.001)),
+            );
+            let fps_at = rate.len() as u16 * 2 + 1;
+            let tone = if n > 0 { Tone::Heading } else { Tone::Dim };
+            let time_at = COLUMNS.saturating_sub(time.len() as u16 + 3);
+            let low_width = low.len() as u16 + 1 + "1% low".len() as u16;
+            let low_start = fps_at + 4;
+            let low_at = low_start + time_at.saturating_sub(low_start + low_width + 1) / 2;
+            let spans = vec![
+                span(0, rate, tone),
+                span(fps_at, "fps", Tone::Dim),
+                span(low_at, &low, Tone::Value),
+                span(low_at + low.len() as u16 + 1, "1% low", Tone::Dim),
+                span(time_at, time, Tone::Value),
+                right("ms", Tone::Dim),
+            ];
+            Panel { columns: COLUMNS, rows: vec![Row { band: Band::Head, spans }] }
+        }
+
+        fn panel(&mut self, now: Instant, mini: bool) -> Panel {
             // The title's frames: the last second's rate, large, and its
             // frame time; after the rate, in brackets, what the swap chain
             // was given while frame generation runs.
@@ -498,6 +548,9 @@ mod sampler {
                     break;
                 }
                 (n, sum) = (n + 1, sum + ms);
+            }
+            if mini {
+                return self.mini_panel(n, sum);
             }
             let longest = self.times.iter().copied().fold(0.0f32, f32::max);
             let mut head = Vec::new();
@@ -546,13 +599,8 @@ mod sampler {
             // The last minute's frames: the slowest hundredth and the
             // slowest thousandth of them, each as the mean of those
             // frames' times (at least one frame), and the longest.
-            self.minute_scratch.clear();
-            self.minute_scratch.extend(self.minute.iter().copied());
-            let count = self.minute_scratch.len();
-            if count >= LOWS_LEAST {
-                let k01 = ((count as f32 * 0.01).ceil() as usize).max(1).min(count);
-                self.minute_scratch.select_nth_unstable_by(k01 - 1, |a, b| b.total_cmp(a));
-                let low_1 = self.minute_scratch[..k01].iter().sum::<f32>() / k01 as f32;
+            if let Some((k01, low_1)) = self.one_percent_low() {
+                let count = self.minute_scratch.len();
                 let k001 = ((count as f32 * 0.001).ceil() as usize).max(1).min(count);
                 self.minute_scratch[..k01].select_nth_unstable_by(k001 - 1, |a, b| b.total_cmp(a));
                 let low_01 = self.minute_scratch[..k001].iter().sum::<f32>() / k001 as f32;
@@ -642,6 +690,20 @@ mod sampler {
     mod tests {
         use super::*;
         use crate::pager::{BudgetSource, format_stream_budget};
+
+        #[test]
+        fn overlay_startup_selects_the_requested_mode() {
+            use super::super::startup_mode;
+            for value in ["mini", " SMALL "] {
+                assert_eq!(startup_mode(value), MINI);
+            }
+            for value in ["1", "medium"] {
+                assert_eq!(startup_mode(value), 1);
+            }
+            for value in ["", "0", "OFF"] {
+                assert_eq!(startup_mode(value), 0);
+            }
+        }
 
         #[test]
         fn stream_budget_row_formats_sources_and_fits_panel_columns() {
