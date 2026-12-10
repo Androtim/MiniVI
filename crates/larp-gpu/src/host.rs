@@ -8525,11 +8525,9 @@ impl Host {
             self.ahead_sent();
         }
         // Until this submission has finished (it is counted started).
-        for upload in drained.uploads {
-            if let Some(buffer) = upload.buffer() {
-                retire(buffer);
-            }
-        }
+        retire_unique_upload_buffers(
+            drained.uploads.into_iter().filter_map(|upload| upload.buffer()),
+        );
         // A view written for a texture placed where one of the same normalized
         // shape was gets the same record key (`normalize_placed_desc`); remake
         // unconditionally so `prev_made == key` never skips updating the slot
@@ -8689,17 +8687,14 @@ impl Host {
         keep_small(number, (lease, list), Vec::new());
         self.ahead_sent();
         // Until this submission has finished (it is counted started).
-        for buffer in buffers {
-            retire(buffer);
-        }
+        retire_unique_upload_buffers(buffers);
         drop(seen);
         drop(ops);
-        for (handle, _) in shows {
-            let slots = crate::texevents::slots_showing(handle);
-            crate::mips::remade(slots.len() as u64);
-            for slot in slots {
-                crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
-            }
+        let handles: Vec<u64> = shows.into_iter().map(|(handle, _)| handle).collect();
+        let slots = crate::texevents::slots_showing_batch(&handles);
+        crate::mips::remade(slots.len() as u64);
+        for slot in slots {
+            crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
         }
     }
 
@@ -16997,5 +16992,67 @@ mod fault_address_tests {
         assert!(fault_in(raw, source).ends_with("below its source)"));
         let va = sign_extended_fault(raw).unwrap_or(raw);
         assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
+    }
+}
+
+/// Deduplicates upload buffers by key and sums each unique buffer's width once.
+fn dedup_buffers_by_key<T>(
+    buffers: impl IntoIterator<Item = T>,
+    mut key_of: impl FnMut(&T) -> usize,
+    mut bytes_of: impl FnMut(&T) -> usize,
+) -> (Vec<T>, usize) {
+    let mut seen = FastSet::default();
+    let mut unique = Vec::new();
+    let mut total_bytes = 0usize;
+    for buffer in buffers {
+        if seen.insert(key_of(&buffer)) {
+            total_bytes = total_bytes.saturating_add(bytes_of(&buffer));
+            unique.push(buffer);
+        }
+    }
+    (unique, total_bytes)
+}
+
+/// Deduplicates upload `ID3D12Resource` handles by raw COM pointer and retires
+/// them in one `retire_release` batch weighted by unique buffer bytes.
+fn retire_unique_upload_buffers(buffers: impl IntoIterator<Item = ID3D12Resource>) {
+    let (unique, bytes) = dedup_buffers_by_key(
+        buffers,
+        |b| b.as_raw() as usize,
+        |b| {
+            // SAFETY: live D3D12 buffer resource.
+            usize::try_from(unsafe { b.GetDesc() }.Width).unwrap_or(usize::MAX)
+        },
+    );
+    if !unique.is_empty() {
+        retire_release(bytes, unique);
+    }
+}
+
+#[cfg(test)]
+mod mips_retire_batch_tests {
+    use super::dedup_buffers_by_key;
+
+    #[test]
+    fn deduplicates_upload_buffers_and_counts_unique_bytes_once() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct Buf {
+            ptr: usize,
+            bytes: usize,
+        }
+
+        let arena_a = Buf { ptr: 0x1000, bytes: 32 << 20 };
+        let own_b = Buf { ptr: 0x2000, bytes: 12 << 20 };
+        let arena_c = Buf { ptr: 0x3000, bytes: 32 << 20 };
+
+        let input = [arena_a, arena_a, own_b, arena_a, arena_c, own_b];
+        let (unique, total_bytes) = dedup_buffers_by_key(input, |b| b.ptr, |b| b.bytes);
+
+        assert_eq!(unique, vec![arena_a, own_b, arena_c]);
+        assert_eq!(total_bytes, (32 + 12 + 32) << 20);
+
+        let (empty, empty_bytes) = dedup_buffers_by_key(Vec::<Buf>::new(), |b| b.ptr, |b| b.bytes);
+        assert!(empty.is_empty());
+        assert_eq!(empty_bytes, 0);
     }
 }

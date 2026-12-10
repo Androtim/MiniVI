@@ -63,18 +63,41 @@ macro_rules! once {
     }};
 }
 
-/// Whether DLSS frame generation goes through Streamline: only with
-/// `LARP_FG_BACKEND=streamline` (or `sl`). Unset or anything else: larp's
-/// own NGX path, on Windows and under Wine alike.
+fn resolve_backend_streamline(
+    fg_backend: Option<&str>,
+    mfg_unlocker: Option<&str>,
+    mfg_dll: Option<&str>,
+) -> bool {
+    if let Some(raw) = fg_backend.map(str::trim).filter(|v| !v.is_empty()) {
+        let lower = raw.to_ascii_lowercase();
+        return lower == "streamline" || lower == "sl";
+    }
+    mfg_unlocker.is_some_and(|v| v.trim() == "1")
+        || mfg_dll.is_some_and(|v| !v.trim().is_empty())
+}
+
+/// Whether DLSS frame generation goes through Streamline: with
+/// `LARP_FG_BACKEND=streamline` (or `sl`), or automatically when
+/// `LARP_MFG_UNLOCKER=1` / `LARP_MFG_UNLOCKER_DLL` is set without an explicit
+/// `LARP_FG_BACKEND` override (since MFG Unlocker hooks Streamline).
 pub fn backend_streamline() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_FG_BACKEND")
-            .ok()
-            .map(|v| v.trim().to_ascii_lowercase())
-            .is_some_and(|v| v == "streamline" || v == "sl");
+        let fg_backend = std::env::var("LARP_FG_BACKEND").ok();
+        let mfg_unlocker = std::env::var("LARP_MFG_UNLOCKER").ok();
+        let mfg_dll = std::env::var("LARP_MFG_UNLOCKER_DLL").ok();
+        let explicit = fg_backend.as_deref().map(str::trim).filter(|v| !v.is_empty());
+        let on = resolve_backend_streamline(
+            fg_backend.as_deref(),
+            mfg_unlocker.as_deref(),
+            mfg_dll.as_deref(),
+        );
         if on {
-            tracing::info!("frame generation: Streamline backend asked for (LARP_FG_BACKEND=streamline)");
+            if explicit.is_some() {
+                tracing::info!("frame generation: Streamline backend asked for (LARP_FG_BACKEND=streamline)");
+            } else {
+                tracing::info!("frame generation: Streamline backend auto-enabled for MFG Unlocker (set LARP_FG_BACKEND=ngx to override)");
+            }
         }
         on
     })
@@ -181,6 +204,19 @@ pub fn dir() -> Option<PathBuf> {
     }
     if let Some(dlss) = std::env::var_os("LARP_DLSS_PATH").filter(|v| !v.is_empty()) {
         candidates.push(PathBuf::from(dlss));
+    }
+    if let Some(home) = std::env::var_os("VICTORY_HOME").filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(home).join("nvidia-sdk").join("Streamline").join("bin").join("x64"));
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        candidates.push(
+            PathBuf::from(local)
+                .join("victory")
+                .join("nvidia-sdk")
+                .join("Streamline")
+                .join("bin")
+                .join("x64"),
+        );
     }
     candidates.into_iter().find(|d| d.join(INTERPOSER).is_file())
 }
@@ -459,6 +495,19 @@ fn device_on_another_card_turns_streamline_off() {
     device_moved();
     assert!(!SUPPORTED.load(Acquire));
     assert!(WHY_NOT.get().is_some_and(|why| why.contains("another card")));
+}
+
+#[cfg(test)]
+#[test]
+fn resolve_backend_streamline_auto_enables_for_mfg_unless_explicitly_overridden() {
+    assert!(!resolve_backend_streamline(None, None, None));
+    assert!(!resolve_backend_streamline(None, Some("0"), None));
+    assert!(resolve_backend_streamline(Some("streamline"), None, None));
+    assert!(resolve_backend_streamline(Some("SL"), None, None));
+    assert!(resolve_backend_streamline(None, Some("1"), None));
+    assert!(resolve_backend_streamline(None, Some(" 1 "), None));
+    assert!(resolve_backend_streamline(None, None, Some(r"C:\mfg\MFGUnlocker.dll")));
+    assert!(!resolve_backend_streamline(Some("ngx"), Some("1"), Some(r"C:\mfg\MFGUnlocker.dll")));
 }
 
 /// The host device is made: it is handed to Streamline, and the direct

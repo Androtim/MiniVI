@@ -866,6 +866,23 @@ Upstream Foundations & Attributions
       guarding so non-view committed memory (thread stacks / heaps) is left
       writable (`crates/larp-gpu/src/watch.rs`).
 
+40. larpcity/larp (`0605797` / PR #5399 & PR #3715) and sov87/larp-weather-fix (`4a675df`)
+    - License: GPL-3.0-or-later
+    - Repositories:
+      * https://github.com/larpcity/larp
+      * https://github.com/sov87/larp-weather-fix
+    - Contributions (`v2.1.2-rc.2`):
+      * `larpcity/larp@0605797` (PR #5399): Deduplicate mip upload buffer
+        retirements by raw COM pointer into one `retire_release` batch and
+        gather `slots_showing_batch` under one registry lock
+        (`crates/larp-gpu/src/host.rs`, `crates/larp-gpu/src/texevents.rs`).
+      * `larpcity/larp` PR #3715 (`maxdoorman`) & `sov87/larp-weather-fix@4a675df`
+        (`sov87`): Opt-in (`LARP_WEATHER_FIX=1`) runtime dynamic weather
+        progression and seasonal schedule fixes verified against exact title
+        image bytes (`apps/larp/src/weather.rs`, `apps/larp/src/lib.rs`,
+        `apps/larp/src/run.rs`, `crates/larp-game/src/hooks.rs`,
+        `docs/environment-variables.md`).
+
 Third-Party Code Included in Source Tree
 ----------------------------------------
 
