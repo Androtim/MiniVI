@@ -951,6 +951,8 @@ impl InputPromptTracker {
         };
         if active_pad.is_some() {
             mouse::on_gamepad_activity();
+            #[cfg(windows)]
+            super::display::pad_activity();
         }
         let next = match (self.current, active_pad, key_edge || mouse_edge) {
             (_, Some(s), false) => {
