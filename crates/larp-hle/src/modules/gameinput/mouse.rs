@@ -198,12 +198,13 @@ pub(super) fn on_gamepad_activity() {
         if !gamepad_hide_cursor_enabled() || crate::settings::is_open() || is_captured() {
             return;
         }
+        let hwnd = LAST_WINDOW_HWND.load(Ordering::Acquire);
+        if hwnd == 0 || !os_is_foreground_window(hwnd as windows_sys::Win32::Foundation::HWND) {
+            return;
+        }
         if !GAMEPAD_CURSOR_HIDDEN.swap(true, Ordering::AcqRel) {
             GAMEPAD_CURSOR_ANCHOR.store(u64::MAX, Ordering::Relaxed);
-            let hwnd = LAST_WINDOW_HWND.load(Ordering::Acquire);
-            if hwnd != 0 {
-                os_post_cursor_sync(hwnd);
-            }
+            os_post_cursor_sync(hwnd);
         }
     }
 }
@@ -2212,6 +2213,7 @@ struct MockOsState {
     register_result: bool,
     register_hook: Option<RegisterHook>,
     raw_mouse_delta: Option<(i32, i32)>,
+    foreground_hwnd: Option<usize>,
     ops: Vec<MockOsOp>,
     thread_cursor_counts: HashMap<std::thread::ThreadId, (usize, usize)>,
 }
@@ -2321,24 +2323,33 @@ fn os_set_null_cursor() {
 }
 
 #[cfg(windows)]
-fn os_cursor_in_focused_client(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
-    #[cfg(test)]
-    if with_mock_os(|_| ()).is_some() {
-        return !hwnd.is_null();
-    }
-    use windows_sys::Win32::Foundation::{POINT, RECT};
-    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetClientRect, GetCursorPos, GetForegroundWindow,
-    };
+fn os_is_foreground_window(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
     if hwnd.is_null() {
         return false;
     }
-    // SAFETY: standard Win32 queries on a live window handle.
+    #[cfg(test)]
+    if let Some(fg) = with_mock_os(|mock| mock.foreground_hwnd) {
+        return fg.is_none_or(|expected| expected == hwnd as usize);
+    }
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    // SAFETY: standard Win32 foreground window query.
+    unsafe { GetForegroundWindow() == hwnd }
+}
+
+#[cfg(windows)]
+fn os_cursor_in_focused_client(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    if !os_is_foreground_window(hwnd) {
+        return false;
+    }
+    #[cfg(test)]
+    if with_mock_os(|_| ()).is_some() {
+        return true;
+    }
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos};
+    // SAFETY: standard Win32 queries on a live foreground window handle.
     unsafe {
-        if GetForegroundWindow() != hwnd {
-            return false;
-        }
         let mut pt = POINT { x: 0, y: 0 };
         if GetCursorPos(&mut pt) == 0 {
             return false;
@@ -2390,8 +2401,13 @@ fn handle_gamepad_cursor_message(
             }
             return false;
         }
-        wm::WM_SETFOCUS | wm::WM_SETCURSOR | wm::WM_MOUSEMOVE | wm::WM_LBUTTONDOWN => {
+        wm::WM_SETFOCUS | wm::WM_LBUTTONDOWN => {
             if target != 0 {
+                LAST_WINDOW_HWND.store(target, Ordering::Release);
+            }
+        }
+        wm::WM_SETCURSOR | wm::WM_MOUSEMOVE => {
+            if target != 0 && os_is_foreground_window(hwnd) {
                 LAST_WINDOW_HWND.store(target, Ordering::Release);
             }
         }
@@ -2436,6 +2452,19 @@ fn handle_gamepad_cursor_message(
             false
         }
         wm::WM_SETCURSOR if (lparam as u16) == wm::HTCLIENT as u16 => {
+            let trigger = ((lparam as usize) >> 16) as u32;
+            if !os_is_foreground_window(hwnd)
+                || matches!(
+                    trigger,
+                    wm::WM_LBUTTONDOWN
+                        | wm::WM_RBUTTONDOWN
+                        | wm::WM_MBUTTONDOWN
+                        | wm::WM_XBUTTONDOWN
+                )
+            {
+                clear_gamepad_cursor_hidden();
+                return false;
+            }
             os_set_null_cursor();
             true
         }
@@ -4503,10 +4532,18 @@ mod tests {
                 register_result: true,
                 register_hook: None,
                 raw_mouse_delta: None,
+                foreground_hwnd: None,
                 ops: Vec::new(),
                 thread_cursor_counts: HashMap::new(),
             });
             Self
+        }
+
+        fn set_foreground_hwnd(hwnd: Option<usize>) {
+            let mut guard = MOCK_OS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mock) = guard.as_mut() {
+                mock.foreground_hwnd = hwnd;
+            }
         }
 
         fn set_register_result(ok: bool) {
@@ -5476,5 +5513,35 @@ mod tests {
         assert!(!handle_window_message(hwnd, wm::WM_KILLFOCUS, 0, 0));
         assert!(!handle_window_message(hwnd, wm::WM_SETCURSOR, 0, wm::HTCLIENT as isize));
         assert!(MockOsGuard::take_ops().is_empty());
+
+        // Stationary click sends WM_SETCURSOR with HIWORD == WM_*BUTTONDOWN before WM_*BUTTONDOWN:
+        // must immediately clear hidden state and return false so DefWindowProcW restores the arrow.
+        MockOsGuard::set_foreground_hwnd(Some(HWND_GAME));
+        on_gamepad_activity();
+        let _ = MockOsGuard::take_ops();
+        let click_setcursor_lparam =
+            (((wm::WM_RBUTTONDOWN as usize) << 16) | (wm::HTCLIENT as usize)) as isize;
+        assert!(!handle_window_message(hwnd, wm::WM_SETCURSOR, 0, click_setcursor_lparam));
+        assert!(MockOsGuard::take_ops().is_empty());
+        assert!(!GAMEPAD_CURSOR_HIDDEN.load(Ordering::Acquire));
+
+        // Unfocused background window must NOT hide cursor on gamepad input or steal LAST_WINDOW_HWND on hover.
+        const HWND_OTHER: usize = 0x7777;
+        let hwnd_other = HWND_OTHER as windows_sys::Win32::Foundation::HWND;
+        MockOsGuard::set_foreground_hwnd(Some(0x9999));
+        on_gamepad_activity();
+        assert!(MockOsGuard::take_ops().is_empty());
+        assert!(!GAMEPAD_CURSOR_HIDDEN.load(Ordering::Acquire));
+        assert!(!handle_window_message(hwnd_other, wm::WM_MOUSEMOVE, 0, pack(50, 50)));
+        assert_eq!(LAST_WINDOW_HWND.load(Ordering::Acquire), HWND_GAME);
+
+        // Even if hidden while foreground, losing foreground makes WM_SETCURSOR clear & restore arrow.
+        MockOsGuard::set_foreground_hwnd(Some(HWND_GAME));
+        on_gamepad_activity();
+        let _ = MockOsGuard::take_ops();
+        MockOsGuard::set_foreground_hwnd(Some(0x9999));
+        assert!(!handle_window_message(hwnd, wm::WM_SETCURSOR, 0, wm::HTCLIENT as isize));
+        assert!(MockOsGuard::take_ops().is_empty());
+        assert!(!GAMEPAD_CURSOR_HIDDEN.load(Ordering::Acquire));
     }
 }
