@@ -2166,6 +2166,41 @@ fn lds_use(inst: &Inst) -> LdsUse {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_LDS_MEET_ALL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// For tests on this thread: force [`lds_meet_all_enabled`] on (`Some(true)`) or off
+/// (`Some(false)`), or defer to the environment again (`None`); returns the previous override.
+#[cfg(test)]
+pub(crate) fn set_test_lds_meet_all(on: Option<bool>) -> Option<bool> {
+    TEST_LDS_MEET_ALL.replace(on)
+}
+
+/// Whether every host-wave meeting of a split wave64 program is kept, disabling the
+/// [`lds_left_out`] optimization that leaves out a meeting where its dataflow believes no LDS
+/// write lies since the halves last met. That drop is unsound when the analysis misses a
+/// cross-half dependency, which leaves one host wave reading stale LDS the other half should
+/// have supplied (RT-resolve dark-area glow and similar). Off by default (stock behaviour: the
+/// drop stays on); `LARP_LDS_MEET_ALL=1` forces every meeting, as the Darner translator does
+/// (it has no such drop). Slower but correct where the drop is wrong. In [`crate::SWITCHES`], so
+/// a run with it set is never served the translations an earlier run cached without it (or vice
+/// versa): `shader_cache`'s `build_key` hashes every switch by name and value.
+pub fn lds_meet_all_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LDS_MEET_ALL.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        std::env::var("LARP_LDS_MEET_ALL").ok().is_some_and(|v| {
+            let s = v.trim();
+            s == "1" || s.eq_ignore_ascii_case("on")
+        })
+    })
+}
+
 /// The LDS meetings of a split program left out:
 /// a meeting not before a write, where no LDS write lies after the last meeting kept on any way
 /// from the program's entry. The two host waves met there, or since the entry neither wrote; no
@@ -4332,7 +4367,7 @@ impl<'a> Lower<'a> {
                 }
             }
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].start) {
-                let left = self.lds_left.start.get(b).copied().unwrap_or(false);
+                let left = self.lds_left.start.get(b).copied().unwrap_or(false) && !lds_meet_all_enabled();
                 self.lds_counts[usize::from(left)] += 1;
                 if !left {
                     self.lds_meeting();
@@ -4357,7 +4392,7 @@ impl<'a> Lower<'a> {
             self.close_span();
             self.mask_ok = self.mask_data == MaskData::Console;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].exit) {
-                let left = self.lds_left.exit.get(b).copied().unwrap_or(false);
+                let left = self.lds_left.exit.get(b).copied().unwrap_or(false) && !lds_meet_all_enabled();
                 self.lds_counts[usize::from(left)] += 1;
                 if !left {
                     self.lds_meeting();
@@ -8384,7 +8419,7 @@ impl<'a> Lower<'a> {
             && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b]);
         if lds_barrier {
             // (not before a read where no write lies since they met, `lds_left_out`)
-            let left = self.lds_left.reads.contains(&(b, i));
+            let left = self.lds_left.reads.contains(&(b, i)) && !lds_meet_all_enabled();
             self.lds_counts[usize::from(left)] += 1;
             lds_barrier = !left;
         }
