@@ -960,6 +960,15 @@ Upstream Foundations & Attributions
       * `larpcity/larp` #5602 & `skuza-oss/vodka` `v0.5.1`: Raise `fence_wait_detour` `WaitOnAddress` safety-net timeout from `1 ms` to `25 ms` (`apps/larp/src/hooks.rs`) and restore `SPIN_MARGIN` to `1500 us` for capped frame pacing (`crates/larp-gpu/src/frame.rs`).
       * `skuza-oss/vodka` `v0.5.0`–`v0.5.4` (`901ec6ca` & runtime CPU/VRAM/input ports): Accept `RESULT_WARN_OUT_OF_VRAM` (`39`) in `slDLSSGGetState` (`crates/larp-gpu/src/slfg.rs`), preserve BLAS `compactable_after_build` across in-place updates, single-pass COM-deduped `rt::live()`, and VEH-guarded `rt::read<T>()` (`crates/larp-gpu/src/rt.rs`), lock-free `made_ready` descriptor fast path (`crates/larp-gpu/src/descriptor/host.rs`), hoisted `list_ctx`, zero-copy standing-table fast path, `byte_views` per-list cache, `VertexView`/`IndexView` dirty skip, `CAST_USE_DIRTY` fast skip, and `root_uav` `Memo` lookup (`crates/larp-gpu/src/draw.rs`), cold-outlined `cardzones::times()` / `tablefill::add()` (`crates/larp-gpu/src/{cardzones.rs,tablefill.rs}`), and atomic `AtomicPair` + same-tick dual-camera latch sharing + dedicated `HWND_MESSAGE` raw-input mouse thread (`LARP_MOUSE_RAW_THREAD`, `crates/larp-hle/src/{mousehook.rs,modules/gameinput/mouse.rs}`).
 
+46. larpcity/larp (`de4ae5b` PR #4927, `443a1fa` PR #5011) and MiniXS community (`CaullenOmdahl` Issue #607)
+    - License: GPL-3.0-or-later
+    - Repositories:
+      * https://github.com/larpcity/larp
+    - Contributions (`v2.1.3-rc.1` zero-shader-cache CPU topology, overlay & safety batch):
+      * `larpcity/larp@de4ae5b` (#4927): Guard unbound `CONSOLE_PREBUILD` null function-pointer fallback with null-safe `write_info` and fix empty-buffer `packed_indices_len` sizing (`crates/larp-gpu/src/bvh.rs`).
+      * `larpcity/larp@443a1fa` (#5011): Exempt `LARP_INPUT_SCRIPT` (plus runtime-only core/input flags) from `warm-manifest-v1.bin` identity (`crates/larp-gpu/src/pipeline/manifest.rs`, `docs/environment-variables.md`).
+      * `CaullenOmdahl` (Issue #607): Multi-CCD symmetric L3 affinity fix (`LARP_CORES=fast|ccd0`) and overflow-core (`LARP_CORES_BG`) background worker offload for Intel hybrid E-cores and secondary Ryzen CCDs (`crates/larp-hle/src/modules/{placement.rs,dstorage.rs}`, `crates/larp-gpu/src/{thread_hooks.rs,pipeline/make.rs,pipeline/blobs.rs,cacheprune.rs}`).
+
 Third-Party Code Included in Source Tree
 ----------------------------------------
 

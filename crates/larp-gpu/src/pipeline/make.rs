@@ -2758,7 +2758,12 @@ fn workers() -> bool {
             if let Some(stack) = worker_stack() {
                 builder = builder.stack_size(stack);
             }
-            let spawned = builder.spawn(move || worker_loop(i, in_world_cap));
+            let spawned = builder.spawn(move || {
+                if !temporary {
+                    crate::thread_hooks::background_thread();
+                }
+                worker_loop(i, in_world_cap);
+            });
             if let Err(e) = spawned {
                 tracing::warn!(error = %e, "host pipeline workers: one not started");
             } else {

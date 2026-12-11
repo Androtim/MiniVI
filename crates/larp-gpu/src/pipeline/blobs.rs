@@ -978,6 +978,7 @@ fn catalog_writer() -> Option<&'static CatalogWriter> {
             }
             let (sender, jobs) = std::sync::mpsc::sync_channel::<()>(1);
             let spawned = std::thread::Builder::new().name("larp-pipeline-catalog".into()).spawn(move || {
+                crate::thread_hooks::background_thread();
                 // SAFETY: a plain call on our own thread.
                 unsafe {
                     use windows::Win32::System::Threading::*;
@@ -1023,6 +1024,7 @@ fn writers() -> Option<&'static [Writer]> {
                 let spawned = std::thread::Builder::new()
                     .name(format!("larp-pipeline-blobs-{idx}"))
                     .spawn(move || {
+                        crate::thread_hooks::background_thread();
                         // Below the title's threads and ours that it waits for.
                         // SAFETY: a plain call on our own thread.
                         unsafe {

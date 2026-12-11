@@ -172,35 +172,125 @@ fn classed_cores() -> Result<Vec<(u8, u64)>, NoCores> {
     Ok(found)
 }
 
-/// The host's better cores, as a mask of their processors: of its cores of
-/// the fastest class, those under the largest third-level cache where the
-/// sizes of those caches differ (a processor with the stacked cache on one
-/// half of its cores), else all of that class. `None` where the host does
-/// not describe its cores or has several processor groups.
-fn better() -> Option<u64> {
+/// Minimum overflow logical processors required before offloading heavy
+/// background runtime workers (pipeline compilers, blob writers, DirectStorage
+/// decompression, cache pruning) away from the title's fast cores.
+const MIN_BACKGROUND_THREADS: u32 = 4;
+
+/// Planned processor affinity masks for the current process.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PlacementPlan {
+    /// Mask for title threads and GPU frame threads (`None` = leave unbound).
+    title: Option<u64>,
+    /// Overflow mask (Intel E-cores or secondary Ryzen CCD) for heavy
+    /// background runtime workers (`None` = leave unbound).
+    background: Option<u64>,
+}
+
+/// Pure topology planner: given `(efficiency_class, core_mask)` pairs, L3
+/// `(cache_size_bytes, cache_mask)` domains, the process's `allowed` mask, the
+/// active `mode`, and whether background worker offload (`offload_bg`) is
+/// enabled, returns the title/frame affinity mask and optional overflow
+/// background mask.
+fn plan_masks(
+    cores: &[(u8, u64)],
+    caches: &[(u64, u64)],
+    allowed: u64,
+    mode: Mode,
+    offload_bg: bool,
+) -> PlacementPlan {
+    if !matches!(mode, Mode::Fast | Mode::Ccd0) || allowed == 0 || cores.is_empty() {
+        return PlacementPlan::default();
+    }
+    let Some(fastest) = cores.iter().map(|core| core.0).max() else {
+        return PlacementPlan::default();
+    };
+    let fast = cores
+        .iter()
+        .filter(|core| core.0 == fastest)
+        .fold(0u64, |all, core| all | core.1);
+    if fast == 0 {
+        return PlacementPlan::default();
+    }
+
+    // Distinct L3 domains that cover at least one fastest-class logical processor.
+    let mut fast_caches: Vec<(u64, u64)> = Vec::new();
+    for &(size, mask) in caches {
+        let overlap = mask & fast;
+        if overlap != 0 && !fast_caches.iter().any(|&(_, existing)| existing == overlap) {
+            fast_caches.push((size, overlap));
+        }
+    }
+
+    let candidate = if fast_caches.is_empty() {
+        fast
+    } else {
+        let largest = fast_caches.iter().map(|c| c.0).max().unwrap_or(0);
+        let top_domains: Vec<u64> = fast_caches
+            .iter()
+            .filter(|c| c.0 == largest)
+            .map(|c| c.1)
+            .collect();
+        if top_domains.len() == 1 {
+            // Single largest L3 domain (single-CCD, asymmetric X3D V-Cache CCD,
+            // or Intel hybrid P-cores sharing one L3).
+            top_domains[0]
+        } else {
+            // Symmetric multi-CCD host (e.g. 5900X/5950X/7900X/7950X/9900X/9950X):
+            // prefer the single L3 domain with the most allowed logical threads
+            // (tie-breaking to lowest logical index = CCD0).
+            let best_domain = top_domains
+                .iter()
+                .copied()
+                .filter(|&m| (m & allowed) != 0)
+                .max_by(|&a, &b| {
+                    let ca = (a & allowed).count_ones();
+                    let cb = (b & allowed).count_ones();
+                    ca.cmp(&cb)
+                        .then_with(|| (b & allowed).trailing_zeros().cmp(&(a & allowed).trailing_zeros()))
+                });
+            match best_domain {
+                Some(domain)
+                    if mode == Mode::Ccd0
+                        || (domain & allowed).count_ones() >= CONSOLE_PROCESSORS as u32 =>
+                {
+                    domain
+                }
+                _ => top_domains.iter().fold(0u64, |all, &m| all | m),
+            }
+        }
+    };
+
+    let wanted = candidate & allowed;
+    if wanted == 0 || wanted == allowed {
+        return PlacementPlan::default();
+    }
+    let overflow = allowed & !wanted;
+    let background = (offload_bg && overflow.count_ones() >= MIN_BACKGROUND_THREADS).then_some(overflow);
+    PlacementPlan {
+        title: Some(wanted),
+        background,
+    }
+}
+
+/// The host's level-3 cache domains in processor group 0: `(size_bytes, mask)`.
+fn l3_caches() -> Vec<(u64, u64)> {
     /// A cache's entry: its level at 8, its size at 12, its processors'
     /// mask at 40 and their group at 48.
     const ENTRY: usize = 56;
-    let cores = classed_cores().ok()?;
-    let fastest = cores.iter().map(|core| core.0).max()?;
-    let fast = cores.iter().filter(|core| core.0 == fastest).fold(0, |all, core| all | core.1);
-    // (size, the processors under it) of each third-level cache over them.
-    let caches: Vec<(u64, u64)> = described(CACHE)
+    described(CACHE)
         .unwrap_or_default()
         .iter()
         .filter(|entry| entry.len() >= ENTRY && entry[8] == 3 && word(entry, 48, 2) == 0)
         .map(|entry| (word(entry, 12, 4), word(entry, 40, 8)))
-        .filter(|cache| cache.1 & fast != 0)
-        .collect();
-    let largest = caches.iter().map(|cache| cache.0).max();
-    let under = caches.iter().filter(|cache| Some(cache.0) == largest).fold(0, |all, cache| all | cache.1);
-    Some(if under & fast != 0 { under & fast } else { fast })
+        .collect()
 }
 
 /// What `LARP_CORES` asks for (the module's text).
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Fast,
+    Ccd0,
     Title,
     Free,
 }
@@ -210,11 +300,14 @@ fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
         let mode = match std::env::var("LARP_CORES").as_deref().map(str::trim) {
+            Ok("ccd0") | Ok("CCD0") => Mode::Ccd0,
             Ok("title") => Mode::Title,
             Ok("free") => Mode::Free,
             Ok("fast") | Err(_) => Mode::Fast,
             Ok(other) => {
-                tracing::warn!("thread placement: LARP_CORES={other} is none of fast, title and free; fast is used");
+                tracing::warn!(
+                    "thread placement: LARP_CORES={other} is none of fast, ccd0, title and free; fast is used"
+                );
                 Mode::Fast
             }
         };
@@ -225,74 +318,113 @@ fn mode() -> Mode {
     })
 }
 
-/// Reads the mode and, in [`Mode::Fast`], which processors threads are
-/// bound to, and has the layer's frame threads bound as they start. Called
-/// once, before any title code runs.
+/// Whether heavy background runtime workers offload onto overflow cores
+/// (Intel E-cores / secondary Ryzen CCD) when available (`LARP_CORES_BG`,
+/// default on unless `0`/`off`/`false`/`no`).
+fn offload_background_wanted() -> bool {
+    std::env::var("LARP_CORES_BG").map_or(true, |v| {
+        !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
+/// Reads the mode and, in [`Mode::Fast`] / [`Mode::Ccd0`], which processors
+/// title/frame and background threads are bound to, and registers the GPU
+/// layer callbacks. Called once, before any title code runs.
 pub fn start() {
-    if bound_to().is_some() {
+    let plan = placement_plan();
+    if plan.title.is_some() {
         larp_gpu::on_frame_thread(frame_thread);
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(report);
     }
+    if plan.background.is_some() {
+        larp_gpu::on_background_thread(background_thread);
+    }
+}
+
+fn placement_plan() -> PlacementPlan {
+    static PLAN: OnceLock<PlacementPlan> = OnceLock::new();
+    *PLAN.get_or_init(|| {
+        let m = mode();
+        if matches!(m, Mode::Fast | Mode::Ccd0) {
+            chosen(m)
+        } else {
+            PlacementPlan::default()
+        }
+    })
 }
 
 /// The processors the title's threads and the layer's frame threads are
-/// bound to (the module's text): in [`Mode::Fast`] the host's better cores
+/// bound to: in [`Mode::Fast`] / [`Mode::Ccd0`] the host's better cores
 /// within the process's processors, where they are fewer than those;
 /// otherwise none, and nothing is bound.
 fn bound_to() -> Option<usize> {
-    static BOUND: OnceLock<Option<usize>> = OnceLock::new();
-    *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
+    placement_plan().title.map(|m| m as usize)
 }
 
-fn chosen() -> Option<usize> {
+/// The overflow processors (E-cores / secondary CCD) that heavy background
+/// runtime workers are bound to, if available and enabled (`LARP_CORES_BG`).
+fn background_bound_to() -> Option<usize> {
+    placement_plan().background.map(|m| m as usize)
+}
+
+fn chosen(m: Mode) -> PlacementPlan {
     let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
     let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
     let (mut allowed, mut system) = (0usize, 0usize);
     if get(process, &mut allowed, &mut system) == 0 {
         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
-        return None;
+        return PlacementPlan::default();
     }
-    let Some(better) = better() else {
+    let Ok(cores) = classed_cores() else {
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
-        return None;
+        return PlacementPlan::default();
     };
-    // (Inside what the process was started with.)
-    let wanted = better & allowed as u64;
-    if wanted == 0 || wanted == allowed as u64 {
+    let caches = l3_caches();
+    let plan = plan_masks(&cores, &caches, allowed as u64, m, offload_background_wanted());
+    let Some(wanted) = plan.title else {
         tracing::info!(
             processors = listed(allowed as u64),
             "thread placement: the host's cores are all alike to the process; nothing is bound"
         );
-        return None;
+        return PlacementPlan::default();
+    };
+    match plan.background {
+        Some(bg) => tracing::info!(
+            bound = listed(wanted),
+            background = listed(bg),
+            free = listed(allowed as u64),
+            "thread placement: title & GPU frame threads bound to fast/single-CCD cores; \
+             background workers (in-play pipeline compiles, blob writers, DirectStorage decompression, \
+             cache pruning) offloaded to overflow cores (LARP_CORES_BG=0 disables offload)"
+        ),
+        None => tracing::info!(
+            bound = listed(wanted),
+            free = listed(allowed as u64),
+            "thread placement: the title's threads and the layer's frame threads are bound to the host's better cores \
+             as each starts; every other thread runs on all of the process's processors"
+        ),
     }
-    tracing::info!(
-        bound = listed(wanted),
-        free = listed(allowed as u64),
-        "thread placement: the title's threads and the layer's frame threads are bound to the host's better cores \
-         as each starts; every other thread (pipeline compiles, the layer's writers, storage and XMA, the host \
-         libraries' threads) runs on all of the process's processors"
-    );
-    Some(wanted as usize)
+    plan
 }
 
 /// Whose a bound thread is.
 #[derive(Clone, Copy)]
 enum Side {
-    Title,
-    Layer,
+    Title = 0,
+    Layer = 1,
+    Background = 2,
 }
 
-/// Threads bound so far: the title's, the layer's frame threads; and binds
-/// the host refused.
-static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Threads bound so far: title, layer frame, background workers; and binds refused.
+static BOUND_THREADS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// Binds `thread` to [`bound_to`]'s processors, if any.
-fn bind(thread: *mut c_void, side: Side) {
-    let Some(mask) = bound_to() else { return };
+/// Binds `thread` to `mask`, if any.
+fn bind_mask(thread: *mut c_void, mask: Option<usize>, side: Side) {
+    let Some(mask) = mask else { return };
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
     if set(thread, mask) == 0 {
-        if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
+        if BOUND_THREADS[3].fetch_add(1, Relaxed) == 0 {
             tracing::warn!(
                 error = %std::io::Error::last_os_error(),
                 "thread placement: the host refused to bind a thread; it runs on all of the process's processors"
@@ -301,6 +433,18 @@ fn bind(thread: *mut c_void, side: Side) {
         return;
     }
     BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
+}
+
+/// Binds `thread` to [`bound_to`]'s processors, if any.
+fn bind(thread: *mut c_void, side: Side) {
+    bind_mask(thread, bound_to(), side);
+}
+
+/// Binds the calling heavy background worker thread (in-play pipeline compiler,
+/// blob writer, cache pruner, DirectStorage decompression worker) onto the
+/// overflow cores (Intel E-cores or secondary Ryzen CCD), when present.
+pub fn background_thread() {
+    bind_mask(current_thread(), background_bound_to(), Side::Background);
 }
 
 fn current_thread() -> *mut c_void {
@@ -397,19 +541,19 @@ fn frame_thread() {
 /// The report's line, when threads were bound since the last one.
 #[cfg(feature = "diagnostics")]
 fn report() {
-    static SAID: Mutex<[u64; 3]> = Mutex::new([0; 3]);
-    let now: [u64; 3] = std::array::from_fn(|i| BOUND_THREADS[i].load(Relaxed));
+    static SAID: Mutex<[u64; 4]> = Mutex::new([0; 4]);
+    let now: [u64; 4] = std::array::from_fn(|i| BOUND_THREADS[i].load(Relaxed));
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if *said == now {
         return;
     }
     *said = now;
     tracing::debug!(
-        "thread placement: bound to the better cores so far: {} title threads, {} of the layer's frame threads; \
-         {} binds refused",
+        "thread placement: bound so far: {} title threads, {} frame threads, {} background workers; {} binds refused",
         now[0],
         now[1],
-        now[2]
+        now[2],
+        now[3]
     );
 }
 
@@ -656,5 +800,87 @@ mod ftz_daz_tests {
             assert_eq!(seen[1], 0, "denormal was not flushed");
         }
         close(thread);
+    }
+
+    #[test]
+    fn topology_plan_handles_single_ccd_dual_ccd_x3d_and_intel_hybrid() {
+        const MB32: u64 = 32 << 20;
+        const MB96: u64 = 96 << 20;
+
+        // 1. Single-CCD 8c/16t (e.g. 5800X3D / 7800X3D / 9800X3D): no-op.
+        let single_cores: Vec<(u8, u64)> = (0..8).map(|i| (0, 0b11u64 << (i * 2))).collect();
+        let single_caches = [(MB96, 0xFFFFu64)];
+        assert_eq!(
+            plan_masks(&single_cores, &single_caches, 0xFFFF, Mode::Fast, true),
+            PlacementPlan::default()
+        );
+
+        // 2. Asymmetric dual-CCD 16c/32t (7950X3D / 9950X3D): V-Cache CCD0 + CCD1 background offload.
+        let dual16_cores: Vec<(u8, u64)> = (0..16).map(|i| (0, 0b11u64 << (i * 2))).collect();
+        let x3d_caches = [(MB96, 0x0000_FFFFu64), (MB32, 0xFFFF_0000u64)];
+        assert_eq!(
+            plan_masks(&dual16_cores, &x3d_caches, 0xFFFF_FFFF, Mode::Fast, true),
+            PlacementPlan {
+                title: Some(0x0000_FFFF),
+                background: Some(0xFFFF_0000),
+            }
+        );
+
+        // 3. Symmetric dual-CCD 16c/32t (5950X / 7950X / 9950X): CCD0 (16t >= 14) + CCD1 offload.
+        let sym16_caches = [(MB32, 0x0000_FFFFu64), (MB32, 0xFFFF_0000u64)];
+        assert_eq!(
+            plan_masks(&dual16_cores, &sym16_caches, 0xFFFF_FFFF, Mode::Fast, true),
+            PlacementPlan {
+                title: Some(0x0000_FFFF),
+                background: Some(0xFFFF_0000),
+            }
+        );
+        // With LARP_CORES_BG=0: title still pinned to CCD0, background left unbound.
+        assert_eq!(
+            plan_masks(&dual16_cores, &sym16_caches, 0xFFFF_FFFF, Mode::Fast, false),
+            PlacementPlan {
+                title: Some(0x0000_FFFF),
+                background: None,
+            }
+        );
+
+        // 4. Symmetric dual-CCD 12c/24t (5900X / 7900X / 9900X):
+        // `fast` keeps unbound (CCD0 is 12t < 14), `ccd0` forces CCD0 + CCD1 offload.
+        let dual12_cores: Vec<(u8, u64)> = (0..12).map(|i| (0, 0b11u64 << (i * 2))).collect();
+        let sym12_caches = [(MB32, 0x0000_0FFFu64), (MB32, 0x00FF_F000u64)];
+        assert_eq!(
+            plan_masks(&dual12_cores, &sym12_caches, 0x00FF_FFFF, Mode::Fast, true),
+            PlacementPlan::default()
+        );
+        assert_eq!(
+            plan_masks(&dual12_cores, &sym12_caches, 0x00FF_FFFF, Mode::Ccd0, true),
+            PlacementPlan {
+                title: Some(0x0000_0FFF),
+                background: Some(0x00FF_F000),
+            }
+        );
+
+        // 5. Intel hybrid 8P(16t) + 16E(16t) (14900K): P-cores for title/frame, 16 E-cores for background.
+        let mut intel_cores: Vec<(u8, u64)> = (0..8).map(|i| (1, 0b11u64 << (i * 2))).collect();
+        intel_cores.extend((16..32).map(|t| (0, 1u64 << t)));
+        let intel_caches = [(36 << 20, 0xFFFF_FFFFu64)];
+        assert_eq!(
+            plan_masks(&intel_cores, &intel_caches, 0xFFFF_FFFF, Mode::Fast, true),
+            PlacementPlan {
+                title: Some(0x0000_FFFF),
+                background: Some(0xFFFF_0000),
+            }
+        );
+
+        // 6. Small Intel hybrid 6P(12t) + 2E(2t): P-cores bound, but 2E < MIN_BACKGROUND_THREADS so no bg offload.
+        let mut small_hybrid: Vec<(u8, u64)> = (0..6).map(|i| (1, 0b11u64 << (i * 2))).collect();
+        small_hybrid.extend((12..14).map(|t| (0, 1u64 << t)));
+        assert_eq!(
+            plan_masks(&small_hybrid, &[(24 << 20, 0x3FFF)], 0x3FFF, Mode::Fast, true),
+            PlacementPlan {
+                title: Some(0x0FFF),
+                background: None,
+            }
+        );
     }
 }
