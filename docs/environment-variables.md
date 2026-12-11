@@ -64,7 +64,8 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_AMBIENT_ALPHA` | `0`, `off`, `on`, `<multiple>` | `1.0` when RT is inactive | Bounds translucent/alpha 32x16x64 radiance volume (`0` / `off` disables; `VICTORY_AMBIENT_ALPHA` maps here). |
 | `LARP_RAYMISS_SKIP` | `0`, `1` | `1` | Skips opaque/alpha `CS_RayMiss` dispatches when RT and specular fallback are both off (`VICTORY_RAYMISS_SKIP` maps here). |
 | `LARP_HDR_MAX_NITS` | `200..10000` | EDID | Overrides display peak luminance reported to the title in HDR10 mode. |
-| `LARP_HDR_PAPER_WHITE` | `80..500` | `150` | SDR HUD / UI brightness in nits when `LARP_HDR=1`. |
+| `LARP_HDR_PAPER_WHITE` | `80..500` | the game's slider | SDR HUD / UI brightness in nits when `LARP_HDR=1`. Unset, it follows the game's own *paper white brightness* slider (`hdrIntensity`): about 52 nits at 0, 300 at 50 (default), 548 at 100. |
+| `LARP_HDR_OVERLAY_NITS` | `80..1000` | 2× the HUD's paper white (600 at slider 50), at most the display's peak | White of MiniXS's own panels (`F1`/`F10` menu, `F3` performance panel) in nits when `LARP_HDR=1`. |
 | `LARP_MFG_UNLOCKER` | `0`, `1` | `0` | Loads `winmm.dll` from `mfg\` before D3D12/NGX init to unlock DLSS Frame Gen on RTX 30-series GPUs. |
 | `LARP_MFG_UNLOCKER_DLL` | `<path>` | unset | Explicit path to MFGUnlocker `winmm.dll`. |
 | `LARP_CVV` | `0`, `1`, `off`, `on` | `0` (`off`) | Opt-in NVIDIA NVAPI CPU-Visible VRAM (CVV) for NVIDIA GPUs with Resizable BAR / expanded BAR1 (> 256 MiB) when D3D12 `GPU_UPLOAD` is unavailable (e.g. RTX 20 Turing or Windows 10 / pre-24H2 RTX 30/40/50; also toggleable in `F1` / `F10` -> `nvapi_cvv`, applies on next start). |

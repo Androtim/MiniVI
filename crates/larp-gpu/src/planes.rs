@@ -34,6 +34,8 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 const SOURCE: &str = r#"
 Texture2D<float4> plane : register(t0);
+// What the back buffer held under the plane (`flags & 2` only).
+Texture2D<float4> under : register(t1);
 SamplerState stretch : register(s0);
 cbuffer Params : register(b0) {
     float exposure_mul;
@@ -63,7 +65,11 @@ float3 linear_to_pq(float3 nits) {
 }
 float4 texel(Corner c) : SV_Target {
     float4 col = plane.Sample(stretch, c.uv);
-    // flags & 2: SDR UI plane over HDR10 PQ back buffer (un-premultiply before sRGB->PQ, then re-premultiply)
+    // flags & 2: SDR UI plane over the HDR10 PQ back buffer, blended here
+    // over a copy of the back buffer, not by the output merger: PQ is far
+    // from the gamma the title's alphas were made for, so blending PQ codes
+    // crushes anything translucent (a 50% black panel over a 300 nit scene
+    // came out at ~12 nits; SDR gives ~66). The plane is premultiplied.
     if ((flags & 2u) != 0u) {
         float alpha = saturate(col.a);
         float3 straight = col.rgb / max(alpha, 1e-4);
@@ -73,9 +79,31 @@ float4 texel(Corner c) : SV_Target {
             0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b,
             0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b
         );
-        col.rgb = linear_to_pq(lin2020 * paper_white_nits) * alpha;
-        col.a = alpha;
-        return col;
+        // flags & 4: no copy of the back buffer could be made; fall back to
+        // premultiplied PQ for the output merger's blend.
+        if ((flags & 4u) != 0u) {
+            return float4(linear_to_pq(lin2020 * paper_white_nits) * alpha, alpha);
+        }
+        // Blended in gamma space relative to paper white, as the title's SDR
+        // output blends its interface over its scene: the scene to BT.709
+        // over paper white, gamma 2.2 encoded (sign kept for wide gamut,
+        // above 1 for highlights), blended with the premultiplied plane, and
+        // back.
+        float4 scene = under.Load(int3(int2(c.at.xy), 0));
+        float3 s2020 = pq_to_linear(scene.rgb) / paper_white_nits;
+        float3 s709 = float3(
+            1.6604910 * s2020.r - 0.5876411 * s2020.g - 0.0728499 * s2020.b,
+           -0.1245505 * s2020.r + 1.1328999 * s2020.g - 0.0083494 * s2020.b,
+           -0.0181508 * s2020.r - 0.1005789 * s2020.g + 1.1187297 * s2020.b
+        );
+        float3 g = saturate(col.rgb) + sign(s709) * pow(abs(s709), 1.0 / 2.2) * (1.0 - alpha);
+        float3 b709 = sign(g) * pow(abs(g), 2.2);
+        float3 b2020 = float3(
+            0.6274039 * b709.r + 0.3292830 * b709.g + 0.0433131 * b709.b,
+            0.0690973 * b709.r + 0.9195404 * b709.g + 0.0113623 * b709.b,
+            0.0163914 * b709.r + 0.0880133 * b709.g + 0.8955953 * b709.b
+        );
+        return float4(linear_to_pq(max(b2020, 0.0) * paper_white_nits), alpha + scene.a * (1.0 - alpha));
     }
     if (exposure_mul != 1.0) {
         if ((flags & 1u) != 0u) {
@@ -135,6 +163,70 @@ struct Pass {
     next: AtomicU32,
     root: ID3D12RootSignature,
     made: Mutex<Vec<(i32, bool, Option<ID3D12PipelineState>)>>,
+    /// The copy of the back buffer an HDR interface plane is blended over
+    /// in the shader ([`Under`]).
+    under: Mutex<Under>,
+}
+
+/// A copy of the back buffer under an HDR interface plane, of the back
+/// buffer's size and format, at rest in `PIXEL_SHADER_RESOURCE`. The one
+/// it replaced (another size or format) is kept one replacement longer:
+/// presents sent ahead may still read it, and a swap chain resize settles
+/// them before the size changes again.
+#[derive(Default)]
+struct Under {
+    now: Option<(ID3D12Resource, [u32; 2], i32)>,
+    retired: Option<ID3D12Resource>,
+}
+
+impl Under {
+    fn get(&mut self, device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
+        if let Some((texture, at, of)) = &self.now
+            && (*at, *of) == (size, format.0)
+        {
+            return Some(texture.clone());
+        }
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: plain resource creation from live descriptions.
+        let result = unsafe {
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: u64::from(size[0]),
+                    Height: size[1],
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: format,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Flags: D3D12_RESOURCE_FLAG_NONE,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                None,
+                &mut made,
+            )
+        };
+        let made = match result.ok().and(made) {
+            Some(made) => made,
+            None => {
+                static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !ONCE.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        width = size[0],
+                        height = size[1],
+                        format = format.0,
+                        "present planes: no copy of the back buffer to blend the HDR interface over; it is blended in PQ (said once)"
+                    );
+                }
+                return None;
+            }
+        };
+        self.retired = self.now.take().map(|(texture, _, _)| texture);
+        self.now = Some((made.clone(), size, format.0));
+        Some(made)
+    }
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -159,7 +251,7 @@ impl Pass {
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         let range = D3D12_DESCRIPTOR_RANGE {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-            NumDescriptors: 1,
+            NumDescriptors: 2,
             BaseShaderRegister: 0,
             RegisterSpace: 0,
             OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
@@ -226,6 +318,7 @@ impl Pass {
                 next: AtomicU32::new(0),
                 root,
                 made: Mutex::default(),
+                under: Mutex::default(),
             })
         }
     }
@@ -417,8 +510,18 @@ pub(crate) fn record(
     blend: bool,
 ) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
-    let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
-    let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
+    let hdr = crate::hdr::hdr_active();
+    // An interface plane over an HDR10 back buffer is blended in the shader,
+    // in gamma space relative to paper white, over a copy of what the back
+    // buffer holds; the output merger only writes the result.
+    let under = if hdr && blend {
+        pass.under.lock().unwrap_or_else(|e| e.into_inner()).get(&host.device, size, format)
+    } else {
+        None
+    };
+    let Some(pipeline) = pass.pipeline(&host.device, format, blend && under.is_none()) else { return false };
+    // Two views a draw: the plane (t0) and what is under it (t1).
+    let slot = (pass.next.fetch_add(1, Ordering::Relaxed) % (VIEWS / 2)) * 2;
     let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: viewed,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -435,15 +538,29 @@ pub(crate) fn record(
     unsafe {
         host.device.CreateShaderResourceView(plane, Some(&view), cpu);
         crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
+        let below = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + pass.step as usize };
+        let below_view = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: format, ..view };
+        host.device.CreateShaderResourceView(under.as_ref(), Some(&below_view), below);
+        crate::shows::wrote(below, under.as_ref(), "as a pass's view of what is under a plane");
+        if let Some(under) = &under {
+            list.ResourceBarrier(&[
+                crate::host::transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                crate::host::transition(under, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+            ]);
+            list.CopyResource(under, back);
+            list.ResourceBarrier(&[
+                crate::host::transition(back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                crate::host::transition(under, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+            ]);
+        }
         list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         list.SetGraphicsRootSignature(&pass.root);
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
-        let hdr = crate::hdr::hdr_active();
         let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
         let paper_white = crate::hdr::paper_white();
         let flags: u32 = if hdr && blend {
-            2
+            if under.is_some() { 2 } else { 2 | 4 }
         } else if hdr {
             1
         } else {

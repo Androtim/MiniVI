@@ -957,7 +957,11 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         let rtv = host.rtv(0, Some(back), None);
         let linear = u32::from(format == DXGI_FORMAT_R16G16B16A16_FLOAT);
         let pq = u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active());
-        let words = [at.0, at.1, pitch, linear, size.0.max(1), size.1.max(1), pq, crate::hdr::paper_white().to_bits()];
+        let white = crate::hdr::overlay_white();
+        if pq != 0 {
+            crate::hdr::log_overlay_white(white);
+        }
+        let words = [at.0, at.1, pitch, linear, size.0.max(1), size.1.max(1), pq, white.to_bits()];
         let rect = RECT {
             left: at.0 as i32,
             top: at.1 as i32,
@@ -1169,8 +1173,22 @@ mod copy {
             };
             Some((squeeze(picture, fx, fy), inset))
         };
+        // An HDR10 back buffer holds PQ codes: a panel's display values
+        // copied in as they are come out far too dark (or blinding). The
+        // blend pass converts them (sRGB to PQ at paper white), so every
+        // panel goes through it there, an opaque one with alpha 255.
+        let hdr10 = format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active();
         if let Some((number, picture, inset)) = picture(place, d.number, (width, height), (fx, fy), !can_blend, draw) {
-            if let Some(rgba) = picture.rgba.as_ref().filter(|_| can_blend) {
+            let opaque;
+            let rgba = match picture.rgba.as_ref() {
+                Some(rgba) => Some(rgba),
+                None if hdr10 => {
+                    opaque = picture.pixels.iter().map(|&[r, g, b]| [r, g, b, 255]).collect::<Vec<_>>();
+                    Some(&opaque)
+                }
+                None => None,
+            };
+            if let Some(rgba) = rgba.filter(|_| can_blend) {
                 let pitch = u64::from(picture.width) * 4;
                 let need = pitch * u64::from(picture.height);
                 let slot = d.take_slot(host, need)?;
@@ -1188,9 +1206,9 @@ mod copy {
                 };
                 d.buffer = Some((slot, footprint));
                 d.number = number;
-                d.inset = 0;
+                d.inset = if picture.rgba.is_some() { 0 } else { inset };
                 d.blend = true;
-                return blended(host, list, back, format, width, height, d);
+                return blended(host, list, back, format, width, height, d, place);
             }
             d.blend = false;
             let pitch = (picture.width as u64 * texel.bytes() as u64)
@@ -1214,7 +1232,7 @@ mod copy {
             d.inset = inset;
         }
         if d.blend {
-            return blended(host, list, back, format, width, height, d);
+            return blended(host, list, back, format, width, height, d, place);
         }
         let (slot, footprint) = d.buffer.as_ref()?;
         let buffer = &slot.resource;
@@ -1247,7 +1265,9 @@ mod copy {
         Some(Held(Arc::clone(slot)))
     }
 
-    /// The painted picture in `d`, blended over the middle of the output.
+    /// The picture in `d` blended over the output at `place`: a painted one
+    /// (inset 0) in the middle, a panel on an HDR10 output where it goes.
+    #[allow(clippy::too_many_arguments)]
     fn blended(
         host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
@@ -1256,13 +1276,19 @@ mod copy {
         width: u32,
         height: u32,
         d: &Drawn,
+        place: Place,
     ) -> Option<Held> {
         let (slot, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
-        if f.Width > width || f.Height > height {
+        let inset = d.inset;
+        if f.Width + inset > width || f.Height + inset > height {
             return None;
         }
-        let at = ((width - f.Width) / 2, (height - f.Height) / 2);
+        let at = match place {
+            Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
+            Place::Corner => super::corner().position(width, height, f.Width, f.Height, inset),
+            Place::Top => ((width - f.Width) / 2, inset),
+        };
         super::blend::draw(host, list, back, format, (width, height), &slot.resource, f.RowPitch, at, (f.Width, f.Height))
             .then(|| Held(Arc::clone(slot)))
     }
