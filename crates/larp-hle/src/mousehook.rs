@@ -19,7 +19,7 @@
 //! prologue matches that build's bytes.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
@@ -62,13 +62,56 @@ static AFTER: AtomicUsize = AtomicUsize::new(0);
 /// walking the HUD table on the camera thread.
 static RADIAL_WHEEL_CACHED: AtomicBool = AtomicBool::new(false);
 static RADIAL_WHEEL_CACHED_US: AtomicU64 = AtomicU64::new(0);
+/// Two `i32` mouse counters packed into one `AtomicU64` so `(dx, dy)` are
+/// always accumulated and drained as an indivisible pair without diagonal tearing.
+struct AtomicPair(AtomicU64);
+
+impl AtomicPair {
+    const fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    #[inline]
+    fn pack(dx: i32, dy: i32) -> u64 {
+        u64::from(dx as u32) | (u64::from(dy as u32) << 32)
+    }
+
+    #[inline]
+    fn unpack(bits: u64) -> (i32, i32) {
+        (bits as u32 as i32, (bits >> 32) as u32 as i32)
+    }
+
+    fn add(&self, dx: i32, dy: i32) {
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        let mut cur = self.0.load(Ordering::Relaxed);
+        loop {
+            let (cx, cy) = Self::unpack(cur);
+            let next = Self::pack(cx.wrapping_add(dx), cy.wrapping_add(dy));
+            match self.0.compare_exchange_weak(cur, next, Ordering::Release, Ordering::Relaxed) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn take(&self) -> (i32, i32) {
+        Self::unpack(self.0.swap(0, Ordering::AcqRel))
+    }
+
+    fn clear(&self) {
+        self.0.store(0, Ordering::Relaxed);
+    }
+}
+
 /// Mouse counts not yet given to the camera.
-static CAM_DX: AtomicI32 = AtomicI32::new(0);
-static CAM_DY: AtomicI32 = AtomicI32::new(0);
+static CAM_DELTA: AtomicPair = AtomicPair::new();
 /// When the title last asked for the camera (µs since [`START`]; 0: never).
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
-/// `(block, when, dx, dy)` of the last hand-out, for the second camera.
-static BLEND_LATCH: Mutex<(usize, u64, i32, i32)> = Mutex::new((0, 0, 0, 0));
+/// `(block, when_us, engine_ms, dx, dy)` of the last hand-out, for the second camera
+/// blending during the same engine tick or within [`BLEND_US`].
+static BLEND_LATCH: Mutex<(usize, u64, u32, i32, i32)> = Mutex::new((0, 0, 0, 0, 0));
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 /// `LARP_MOUSE_CAMERA=direct` (or `mouse_camera = direct` in `controls.ini`),
@@ -142,15 +185,31 @@ fn cached_radial_wheel_active() -> bool {
 /// Raw mouse motion (counts), from `WM_INPUT` while the mouse is captured.
 pub fn add_motion(dx: i32, dy: i32) {
     if BASE.load(Ordering::Relaxed) != 0 {
-        CAM_DX.fetch_add(dx, Ordering::Relaxed);
-        CAM_DY.fetch_add(dy, Ordering::Relaxed);
+        CAM_DELTA.add(dx, dy);
     }
 }
 
 /// Drops motion not yet given to the camera (the mouse was let go).
 pub fn clear_motion() {
-    CAM_DX.store(0, Ordering::Relaxed);
-    CAM_DY.store(0, Ordering::Relaxed);
+    CAM_DELTA.clear();
+}
+
+/// Decides whether a secondary camera block should reuse the latched delta from
+/// the same engine tick (or within [`BLEND_US`] if `engine_ms` is unavailable).
+#[inline]
+fn share_latched(
+    last_block: usize,
+    block: usize,
+    last_us: u64,
+    now: u64,
+    last_ms: u32,
+    engine_ms: u32,
+) -> bool {
+    if last_block == 0 || block == last_block {
+        return false;
+    }
+    let dt = now.saturating_sub(last_us);
+    dt < BLEND_US || (engine_ms != 0 && engine_ms == last_ms && dt < 50_000)
 }
 
 /// Whether the mouse turns the camera directly now: the hook is in, the
@@ -165,20 +224,20 @@ pub fn camera_live() -> bool {
 }
 
 /// The motion since the last hand-out; repeated for the second camera that
-/// asks within [`BLEND_US`]. Motion gathered while the camera was not asked
-/// for (menus, the map) is dropped, so the view does not jump afterwards.
-fn take_motion(block: usize) -> (i32, i32) {
+/// asks within the same engine tick (or [`BLEND_US`]). Motion gathered while
+/// the camera was not asked for (menus, the map) is dropped, so the view does
+/// not jump afterwards.
+fn take_motion(block: usize, engine_ms: u32) -> (i32, i32) {
     let now = now_us();
     let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
     let mut latch = BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
-    let (last_block, last_us, last_dx, last_dy) = *latch;
-    if block != last_block && last_block != 0 && now.saturating_sub(last_us) < BLEND_US {
+    let (last_block, last_us, last_ms, last_dx, last_dy) = *latch;
+    if share_latched(last_block, block, last_us, now, last_ms, engine_ms) {
         return (last_dx, last_dy);
     }
-    let dx = CAM_DX.swap(0, Ordering::AcqRel);
-    let dy = CAM_DY.swap(0, Ordering::AcqRel);
+    let (dx, dy) = CAM_DELTA.take();
     let (dx, dy) = if last == 0 || now.saturating_sub(last) >= LIVE_US { (0, 0) } else { (dx, dy) };
-    *latch = (block, now, dx, dy);
+    *latch = (block, now, engine_ms, dx, dy);
     (dx, dy)
 }
 
@@ -209,12 +268,18 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         clear_motion();
         return;
     }
-    let (dx, dy) = take_motion(block as usize);
+    let base = BASE.load(Ordering::Relaxed);
+    // SAFETY: `ENGINE_TIME_MS` lies in the mapped title `.data` when `base != 0`.
+    let now_ms = if base != 0 {
+        unsafe { ((base + ENGINE_TIME_MS) as *const u32).read_unaligned() }
+    } else {
+        0
+    };
+    let (dx, dy) = take_motion(block as usize, now_ms);
     if dx == 0 && dy == 0 {
         return;
     }
     let _ = std::panic::catch_unwind(|| {
-        let base = BASE.load(Ordering::Relaxed);
         let sens = *CAMERA_SENS * mouse::camera_look_sensitivity();
         let invert_y = mouse::look_invert_y();
         // SAFETY: `block` is the live `LookInputBlock` whose callee just
@@ -235,7 +300,6 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             heading_ptr.write_unaligned(if cur_h.is_finite() { cur_h + dh } else { dh });
             pitch_ptr.write_unaligned(if cur_p.is_finite() { cur_p + dp } else { dp });
             // The block's "looked lately" fields, as a stick that moved.
-            let now_ms = ((base + ENGINE_TIME_MS) as *const u32).read_unaligned();
             (block as *mut u8).add(0x8c).cast::<f32>().write_unaligned(1.0);
             (block as *mut u8).add(0x90).cast::<u32>().write_unaligned(now_ms);
             (block as *mut u8).add(0x94).write(1);
@@ -364,5 +428,33 @@ pub unsafe fn install(base: usize) {
             BASE.store(0, Ordering::Release);
             tracing::warn!(error = %e, "mouse camera: hook not placed; the mouse stays on the right stick");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AtomicPair, share_latched};
+
+    #[test]
+    fn atomic_pair_accumulates_and_drains_signed_deltas_without_carry_leak() {
+        let pair = AtomicPair::new();
+        assert_eq!(pair.take(), (0, 0));
+        pair.add(-12, 7);
+        pair.add(-3, -20);
+        pair.add(5, 1);
+        assert_eq!(pair.take(), (-10, -12));
+        assert_eq!(pair.take(), (0, 0));
+        pair.add(42, -99);
+        pair.clear();
+        assert_eq!(pair.take(), (0, 0));
+    }
+
+    #[test]
+    fn share_latched_shares_across_blending_cameras_in_same_engine_tick() {
+        assert!(!share_latched(0x1000, 0x1000, 10_000, 10_500, 500, 500));
+        assert!(share_latched(0x1000, 0x2000, 10_000, 11_000, 0, 0));
+        assert!(share_latched(0x1000, 0x2000, 10_000, 18_000, 500, 500));
+        assert!(!share_latched(0x1000, 0x2000, 10_000, 43_333, 500, 533));
+        assert!(!share_latched(0x1000, 0x2000, 10_000, 70_000, 500, 500));
     }
 }

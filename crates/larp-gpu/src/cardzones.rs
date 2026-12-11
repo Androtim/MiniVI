@@ -113,9 +113,19 @@ pub(crate) const AFTER_UPSCALER: &str = "the title's work behind its upscaler di
 
 /// Whether the card's time is summed by what ran (`LARP_CARD_TIMES`
 /// set and not 0).
+#[inline(always)]
 pub(crate) fn times() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    times_init(&ON)
+}
+
+#[cold]
+#[inline(never)]
+fn times_init(on: &OnceLock<bool>) -> bool {
+    *on.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
 }
 
 /// Whether lists take timestamps at all in this run.

@@ -106,8 +106,10 @@ extern "system" fn fence_wait_detour(
     }
     loop {
         // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
+        // `fence::set()` wakes waiters immediately via `WakeByAddressAll`, so a 25 ms
+        // safety-net timeout (larpcity/larp#5602) eliminates 1 ms OS timer wakeups.
         let woken = unsafe {
-            larp_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, 1)
+            larp_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, 25)
         };
         observed = value.load(Ordering::Acquire);
         if observed == u64::MAX {
