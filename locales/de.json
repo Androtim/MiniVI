@@ -27,6 +27,7 @@
     "look.default.title": "Standard: der Wert, den das Spiel selbst nutzt.",
     "look.default.title_name": "Standard (Spiel)",
     "look.display.borderless": "Vollbild",
+    "look.display.borderless_windowed": "Rahmenloses Fenster",
     "look.display.windowed": "Fenster",
     "look.foot.back": "Zurück",
     "look.foot.new": "Neues Menü",

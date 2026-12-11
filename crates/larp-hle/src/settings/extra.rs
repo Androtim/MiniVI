@@ -181,7 +181,11 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "display_mode",
         store: Store::Menu,
-        values: &[("windowed", "look.display.windowed"), ("borderless", "look.display.borderless")],
+        values: &[
+            ("windowed", "look.display.windowed"),
+            ("borderless-windowed", "look.display.borderless_windowed"),
+            ("borderless", "look.display.borderless"),
+        ],
         first: Some("LARP_DISPLAY_MODE"),
     },
     Start { key: "hdr", store: Store::Menu, values: OFF_ON, first: Some("LARP_HDR") },
@@ -240,12 +244,12 @@ fn startup_menu_index(o: &Start) -> Option<usize> {
     let raw = match o.key {
         "display_mode" => std::env::var("LARP_DISPLAY_MODE")
             .ok()
-            .map(|v| {
-                if v.trim().eq_ignore_ascii_case("fullscreen") {
-                    "borderless".to_owned()
-                } else {
-                    v
+            .map(|v| match v.trim().to_ascii_lowercase().as_str() {
+                "fullscreen" => "borderless".to_owned(),
+                "borderless_windowed" | "windowed-borderless" | "windowed_borderless" => {
+                    "borderless-windowed".to_owned()
                 }
+                _ => v,
             })
             .or_else(|| {
                 std::env::var("VICTORY_FULLSCREEN")
@@ -460,7 +464,12 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     s.sync.record(o.key, value);
     if o.key == "display_mode" {
         // Also at once, as Alt+Enter does.
-        let now = larp_gpu::set_borderless(value == "borderless");
+        let mode = match value {
+            "borderless" => larp_gpu::DisplayMode::Borderless,
+            "borderless-windowed" => larp_gpu::DisplayMode::BorderlessWindowed,
+            _ => larp_gpu::DisplayMode::Windowed,
+        };
+        let now = larp_gpu::set_display_mode(mode);
         println!("settings       menu: display_mode -> {}{}", name(o.values[to].1), if now { "" } else { " at the next start" });
         return;
     }

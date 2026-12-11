@@ -27,6 +27,7 @@
     "look.default.title": "Par défaut : la valeur que le jeu utilise de lui-même.",
     "look.default.title_name": "Par défaut (Jeu)",
     "look.display.borderless": "Plein écran",
+    "look.display.borderless_windowed": "Fenêtre sans bordure",
     "look.display.windowed": "Fenêtre",
     "look.foot.back": "Retour",
     "look.foot.new": "Nouveau menu",

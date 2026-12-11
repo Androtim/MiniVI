@@ -150,8 +150,9 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{
-    WindowMessageHandler, alt_enter, dispatch_presenter_message, on_every_report, on_failure,
-    on_frame_thread, on_presenter_message, on_report, set_borderless,
+    DisplayMode, WindowMessageHandler, alt_enter, dispatch_presenter_message, on_every_report,
+    on_failure, on_frame_thread, on_presenter_message, on_report, set_borderless,
+    set_display_mode,
 };
 pub use thread_hooks::on_background_thread;
 pub use overlay::perf::set_build_label;

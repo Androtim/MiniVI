@@ -966,6 +966,8 @@ pub fn translate_victory_vars(env: &BTreeMap<String, String>) -> BTreeMap<String
         let normalized = match mode.to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" | "borderless" | "borderless-fullscreen"
             | "borderless_fullscreen" => Some("borderless"),
+            "borderless-windowed" | "borderless_windowed" | "windowed-borderless"
+            | "windowed_borderless" => Some("borderless-windowed"),
             "fullscreen" | "exclusive" => Some("fullscreen"),
             "0" | "false" | "no" | "off" | "windowed" => Some("windowed"),
             _ => None,
