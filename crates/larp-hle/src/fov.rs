@@ -15,7 +15,7 @@
 //! has zoomed in (none from [`ZOOM_VERTICAL`] down, a weapon's scope). A
 //! choice never narrows the title's view.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
@@ -47,6 +47,9 @@ const EASE_SECONDS: f32 = 0.15;
 
 /// The horizontal degrees chosen for each view, `f32` bits; 0 the title's.
 static CHOSEN: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+/// Fast-path gate: `false` while all four `CHOSEN` slots are 0 and easing has
+/// settled at `1.0`, so default-FOV sessions pay a single atomic load per viewport.
+static WORK_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 fn slot(view: FovView) -> usize {
     match view {
@@ -60,6 +63,9 @@ fn slot(view: FovView) -> usize {
 /// The option's value for `view` (`crate::settings`); `None` the title's.
 pub fn set(view: FovView, horizontal: Option<f32>) {
     CHOSEN[slot(view)].store(horizontal.map_or(0, f32::to_bits), Ordering::Release);
+    if horizontal.is_some() || CHOSEN.iter().any(|c| c.load(Ordering::Acquire) != 0) {
+        WORK_ACTIVE.store(true, Ordering::Release);
+    }
 }
 
 /// The factor on the tangent of the half angle that makes the title's
@@ -138,11 +144,17 @@ fn adjusted(fov: f32) -> f32 {
     let now = Instant::now();
     let seconds = eased.at.replace(now).map_or(0.0, |was| now.duration_since(was).as_secs_f32());
     let factor = eased.step(view, wanted, seconds);
+    if factor == 1.0 && CHOSEN.iter().all(|c| c.load(Ordering::Acquire) == 0) {
+        WORK_ACTIVE.store(false, Ordering::Release);
+    }
     widened(fov, factor)
 }
 
 /// Before the viewport is made: the camera frame's field of view widened.
 unsafe extern "C" fn making_viewport(regs: *mut Regs) {
+    if !WORK_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
     // SAFETY: `callhook`'s saved registers.
     let frame = unsafe { (*regs).rdx } as usize;
     if frame < 0x1_0000 || (frame >> 47) != 0 {

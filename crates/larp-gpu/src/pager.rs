@@ -304,12 +304,23 @@ pub fn compute_auto_stream_budget_bytes(
     const BASE_FIXED: u128 = 2200 * MIB;
     const RT_OVERHEAD: u128 = 450 * MIB;
     const SAFETY_MARGIN: u128 = 512 * MIB;
-    /// Minimum auto stream-pool floor (`2400 MiB`, matching `larpcity/larp#5690`):
-    /// below ~2200 MiB on 6 GB cards, the title refuses millions of loads/min,
-    /// leaves roads/faces unloaded, and crashes at `+0x2279daa`.
-    const MIN_POOL: u128 = 2400 * MIB;
+    /// Tier-aware minimum auto stream-pool floor:
+    /// - 6 GB cards (`< 6200 MiB` available): `1800 MiB` avoids `+0x2279daa`
+    ///   load starvation while keeping 600 MiB of headroom under the 6 GB DXGI
+    ///   budget so laptops don't spill into shared system RAM.
+    /// - 8 GB+ cards (`>= 6200 MiB` available): `2400 MiB` (`larpcity/larp#5690`)
+    ///   protects high-resolution runs from stream-pool refusal without hurting
+    ///   1080p/1440p budgets.
+    const SMALL_CARD_THRESHOLD: u128 = 6200 * MIB;
+    const MIN_POOL_SMALL: u128 = 1800 * MIB;
+    const MIN_POOL_LARGE: u128 = 2400 * MIB;
     const DEFAULT_PIXELS: u128 = 1920 * 1080;
 
+    let min_pool = if u128::from(available_vram_bytes) < SMALL_CARD_THRESHOLD {
+        MIN_POOL_SMALL
+    } else {
+        MIN_POOL_LARGE
+    };
     let eff_pixels = if pixels == 0 {
         DEFAULT_PIXELS
     } else {
@@ -319,7 +330,7 @@ pub fn compute_auto_stream_budget_bytes(
     let res_overhead = (eff_pixels.saturating_mul(135 * MIB)) / 1_000_000;
     let fixed_total = BASE_FIXED + rt_overhead + res_overhead + SAFETY_MARGIN;
     let headroom = u128::from(available_vram_bytes).saturating_sub(fixed_total);
-    let pool = ((headroom * 72) / 100).max(MIN_POOL);
+    let pool = ((headroom * 72) / 100).max(min_pool);
     (pool.min(u128::from(u64::MAX)) as u64) & !0xFFFF
 }
 
@@ -1590,10 +1601,10 @@ mod tests {
         let px_1440 = 2560 * 1440;
         let px_4k = 3840 * 2160;
 
-        // 6 GB @ 1080p RT-Off (process = 5100 MiB) -> floored at 2400 MiB (prevents +0x2279daa starvation)
+        // 6 GB @ 1080p RT-Off (process = 5100 MiB) -> floored at 1800 MiB (avoids +0x2279daa without 6 GB spill)
         let b_6g = compute_auto_stream_budget_bytes(5100 * MIB, false, px_1080);
         assert_eq!(b_6g & 0xFFFF, 0);
-        assert_eq!(b_6g >> 20, 2400);
+        assert_eq!(b_6g >> 20, 1800);
 
         // 8 GB @ 1080p / 1440p / 4K RT-Off (process = 6678 MiB)
         let b_8g_1080 = compute_auto_stream_budget_bytes(6678 * MIB, false, px_1080);
@@ -1619,9 +1630,9 @@ mod tests {
         assert_eq!(b_16g_4k_rt >> 20, 7573);
         assert!(b_16g_4k_rt >= 6236 * MIB);
 
-        // Unknown pixels (`0`) defaults to 1080p; extreme pressure floors at 2400 MiB; no u64::MAX overflow.
+        // Unknown pixels (`0`) defaults to 1080p; extreme pressure floors at 1800 MiB; no u64::MAX overflow.
         assert_eq!(compute_auto_stream_budget_bytes(6678 * MIB, false, 0), b_8g_1080);
-        assert_eq!(compute_auto_stream_budget_bytes(2000 * MIB, true, px_4k), 2400 * MIB);
+        assert_eq!(compute_auto_stream_budget_bytes(2000 * MIB, true, px_4k), 1800 * MIB);
         let max_b = compute_auto_stream_budget_bytes(u64::MAX, true, px_4k);
         assert!(max_b > 0 && (max_b & 0xFFFF) == 0);
     }

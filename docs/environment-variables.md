@@ -188,6 +188,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_COPY_ENHANCED_BARRIER` | `0`, `1` | auto (`0` on AMD, `1` on NVIDIA/Intel) | Controls whether overlapping copy-queue runs use a single command list with `D3D12_BARRIER_TYPE_GLOBAL` enhanced barriers (`0` falls back to separate `ExecuteCommandLists` submissions per run, avoiding AMD SDMA `0x887A0006` hangs). |
 | `LARP_LAUNCHER_SYNC` | `0`, `1` (`on`/`true`/`yes`) | `1` via `MiniXS play`, `0` via direct `run` | Enables two-way Launcher ↔ `F1`/`F10` settings sync: launcher-passed `LARP_*` env vars and CLI flags seed the initial values shown in `F10` instead of locking those rows read-only, live-safe settings apply immediately, restart-only settings save safely for next launch, and edited keys are written atomically to `f10-sync.json` for the launcher to absorb. Set `0` to restore locked env-var behavior. |
 | `LARP_F10_SYNC_PATH` | `<file path>` | `<data_dir>\f10-sync.json` | Explicit output path for the atomic `f10-sync.json` delta file written when `LARP_LAUNCHER_SYNC=1` and settings are edited in `F1`/`F10`. |
+| `LARP_MOUSE_RAW_THREAD` | `0`, `1` | `1` (on) | Runs a dedicated `HWND_MESSAGE` raw-input thread (`minixs-raw-mouse`, `RIDEV_INPUTSINK`) to sample `WM_INPUT` mouse deltas independently of render-thread frame hiccups and prevent ADS/camera stutter; set `0` to fall back to the game window's message pump. |
 
 ### Weather, Seasons & Progression
 | Variable | Values | Default | Description |

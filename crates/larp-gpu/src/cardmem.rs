@@ -114,10 +114,17 @@ pub(crate) struct Figures {
 }
 
 impl Figures {
-    /// What the layer aims to stay under: the budget less a thirty-second of
-    /// it, at least [`MARGIN_LEAST`].
+    /// What the layer aims to stay under:
+    /// - `< 7 GiB` budget (6 GB cards): budget less `1/32` (at least `160 MiB`,
+    ///   `larpcity/larp#5690`) so tight 6 GB GPUs keep usable target room.
+    /// - `>= 7 GiB` budget (8 GB+ cards): budget less `1/16` (at least `256 MiB`)
+    ///   so 8–12 GB GPUs preserve anti-spill headroom before touching shared RAM.
     pub(crate) fn target(&self) -> u64 {
-        self.budget.saturating_sub((self.budget / 32).max(MARGIN_LEAST))
+        if self.budget < SMALL_BUDGET_THRESHOLD {
+            self.budget.saturating_sub((self.budget / 32).max(MARGIN_LEAST_SMALL))
+        } else {
+            self.budget.saturating_sub((self.budget / 16).max(MARGIN_LEAST))
+        }
     }
 
     /// The free space the streamed textures' heaps are held at while the
@@ -129,9 +136,12 @@ impl Figures {
     }
 }
 
-/// The least margin between the budget and the target (`160 MiB`, matching
-/// `larpcity/larp#5690` so 6 GB cards keep more usable target room).
-const MARGIN_LEAST: u64 = 160 << 20;
+/// Budgets below 7 GiB use the tighter 6 GB target margin (`larpcity/larp#5690`).
+const SMALL_BUDGET_THRESHOLD: u64 = 7 << 30;
+/// The least margin between the budget and the target on `< 7 GiB` cards.
+const MARGIN_LEAST_SMALL: u64 = 160 << 20;
+/// The least margin between the budget and the target on `>= 7 GiB` cards.
+const MARGIN_LEAST: u64 = 256 << 20;
 /// The bounds of [`Figures::reserve`].
 const RESERVE_LEAST: u64 = 256 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
@@ -1013,7 +1023,8 @@ mod tests {
         let f = |budget: u64| Figures { budget, system: budget, used: 0 };
         assert_eq!(f(5226 * MB).target() >> 20, 5226 - 5226 / 32 - 1);
         assert_eq!(f(4096 * MB).target(), (4096 - 160) * MB);
-        assert_eq!(f(16 * GB).target(), (16 * GB) - (512 * MB));
+        assert_eq!(f(8 * GB).target(), (8 * GB) - (512 * MB));
+        assert_eq!(f(16 * GB).target(), (16 * GB) - (1024 * MB));
 
         assert_eq!((0..=3).map(|b| adaptive_drop(0, b)).collect::<Vec<_>>(), [0, 0, 0, 0]);
         assert_eq!((0..=3).map(|b| adaptive_drop(1, b)).collect::<Vec<_>>(), [1, 1, 0, 0]);

@@ -947,6 +947,19 @@ Upstream Foundations & Attributions
       * `iceboerg00/larp-amd@42f2cf5` (issue #741 inspiration): Physical-scancode matching by letter place only (preventing AZERTY `Q` from overlapping cover) plus explicit `Auto`/`QWERTY`/`AZERTY`/`QWERTZ` layout selector and keycap labels (`crates/larp-hle/src/modules/gameinput/mouse.rs`, `crates/larp-hle/src/settings/{extra.rs,look.rs,menu.rs}`).
       * `CaullenOmdahl/Boxon#222` inspiration: Forward `IGameInputDevice::SetRumbleState` trigger motor levels to `SDL_RumbleGamepadTriggers` for Xbox Impulse Triggers (`crates/larp-hle/src/modules/gameinput.rs`, `crates/larp-hle/src/modules/gameinput/sdl.rs`).
 
+45. larpcity/larp (`1c319030`, `0e2680dc`, `c682b660`, `11d75f2a`, PR #2776, #5602) and skuza-oss/vodka (`v0.5.0`–`v0.5.4`: `901ec6ca`, mousehook/raw-mouse thread, `compactable_after_build`, `made_ready` lock-free descriptor fast path, draw/RT CPU optimizations, `SPIN_MARGIN` frame pacing)
+    - License: GPL-3.0-or-later
+    - Repositories:
+      * https://github.com/larpcity/larp
+      * https://github.com/skuza-oss/vodka
+    - Contributions (`v2.1.2-rc.8` zero-shader-cache CPU, VRAM, input & stability batch):
+      * `larpcity/larp@1c319030`: Reusable `UploadSlot` buffer pool, flat packed squeeze taps, identity-axis fast paths, and skip of unused RGB upload when direct alpha blending is active (`crates/larp-gpu/src/overlay.rs`).
+      * `larpcity/larp` PR #2776: Pack descriptor table list words on 4-byte boundaries in scratch chunks via `HostList::scratch_words` / `scratch_span` (`crates/larp-gpu/src/{host.rs,draw.rs}`).
+      * `larpcity/larp@0e2680dc` & `c682b660` (#4409): Tag Streamline `BUFFER_BACKBUFFER` (`53`) picture subrect for aspect-barred displays, scale Streamline kept input retention to `buffers() + 2` with `host::retire`, and suppress repetitive Wine `setDynamicMFGParams failed` log spam (`crates/larp-gpu/src/{slfg.rs,slfg/abi.rs}`).
+      * `larpcity/larp@11d75f2a`: Poll `GetDeviceRemovedReason` in 1-second slices via `wait_card_bounded` across release and diagnostics card waits so a removed GPU never hangs indefinitely (`crates/larp-gpu/src/host.rs`).
+      * `larpcity/larp` #5602 & `skuza-oss/vodka` `v0.5.1`: Raise `fence_wait_detour` `WaitOnAddress` safety-net timeout from `1 ms` to `25 ms` (`apps/larp/src/hooks.rs`) and restore `SPIN_MARGIN` to `1500 us` for capped frame pacing (`crates/larp-gpu/src/frame.rs`).
+      * `skuza-oss/vodka` `v0.5.0`–`v0.5.4` (`901ec6ca` & runtime CPU/VRAM/input ports): Accept `RESULT_WARN_OUT_OF_VRAM` (`39`) in `slDLSSGGetState` (`crates/larp-gpu/src/slfg.rs`), preserve BLAS `compactable_after_build` across in-place updates, single-pass COM-deduped `rt::live()`, and VEH-guarded `rt::read<T>()` (`crates/larp-gpu/src/rt.rs`), lock-free `made_ready` descriptor fast path (`crates/larp-gpu/src/descriptor/host.rs`), hoisted `list_ctx`, zero-copy standing-table fast path, `byte_views` per-list cache, `VertexView`/`IndexView` dirty skip, `CAST_USE_DIRTY` fast skip, and `root_uav` `Memo` lookup (`crates/larp-gpu/src/draw.rs`), cold-outlined `cardzones::times()` / `tablefill::add()` (`crates/larp-gpu/src/{cardzones.rs,tablefill.rs}`), and atomic `AtomicPair` + same-tick dual-camera latch sharing + dedicated `HWND_MESSAGE` raw-input mouse thread (`LARP_MOUSE_RAW_THREAD`, `crates/larp-hle/src/{mousehook.rs,modules/gameinput/mouse.rs}`).
+
 Third-Party Code Included in Source Tree
 ----------------------------------------
 

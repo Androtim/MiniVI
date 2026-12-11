@@ -3856,14 +3856,14 @@ mod tests {
         assert!(parse_drawn_pipeline_limit(Some("lots")).is_err());
     }
 
-    /// The card's memory guard trips at the layer's target, which keeps a
-    /// thirty-second of the budget (at least 160 MiB) free, and fails open when
+    /// The card's memory guard trips at the layer's target (`1/16` margin on `>= 7 GiB`
+    /// budgets, `1/32` min `160 MiB` on `< 7 GiB` budgets), and fails open when
     /// figures are unavailable or report a zero budget.
     #[test]
     fn drawn_vram_guard_trips_at_the_cards_target_and_fails_open_without_figures() {
         let f = crate::cardmem::Figures { budget: 7 << 30, system: 7 << 30, used: 0 };
         let target = f.target();
-        assert_eq!(target, (7u64 << 30) - (7u64 << 30) / 32);
+        assert_eq!(target, (7u64 << 30) - (7u64 << 30) / 16);
         assert!(!drawn_vram_pressure(target - 1, target));
         assert!(drawn_vram_pressure(target, target));
         assert!(drawn_vram_pressure(8 << 30, target));
