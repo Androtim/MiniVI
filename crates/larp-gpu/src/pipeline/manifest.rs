@@ -697,9 +697,10 @@ mod tests {
             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
             "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_CAPTURE", "LARP_CAPTURE_FRAMES", "LARP_CAPTURE_WORLD",
             "LARP_SCREENSHOT_DIR", "LARP_TRACY_FINE", "LARP_TRACY_WAIT", "LARP_DYNAMIC_VRAM",
-            "LARP_WARM_MANIFEST", "larp_log", "PATH", "LARPX", "LARP_SHADER_REPLACE",
-            "LARP_NVIDIA_SHADOW_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "LARP_CAPTUREX",
-            "Larp_Pipeline_Blobs",
+            "LARP_WARM_MANIFEST", "LARP_INPUT_SCRIPT", "LARP_CORES", "LARP_CORES_BG",
+            "LARP_MOUSE_RAW_THREAD", "LARP_INPUT_SCRIPTX", "larp_log", "PATH", "LARPX",
+            "LARP_SHADER_REPLACE", "LARP_NVIDIA_SHADOW_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX",
+            "LARP_CAPTUREX", "Larp_Pipeline_Blobs",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();
@@ -707,6 +708,7 @@ mod tests {
             names,
             [
                 &b"LARP_CAPTUREX"[..],
+                b"LARP_INPUT_SCRIPTX",
                 b"LARP_NVIDIA_SHADOW_REPLACE",
                 b"LARP_PRELOADX",
                 b"LARP_SHADER_REPLACE",
@@ -725,6 +727,10 @@ mod tests {
             ("LARP_TRACY_WAIT", "10"),
             ("LARP_SCREENSHOT_DIR", "D:\\Shots"),
             ("LARP_DYNAMIC_VRAM", "0"),
+            ("LARP_INPUT_SCRIPT", "D:\\Bench\\run1\\script.txt"),
+            ("LARP_CORES", "ccd0"),
+            ("LARP_CORES_BG", "0"),
+            ("LARP_MOUSE_RAW_THREAD", "0"),
         ] {
             let mut recording = base.clone();
             recording

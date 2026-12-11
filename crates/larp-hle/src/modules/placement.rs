@@ -11,18 +11,20 @@
 //!
 //! `LARP_CORES` says what is done:
 //! - `fast`, the default: the threads that run the title are bound to the
-//!   host's better cores ([`better`]), with the layer's threads that do a
-//!   frame's work beside them, and the title's masks are not passed on: the
-//!   host's scheduler spreads those threads over those cores. Every other
-//!   thread runs on all the processors the process was started with, so
-//!   that compiles and writes do not take processors from the title's
-//!   threads while the others idle: the layer's pipeline workers, its
-//!   writers and watchers, the emulated console units (storage, XMA), and
-//!   the host libraries' threads (the host D3D12's, the card driver's, the
-//!   host's thread pool). The process itself is not bound: a thread's mask
-//!   must lie inside its process's. A new thread starts with its process's
-//!   mask, not its creator's (on Windows; Wine's server does the same), so
-//!   each thread is bound by itself, before it runs anything of its own:
+//!   host's better cores ([`plan_masks`]: Intel P-cores, asymmetric X3D V-Cache
+//!   CCD, or CCD0 on symmetric 16-core dual-CCD CPUs with ≥ 14 fast logical
+//!   threads), with the layer's threads that do a frame's work beside them,
+//!   and the title's masks are not passed on: the host's scheduler spreads
+//!   those threads over those cores. When at least 4 overflow logical threads
+//!   remain (Intel E-cores or secondary Ryzen CCD1) and `LARP_CORES_BG` is not
+//!   disabled (`0`/`off`/`false`/`no`), heavy in-play background workers
+//!   (in-play pipeline compilers, blob writers, DirectStorage decompression,
+//!   stale cache pruning) offload onto those overflow cores ([`background_thread`]).
+//!   Menu/preload burst workers and host libraries' threads remain unbound.
+//!   The process itself is not bound: a thread's mask must lie inside its
+//!   process's. A new thread starts with its process's mask, not its creator's
+//!   (on Windows; Wine's server does the same), so each thread is bound by
+//!   itself, before it runs anything of its own:
 //!   - the title's main thread first thing (`spawn_main`'s start, [`title_thread`]);
 //!   - every thread a title image creates: the title's `CreateThread` is
 //!     this module's, which creates it suspended and binds it ([`CreateThread`]);
@@ -40,6 +42,9 @@
 //!   is not a Windows thread: it takes its creator's mask (Linux), which is
 //!   all of the process's processors unless a bound thread created it. A host
 //!   whose cores are all alike to the process binds nothing.
+//! - `ccd0`: like `fast`, but also pins symmetric multi-CCD hosts whose
+//!   single L3 domain has fewer than 14 fast logical threads (e.g. 12-core
+//!   dual-CCD 6c/12t per CCD) to the single best L3 domain.
 //! - `title`: the process is not bound, and a mask of console processors is
 //!   translated: each console processor is one host core, taken in the
 //!   host's order, and the thread may run on every hardware thread of the
@@ -217,8 +222,12 @@ fn plan_masks(
     let mut fast_caches: Vec<(u64, u64)> = Vec::new();
     for &(size, mask) in caches {
         let overlap = mask & fast;
-        if overlap != 0 && !fast_caches.iter().any(|&(_, existing)| existing == overlap) {
-            fast_caches.push((size, overlap));
+        if overlap != 0 {
+            if let Some(existing) = fast_caches.iter_mut().find(|(_, existing)| *existing == overlap) {
+                existing.0 = existing.0.max(size);
+            } else {
+                fast_caches.push((size, overlap));
+            }
         }
     }
 
@@ -299,12 +308,14 @@ enum Mode {
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let mode = match std::env::var("LARP_CORES").as_deref().map(str::trim) {
-            Ok("ccd0") | Ok("CCD0") => Mode::Ccd0,
-            Ok("title") => Mode::Title,
-            Ok("free") => Mode::Free,
-            Ok("fast") | Err(_) => Mode::Fast,
-            Ok(other) => {
+        let raw = std::env::var("LARP_CORES").ok();
+        let mode = match raw.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("ccd0") => Mode::Ccd0,
+            Some("title") => Mode::Title,
+            Some("free") => Mode::Free,
+            Some("fast") | None => Mode::Fast,
+            Some(_) => {
+                let other = raw.as_deref().map(str::trim).unwrap_or("");
                 tracing::warn!(
                     "thread placement: LARP_CORES={other} is none of fast, ccd0, title and free; fast is used"
                 );
@@ -881,6 +892,49 @@ mod ftz_daz_tests {
                 title: Some(0x0FFF),
                 background: None,
             }
+        );
+
+        // 7. Process Lasso / user pre-pinned allowed masks:
+        //    - Asymmetric X3D pre-pinned strictly to CCD1 -> wanted == 0 -> unbound.
+        assert_eq!(
+            plan_masks(&dual16_cores, &x3d_caches, 0xFFFF_0000, Mode::Fast, true),
+            PlacementPlan::default()
+        );
+        //    - Symmetric dual-CCD pre-pinned strictly to CCD1 -> wanted == allowed -> unbound.
+        assert_eq!(
+            plan_masks(&dual16_cores, &sym16_caches, 0xFFFF_0000, Mode::Fast, true),
+            PlacementPlan::default()
+        );
+
+        // 8. Zen 2 multi-CCX (8c/16t split into two 4c/8t CCXs): 8t < 14 -> unbound in Mode::Fast.
+        let zen2_caches = [(16 << 20, 0x00FFu64), (16 << 20, 0xFF00u64)];
+        assert_eq!(
+            plan_masks(&single_cores, &zen2_caches, 0xFFFF, Mode::Fast, true),
+            PlacementPlan::default()
+        );
+
+        // 9. Duplicate L3 entries with larger later size still pick the larger V-Cache CCD.
+        let dup_caches = [
+            (MB32, 0x0000_FFFFu64),
+            (MB96, 0x0000_FFFFu64),
+            (MB32, 0xFFFF_0000u64),
+        ];
+        assert_eq!(
+            plan_masks(&dual16_cores, &dup_caches, 0xFFFF_FFFF, Mode::Fast, true),
+            PlacementPlan {
+                title: Some(0x0000_FFFF),
+                background: Some(0xFFFF_0000),
+            }
+        );
+
+        // 10. Mode::Title and Mode::Free leave plan_masks unbound.
+        assert_eq!(
+            plan_masks(&dual16_cores, &x3d_caches, 0xFFFF_FFFF, Mode::Title, true),
+            PlacementPlan::default()
+        );
+        assert_eq!(
+            plan_masks(&dual16_cores, &x3d_caches, 0xFFFF_FFFF, Mode::Free, true),
+            PlacementPlan::default()
         );
     }
 }
