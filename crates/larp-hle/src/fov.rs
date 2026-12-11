@@ -62,6 +62,9 @@ fn slot(view: FovView) -> usize {
 
 /// The option's value for `view` (`crate::settings`); `None` the title's.
 pub fn set(view: FovView, horizontal: Option<f32>) {
+    // Synchronize with `adjusted()` so disabling `WORK_ACTIVE` can never race
+    // with a live F10 edit and silently drop the new FOV value.
+    let _eased = EASED.lock().unwrap_or_else(PoisonError::into_inner);
     CHOSEN[slot(view)].store(horizontal.map_or(0, f32::to_bits), Ordering::Release);
     if horizontal.is_some() || CHOSEN.iter().any(|c| c.load(Ordering::Acquire) != 0) {
         WORK_ACTIVE.store(true, Ordering::Release);
@@ -145,6 +148,7 @@ fn adjusted(fov: f32) -> f32 {
     let seconds = eased.at.replace(now).map_or(0.0, |was| now.duration_since(was).as_secs_f32());
     let factor = eased.step(view, wanted, seconds);
     if factor == 1.0 && CHOSEN.iter().all(|c| c.load(Ordering::Acquire) == 0) {
+        eased.at = None;
         WORK_ACTIVE.store(false, Ordering::Release);
     }
     widened(fov, factor)

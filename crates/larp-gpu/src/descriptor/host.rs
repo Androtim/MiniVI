@@ -1500,6 +1500,9 @@ impl HostHeap {
         let Some(slot) = self.made.get(index as usize) else {
             return;
         };
+        if let Some(ready) = self.made_ready.get(index as usize) {
+            ready.store(0, std::sync::atomic::Ordering::Release);
+        }
         let key = slot.swap(0, std::sync::atomic::Ordering::Relaxed);
         if key == 0 {
             return;
@@ -2262,7 +2265,7 @@ impl HostHeap {
                     // be shown.) It shows nothing of the registry.
                     (None, _) => {
                         self.made_ready[index as usize].store(0, std::sync::atomic::Ordering::Release);
-                self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
+                        self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
                         crate::texevents::unshown(handle);
                     }
                     (Some(_), Some(m)) => crate::texevents::slot_made(m),

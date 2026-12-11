@@ -2760,10 +2760,13 @@ static RAW_THREAD_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 #[cfg(windows)]
 fn raw_thread_enabled() -> bool {
-    !matches!(
-        std::env::var("LARP_MOUSE_RAW_THREAD").ok().as_deref().map(str::trim),
-        Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
-    )
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_MOUSE_RAW_THREAD").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
+        )
+    })
 }
 
 #[cfg(windows)]
@@ -2788,7 +2791,11 @@ unsafe extern "system" fn raw_mouse_wndproc(
 ) -> isize {
     use windows_sys::Win32::UI::WindowsAndMessaging::{DefWindowProcW, WM_INPUT};
     if msg == WM_INPUT && CAPTURED.load(Ordering::Relaxed) {
-        if let Some((dx, dy)) = os_raw_mouse_delta(lparam) {
+        if MAP_OPEN_HINT.load(Ordering::Relaxed) || crate::settings::is_open() {
+            // Wake the game window thread so `handle_window_message` releases
+            // cursor capture immediately when World Map or F10 opens.
+            os_post_cursor_sync(capture_hwnd());
+        } else if let Some((dx, dy)) = os_raw_mouse_delta(lparam) {
             feed_raw_mouse_delta(dx, dy);
         }
     }
@@ -2813,6 +2820,8 @@ fn start_raw_input_thread() -> bool {
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        let cancel_mu = std::sync::Arc::new(Mutex::new(false));
+        let cancel_bg = cancel_mu.clone();
         let spawned = std::thread::Builder::new()
             .name("minixs-raw-mouse".into())
             .spawn(move || {
@@ -2825,8 +2834,8 @@ fn start_raw_input_thread() -> bool {
                     RAWINPUTDEVICE, RIDEV_INPUTSINK, RegisterRawInputDevices,
                 };
                 use windows_sys::Win32::UI::WindowsAndMessaging::{
-                    CreateWindowExW, DispatchMessageW, GetMessageW, HWND_MESSAGE, MSG,
-                    RegisterClassExW, WNDCLASSEXW,
+                    CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_MESSAGE,
+                    MSG, RegisterClassExW, WNDCLASSEXW,
                 };
                 // SAFETY: raising this lightweight I/O thread avoids mouse jitter under CPU load.
                 unsafe {
@@ -2885,13 +2894,23 @@ fn start_raw_input_thread() -> bool {
                     dwFlags: RIDEV_INPUTSINK,
                     hwndTarget: hwnd,
                 };
-                // SAFETY: registers mouse raw input for this thread's message-only window.
-                if unsafe { RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) } == 0 {
-                    let err = std::io::Error::last_os_error();
-                    let _ = tx.send(Err(format!("RegisterRawInputDevices failed: {err}")));
-                    return;
+                {
+                    let cancelled = cancel_bg.lock().unwrap_or_else(|e| e.into_inner());
+                    if *cancelled {
+                        // SAFETY: destroys the message-only window owned by this thread before exiting.
+                        unsafe { DestroyWindow(hwnd) };
+                        return;
+                    }
+                    // SAFETY: registers mouse raw input for this thread's message-only window.
+                    if unsafe { RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) } == 0 {
+                        let err = std::io::Error::last_os_error();
+                        // SAFETY: destroys the message-only window owned by this thread before exiting.
+                        unsafe { DestroyWindow(hwnd) };
+                        let _ = tx.send(Err(format!("RegisterRawInputDevices failed: {err}")));
+                        return;
+                    }
+                    RAW_THREAD_ACTIVE.store(true, Ordering::Release);
                 }
-                RAW_THREAD_ACTIVE.store(true, Ordering::Release);
                 let _ = tx.send(Ok(()));
                 let mut msg: MSG = unsafe { std::mem::zeroed() };
                 // SAFETY: blocking message loop dedicated solely to our hidden raw-input window.
@@ -2909,9 +2928,15 @@ fn start_raw_input_thread() -> bool {
                     why,
                     "mouse: dedicated raw-input thread unavailable; falling back to game window pump"
                 ),
-                Err(_) => tracing::warn!(
-                    "mouse: dedicated raw-input thread timed out starting; falling back to game window pump"
-                ),
+                Err(_) => {
+                    let mut cancelled = cancel_mu.lock().unwrap_or_else(|e| e.into_inner());
+                    if !RAW_THREAD_ACTIVE.load(Ordering::Acquire) {
+                        *cancelled = true;
+                        tracing::warn!(
+                            "mouse: dedicated raw-input thread timed out starting; falling back to game window pump"
+                        );
+                    }
+                }
             },
             Err(e) => tracing::warn!(
                 error = %e,
@@ -2929,6 +2954,18 @@ fn register_raw_mouse_inner(hwnd: usize, force_retarget: bool) -> bool {
     }
     let _ = load_config();
     if start_raw_input_thread() {
+        // Still track the game window HWND in `RAW_INPUT_HWND` so
+        // `owns_window_focus` filters to the game window and
+        // `register_raw_mouse_if_unset` does not re-enter on every Win32 message.
+        let mut guard = RAW_INPUT_HWND.lock().unwrap_or_else(|e| e.into_inner());
+        let current = *guard;
+        if current == hwnd {
+            return true;
+        }
+        if !needs_raw_input_registration(current, hwnd, force_retarget) {
+            return false;
+        }
+        *guard = hwnd;
         return true;
     }
     let raw_hwnd = hwnd as windows_sys::Win32::Foundation::HWND;
@@ -3862,6 +3899,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let map_open = crate::mapmouse::is_map_active();
     MAP_OPEN_HINT.store(map_open, Ordering::Relaxed);
     LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
+    #[cfg(windows)]
+    if captured && (map_open || crate::settings::is_open()) {
+        os_post_cursor_sync(capture_hwnd());
+    }
     let wheel_open = crate::mousehook::refresh_radial_wheel_cache();
 
     let mb = if captured {

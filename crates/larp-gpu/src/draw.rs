@@ -862,6 +862,7 @@ impl State {
         crate::host::Reuse::reuse(&mut self.persistent);
         self.singles.1.clear();
         self.list_views.clear();
+        self.byte_views.clear();
         self.tables_gone = true;
     }
 }
@@ -6901,9 +6902,11 @@ impl State {
         if let Some(resource) = host.make_held(index, &view) {
             self.held.push(HeldResource(resource));
         }
-        readable(list, kind, &view, None);
+        let steady = readable(list, kind, &view, None);
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
-        self.byte_views.insert(key, index);
+        if matches!(steady, Some(Steady::Held { .. } | Steady::Any)) {
+            self.byte_views.insert(key, index);
+        }
         Some(index)
     }
 
