@@ -136,6 +136,7 @@ mod pickwatch;
 mod texlevels;
 mod tdr;
 mod texture;
+mod thread_hooks;
 mod titleviews;
 pub mod planes;
 mod stall;
@@ -152,6 +153,7 @@ pub use host::{
     WindowMessageHandler, alt_enter, dispatch_presenter_message, on_every_report, on_failure,
     on_frame_thread, on_presenter_message, on_report, set_borderless,
 };
+pub use thread_hooks::on_background_thread;
 pub use overlay::perf::set_build_label;
 pub use output_mode::set_present_size;
 pub use hostmem::title_wc_heap;

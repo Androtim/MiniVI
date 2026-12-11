@@ -351,6 +351,7 @@ pub(crate) fn spawn_background(
     let _ = std::thread::Builder::new()
         .name("larp-cache-prune".into())
         .spawn(move || {
+            crate::thread_hooks::background_thread();
             // Run at lowest priority so we never compete with title or compile threads.
             unsafe {
                 use windows::Win32::System::Threading::*;

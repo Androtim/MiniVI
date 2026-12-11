@@ -2732,6 +2732,14 @@ fn worker_loop(worker_index: usize, in_world_cap: usize) {
     WORKERS.fetch_sub(1, Ordering::AcqRel);
 }
 
+/// Whether pipeline worker `index` should offload onto overflow cores
+/// (Intel E-cores / secondary Ryzen CCD): only in-world workers (`0..in_world_cap`)
+/// outside `LARP_PRELOAD=1` runs, so menu/loading warmup and preload bursts keep
+/// full multi-core throughput across all fast + overflow cores.
+fn offload_worker(index: usize, in_world_cap: usize, preload: bool) -> bool {
+    !preload && index < in_world_cap
+}
+
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
     if SHUTDOWN.load(Ordering::Acquire) {
@@ -2743,6 +2751,7 @@ fn workers() -> bool {
             return false;
         }
         let mut running = false;
+        let preload = preload_active();
         let (in_play, menu_extra, in_world_cap) = worker_count();
         for i in 0..(in_play + menu_extra) {
             if SHUTDOWN.load(Ordering::Acquire) {
@@ -2758,7 +2767,12 @@ fn workers() -> bool {
             if let Some(stack) = worker_stack() {
                 builder = builder.stack_size(stack);
             }
-            let spawned = builder.spawn(move || worker_loop(i, in_world_cap));
+            let spawned = builder.spawn(move || {
+                if offload_worker(i, in_world_cap, preload) {
+                    crate::thread_hooks::background_thread();
+                }
+                worker_loop(i, in_world_cap);
+            });
             if let Err(e) = spawned {
                 tracing::warn!(error = %e, "host pipeline workers: one not started");
             } else {
@@ -3175,6 +3189,16 @@ mod tests {
         for on in ["1", " 1 ", "on", "True", "yes"] {
             assert!(preload_asked(Some(on)), "{on:?}");
         }
+    }
+
+    #[test]
+    fn in_world_workers_only_offload_outside_preload() {
+        assert!(offload_worker(0, 3, false));
+        assert!(offload_worker(2, 3, false));
+        assert!(!offload_worker(3, 3, false));
+        assert!(!offload_worker(15, 3, false));
+        assert!(!offload_worker(0, 3, true));
+        assert!(!offload_worker(2, 3, true));
     }
 
     #[test]

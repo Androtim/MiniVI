@@ -60,17 +60,28 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
         return 0;
     };
     let blocks = u64::from(d0 & 0x1FFFF);
+    let mut records = vec![0u8; (blocks.min(4096) * 16) as usize];
+    let ok = !records.is_empty() && crate::host::read_into((ib + 12) as *const u8, &mut records);
+    packed_indices_len(d0, d1, if ok { &records } else { &[] })
+}
+
+/// The header and block-record arithmetic of [`packed_indices`], pure: the
+/// length of a packed index buffer with header dwords `d0`, `d1` and its
+/// block records read (empty where they could not be read, in which case —
+/// with blocks or triangle dwords present — the furthest placement is the
+/// format's maximum, keeping the old bound `DECODE` reads within; with
+/// neither there are no records and nothing is placed furthest).
+fn packed_indices_len(d0: u32, d1: u32, records: &[u8]) -> u64 {
+    let blocks = u64::from(d0 & 0x1FFFF);
     let triangles = 12 + 16 * blocks;
     let indices = triangles + 4 * u64::from(d1);
     let mut furthest = 0u64;
-    let mut records = vec![0u8; (blocks.min(4096) * 16) as usize];
-    if !records.is_empty() && crate::host::read_into((ib + 12) as *const u8, &mut records) {
-        for r in records.chunks_exact(16) {
-            let x = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
-            let y = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
-            furthest = furthest.max(u64::from(((x << 2) & 0x1_0000) | (y & 0xFFFF)));
-        }
-    } else {
+    for r in records.chunks_exact(16) {
+        let x = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
+        let y = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
+        furthest = furthest.max(u64::from(((x << 2) & 0x1_0000) | (y & 0xFFFF)));
+    }
+    if records.is_empty() && (blocks > 0 || d1 > 0) {
         furthest = 0x1FFFF;
     }
     indices + 2 * furthest + 256 + 4
@@ -96,6 +107,18 @@ pub(crate) fn structure_view(view: &crate::descriptor::View) -> Option<u64> {
     (at != 0).then_some(at)
 }
 
+/// Writes the 24-byte prebuild answer to the title's `info` out-parameter
+/// when it gave one; a null `info` writes nothing. Used for both the host
+/// answer and the zero sizes answered on the unbound path, so a caller
+/// reading `info` always gets a definite answer instead of whatever bytes
+/// were already in its output.
+fn write_info(info: *mut u8, sizes: [u64; 3]) {
+    if !info.is_null() {
+        // SAFETY: the title's out-parameter, 24 bytes it gave for the answer.
+        unsafe { info.cast::<[u64; 3]>().write_unaligned(sizes) };
+    }
+}
+
 /// In place of `XboxBvhBuilder::GetRaytracingAccelerationStructurePrebuildInfo(inputs,
 /// stream, info)`: `info` (result, scratch and update scratch sizes, 24 bytes) is the host's
 /// answer for the D3D12 inputs at `inputs` (`crate::rt`), or without host ray tracing the
@@ -103,16 +126,23 @@ pub(crate) fn structure_view(view: &crate::descriptor::View) -> Option<u64> {
 pub extern "system" fn prebuild(this: usize, inputs: *const u8, stream: *const u8, info: *mut u8) {
     let _zone = larp_tracy::zone!("ray tracing: the title asks a structure's sizes");
     match crate::rt::prebuild(inputs as u64, stream as u64) {
-        Some(sizes) if !info.is_null() => {
-            // SAFETY: the title's out-parameter, 24 bytes it gave for the answer.
-            unsafe { info.cast::<[u64; 3]>().write_unaligned(sizes) };
-        }
-        Some(_) => {}
+        Some(sizes) => write_info(info, sizes),
         None => {
-            // SAFETY: the DLL's function as the title's import was bound (set before any call
-            // reaches this hook), called as the title calls it.
+            // The DLL's function as the title's import was bound (recorded by
+            // `now_hooked` when the hooks went in, after the imports were
+            // written), called as the title calls it. A call that reaches
+            // this hook with nothing bound — only possible in the window
+            // between detour placement and `now_hooked`, or after a partial
+            // install — must not transmute a null address into a function
+            // pointer: write zero sizes and return instead.
+            let addr = CONSOLE_PREBUILD.load(Ordering::Acquire);
+            if addr == 0 {
+                write_info(info, [0; 3]);
+                return;
+            }
+            // SAFETY: `addr` is the bound import address `now_hooked` stored.
             let console: extern "system" fn(usize, *const u8, *const u8, *mut u8) =
-                unsafe { std::mem::transmute(CONSOLE_PREBUILD.load(Ordering::Acquire)) };
+                unsafe { std::mem::transmute(addr) };
             console(this, inputs, stream, info);
         }
     }
@@ -315,4 +345,34 @@ pub(crate) fn timing_line(by: &[(String, (u64, u64, u64))], frames: f64) {
         ms(walks.iter().map(|w| w.2).sum()),
         if walk_text.is_empty() { "none".to_owned() } else { walk_text.join(", ") },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{packed_indices_len, prebuild, write_info};
+
+    #[test]
+    fn write_info_writes_sizes_and_tolerates_null() {
+        let mut out = [0xAAu8; 24];
+        write_info(out.as_mut_ptr(), [11, 22, 33]);
+        assert_eq!(out[0..8], 11u64.to_le_bytes());
+        assert_eq!(out[8..16], 22u64.to_le_bytes());
+        assert_eq!(out[16..24], 33u64.to_le_bytes());
+        write_info(std::ptr::null_mut(), [0; 3]);
+    }
+
+    #[test]
+    fn prebuild_unbound_zeroes_output_without_crashing() {
+        let mut out = [0xFFu8; 24];
+        prebuild(0, std::ptr::null(), std::ptr::null(), out.as_mut_ptr());
+        assert_eq!(out, [0u8; 24]);
+        prebuild(0, std::ptr::null(), std::ptr::null(), std::ptr::null_mut());
+    }
+
+    #[test]
+    fn packed_indices_len_empty_buffer_places_nothing_furthest() {
+        assert_eq!(packed_indices_len(0, 0, &[]), 12 + 256 + 4);
+        assert_eq!(packed_indices_len(1, 0, &[]), 12 + 16 + 2 * 0x1FFFF + 256 + 4);
+        assert_eq!(packed_indices_len(0, 5, &[]), 12 + 4 * 5 + 2 * 0x1FFFF + 256 + 4);
+    }
 }

@@ -570,22 +570,41 @@ mod sampler {
         Row { band: Band::Plain, spans }
     }
 
+    /// Computes the Frame-Generation displayed FPS when any FG backend is active:
+    /// - XeSS FG (`xefg`): swapchain `presents` counts title frames → multiply by `shown_each`.
+    /// - Streamline DLSS-G (`slfg`): proxied swapchain `presents` counts title frames → multiply by `shown_per_frame`.
+    /// - MFG Unlocker / FSR FG (`dlssfg`): swapchain `presents` already counts every shown frame → use `rate` directly.
+    fn compute_shown_fg_fps(rate: f64, xess_shown: Option<u32>, sl_shown: u32, dlss_gen_each: u32) -> Option<f64> {
+        if let Some(shown_each) = xess_shown.filter(|&m| m > 1) {
+            return Some(rate * f64::from(shown_each));
+        }
+        if sl_shown > 1 {
+            return Some(rate * f64::from(sl_shown));
+        }
+        if dlss_gen_each > 0 {
+            return Some(rate);
+        }
+        None
+    }
+
     impl Sampler {
+        fn shown_fg_fps(&self) -> Option<f64> {
+            let (t0, c0) = *self.presents.front()?;
+            let (t1, c1) = *self.presents.back()?;
+            if t1 <= t0 {
+                return None;
+            }
+            let rate = (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64();
+            let xess = crate::xefg::status().map(|(_, shown_each)| shown_each);
+            let sl_shown = crate::slfg::shown_per_frame();
+            let each = crate::dlssfg::generated_each();
+            compute_shown_fg_fps(rate, xess, sl_shown, each)
+        }
+
         /// Compact 3-row performance HUD (`LARP_PERF_OVERLAY=mini` or second F3 tap):
         /// FPS (+ FG) & ms, 1% low & bottleneck, VRAM & RAM (plus shaders if compiling).
         fn mini_panel(&mut self) -> Panel {
-            let each = crate::dlssfg::generated_each();
-            let xess = crate::xefg::status().map(|(_, shown_each)| shown_each);
-            let shown = match (self.presents.front(), self.presents.back()) {
-                (Some(&(t0, c0)), Some(&(t1, c1))) if (each > 0 || xess.is_some()) && t1 > t0 => {
-                    let rate = (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64();
-                    Some(match xess {
-                        Some(shown_each) => rate * f64::from(shown_each),
-                        None => rate,
-                    })
-                }
-                _ => None,
-            };
+            let shown = self.shown_fg_fps();
             let (mut n, mut sum) = (0u32, 0.0f32);
             for &ms in self.times.iter().rev() {
                 if sum >= RATE_OVER_MS {
@@ -668,18 +687,7 @@ mod sampler {
             // The title's frames: the last second's rate, large, and its
             // frame time; after the rate, in brackets, what the swap chain
             // was given while frame generation runs.
-            let each = crate::dlssfg::generated_each();
-            let xess = crate::xefg::status().map(|(_, shown_each)| shown_each);
-            let shown = match (self.presents.front(), self.presents.back()) {
-                (Some(&(t0, c0)), Some(&(t1, c1))) if (each > 0 || xess.is_some()) && t1 > t0 => {
-                    let rate = (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64();
-                    Some(match xess {
-                        Some(shown_each) => rate * f64::from(shown_each),
-                        None => rate,
-                    })
-                }
-                _ => None,
-            };
+            let shown = self.shown_fg_fps();
             let (mut n, mut sum) = (0u32, 0.0f32);
             for &ms in self.times.iter().rev() {
                 if sum >= RATE_OVER_MS {
@@ -1042,6 +1050,20 @@ mod sampler {
             assert_eq!(row.spans[1].text, "RAM 12.0G");
             assert!(row.spans[1].column > row.spans[0].text.len() as u16);
             assert_eq!(row.spans[1].column as usize + row.spans[1].text.len(), COLUMNS as usize);
+        }
+
+        #[test]
+        fn shown_fg_fps_covers_streamline_xess_and_dlssfg() {
+            // FG off: nothing shown.
+            assert_eq!(compute_shown_fg_fps(30.0, None, 1, 0), None);
+            // Streamline DLSS-G 2x / 3x / 4x multiplies title present rate.
+            assert_eq!(compute_shown_fg_fps(30.0, None, 2, 0), Some(60.0));
+            assert_eq!(compute_shown_fg_fps(30.0, None, 4, 0), Some(120.0));
+            // XeSS FG 2x multiplies title present rate; shown_each <= 1 ignored.
+            assert_eq!(compute_shown_fg_fps(28.0, Some(2), 1, 0), Some(56.0));
+            assert_eq!(compute_shown_fg_fps(28.0, Some(1), 1, 0), None);
+            // MFG Unlocker / FSR FG presents every shown frame directly.
+            assert_eq!(compute_shown_fg_fps(60.0, None, 1, 1), Some(60.0));
         }
     }
 }
