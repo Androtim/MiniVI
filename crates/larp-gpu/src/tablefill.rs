@@ -113,6 +113,27 @@ pub(crate) fn unfilled(table: u64) -> Described {
     persistent().and_then(|p| p.at(table)).map_or(Described::None, Described::Persistent)
 }
 
+/// Cached decoded entries of a `rage_desc_table_layout`, validated on every
+/// hit against the 8-byte header at `layout + 8` and (when non-empty) the
+/// first entry word at `layout + 24`.
+#[derive(Clone, Default)]
+struct CachedLayout {
+    layout: u64,
+    persistent: bool,
+    header8: u64,
+    first_word: u32,
+    count: u32,
+    entries: Box<[u32]>,
+}
+
+const LAYOUT_CACHE_SLOTS: usize = 512;
+
+thread_local! {
+    static LAYOUT_CACHE: std::cell::RefCell<Box<[CachedLayout]>> = std::cell::RefCell::new(
+        vec![CachedLayout::default(); LAYOUT_CACHE_SLOTS].into_boxed_slice()
+    );
+}
+
 /// The size in slots of the table `described` describes, with its entries
 /// put into `out` (each its index in the table, its class at
 /// [`CLASS_SHIFT`]), read from its layout now. None for no description or
@@ -126,21 +147,45 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
     if layout == 0 {
         return None;
     }
-    let byte = |at: u64| -> u32 {
-        // SAFETY: a layout the title's fill or table object names, title
-        // data that lives as long as the program or the object using it.
-        u32::from(unsafe { ((layout + at) as *const u8).read() })
-    };
-    // SAFETY: as above, its slot count.
-    let count = u32::from(unsafe { ((layout + 8) as *const u16).read_unaligned() });
+    // SAFETY: a layout the title's fill or table object names, title
+    // data that lives as long as the program or the object using it.
+    let header8 = unsafe { ((layout + 8) as *const u64).read_unaligned() };
+    let count = (header8 & 0xFFFF) as u32;
+    let byte = |at: u32| -> u32 { ((header8 >> ((at - 8) * 8)) & 0xFF) as u32 };
     // The runs as the title's code that fills such a table reads them.
     let runs = if persistent {
         [(SRV, byte(10) + byte(11)), (UAV, byte(12) + byte(13)), (CBV, byte(15))]
     } else {
         [(SRV, byte(11)), (UAV, byte(13)), (CBV, byte(15))]
     };
+    let total: u32 = runs[0].1 + runs[1].1 + runs[2].1;
+    let first_word = if total > 0 {
+        // SAFETY: as above, first word of the layout's entry array.
+        unsafe { ((layout + 24) as *const u32).read_unaligned() }
+    } else {
+        0
+    };
+    let slot_idx = (((layout >> 4) ^ (layout >> 13) ^ u64::from(persistent)) as usize) & (LAYOUT_CACHE_SLOTS - 1);
+    let hit = LAYOUT_CACHE.with(|cache| {
+        let slots = cache.borrow();
+        let slot = &slots[slot_idx];
+        if slot.layout == layout
+            && slot.persistent == persistent
+            && slot.header8 == header8
+            && slot.first_word == first_word
+        {
+            out.extend_from_slice(&slot.entries);
+            Some(slot.count)
+        } else {
+            None
+        }
+    });
+    if let Some(c) = hit {
+        return Some(c);
+    }
+    let start_len = out.len();
     let mut at = layout + 24;
-    out.reserve(runs.iter().map(|r| r.1 as usize).sum());
+    out.reserve(total as usize);
     for (class, n) in runs {
         for _ in 0..n {
             // SAFETY: as above, the layout's words.
@@ -162,6 +207,18 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
             out.push(k | class << CLASS_SHIFT);
         }
     }
+    let decoded: Box<[u32]> = out[start_len..].into();
+    LAYOUT_CACHE.with(|cache| {
+        let mut slots = cache.borrow_mut();
+        slots[slot_idx] = CachedLayout {
+            layout,
+            persistent,
+            header8,
+            first_word,
+            count,
+            entries: decoded,
+        };
+    });
     Some(count)
 }
 

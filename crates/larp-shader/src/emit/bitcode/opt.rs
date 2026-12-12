@@ -64,7 +64,9 @@ use super::{
     Attr, Bin, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, Term, Ty, TypeDef,
     V, for_each_operand, pred, successors,
 };
-use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES};
+use crate::emit::shader::{
+    CONSTANTS_REACH, ROOT_CBV_SPACE, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES,
+};
 
 /// Dead-code elimination.
 pub const DEAD: u32 = 1;
@@ -571,7 +573,7 @@ enum PtrPath {
 
 /// Classification of `Effect::Writes` `dx.op.*` calls for barrier and LICM analysis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WriteKind {
+pub(super) enum WriteKind {
     /// Stage output sinks (`storeOutput*`, `emitIndices`, etc.).
     OutputOnly,
     /// Resource buffer/texture stores and atomics.
@@ -582,7 +584,7 @@ enum WriteKind {
     All,
 }
 
-fn write_kind(f: &Func) -> WriteKind {
+pub(super) fn write_kind(f: &Func) -> WriteKind {
     let name = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
     if name == "barrier" {
         WriteKind::Barrier
@@ -976,11 +978,105 @@ impl Module {
         Some((bits, *x as u64 & mask(bits)))
     }
 
+    /// If `handle` is an annotated root SRV in [`ROOT_CBV_SPACE`], returns its slot number.
+    fn root_srv_slot(&self, handle: V) -> Option<u8> {
+        let V::Inst(a_id) = handle else { return None };
+        let Op::Call(af, a_args) = &self.insts[a_id as usize].op else {
+            return None;
+        };
+        if self.funcs[*af as usize].name != "dx.op.annotateHandle" {
+            return None;
+        }
+        let V::Inst(b_id) = *a_args.get(1)? else {
+            return None;
+        };
+        let Op::Call(bf, b_args) = &self.insts[b_id as usize].op else {
+            return None;
+        };
+        if self.funcs[*bf as usize].name != "dx.op.createHandleFromBinding" {
+            return None;
+        }
+        let V::Const(bind) = *b_args.get(1)? else {
+            return None;
+        };
+        let Const::Aggregate(fields) = &self.consts[bind as usize].1 else {
+            return None;
+        };
+        let field = |n: usize| match self.consts[*fields.get(n)? as usize].1 {
+            Const::Int(x) => Some(x as u64 & 0xffff_ffff),
+            _ => None,
+        };
+        if field(2)? == u64::from(ROOT_CBV_SPACE) && field(3)? == 0 {
+            u8::try_from(field(0)?).ok()
+        } else {
+            None
+        }
+    }
+
+    /// Whether `v` is the scalar dword extracted from a `dx.op.rawBufferLoad` on
+    /// root SRV `slot` in [`ROOT_CBV_SPACE`] (with or without an `f32 -> i32` bitcast).
+    fn raw_load_from_slot(&self, mut v: V, slot: u8) -> bool {
+        if let V::Inst(id) = v
+            && let Op::Cast(Cast::Bitcast, inner) = self.insts[id as usize].op
+        {
+            v = inner;
+        }
+        let V::Inst(ex_id) = v else { return false };
+        let Op::Extract(load_v, _) = self.insts[ex_id as usize].op else {
+            return false;
+        };
+        let V::Inst(ld_id) = load_v else { return false };
+        let Op::Call(f, args) = &self.insts[ld_id as usize].op else {
+            return false;
+        };
+        if !self.funcs[*f as usize].name.starts_with("dx.op.rawBufferLoad.") {
+            return false;
+        }
+        args.get(1).and_then(|&h| self.root_srv_slot(h)) == Some(slot)
+    }
+
+    /// If `select(cond, t, f)` is `Lower::in_heap`'s heap-offset select
+    /// (`cond = (entry >> 31) != 0`, `t = entry << 4` for a `SLOT_TABLES` word),
+    /// returns the fallback arm `f` whose bound combines with `CONSTANTS_REACH`.
+    fn in_heap_select_fallback(&self, cond: V, t: V, f: V) -> Option<V> {
+        let V::Inst(cid) = cond else { return None };
+        let Op::Cmp(p, lhs, rhs) = self.insts[cid as usize].op else {
+            return None;
+        };
+        let (flag, true_arm, false_arm) = match (p, self.int_k(lhs), self.int_k(rhs)) {
+            (pred::NE, _, Some((_, 0))) => (lhs, t, f),
+            (pred::NE, Some((_, 0)), _) => (rhs, t, f),
+            (pred::EQ, _, Some((_, 0))) => (lhs, f, t),
+            (pred::EQ, Some((_, 0)), _) => (rhs, f, t),
+            _ => return None,
+        };
+        let V::Inst(fid) = flag else { return None };
+        let Op::Bin(Bin::LShr, entry, shift31) = self.insts[fid as usize].op else {
+            return None;
+        };
+        if self.int_k(shift31).map(|k| k.1) != Some(31) {
+            return None;
+        }
+        let V::Inst(tid) = true_arm else { return None };
+        let Op::Bin(Bin::Shl, e2, shift4) = self.insts[tid as usize].op else {
+            return None;
+        };
+        if e2 != entry || self.int_k(shift4).map(|k| k.1) != Some(4) {
+            return None;
+        }
+        self.raw_load_from_slot(entry, SLOT_TABLES).then_some(false_arm)
+    }
+
     /// A sound unsigned `u32` upper bound on integer `v` (up to `depth` ops deep),
     /// returning `None` if unbounded.
     pub(crate) fn u32_max_bound(&self, v: V, depth: u8) -> Option<u32> {
         if let Some((bits, k)) = self.int_k(v) {
             return (bits > 0 && bits <= 32).then_some(k as u32);
+        }
+        if self.raw_load_from_slot(v, SLOT_SHIFTS) {
+            // `SLOT_SHIFTS` (`t253`) holds `{0, 4, 8, 12}` for raw buffer views and `0x80`
+            // for ray-tracing acceleration structures, so `0x8C` bounds every entry.
+            return Some(0x8C);
         }
         let V::Inst(i) = v else { return None };
         let next = depth.checked_sub(1)?;
@@ -1072,7 +1168,11 @@ impl Module {
                 let shifted = u64::from(ba) << sh;
                 (shifted <= u64::from(ty_max)).then_some(shifted as u32)
             }
-            Op::Select(_, t, f) => {
+            Op::Select(cond, t, f) => {
+                if let Some(fallback) = self.in_heap_select_fallback(*cond, *t, *f) {
+                    let fb = self.u32_max_bound(fallback, next)?;
+                    return Some((CONSTANTS_REACH as u32).max(fb).min(ty_max));
+                }
                 Some(self.u32_max_bound(*t, next)?.max(self.u32_max_bound(*f, next)?))
             }
             Op::Phi(inc) => {
@@ -1169,6 +1269,10 @@ impl Module {
                 k.trailing_zeros().min(bits).min(32)
             };
         }
+        if self.raw_load_from_slot(v, SLOT_SHIFTS) {
+            // Every `SLOT_SHIFTS` (`t253`) entry (`0, 4, 8, 12, 0x80`) is 4-byte aligned.
+            return 2;
+        }
         let V::Inst(i) = v else { return 0 };
         let Some(next) = depth.checked_sub(1) else {
             return 0;
@@ -1248,6 +1352,64 @@ impl Module {
         }
     }
 
+    /// Helper for [`Self::bounded`]: finite bound for an `i32` value whose bits hold an `f32`.
+    fn bounded_bits(&self, v: V, depth: u32) -> Option<f32> {
+        if let Some((32, k)) = self.int_k(v) {
+            let f = f32::from_bits(k as u32);
+            return f.is_finite().then(|| f.abs().max(1e-30).log2().ceil());
+        }
+        let V::Inst(i) = v else { return None };
+        let next = depth.checked_sub(1)?;
+        match &self.insts[i as usize].op {
+            Op::Cast(Cast::Bitcast, y) if matches!(self.types[self.type_of(*y).0 as usize], TypeDef::Float) => {
+                self.bounded(*y, next)
+            }
+            Op::Select(_, a, b) => Some(self.bounded_bits(*a, next)?.max(self.bounded_bits(*b, next)?)),
+            Op::Phi(inc) if !inc.is_empty() => {
+                let mut m = f32::NEG_INFINITY;
+                for &(val, _) in inc {
+                    m = m.max(self.bounded_bits(val, next)?);
+                }
+                Some(m)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether an `f32` value is provably finite and non-zero (for `v_mul_legacy_f32`).
+    pub(crate) fn non_zero_finite(&self, v: V, depth: u32) -> bool {
+        if let Some(k) = self.float_k(v) {
+            return k != 0.0 && k.is_finite();
+        }
+        let V::Inst(i) = v else { return false };
+        let Some(next) = depth.checked_sub(1) else {
+            return false;
+        };
+        match &self.insts[i as usize].op {
+            Op::Cast(Cast::Bitcast, x) => self.non_zero_finite_bits(*x, next),
+            Op::Select(_, a, b) => self.non_zero_finite(*a, next) && self.non_zero_finite(*b, next),
+            _ => false,
+        }
+    }
+
+    fn non_zero_finite_bits(&self, v: V, depth: u32) -> bool {
+        if let Some((32, k)) = self.int_k(v) {
+            let f = f32::from_bits(k as u32);
+            return f != 0.0 && f.is_finite();
+        }
+        let V::Inst(i) = v else { return false };
+        let Some(next) = depth.checked_sub(1) else {
+            return false;
+        };
+        match &self.insts[i as usize].op {
+            Op::Cast(Cast::Bitcast, y) if matches!(self.types[self.type_of(*y).0 as usize], TypeDef::Float) => {
+                self.non_zero_finite(*y, next)
+            }
+            Op::Select(_, a, b) => self.non_zero_finite_bits(*a, next) && self.non_zero_finite_bits(*b, next),
+            _ => false,
+        }
+    }
+
     /// For a float that is a number and not an infinity whatever the program
     /// reads: a power of two its magnitude does not pass.
     pub(crate) fn bounded(&self, v: V, depth: u32) -> Option<f32> {
@@ -1261,16 +1423,18 @@ impl Module {
         let held = |b: f32| (b < 126.0).then_some(b);
         match &self.insts[i as usize].op {
             Op::Cast(Cast::UiToFp | Cast::SiToFp, _) => Some(32.0),
-            Op::Cast(Cast::Bitcast, x) => match *x {
-                V::Inst(j) => match self.insts[j as usize].op {
-                    Op::Cast(Cast::Bitcast, y) if self.type_of(y) == self.type_of(v) => of(y),
-                    _ => None,
-                },
-                _ => None,
-            },
+            Op::Cast(Cast::Bitcast, x) => self.bounded_bits(*x, depth),
             Op::Bin(Bin::Mul, a, b) => held(of(*a)? + of(*b)?),
+            Op::Bin(Bin::Sub, a, b) if self.float_k(*a) == Some(0.0) => of(*b),
             Op::Bin(Bin::Add | Bin::Sub, a, b) => held(of(*a)?.max(of(*b)?) + 1.0),
             Op::Select(_, a, b) => Some(of(*a)?.max(of(*b)?)),
+            Op::Phi(inc) if !inc.is_empty() => {
+                let mut m = f32::NEG_INFINITY;
+                for &(val, _) in inc {
+                    m = m.max(of(val)?);
+                }
+                Some(m)
+            }
             Op::Call(_, args) => {
                 let (_, code) = self.int_k(*args.first()?)?;
                 match (code, &args[1..]) {
@@ -1357,12 +1521,36 @@ impl Module {
                     (Bin::Or, _, Some(m)) if m == all => Some(b),
                     (Bin::Or, Some(m), _) if m == all => Some(a),
                     (Bin::And | Bin::Or, _, _) if a == b => Some(a),
-                    _ => None,
+                    _ => {
+                        // `(x << k) >> k == x & ((1 << (bits - k)) - 1)` for `0 < k < bits`.
+                        if op == Bin::LShr
+                            && let Some(sh) = kb
+                            && sh > 0
+                            && sh < u64::from(bits)
+                            && let V::Inst(ai) = a
+                            && let Op::Bin(Bin::Shl, x, sh2) = self.insts[ai as usize].op
+                            && self.int_k(sh2).map(|k| k.1) == Some(sh)
+                        {
+                            let keep = mask(bits - sh as u32);
+                            let mask_v = self.k(ty, bits, keep);
+                            self.insts[i as usize].op = Op::Bin(Bin::And, x, mask_v);
+                            *changed = true;
+                        }
+                        None
+                    }
                 }
             }
             Op::Cmp(p, a, b) if p <= pred::TRUE => {
                 // Two float constants compare one way (`v_mul_legacy` asks
                 // whether its constant factor is zero).
+                if p == pred::OEQ {
+                    if self.float_k(b) == Some(0.0) && self.non_zero_finite(a, 4) {
+                        return Some(self.bool(false));
+                    }
+                    if self.float_k(a) == Some(0.0) && self.non_zero_finite(b, 4) {
+                        return Some(self.bool(false));
+                    }
+                }
                 let (V::Const(x), V::Const(y)) = (a, b) else {
                     return None;
                 };
@@ -1446,6 +1634,35 @@ impl Module {
                 {
                     return Some(c);
                 }
+                // Wrap-guard elimination for `Lower::shifted`:
+                // `select(icmp ult(add(x, s), s), x, add(x, s)) == add(x, s)` whenever
+                // `u32_max_bound(x) + u32_max_bound(s) <= u32::MAX` proves no 32-bit wrap.
+                if self.int_bits(ty) == Some(32)
+                    && let V::Inst(cid) = c
+                    && let V::Inst(fid) = f
+                    && let Op::Bin(Bin::Add, a1, a2) = self.insts[fid as usize].op
+                {
+                    let shift = if a1 == t {
+                        Some(a2)
+                    } else if a2 == t {
+                        Some(a1)
+                    } else {
+                        None
+                    };
+                    if let Some(s) = shift {
+                        let is_wrap_cmp = match self.insts[cid as usize].op {
+                            Op::Cmp(pred::IULT, x, y) => x == f && (y == s || y == t),
+                            Op::Cmp(pred::IUGT, x, y) => y == f && (x == s || x == t),
+                            _ => false,
+                        };
+                        if is_wrap_cmp
+                            && let (Some(bt), Some(bs)) = (self.u32_max_bound(t, 8), self.u32_max_bound(s, 8))
+                            && u64::from(bt) + u64::from(bs) <= u64::from(u32::MAX)
+                        {
+                            return Some(f);
+                        }
+                    }
+                }
                 if inner {
                     self.insts[i as usize].op = Op::Select(c, t, f);
                     *changed = true;
@@ -1499,6 +1716,60 @@ impl Module {
                             && self.type_of(z) == ty
                         {
                             return Some(z);
+                        }
+                        None
+                    }
+                    _ => None,
+                }
+            }
+            Op::Call(f, ref args) => {
+                // Constant- and range-fold `dx.op.binary.i32` UMin (40) / UMax (39).
+                // In particular, `Shader::op` clamps every raw/typed buffer offset with
+                // `UMin(offset, 0x7fff_ffc0)` / `0x07ff_ffff`; stripping provably
+                // redundant clamps eliminates dead ALU on every `t252`/`t253` and
+                // constant-offset load and exposes offsets to `reuse::raw_loads`.
+                let bits = self.int_bits(ty)?;
+                if bits != 32 || args.len() != 3 {
+                    return None;
+                }
+                let fname = self.funcs[f as usize].name.as_str();
+                if fname != "dx.op.binary.i32" {
+                    return None;
+                }
+                let code = self.int_k(args[0])?.1;
+                let (a, b) = (args[1], args[2]);
+                let (ka, kb) = (self.int_k(a).map(|k| k.1 as u32), self.int_k(b).map(|k| k.1 as u32));
+                match code {
+                    // UMin
+                    40 => {
+                        if let (Some(x), Some(y)) = (ka, kb) {
+                            return Some(self.k(ty, 32, u64::from(x.min(y))));
+                        }
+                        if a == b {
+                            return Some(a);
+                        }
+                        if let Some(y) = kb
+                            && self.u32_max_bound(a, 8).is_some_and(|ba| ba <= y)
+                        {
+                            return Some(a);
+                        }
+                        if let Some(x) = ka
+                            && self.u32_max_bound(b, 8).is_some_and(|bb| bb <= x)
+                        {
+                            return Some(b);
+                        }
+                        None
+                    }
+                    // UMax
+                    39 => {
+                        if let (Some(x), Some(y)) = (ka, kb) {
+                            return Some(self.k(ty, 32, u64::from(x.max(y))));
+                        }
+                        if a == b || kb == Some(0) {
+                            return Some(a);
+                        }
+                        if ka == Some(0) {
+                            return Some(b);
                         }
                         None
                     }
@@ -1894,11 +2165,18 @@ impl Module {
             }
             Op::Call(f, args) => {
                 if effects[*f as usize] == Effect::Reads {
-                    if !(loop_has_no_writes && guaranteed) {
-                        return false;
-                    }
                     let name = self.funcs[*f as usize].name.as_str();
                     let name = name.strip_prefix("dx.op.").unwrap_or(name);
+                    // Host read-only metadata tables (`t252`/`t253`/`t254`) are immutable
+                    // for the entire shader even when the loop performs UAV stores.
+                    let is_host_table = name.starts_with("rawBufferLoad")
+                        && args
+                            .get(1)
+                            .and_then(|&h| self.root_srv_slot(h))
+                            .is_some_and(|s| matches!(s, SLOT_TABLES | SLOT_SHIFTS | SLOT_STRIDES));
+                    if !guaranteed || (!loop_has_no_writes && !is_host_table) {
+                        return false;
+                    }
                     if name.starts_with("cbufferLoad") {
                         return true;
                     }
@@ -2084,7 +2362,12 @@ impl Module {
                 self.blocks[lb].body.iter().any(|&inst_id| {
                     match &self.insts[inst_id as usize].op {
                         Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
-                        Op::Call(f, _) => effects[*f as usize] == Effect::Writes,
+                        // Stage output sinks (`emitIndices`, `storeVertexOutput`, etc.) never
+                        // alias SRV/CBV memory, so folded mesh loops can hoist invariant reads.
+                        Op::Call(f, _) => {
+                            effects[*f as usize] == Effect::Writes
+                                && write_kind(&self.funcs[*f as usize]) != WriteKind::OutputOnly
+                        }
                         _ => false,
                     }
                 })

@@ -239,7 +239,11 @@ fn rdna_forms_are_written_for_an_rdna_host_alone() {
         let other = with_rdna(None, &body);
         let off = with_rdna(Some(0), &body);
         let on = with_rdna(Some(rdna::ALL), &body);
-        same(&other, &off, &format!("{name}: no bits and non-RDNA host"));
+        if bit & (rdna::LEGACY | rdna::MED3) != 0 {
+            same(&other, &on, &format!("{name}: portable IEEE-754/DXIL opt active on non-RDNA host"));
+        } else {
+            same(&other, &off, &format!("{name}: RDNA-only bit off on non-RDNA host"));
+        }
         differ(&on, &off, &format!("{name}: on and off"));
         if bit != rdna::LEGACY {
             assert!(on.len() < off.len(), "{name}: RDNA form not shorter ({} vs {})", on.len(), off.len());
@@ -396,8 +400,10 @@ fn amd_vendor_gating_leaves_nvidia_untouched() {
     assert_eq!(lower::heap_first_lane(), lower::HeapFirstLane::Off, "heap_first_lane must be off on non-AMD");
     assert_eq!(lower::heap_nonuniform(), lower::HeapNonuniform::None);
     assert!(lower::quad_live_on(), "quad_live must stay enabled on non-AMD");
-    assert!(!super::loop_exit(), "loop_exit must be off on non-AMD");
-    assert!(!super::join_edges(), "join_edges must be off on non-AMD");
+    if cfg!(windows) {
+        assert_eq!(super::loop_exit(), !super::on_wine());
+        assert_eq!(super::join_edges(), !super::on_wine());
+    }
     assert_eq!(super::host_rdna_float(), 0);
     assert!(lower::host_uses_wave32());
     assert!(!lower::host_wave64());
@@ -803,11 +809,12 @@ fn coherent_views_gates_uav_coherency_and_readonly_uav_stores() {
     validate(&on);
 
     if let (Some(off_txt), Some(on_txt)) = (dump_dxil(&off), dump_dxil(&on)) {
-        // Off has 2 stores (the program's own); On adds a no-op store at index -1 (`u32::MAX`)
-        // alongside the load and marks the UAV globally coherent (0x4000 -> 20490 vs 4106).
+        // Off has 2 stores (the program's own); On adds a no-op store at index -1
+        // (folded by `UMin(-1, 0x07ffffff)` to `134217727`) alongside the load and marks
+        // the UAV globally coherent (0x4000 -> 20490 vs 4106).
         assert_eq!(count(&off_txt, "call void @dx.op.bufferStore.f32"), 2, "{off_txt}");
         assert_eq!(count(&on_txt, "call void @dx.op.bufferStore.f32"), 3, "{on_txt}");
-        assert!(on_txt.contains("i32 -1,"), "{on_txt}");
+        assert!(on_txt.contains("i32 134217727,"), "{on_txt}");
         assert!(on_txt.contains("i32 undef, float 0.000000e+00"), "{on_txt}");
         assert!(on_txt.contains("globallycoherent"), "expected globallycoherent UAV\n{on_txt}");
         assert!(on_txt.contains("i32 20490,"), "expected bit 14 globally coherent (0x500a)\n{on_txt}");

@@ -256,13 +256,13 @@ pub fn loop_exit() -> bool {
     static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     ASKED
         .get_or_init(|| amd_windows_asked("LARP_LOOP_EXIT"))
-        .unwrap_or_else(|| lower::host_amd() && !on_wine())
+        .unwrap_or_else(|| !on_wine())
 }
 
 /// `LARP_JOIN_EDGES`: empty edge blocks are left out of the DXIL module
-/// ([`bitcode::Module::skip_empty_edges`]), cutting AMD VGPR pressure on multi-exit loops
-/// (ported from `gamingwithhomie/larp` PR #247 / cool_fox `1e316adbe`, gated on AMD Windows
-/// hosts so NVIDIA is untouched; `0|1` overrides).
+/// ([`bitcode::Module::skip_empty_edges`]), cutting VGPR pressure on multi-exit loops
+/// (ported from `gamingwithhomie/larp` PR #247 / cool_fox `1e316adbe`, enabled on
+/// Windows hosts outside Wine; `0|1` overrides).
 pub fn join_edges() -> bool {
     #[cfg(test)]
     if let Some(on) = JOIN_EDGES_HERE.get() {
@@ -271,7 +271,7 @@ pub fn join_edges() -> bool {
     static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     ASKED
         .get_or_init(|| amd_windows_asked("LARP_JOIN_EDGES"))
-        .unwrap_or_else(|| lower::host_amd() && !on_wine())
+        .unwrap_or_else(|| !on_wine())
 }
 
 /// Adaptive Wave32 mesh shader `LocalSize=32` folding mode (`LARP_MESH_LS32`).

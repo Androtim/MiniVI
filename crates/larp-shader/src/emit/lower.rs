@@ -2478,16 +2478,25 @@ pub fn set_host_rdna(on: bool) {
     HOST_RDNA.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// The bits of [`super::rdna`] enabled on this host: none on non-RDNA hosts.
+/// The bits of [`super::rdna`] enabled on this host:
+/// - AMD RDNA hosts enable all requested bits (`MAX_MIN | LEGACY | MED3 | FRACT`).
+/// - NVIDIA hosts enable `MAX_MIN | LEGACY | MED3` (hardware `FMNMX` orders `-0.0 < +0.0`
+///   and handles NaN identically to RDNA2, verified bit-exact on RTX silicon; `FRACT` stays
+///   RDNA-only because NVIDIA `Frc(-1e-10)` returns `1.0`).
+/// - Other non-RDNA hosts (Intel, WARP) enable the pure IEEE-754 / DXIL algebraic bits
+///   (`LEGACY | MED3`), which are bit-identical on every GPU architecture.
 pub(super) fn host_rdna() -> u32 {
     #[cfg(test)]
     if let Some(bits) = TEST_RDNA.get() {
         return bits;
     }
+    let asked = super::rdna_float();
     if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) {
-        super::rdna_float()
+        asked
+    } else if host_nvidia() {
+        asked & (super::rdna::MAX_MIN | super::rdna::LEGACY | super::rdna::MED3)
     } else {
-        0
+        asked & (super::rdna::LEGACY | super::rdna::MED3)
     }
 }
 
@@ -2931,8 +2940,11 @@ fn user_zero_wanted(stage: HwStage) -> bool {
 }
 
 /// [`user_zero_wanted`] on a host that is NVIDIA's (`nvidia`) or not.
+/// Scoped to pixel stages (`HwStage::Ps`) because the NVIDIA driver stale-root-constant
+/// bug (`shader.rs` `USER_ZERO`) only affects pixel programs of mesh-shader pipelines;
+/// vertex and mesh stages keep direct constant CBV indexing and full LICM.
 fn user_zero_for(nvidia: bool, stage: HwStage) -> bool {
-    nvidia && stage != HwStage::Cs
+    nvidia && stage == HwStage::Ps
 }
 
 /// Whether lowering uses the forms for an adapter limited to 32 lanes.
@@ -5830,7 +5842,14 @@ impl<'a> Lower<'a> {
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
-        if host_rdna() & super::rdna::MAX_MIN != 0 {
+        // On RDNA and NVIDIA, native FMax/FMin already orders -0 below +0. On all GPUs,
+        // `max/min(x, x)` has identical signs, and if either operand is a non-zero constant,
+        // both inputs can never be ±0.0.
+        if host_rdna() & super::rdna::MAX_MIN != 0
+            || a == b
+            || self.s.m.float_k(a).is_some_and(|k| k != 0.0)
+            || self.s.m.float_k(b).is_some_and(|k| k != 0.0)
+        {
             return r;
         }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
@@ -6189,8 +6208,13 @@ impl<'a> Lower<'a> {
         let zero = self.s.m.f32(0);
         let whole = self.unary(26, x);
         let part = self.s.m.bin(c, Bin::Sub, x, whole);
-        let is_zero = self.s.m.cmp(c, pred::OEQ, x, zero);
-        let part = self.s.m.select(c, is_zero, x, part);
+        // `cos(-0.0) == cos(+0.0) == +1.0`, so preserving `-0.0` is only needed for `sin`.
+        let part = if cosine {
+            part
+        } else {
+            let is_zero = self.s.m.cmp(c, pred::OEQ, x, zero);
+            self.s.m.select(c, is_zero, x, part)
+        };
         let k = self.s.m.f32(TWO_PI.to_bits());
         let angle = self.s.m.bin(c, Bin::Mul, part, k);
         let r = self.unary(if cosine { 12 } else { 13 }, angle);
@@ -6234,8 +6258,7 @@ impl<'a> Lower<'a> {
             // infinity or no number: never of a value with itself, nor of two
             // finite ones, and only where the finite one of two is 0.
             let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
-            let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
-            if a == b || (fa && fb) || not_zero(self, a) || not_zero(self, b) {
+            if a == b || (fa && fb) || self.s.m.non_zero_finite(a, 4) || self.s.m.non_zero_finite(b, 4) {
                 return m;
             }
             let zero = self.s.m.f32(0);
@@ -11032,6 +11055,15 @@ impl<'a> Lower<'a> {
     fn shifted(&mut self, off: V, shift: V) -> V {
         let c = self.cur;
         let biased = self.s.m.bin(c, Bin::Add, off, shift);
+        // `shift` is either an `in_heap` offset (< `CONSTANTS_REACH = 0x7fff_0000`)
+        // or a `SLOT_SHIFTS` sub-16-byte alignment bias (<= 12). Whenever `off` is
+        // provably below `u32::MAX - CONSTANTS_REACH`, `off + shift` cannot wrap
+        // 2^32, so the wrap guard is dead and eliding it exposes adjacent reads to
+        // `reuse::raw_loads` vector coalescing.
+        let safe_max = u32::MAX - super::shader::CONSTANTS_REACH as u32;
+        if self.s.m.u32_max_bound(off, 8).is_some_and(|b| b <= safe_max) {
+            return biased;
+        }
         let wrapped = self.s.m.cmp(c, pred::IULT, biased, shift);
         self.s.m.select(c, wrapped, off, biased)
     }

@@ -905,7 +905,24 @@ impl Shader {
         }
         // Adaptive Wave32 Mesh LocalSize=32 folding (must run after optimise() and before
         // metadata/PSV0 emission so declared threads match the folded module).
-        self.try_fold_mesh_wave32();
+        // When folding succeeds, run one post-fold optimise pass so LICM hoists group-invariant
+        // descriptor handles, table lookups, and CBV/matrix loads out of the folded 2..4-pass loop.
+        if self.try_fold_mesh_wave32() && passes != 0 {
+            self.m.optimise(passes);
+            let used = self.m.usage();
+            for (flag, used) in [
+                (flags::WAVE_OPS, used.wave_ops),
+                (flags::INT64, used.int64),
+                (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
+                (flags::RESOURCE_HEAP, used.heap_views),
+                (flags::SAMPLER_HEAP, used.heap_samplers),
+                (flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64, used.atomic64),
+            ] {
+                if !used {
+                    self.flags &= !flag;
+                }
+            }
+        }
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {

@@ -56,7 +56,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
-use crate::host::{CopyClass, CopyUp};
+use crate::host::{CopyClass, CopyRef};
 use crate::shadow::Shadow;
 use crate::staging::{Made, Piece, Staging, Want};
 
@@ -1699,19 +1699,19 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     if crate::cardzones::times() {
         lie(&queued);
     }
-    let copies: Vec<CopyUp> = queued
+    let copies: Vec<CopyRef<'_>> = queued
         .iter()
-        .map(|q| CopyUp {
+        .map(|q| CopyRef {
             class: CopyClass::Heap,
-            to: buffer.clone(),
-            from: q.buffer.clone(),
+            to: &buffer,
+            from: &q.buffer,
             offset: q.offset,
             at: q.at,
             len: q.len,
-            piece_id: 0,
         })
         .collect();
-    host.copy_send(number, &copies);
+    host.copy_send_refs(number, &copies);
+    drop(copies);
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
     for q in queued {

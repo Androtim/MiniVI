@@ -125,7 +125,11 @@ pub(crate) fn times() -> bool {
 #[cold]
 #[inline(never)]
 fn times_init(on: &OnceLock<bool>) -> bool {
-    *on.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
+    *on.get_or_init(|| {
+        ["LARP_CARD_TIMES", "LARP_GPU_PROFILE"]
+            .into_iter()
+            .any(|k| std::env::var(k).is_ok_and(|value| !value.is_empty() && value != "0"))
+    })
 }
 
 /// Whether lists take timestamps at all in this run.
