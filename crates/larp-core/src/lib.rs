@@ -18,3 +18,8 @@ pub use policy::{PolicyError, ensure_outside_repo};
 
 /// Native ultrawide output selected and verified by the runner before GPU startup.
 pub static NATIVE_OUTPUT: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+
+/// The output size the settings request, stock or not, set by the runner before GPU
+/// startup. Unlike [`NATIVE_OUTPUT`] it changes no display mode or mouse mapping: it
+/// only sizes memory policy.
+pub static OUTPUT_SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
