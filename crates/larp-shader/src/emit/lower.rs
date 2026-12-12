@@ -5662,14 +5662,29 @@ impl<'a> Lower<'a> {
         self.s.m.cast(self.cur, Cast::Bitcast, f, self.s.t.i32)
     }
 
+    /// Source `k` as raw bits, honoring DPP/lane override `self.src0` and any
+    /// SDWA selection (without `abs`/`neg` modifiers).
+    fn src_bits(&mut self, inst: &Inst, k: usize, op: &Operand) -> Result<V, Why> {
+        match self.src0 {
+            Some(x) if k == 0 => Ok(x),
+            _ => {
+                let x = self.operand(inst, op)?;
+                Ok(match Self::sdwa_src(inst, k) {
+                    Some((sel, sext)) => self.select_bits(x, sel, sext),
+                    None => x,
+                })
+            }
+        }
+    }
+
     /// Source `k` as bits, with any SDWA selection and bitwise `abs`/`neg`
     /// modifiers (sign-bit moves that preserve denormals and NaN payloads).
     fn modified_src_bits(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
-        let op = v.src.get(k).ok_or("a missing operand")?;
-        let mut x = self.src_bits(inst, k, op)?;
+        let op = *v.src.get(k).ok_or("a missing operand")?;
+        let mut x = self.src_bits(inst, k, &op)?;
         let c = self.cur;
         if v.abs >> k & 1 != 0 {
             let m = self.s.m.i32(0x7FFF_FFFF);
@@ -5784,16 +5799,7 @@ impl<'a> Lower<'a> {
         if v.abs >> k & 1 != 0 || v.neg >> k & 1 != 0 {
             return Err("integer operand modifiers");
         }
-        match self.src0 {
-            Some(x) if k == 0 => Ok(x),
-            _ => {
-                let x = self.operand(inst, &op)?;
-                Ok(match Self::sdwa_src(inst, k) {
-                    Some((sel, sext)) => self.select_bits(x, sel, sext),
-                    None => x,
-                })
-            }
-        }
+        self.src_bits(inst, k, &op)
     }
 
     fn unary(&mut self, op: u32, f: V) -> V {

@@ -2188,7 +2188,7 @@ mod queue_tests {
     fn scheduler_with_started_read(into: Option<Destination>) -> (Scheduler, Job) {
         let mut lanes = test_lanes(32 << 20);
         lanes.lanes.insert(1, Lane::new(0, 8));
-        lanes.lanes.get_mut(&1).unwrap().unsubmitted.push(Command::Read(test_req(16, 0), into));
+        lanes.lanes.get_mut(&1).unwrap().unsubmitted.push(Command::Read(test_req(16, 0), into, None));
         lanes.submit(1);
         let scheduler = Scheduler { lanes: Mutex::new(lanes), work: Condvar::new(), finished: Condvar::new() };
         let job = scheduler.lock().start().expect("the submitted read");

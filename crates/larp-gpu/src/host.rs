@@ -17050,6 +17050,9 @@ fn pump() {
     }
 }
 
+mod adapter;
+pub(crate) use adapter::*;
+
 #[cfg(test)]
 mod ram_leak_and_telemetry_tests;
 
