@@ -1411,6 +1411,17 @@ fn early_out_continuation(p: &Program, b: usize) -> Option<usize> {
 /// That leaves out most of the skips of the title's large lighting programs, whose bodies
 /// are then code every lane runs.
 pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
+    without_skips_for(p, deep, None)
+}
+
+/// As [`without_skips`], but when `need` is `Some(offsets)`, strips only early-outs and pure
+/// skips whose guarded region contains at least one machine byte offset in `offsets`, leaving all
+/// unrelated `s_cbranch_execz` per-lane skips intact so inactive waves still skip dead work.
+pub(crate) fn without_skips_for(
+    p: &Program,
+    deep: bool,
+    need: Option<&std::collections::HashSet<usize>>,
+) -> Option<Program> {
     let n = p.blocks.len();
     // Scalars moved from register to register (a scalar the compiler parked in a VGPR lane
     // comes back by such a move, `unspill`) are the value they copy.
@@ -1702,14 +1713,47 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         }
         Some(inside)
     };
+    let block_has_need = |x: usize, offsets: &std::collections::HashSet<usize>| {
+        offsets.contains(&p.blocks[x].offset)
+            || p.blocks[x].insts.iter().any(|i| offsets.contains(&i.machine.offset))
+    };
+    let region_has_need = |inside: &[bool], offsets: &std::collections::HashSet<usize>| {
+        (0..n).filter(|&x| inside[x]).any(|x| block_has_need(x, offsets))
+    };
+    let early_out_has_need = |b: usize, cont: usize, end_blk: usize, offsets: &std::collections::HashSet<usize>| {
+        let mut seen = vec![false; n];
+        let mut stack = vec![cont];
+        while let Some(x) = stack.pop() {
+            if x == end_blk || x == b || seen[x] {
+                continue;
+            }
+            seen[x] = true;
+            if block_has_need(x, offsets) {
+                return true;
+            }
+            stack.extend(p.blocks[x].exit.successors());
+        }
+        false
+    };
     let which = (0..n)
         .filter_map(|b| {
             let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
                 return None;
             };
-            let skip = || is_mark(p, b) && skipped(b, taken, not_taken).is_some();
-            let next = early_out_continuation(p, b).or_else(|| skip().then_some(not_taken))?;
-            Some((b, next))
+            if let Some(cont) = early_out_continuation(p, b) {
+                let end_blk = if cont == not_taken { taken } else { not_taken };
+                if need.is_none_or(|offsets| early_out_has_need(b, cont, end_blk, offsets)) {
+                    return Some((b, cont));
+                }
+                return None;
+            }
+            if is_mark(p, b)
+                && let Some(inside) = skipped(b, taken, not_taken)
+                && need.is_none_or(|offsets| region_has_need(&inside, offsets))
+            {
+                return Some((b, not_taken));
+            }
+            None
         })
         .collect();
     strip(p, which)

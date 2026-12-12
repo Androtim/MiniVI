@@ -448,11 +448,12 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float wD = select(dot(bnD, N) > 0.0f, 0.800000012f, 0.0f);
     float wU = select(dot(bnU, N) > 0.0f, 0.800000012f, 0.0f);
 
-    float invBnW   = 1.0f / (1.0f + wR + wL + wD + wU);
-    float3 bnAvg   = (bnC + wR * bnR + wL * bnL + wD * bnD + wU * bnU) * invBnW;
-    float bnLenAvg = (length(bnC) + wR * length(bnR) + wL * length(bnL) + wD * length(bnD) + wU * length(bnU)) * invBnW;
-    float3 bentVec = normalize(bnAvg) * bnLenAvg;
-    float  bentLen = length(bentVec);
+    float invBnW    = 1.0f / (1.0f + wR + wL + wD + wU);
+    float3 bnAvg    = (bnC + wR * bnR + wL * bnL + wD * bnD + wU * bnU) * invBnW;
+    float bnLenAvg  = (length(bnC) + wR * length(bnR) + wL * length(bnL) + wD * length(bnD) + wU * length(bnU)) * invBnW;
+    float bnAvgLen2 = dot(bnAvg, bnAvg);
+    float3 bnDir    = (bnAvgLen2 > 1e-12f) ? (bnAvg * rsqrt(bnAvgLen2)) : N;
+    float  bentLen  = (bnAvgLen2 > 1e-12f) ? bnLenAvg : 0.0f;
 
     float4 cbMain224 = asfloat(cbMain.Load4(min(cbMainBase + 224u, RAW_MAX_OFFSET)));
     float3 shDir   = N;
@@ -463,15 +464,14 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         float camScale = asfloat(cbCam.Load(min(cbCamBase + 84u, RAW_MAX_OFFSET))); // +80 .y
         float distT    = saturate(0.0500000007f * camScale * cam68.y * invLinearZ);
         float pExp     = lerp(cbMain224.x, select(isFoliage, cbMain224.y, bentPowDefault), distT);
-        aoFinal        = exp2(pExp * log2(bentLen));
+        aoFinal        = (pExp > 0.0f) ? ((bentLen > 0.0f) ? exp2(pExp * log2(bentLen)) : 0.0f) : 1.0f;
 
         float aoWeight = asfloat(cbMain.Load(min(cbMainBase + 220u, RAW_MAX_OFFSET))); // +208 .w
         float aoBlend  = mad(aoWeight, aoFinal - 1.0f, 1.0f);
         coneCos        = saturate(1.0f - aoBlend);
         if (aoBlend > 0.0f)
         {
-            float3 bentUnit = bentVec / aoFinal;
-            shDir = normalize(lerp(bentUnit, N, aoBlend));
+            shDir = normalize(lerp(bnDir, N, aoBlend));
         }
     }
 
@@ -710,7 +710,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 float exN   = exp2(-1.44269502f * x);
                 float th    = saturate((exP - exN) / (exP + exN));
                 float aoExp = max(cbMain224.z, cbMain224.w * (th * th));
-                float aoScale = exp2(log2(saturate(bentDotN)) * aoExp);
+                float satBentDotN = saturate(bentDotN);
+                float aoScale = (aoExp > 0.0f) ? ((satBentDotN > 0.0f) ? exp2(log2(satBentDotN) * aoExp) : 0.0f) : 1.0f;
                 outSpec1Tex[pix] = float4(specRGB * aoScale, 0.0f);
             }
             else

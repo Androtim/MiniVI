@@ -85,6 +85,19 @@ pub const SHIFT_STRUCTURE: u32 = 0x80;
 /// of them.
 pub const SLOT_TABLES: u8 = 252;
 
+/// `t<SLOT_DIRECT_BASE + k>` in [`ROOT_CBV_SPACE`]: a root SRV the host
+/// binds at the constants of a table's constant view the shader reads only
+/// at offsets fixed in its code (`emit::DirectConstant`), in place of
+/// that view's dword in the lists ([`SLOT_TABLES`]).
+pub const SLOT_DIRECT_BASE: u8 = 128;
+/// How many [`SLOT_DIRECT_BASE`] slots a shader may take.
+pub const MAX_DIRECT_SLOTS: u8 = 16;
+
+/// Whether root SRV `slot` is a table constant view's ([`SLOT_DIRECT_BASE`]).
+pub const fn is_direct_constant_slot(slot: u8) -> bool {
+    slot >= SLOT_DIRECT_BASE && slot < SLOT_DIRECT_BASE + MAX_DIRECT_SLOTS
+}
+
 /// The bit of a constant view's dword in a table's list ([`SLOT_TABLES`])
 /// that says its constants lie in title memory the card reads in place.
 pub const CONSTANTS_IN_HEAP: u32 = 1 << 31;
@@ -715,22 +728,25 @@ impl Shader {
             super::lower::HeapFirstLane::Pixel => self.pixel,
             super::lower::HeapFirstLane::All => !super::lower::in_lane_pairs(),
         };
-        let (index, nonuniform) = if nonuniform || matches!(index, V::Const(_)) {
-            (index, nonuniform)
+        let (index, nonuniform, forced_nonuniform) = if nonuniform || matches!(index, V::Const(_)) {
+            (index, nonuniform, false)
         } else if match super::lower::heap_nonuniform() {
             super::lower::HeapNonuniform::None => false,
             super::lower::HeapNonuniform::Compute => compute,
             super::lower::HeapNonuniform::All => true,
             super::lower::HeapNonuniform::Programs(list) => list.contains(&super::by_hash::current_hash()),
         } {
-            (index, true)
+            (index, true, true)
         } else if first_lane {
             self.flags |= flags::WAVE_OPS;
             let i32t = self.t.i32;
             let first = self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[index]);
-            (first, false)
+            if let V::Inst(id) = first {
+                self.m.pinned_wave_reads.insert(id);
+            }
+            (first, false, false)
         } else {
-            (index, false)
+            (index, false, false)
         };
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
@@ -767,6 +783,9 @@ impl Shader {
             218,
             &[index, s, n],
         );
+        if forced_nonuniform && let V::Inst(id) = h {
+            self.m.pinned_nonuniform_handles.insert(id);
+        }
         // a UAV (bit 12) of a program of ordered views: rasterizer ordered (bit 13)
         let props0 = if self.ordered_views && props.0 & 0x1000 != 0 {
             self.flags |= flags::ROVS;

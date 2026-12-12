@@ -320,3 +320,45 @@ fn a_parked_pair_another_save_or_restore_shares_stays_two_scalars() {
         assert!(!instructions(&p, "s_mov_b32").is_empty(), "{name}");
     }
 }
+
+#[test]
+fn without_skips_for_strips_only_skips_enclosing_needed_offsets() {
+    // Two sequential pure `s_cbranch_execz` skips:
+    //   skip 1: v_mov_b32 v1, 1
+    //   skip 2: v_mov_b32 v2, 2
+    let words = [
+        // Skip 1: s_and_saveexec_b64 s[4:5], vcc; s_cbranch_execz +1; v_mov_b32 v1, 1; s_or_b64 exec, exec, s[4:5]
+        0xBE84_246A, // s_and_saveexec_b64 s[4:5], vcc
+        0xBF88_0001, // s_cbranch_execz +1
+        0x7E02_0281, // v_mov_b32 v1, 1 (offset 8)
+        0x88FE_047E, // s_or_b64 exec, exec, s[4:5]
+        // Skip 2: s_and_saveexec_b64 s[6:7], vcc; s_cbranch_execz +1; v_mov_b32 v2, 2; s_or_b64 exec, exec, s[6:7]
+        0xBE86_246A, // s_and_saveexec_b64 s[6:7], vcc
+        0xBF88_0001, // s_cbranch_execz +1
+        0x7E04_0282, // v_mov_b32 v2, 2 (offset 24)
+        0x88FE_067E, // s_or_b64 exec, exec, s[6:7]
+    ];
+    let p = built(&words);
+    let cond_branches = |prog: &Program| {
+        prog.blocks
+            .iter()
+            .filter(|b| matches!(b.exit, Exit::Branch { .. }))
+            .count()
+    };
+    assert_eq!(cond_branches(&p), 2);
+    // Full `without_skips` strips both skips.
+    let full = without_skips(&p, false).expect("full without_skips");
+    assert_eq!(cond_branches(&full), 0);
+    // Selective `without_skips_for` targeting only Skip 2's body strips ONLY Skip 2, keeping Skip 1!
+    let need = std::collections::HashSet::from([24usize]);
+    let selective = without_skips_for(&p, false, Some(&need)).expect("selective without_skips_for");
+    assert_eq!(cond_branches(&selective), 1, "unrelated Skip 1 must remain intact");
+    assert!(
+        selective
+            .blocks
+            .iter()
+            .any(|b| matches!(b.exit, Exit::Branch { .. })
+                && b.insts.last().is_some_and(|i| i.machine.offset == 4)),
+        "Skip 1 (offset 4) must remain a conditional branch while Skip 2 (offset 20) was stripped"
+    );
+}

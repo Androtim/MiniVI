@@ -552,9 +552,12 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
                 {
                     float4 cb64 = asfloat(cb5568.Load4(min(cb5568Base + 64u, RAW_MAX_OFFSET)));
                     float3 cb80 = asfloat(cb5568.Load3(min(cb5568Base + 80u, RAW_MAX_OFFSET)));
-                    float2 dir2 = mad(gbSpec.yz, 2.0f, -1.0f);
-                    float3 radial = normalize(eyeT * dir2.x + eyeB * dir2.y);
-                    float rPow = exp2(cb80.z * log2(saturate(cb80.x * length(dir2))));
+                    float2 dir2   = mad(gbSpec.yz, 2.0f, -1.0f);
+                    float  dirLen2 = dot(dir2, dir2);
+                    float  dirLen  = sqrt(dirLen2);
+                    float3 radial  = (dirLen2 > 1e-12f) ? ((eyeT * dir2.x + eyeB * dir2.y) * rsqrt(dirLen2)) : eyeT;
+                    float  satR    = saturate(cb80.x * dirLen);
+                    float  rPow    = (cb80.z > 0.0f) ? ((satR > 0.0f) ? exp2(cb80.z * log2(satR)) : 0.0f) : 1.0f;
                     float3 w = cb80.y * (-radial - eyeN);
                     float3 irisN = normalize(mad(-rPow, w, w + eyeN));
                     float3 blendedN = normalize(lerp(N, irisN, irisMask));

@@ -36,6 +36,12 @@ mod perm;
 /// Integer `image_load` detection, a child module likewise.
 #[path = "lower/int_image.rs"]
 mod int_image;
+/// Table constant views promoted to dedicated root SRVs (PR #3458).
+#[path = "lower/direct.rs"]
+mod direct;
+/// Wave32 LDS sync coalescing and hardened `lane_uniform` elision (PR #772).
+#[path = "lower/w32_barrier.rs"]
+mod w32_barrier;
 
 type Why = &'static str;
 
@@ -87,6 +93,8 @@ pub(crate) struct Lowered {
     pub constant_reads: Vec<(u8, u32, u32, u32)>,
     /// See [`super::HostShader::slot_views`].
     pub slot_views: Vec<(u8, u32)>,
+    /// See [`super::HostShader::direct_constants`].
+    pub direct_constants: Vec<super::DirectConstant>,
     /// See [`super::HostShader::lds_meetings`].
     pub lds_meetings: [u32; 2],
     pub user_data: Vec<UserData>,
@@ -125,11 +133,33 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     let fixed = Fixed::new(parts);
     let mut bad = HashMap::new();
     let (mut ask, mut together, mut wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
+    let mut candidates = if LISTS.get() {
+        Vec::new()
+    } else {
+        direct::direct_candidates(parts, &fixed.scalar)
+    };
+    #[cfg(test)]
+    candidates.splice(0..0, direct::FORCED_DIRECT.take());
+    let mut keep = candidates.len().min(usize::from(super::shader::MAX_DIRECT_SLOTS));
     loop {
         // The kills are counted for the attempt that stands, not for each one tried.
         LIVE_QUADS.set([0; 2]);
-        match Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise).run() {
-            Ok(l) => return Ok(l),
+        let direct = direct::Direct::of(&candidates[..keep]);
+        let result = Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise, &direct).run();
+        if let Some(place) = direct.clash.take() {
+            candidates.retain(|c| c.0 != place);
+            keep = keep.min(candidates.len());
+            continue;
+        }
+        match result {
+            Ok(l) => {
+                let over = direct::root_dwords(&l).saturating_sub(direct::direct_budget(parts.native.stage));
+                if over > 0 && !l.direct_constants.is_empty() {
+                    keep = keep.saturating_sub((over as usize).div_ceil(2));
+                    continue;
+                }
+                return Ok(l);
+            }
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
                     return Err(ShaderError::Unsupported {
@@ -160,9 +190,10 @@ pub(super) fn lower_shader(parts: &Parts) -> Result<Shader, ShaderError> {
     let fixed = Fixed::new(parts);
     let mut bad = HashMap::new();
     let (mut ask, mut together, mut wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
+    let direct = direct::Direct::of(&[]);
     loop {
         LIVE_QUADS.set([0; 2]);
-        let mut l = Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise);
+        let mut l = Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise, &direct);
         match l.run_body() {
             Ok(()) => return Ok(l.s),
             Err(Stop::Retry(v, why)) => {
@@ -652,6 +683,8 @@ struct Lower<'a> {
     /// entry of a table ([`super::EVERY_ENTRY`]) where one was made at a
     /// place the code does not fix. ([`super::HostShader::slot_views`].)
     slot_entries: std::collections::BTreeSet<(u8, u32)>,
+    /// Constant views read through dedicated root SRVs ([`direct::Direct`]).
+    direct: &'a direct::Direct,
     /// [`Self::places_read_as_halves`], found before the code is lowered.
     halves_only: std::collections::BTreeSet<(u8, u32)>,
     samplers: Vec<[u32; 4]>,
@@ -1406,10 +1439,24 @@ fn need(block: usize) {
 /// wave-uniform data in VGPRs and fetches it with `v_readfirstlane`.
 /// shortcut: a value joined by a phi counts only where every predecessor is a block all lanes
 /// run (no lane branch can have split the arriving lanes); loop-carried values never do.
-pub(super) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSet<Value> {
+pub(super) fn lane_uniform(
+    p: &Program,
+    st: &Structured,
+    all: &[bool],
+    per_lane: &[Value],
+    strict: bool,
+) -> HashSet<Value> {
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
+    let tainted = if strict {
+        w32_barrier::tainted_scalars(p, per_lane)
+    } else {
+        HashSet::new()
+    };
     let mut same: HashSet<Value> = HashSet::new();
     for b in crate::ir::reverse_postorder(&p.blocks) {
+        if strict && !all.get(b).copied().unwrap_or(false) {
+            continue;
+        }
         let block = &p.blocks[b];
         let whole = block.preds.iter().all(|&q| all.get(q).copied().unwrap_or(false));
         for phi in &block.phis {
@@ -1436,15 +1483,17 @@ pub(super) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSe
             }
             let alike = ops.iter().all(|op| match *op {
                 Operand::Vector { reg, .. } => {
-                    // every dword of the operand the instruction reads from that register on
                     let read: Vec<Value> =
                         inst.reads.iter().filter(|r| matches!(r.0, Reg::V(x) if x >= reg)).map(|r| r.1).collect();
                     !read.is_empty() && read.iter().all(|x| same.contains(x))
                 }
-                // a scalar is one value; a lane mask is not, unless a compare of such values made it
-                Operand::Scalar { code, .. } if code != NULL => {
-                    inst.read(Reg::S(code)).is_none_or(|x| !is_mask(x) || same.contains(&x))
+                Operand::Scalar { code, dwords } if code != NULL => {
+                    (code..code.saturating_add(dwords)).all(|c| {
+                        inst.read(Reg::S(c))
+                            .is_none_or(|x| !tainted.contains(&x) && (!is_mask(x) || same.contains(&x)))
+                    })
                 }
+                Operand::Const(251..=254) | Operand::Attr { .. } => false,
                 _ => true,
             });
             if alike {
@@ -2235,94 +2284,7 @@ pub fn lds_meet_all_enabled() -> bool {
     })
 }
 
-/// The LDS meetings of a split program left out:
-/// a meeting not before a write, where no LDS write lies after the last meeting kept on any way
-/// from the program's entry. The two host waves met there, or since the entry neither wrote; no
-/// write lies between that meeting and the next one kept either (a write's own meeting, and the
-/// one before a region that writes, always stay), so leaving it out joins two stretches between
-/// meetings that hold only reads, which need no order between the halves.
-///
-/// `all`: the blocks every lane runs, where each LDS access gets its meeting (with `meet` `None`,
-/// every block, which then holds all the accesses). `meet`: [`lds_meetings`]. The program's
-/// `s_barrier` in such a block counts as a meeting kept; the barriers the lowering adds for its
-/// own dwords (`group_sync`) do not count.
-fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meetings]>) -> LdsLeft {
-    let n = p.blocks.len().min(st.exits.len()).min(all.len());
-    let none = Meetings::default();
-    let meet_at = |b: usize| meet.map_or(none, |m| m.get(b).copied().unwrap_or(none));
-    // each access in such a block gets its own meeting ([`Lower::inst`], `lds_barrier`)
-    let own = |b: usize| meet.is_none() || all[b];
-    // the instructions of a whole-wave section past its first, which `Lower::inst` does not
-    // lower (no meeting is made for them)
-    let inside: Vec<HashSet<usize>> = (0..n)
-        .map(|b| {
-            super::wave::sections(p, b).iter().flat_map(|(&start, sec)| start + 1..sec.end).collect()
-        })
-        .collect();
-    let succ = |b: usize| -> Vec<usize> {
-        match st.exits[b] {
-            LaneExit::Jump(t) => vec![t],
-            LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
-            LaneExit::End | LaneExit::Indirect => Vec::new(),
-        }
-    };
-    // Through block `b` entered with `dirty` (a write may lie after the last meeting kept): the
-    // state at its exit; with `left`, the meetings left out on the way are noted.
-    let walk = |b: usize, mut dirty: bool, mut left: Option<&mut LdsLeft>| -> bool {
-        let m = meet_at(b);
-        if m.start {
-            if !dirty && let Some(l) = left.as_deref_mut() {
-                l.start[b] = true;
-            }
-            dirty = false;
-        }
-        for (i, inst) in p.blocks[b].insts.iter().enumerate() {
-            let lowered = !inside[b].contains(&i);
-            match lds_use(inst) {
-                LdsUse::Write => dirty = true,
-                LdsUse::Read if lowered && own(b) => {
-                    if !dirty && let Some(l) = left.as_deref_mut() {
-                        l.reads.insert((b, i));
-                    }
-                    dirty = false;
-                }
-                LdsUse::Barrier if lowered && all[b] => dirty = false,
-                _ => {}
-            }
-        }
-        if m.exit {
-            if !dirty && !m.exit_writes && let Some(l) = left.as_deref_mut() {
-                l.exit[b] = true;
-            }
-            dirty = false;
-        }
-        dirty
-    };
-    // to the fixpoint: a block's entry is dirty if the exit of a block before it is
-    let mut dirty_in = vec![false; n];
-    loop {
-        let mut changed = false;
-        for b in 0..n {
-            if !walk(b, dirty_in[b], None) {
-                continue;
-            }
-            for t in succ(b) {
-                if t < n && !dirty_in[t] {
-                    dirty_in[t] = true;
-                    changed = true;
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    let mut left = LdsLeft { reads: HashSet::new(), start: vec![false; n], exit: vec![false; n] };
-    for b in 0..n {
-        walk(b, dirty_in[b], Some(&mut left));
-    }
-    left
-}
+use w32_barrier::lds_left_out;
 
 /// The value of the lanes' numbers (0..63) in a console wave64 compute program whose thread
 /// group is one console wave in a row (64 x 1 x 1: the thread id's x on entry, `v0`), where
@@ -2882,6 +2844,8 @@ thread_local! {
     static LANE_PAIRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_quad_mask`].
     static QUAD_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_lists`].
+    static LISTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether a mask operation on numbers read as data is the number it
     /// computes ([`with_mask_ops_on_numbers`]).
     static MASK_OPS_ON_NUMBERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -2906,9 +2870,16 @@ pub(super) fn with_mask_ops_on_numbers<R>(translate: impl FnOnce() -> R) -> R {
 /// `SV_Position` for it (declared if the program does not), and is not
 /// depth-tested before it runs (a killed pixel must not write depth or
 /// stencil). Every other translation is as before.
+pub(super) fn with_lists<R>(f: impl FnOnce() -> R) -> R {
+    let was = LISTS.replace(true);
+    let r = f();
+    LISTS.set(was);
+    r
+}
+
 pub(super) fn with_quad_mask<R>(f: impl FnOnce() -> R) -> R {
     let was = QUAD_MASK.replace(true);
-    let r = f();
+    let r = with_lists(f);
     QUAD_MASK.set(was);
     r
 }
@@ -3275,6 +3246,7 @@ impl<'a> Lower<'a> {
         ask: &'a HashSet<usize>,
         together: &'a HashSet<usize>,
         wavewise: &'a HashSet<usize>,
+        direct: &'a direct::Direct,
     ) -> Self {
         let p = x.p;
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
@@ -3469,7 +3441,7 @@ impl<'a> Lower<'a> {
                                     Some((blocks, meet)) => (&blocks[..], Some(&meet[..])),
                                     None => (&all[..], None),
                                 };
-                                lds_left = lds_left_out(p, x.st, blocks, meet);
+                                lds_left = lds_left_out(p, x.st, blocks, meet, super::w32_barrier_opt());
                             }
                             if crosses {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
@@ -3585,10 +3557,10 @@ impl<'a> Lower<'a> {
             }
             _ => Default::default(),
         };
+        let mut per_lane = x.res.waterfall.reads.clone();
+        per_lane.extend(own_bits.totals.iter().chain(&own_bits.alike).copied());
         let made_of = match &exchange {
             Some((_, false, all)) if CONSOLE_BRANCHES.get() && !LOCAL_WAVES.get() => {
-                let mut per_lane = x.res.waterfall.reads.clone();
-                per_lane.extend(own_bits.totals.iter().chain(&own_bits.alike).copied());
                 scalar_made(p, x.st, all, &per_lane)
             }
             _ => Made::default(),
@@ -3625,6 +3597,7 @@ impl<'a> Lower<'a> {
             half_accesses: 0,
             constant_reads: BTreeMap::new(),
             slot_entries: Default::default(),
+            direct,
             halves_only: Default::default(),
             samplers: Vec::new(),
             descriptors: &fixed.descriptors,
@@ -3652,7 +3625,9 @@ impl<'a> Lower<'a> {
             local_ok: false,
             local_any: LOCAL_ANY.get(),
             uniform: match &exchange {
-                Some((_, false, all)) if !LOCAL_WAVES.get() => lane_uniform(p, x.st, all),
+                Some((_, false, all)) if !LOCAL_WAVES.get() => {
+                    lane_uniform(p, x.st, all, &per_lane, super::w32_barrier_opt())
+                }
                 _ => HashSet::new(),
             },
             whole_blocks: &fixed.whole_blocks,
@@ -4350,7 +4325,15 @@ impl<'a> Lower<'a> {
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
-        let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
+        let root_srvs: Vec<u8> = self.s.root_srvs.iter().map(|r| r.0).collect();
+        let mut direct_constants: Vec<super::DirectConstant> = self
+            .direct
+            .places
+            .values()
+            .filter(|d| root_srvs.contains(&d.root_slot))
+            .copied()
+            .collect();
+        direct_constants.sort_by_key(|d| d.root_slot);
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
@@ -4416,6 +4399,7 @@ impl<'a> Lower<'a> {
             lds_meetings: self.lds_counts,
             constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
             slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
+            direct_constants,
             dxil,
             user_data,
             samplers: self.samplers,
@@ -9694,8 +9678,9 @@ impl<'a> Lower<'a> {
         };
         // A table's constant view: its bytes where they lie
         // ([`Self::table_constants`]).
-        if let Some((h, at)) = self.table_constants(src)? {
-            self.note_constants(src, constant.map(|base| base.saturating_add(4 * count)));
+        let end = constant.map(|base| base.saturating_add(4 * count));
+        if let Some((h, at)) = self.table_constants(src, end)? {
+            self.note_constants(src, end);
             let mut rows: HashMap<u32, V> = HashMap::new();
             for k in 0..count {
                 let x = match constant {
@@ -10871,7 +10856,7 @@ impl<'a> Lower<'a> {
     /// bytes, in the raw view of that memory at view-heap slot
     /// [`super::shader::heap_view_slot`]. Otherwise the dword is the heap
     /// slot of a raw view that begins at the constants.
-    fn table_constants(&mut self, src: &Source) -> Result<Option<(V, V)>, Why> {
+    fn table_constants(&mut self, src: &Source, end: Option<u32>) -> Result<Option<(V, V)>, Why> {
         if !self.through_tables(src, false) {
             return Ok(None);
         }
@@ -10880,6 +10865,13 @@ impl<'a> Lower<'a> {
         }
         let (entry, per_lane) = match src {
             Source::Loaded { load, first } => {
+                if let Some((place, d)) = self.direct_at(*load, *first) {
+                    if !end.is_some_and(|end| end <= d.end) {
+                        return Err(self.clash(place));
+                    }
+                    let h = self.s.root_srv_handle(d.root_slot);
+                    return Ok(Some((h, self.s.m.i32(0))));
+                }
                 let key = (self.cur, *load, *first);
                 if let Some(&found) = self.constants.get(&key) {
                     return Ok(Some(found));
@@ -11386,9 +11378,28 @@ impl<'a> Lower<'a> {
         self.as_int(f)
     }
 
+    fn direct_at(&self, load: Site, first: u8) -> Option<((u8, u32), super::DirectConstant)> {
+        if self.direct.places.is_empty() {
+            return None;
+        }
+        let (slot, dword) = self.table_place(&Source::Loaded { load, first })?;
+        let place = (slot, dword / 8);
+        self.direct.places.get(&place).map(|&d| (place, d))
+    }
+
+    fn clash(&self, place: (u8, u32)) -> Why {
+        if self.direct.clash.get().is_none() {
+            self.direct.clash.set(Some(place));
+        }
+        "a table's constant view read through a root view of its own and otherwise"
+    }
+
     /// The heap index of the descriptor at dword `first` of what the scalar
     /// load at `load` reads, computed in the current block.
     fn heap_index(&mut self, load: Site, first: u8, sampler: bool) -> Result<V, Why> {
+        if let Some((place, _)) = self.direct_at(load, first) {
+            return Err(self.clash(place));
+        }
         let a = *self
             .scalar
             .get(&load)
@@ -12562,10 +12573,13 @@ impl<'a> Lower<'a> {
                     }),
                     _ => true,
                 };
-                if alike && self.alike.is_some() {
-                    // Every lane of the console wave holds the same there (`alike`), inside
-                    // EXEC or not: the first lane's value is this lane's own. No other lane
-                    // is asked, so it does not matter which lanes the host runs together.
+                if alike
+                    && (self.alike.is_some()
+                        || (super::w32_barrier_opt()
+                            && guard.is_none()
+                            && self.all_lanes(self.cur_ir)
+                            && matches!(v.src.first(), Some(Operand::Vector { .. }))))
+                {
                     return int(self, a);
                 }
                 let (mine, any) = self.first_lane(a, guard);
@@ -15386,7 +15400,7 @@ impl<'a> Lower<'a> {
             };
             // A table's constant view: its bytes where they lie
             // ([`Self::table_constants`]).
-            let placed = self.table_constants(src)?;
+            let placed = self.table_constants(src, None)?;
             if placed.is_some() {
                 self.note_constants(src, None);
             }

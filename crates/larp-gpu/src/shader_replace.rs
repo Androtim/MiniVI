@@ -271,6 +271,14 @@ struct Interface {
     samplers: Vec<([u32; 4], bool)>,
 }
 
+/// Whether the folder has a replacement for program `hash` of `stage`, which
+/// [`apply`] may put in place of its translation: its code reads the
+/// translation's table constant views through the lists
+/// (`larp_shader::emit::translate_with_lists`).
+pub(crate) fn has(hash: &str, stage: &str) -> bool {
+    file(hash, stage).is_some()
+}
+
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
@@ -1057,6 +1065,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        direct_constants: Vec::new(),
     };
     for p in &native.layout {
         match p.root {

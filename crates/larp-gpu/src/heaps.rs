@@ -92,8 +92,9 @@ fn heap_size_for(kind: Kind) -> u64 {
         _ => HEAP_LARGE,
     }
 }
-/// A heap's size for [`Kind::CardTiles`] (movable geometry chunks, `larpcity/larp#5692`).
-const TILE_HEAP: u64 = 16 << 20;
+/// A heap's size for [`Kind::CardTiles`] (movable 1 MiB geometry chunks, `larpcity/larp#5692`).
+/// Kept at 4 MiB (4x 1 MiB chunks) instead of 16 MiB so 8 GB GPUs avoid +150-300 MiB partial-heap over-allocation.
+const TILE_HEAP: u64 = 4 << 20;
 /// A heap's size for [`Kind::CardTilesFixed`] (immovable RT structure/position chunks).
 const FIXED_TILE_HEAP: u64 = 4 << 20;
 const KINDS: usize = 6;

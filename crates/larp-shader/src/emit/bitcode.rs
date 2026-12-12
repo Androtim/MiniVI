@@ -297,6 +297,12 @@ pub(crate) struct Module {
     /// Whether the module declares SM 6.2 native 16-bit types (`i8:8-i16:16-f16:16`
     /// data layout instead of `i8:32-i16:32-f16:32`; adapted from upstream larp PR #3656, GPL-3.0-or-later).
     pub(crate) native_low_precision: bool,
+    /// `waveReadLaneFirst` instruction ids emitted for AMD `heap_first_lane` that
+    /// `fold_uniform_wave_reads` must preserve for the driver.
+    pub(crate) pinned_wave_reads: std::collections::HashSet<u32>,
+    /// `createHandleFromHeap` instruction ids forced non-uniform by AMD `heap_nonuniform`
+    /// that `fold_uniform_wave_reads` must keep marked non-uniform.
+    pub(crate) pinned_nonuniform_handles: std::collections::HashSet<u32>,
     consts: Vec<(Ty, Const)>,
     const_ids: FxHashMap<(Ty, Const), u32>,
     globals: Vec<Global>,

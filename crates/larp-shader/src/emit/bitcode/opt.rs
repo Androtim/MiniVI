@@ -1172,6 +1172,25 @@ impl Module {
         if self.blocks.is_empty() {
             return false;
         }
+        // Protect `createHandleFromHeap` handles feeding `dx.op.getDimensions` (`size_view_handle`):
+        // AMD's `amdxc64` crashes (null read at 0x8) if `getDimensions` shares a uniform heap handle
+        // with buffer loads, so its non-uniform mark must never be stripped.
+        let mut size_handles = vec![false; self.insts.len()];
+        for inst in &self.insts {
+            if let Op::Call(f, args) = &inst.op
+                && self.funcs[*f as usize].name.starts_with("dx.op.getDimensions")
+                && let Some(&V::Inst(h)) = args.get(1)
+            {
+                let h = h as usize;
+                size_handles[h] = true;
+                if let Op::Call(af, aargs) = &self.insts[h].op
+                    && self.funcs[*af as usize].name == "dx.op.annotateHandle"
+                    && let Some(&V::Inst(raw)) = aargs.get(1)
+                {
+                    size_handles[raw as usize] = true;
+                }
+            }
+        }
         let (repl, heap) = {
             let u = self.wave_uniform();
             let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
@@ -1184,10 +1203,13 @@ impl Module {
                     continue;
                 }
                 if let Some(x) = self.first_lane_of(V::Inst(i as u32))
+                    && !self.pinned_wave_reads.contains(&(i as u32))
                     && u.is_u(x, b)
                 {
                     repl[i] = Some(x);
                 } else if self.funcs[*f as usize].name == "dx.op.createHandleFromHeap"
+                    && !size_handles[i]
+                    && !self.pinned_nonuniform_handles.contains(&(i as u32))
                     && let &[_, index, _, per_lane] = &args[..]
                     && self.int_k(per_lane) == Some((1, 1))
                     && u.is_u(index, b)
@@ -5909,6 +5931,49 @@ mod wave_tests {
         k.m.terminate(exit, Term::Ret);
         k.m.optimise(ALL);
         assert_eq!(calls(&k.m, "dx.op.waveReadLaneFirst"), 0);
+    }
+
+    #[test]
+    fn fold_uniform_wave_reads_preserves_get_dimensions_and_pinned_amd_ops() {
+        let mut k = kit();
+        let entry = k.b;
+        let idx = k.group(entry);
+        let free_wave = k.first(entry, idx);
+        let pinned_wave = k.first(entry, idx);
+        if let V::Inst(id) = pinned_wave {
+            k.m.pinned_wave_reads.insert(id);
+        }
+        k.store(entry, free_wave);
+        k.store(entry, pinned_wave);
+
+        let h_plain = k.raw(entry, idx, true, 11);
+        let h_dim = k.raw(entry, idx, true, 11);
+        let h_pinned = k.raw(entry, idx, true, 11);
+        if let V::Inst(ann_id) = h_pinned
+            && let Op::Call(_, args) = &k.m.insts[ann_id as usize].op
+            && let Some(&V::Inst(raw_id)) = args.get(1)
+        {
+            k.m.pinned_nonuniform_handles.insert(raw_id);
+        }
+        let i32t = k.m.int(32);
+        let dim_ret = k.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+        let mip0 = k.m.i32(0);
+        let dims = k.op(entry, "getDimensions", Attr::ReadOnly, dim_ret, 72, &[h_dim, mip0]);
+        let w = k.m.extract(entry, dims, 0);
+        k.store(entry, w);
+        let u1 = k.load(entry, h_plain, mip0);
+        let u2 = k.load(entry, h_pinned, mip0);
+        k.store(entry, u1);
+        k.store(entry, u2);
+        k.m.terminate(entry, Term::Ret);
+
+        k.m.optimise(FOLD);
+        assert_eq!(calls(&k.m, "dx.op.waveReadLaneFirst"), 1, "only pinned waveReadLaneFirst stays");
+        assert_eq!(
+            per_lane(&k.m, entry),
+            vec![false, true, true],
+            "plain handle folds to uniform; getDimensions and pinned handles stay non-uniform"
+        );
     }
 
     #[test]
