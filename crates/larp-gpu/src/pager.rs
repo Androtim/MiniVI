@@ -812,12 +812,21 @@ fn loan(used: u64, asked: u64, budget: u64, ceiling: u64) -> Option<u64> {
     (need <= ceiling).then(|| (need.saturating_add(LOAN_STEP).min(ceiling).max(budget)) & !0xFFFF)
 }
 
+/// Emergency floor lent during a streaming pause when the card reports
+/// `room == 0` under its VRAM target: WDDM temporarily places the small
+/// spillover in shared system memory so the title does not take the pool
+/// for deadlocked and abort (`0x80000003`), and [`repaid`] steps the
+/// budget right back down once the pause ends.
+const EMERGENCY_PAUSE_LOAN: u64 = 256 << 20;
+
 /// The most the budget is lent up to in one streaming pause: the title's
-/// `own` budget, but no further past `budget` than the card's `room` under
-/// its target (`crate::cardmem::room`; `u64::MAX` where the system reports
-/// no figures), and never under `budget`.
+/// `own` budget, but no further past `budget` than the larger of the card's
+/// `room` under its target (`crate::cardmem::room`; `u64::MAX` where the
+/// system reports no figures) and [`EMERGENCY_PAUSE_LOAN`], and never under
+/// `budget`.
 fn loan_ceiling(budget: u64, own: u64, room: u64) -> u64 {
-    own.min(budget.saturating_add(room)).max(budget) & !0xFFFF
+    let effective_room = room.max(EMERGENCY_PAUSE_LOAN);
+    own.min(budget.saturating_add(effective_room)).max(budget) & !0xFFFF
 }
 
 /// The budget once the streaming pause is over, with `used` in use: down
@@ -1847,9 +1856,13 @@ mod tests {
         // No figures from the system: the title's budget.
         assert_eq!(loan_ceiling(2000 * MIB, 3977 * MIB, u64::MAX), 3977 * MIB);
         assert_eq!(loan_ceiling(2000 * MIB, 3977 * MIB, 700 * MIB), 2700 * MIB);
-        // No room, or a budget still stepping back from a loan: never under it.
-        assert_eq!(loan_ceiling(2000 * MIB, 3977 * MIB, 0), 2000 * MIB);
-        assert_eq!(loan_ceiling(3000 * MIB, 3977 * MIB, 0), 3000 * MIB);
+        // No room on the card: still allow the bounded emergency pause loan
+        // (up to `own`) so a streaming pause never deadlocks; a budget already
+        // at or above `own` stays at `budget`.
+        assert_eq!(loan_ceiling(2000 * MIB, 3977 * MIB, 0), 2256 * MIB);
+        assert_eq!(loan_ceiling(3000 * MIB, 3977 * MIB, 0), 3256 * MIB);
+        assert_eq!(loan_ceiling(3900 * MIB, 3977 * MIB, 0), 3977 * MIB);
+        assert_eq!(loan_ceiling(3977 * MIB, 3977 * MIB, 0), 3977 * MIB);
     }
 
     #[test]
