@@ -980,9 +980,9 @@ Upstream Foundations & Attributions
       * MiniXS PR #627 (`PEVsufferer`): Prevent older-frame threads from consuming newer-frame `WAIT_BUDGET` (`crates/larp-gpu/src/pipeline/make.rs`).
       * MiniXS PR #628 & #629 (`PEVsufferer`): Fail panicking DirectStorage requests cleanly without losing worker/staging and keep queued `IDStorageFile` refs alive until read completion (`crates/larp-hle/src/modules/dstorage.rs`).
       * MiniXS PR #623 (`mario-ttide`): Clean-room HLSL replacement for `CS_FormulaOperation` fixing melted cutscene faces on Linux RADV (`shaders/replace/0aa7934094794dbf.compute.hlsl`, `shaders/replace/view_heap_layout.hlsli`).
-      * MiniXS PR #600 (`arthurvanl`): Fix mirror makeup dark/glossy face shading (`crates/larp-shader/src/emit/bounded_scalar_reads.rs` and tests).
+      * MiniXS PR #600 (`arthurvanl`): Fix mirror makeup dark/glossy face shading (`crates/larp-shader/src/emit/by_hash/bounded_scalar_reads.rs` and tests).
       * MiniXS PR #619 (`lauriys`): Make HDR HUD respect paper-white setting and blend F3 overlay properly (`crates/larp-gpu/src/{hdr.rs,overlay.rs,planes.rs}`, `crates/larp-hle/src/settings.rs`).
-      * MiniXS PR #613 (`lauriys`): Borderless windowed display mode (`LARP_DISPLAY_MODE=borderless`).
+      * MiniXS PR #613 (`lauriys`): Borderless windowed display mode (`LARP_DISPLAY_MODE=borderless-windowed`).
       * MiniXS PR #562 (`baron-of-binary`): `LARP_LDS_MEET_ALL=1` wave64 cross-half LDS meetings (`crates/larp-shader/src/`).
       * MiniXS PR #622 (`KevRojo` / upstream #4990): `tdr` CLI subcommand to inspect and raise Windows GPU TDR timeout.
       * MiniXS PR #586 (`yavuzgta1`): `LARP_CAPTURE_NATIVE=1` native-resolution armed capture bursts.

@@ -305,13 +305,14 @@ pub fn compute_auto_stream_budget_bytes(
     const RT_OVERHEAD: u128 = 450 * MIB;
     const SAFETY_MARGIN: u128 = 512 * MIB;
     /// Tier-aware minimum auto stream-pool floor:
-    /// - 6 GB cards (`< 6200 MiB` available): `1800 MiB` avoids `+0x2279daa`
-    ///   load starvation while keeping 600 MiB of headroom under the 6 GB DXGI
-    ///   budget so laptops don't spill into shared system RAM.
-    /// - 8 GB+ cards (`>= 6200 MiB` available): `2400 MiB` (`larpcity/larp#5690`)
-    ///   protects high-resolution runs from stream-pool refusal without hurting
-    ///   1080p/1440p budgets.
-    const SMALL_CARD_THRESHOLD: u128 = 6200 * MIB;
+    /// - 6–8 GB cards (`< 9000 MiB` available): `1800 MiB` avoids `+0x2279daa`
+    ///   load starvation without overriding the continuous formula on 8 GB
+    ///   4K RT-On (~`2087 MiB` live DXGI), where a `2400 MiB` floor pushes peak
+    ///   VRAM past the ~`6747 MiB` DXGI budget into shared-RAM spillover.
+    ///   8 GB 1080p/1440p/4K RT-Off still resolve naturally to `2411–3016 MiB`.
+    /// - 10 GB+ cards (`>= 9000 MiB` available): `2400 MiB` (`larpcity/larp#5690`)
+    ///   protects high-resolution runs from stream-pool refusal.
+    const SMALL_CARD_THRESHOLD: u128 = 9000 * MIB;
     const MIN_POOL_SMALL: u128 = 1800 * MIB;
     const MIN_POOL_LARGE: u128 = 2400 * MIB;
     const DEFAULT_PIXELS: u128 = 1920 * 1080;
@@ -1612,14 +1613,18 @@ mod tests {
         let b_8g_4k = compute_auto_stream_budget_bytes(6678 * MIB, false, px_4k);
         assert_eq!(b_8g_1080 >> 20, 2653);
         assert_eq!(b_8g_1440 >> 20, 2497);
-        assert_eq!(b_8g_4k >> 20, 2400);
+        assert_eq!(b_8g_4k >> 20, 2049);
         assert!(b_8g_1080 > b_8g_1440 && b_8g_1440 > b_8g_4k);
 
-        // 8 GB live DXGI (7181 MiB) @ 1080p / 4K RT-On stays well above city/building starvation floors
+        // 8 GB live DXGI (7181 MiB) @ 1080p RT-On, 4K RT-Off, and 4K RT-On:
+        // 4K RT-On resolves to the continuous formula (2087 MiB) instead of spilling past DXGI at 2400 MiB,
+        // while 1080p RT-On (2692 MiB) and 4K RT-Off (2411 MiB) stay full-budget.
         let b_8g_1080_rt = compute_auto_stream_budget_bytes(7181 * MIB, true, px_1080);
+        let b_8g_4k_rtoff = compute_auto_stream_budget_bytes(7181 * MIB, false, px_4k);
         let b_8g_4k_rt = compute_auto_stream_budget_bytes(7181 * MIB, true, px_4k);
         assert_eq!(b_8g_1080_rt >> 20, 2692);
-        assert_eq!(b_8g_4k_rt >> 20, 2400);
+        assert_eq!(b_8g_4k_rtoff >> 20, 2411);
+        assert_eq!(b_8g_4k_rt >> 20, 2087);
 
         // 12 GB @ 4K RT-On (process = 10591 MiB, 450 MiB RT overhead) -> 4542 MiB
         let b_12g_4k_rt = compute_auto_stream_budget_bytes(10591 * MIB, true, px_4k);
