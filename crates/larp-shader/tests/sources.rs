@@ -14,7 +14,12 @@ const DATA_ENTRIES: &str = "// The entries of ";
 
 /// Test-only modules (`#[cfg(test)]`): excluded from `larp_shader::sources()`
 /// so editing or adding unit tests never invalidates the disk shader cache.
-const TEST_ONLY: &[&str] = &["emit/amd_tests.rs", "emit/buffer_tests.rs", "ir/tests.rs"];
+const TEST_ONLY: &[&str] = &[
+    "emit/amd_tests.rs",
+    "emit/buffer_tests.rs",
+    "emit/lower_wave4_tests.rs",
+    "ir/tests.rs",
+];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {

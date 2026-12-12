@@ -50,7 +50,7 @@ const MAX_MANIFEST_BYTES: u64 = 64 << 20;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 38] = [
+const RUNTIME_ONLY: &[&str] = &[
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -63,6 +63,7 @@ const RUNTIME_ONLY: [&str; 38] = [
     "LARP_WORKER_STACK_MB",
     "LARP_LOG",
     "LARP_CARD_TIMES",
+    "LARP_GPU_PROFILE",
     "LARP_CAPTURE",
     "LARP_SCREENSHOT_DIR",
     "LARP_TRACY_FINE",
@@ -77,6 +78,7 @@ const RUNTIME_ONLY: [&str; 38] = [
     "LARP_STALL_S",
     "LARP_STACKS",
     "LARP_STACKS_AT_KILL",
+    "LARP_SUBMIT_AHEAD",
     // Input mapping, prompts and pad feedback (`larp_hle` `gameinput`): the
     // launcher and F10 switch these between mnk and pad, and keeping them in
     // the identity threw the manifest away on every change of controller.
@@ -93,9 +95,53 @@ const RUNTIME_ONLY: [&str; 38] = [
     "LARP_HAPTICS_GAIN_DB",
     // Placed-texture alignment (`d3d12ma/shim.cpp`): heaps only, no pipeline.
     "LARP_TIGHT_ALIGNMENT",
+    // Launcher / F10 / HUD / display / audio / worker runtime knobs that never
+    // affect D3D12 PSO bytecode or shader translation.
+    "LARP_LAUNCHER_SYNC",
+    "LARP_F10_SYNC_PATH",
+    "LARP_OVERLAY_SETTINGS_HINT",
+    "LARP_LIVE_FILE",
+    "LARP_KEYS_FILE",
+    "LARP_RESTART_EXIT_CODE",
+    "LARP_RELAUNCHED_FROM",
+    "LARP_ADAPTER",
+    "LARP_NO_CONSOLE",
+    "LARP_SKIP_BINK",
+    "LARP_NO_MODS",
+    "LARP_TITLE_WATCHDOG",
+    "LARP_NO_ADVISOR",
+    "LARP_D3D12_DRED",
+    "LARP_REFLEX_SLEEP",
+    "LARP_DISPLAY_MODE",
+    "LARP_STRETCH",
+    "LARP_FRAME_RATE",
+    "LARP_PERF_OVERLAY",
+    "LARP_PERF_OVERLAY_CORNER",
+    "LARP_STREAM_BUDGET",
+    "LARP_STREAM_BUDGET_MB",
+    "LARP_DSTORAGE_WORKERS",
+    "LARP_AUDIO_OFFLOAD",
+    "LARP_APU_ASYNC",
+    "LARP_APU_THREADS",
+    "LARP_DSP_ASYNC",
+    "LARP_DSP_THREADS",
+    "LARP_DSP_CONVOLVE",
+    "LARP_DSP_GAIN",
+    "LARP_CACHE_PRUNE",
+    "LARP_PIPELINE_CACHE_MAX_GB",
+    "LARP_SHADER_CACHE_MAX_GB",
+    "LARP_COMPILE_ASYNC",
+    "LARP_FOLD_SENDS",
+    "LARP_FAST_HEAP_TABLES",
 ];
 /// Nor do those with these prefixes.
-const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_CAPTURE_"];
+const RUNTIME_ONLY_PREFIXES: &[&str] = &[
+    "LARP_PRELOAD_",
+    "LARP_LOG_",
+    "LARP_CAPTURE_",
+    "LARP_SET_",
+    "LARP_OPT_",
+];
 /// Nor these folders and files: where larp keeps or finds things outside the
 /// title's pipelines (its data, the blobs' folder, which is in the identity as
 /// the folder itself, controls, and the upscaler, frame-generation and pad
@@ -588,6 +634,8 @@ fn translation_settings() -> [u8; 32] {
         u8::from(larp_shader::emit::join_edges()),
         u8::from(larp_shader::emit::early_depth_on()),
         u8::from(larp_shader::emit::loop_limit_keep()),
+        u8::from(larp_shader::emit::host_uses_native_f16()),
+        u8::from(larp_shader::emit::w32_barrier_opt()),
     ]);
     hash.update(&larp_shader::emit::host_rdna_float().to_le_bytes());
     let first_lane = larp_shader::emit::heap_first_lane().describe();

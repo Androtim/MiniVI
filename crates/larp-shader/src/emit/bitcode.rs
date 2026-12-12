@@ -92,6 +92,7 @@ pub(crate) struct Ty(u32);
 enum TypeDef {
     Void,
     Int(u32),
+    Half,
     Float,
     Double,
     /// Pointee and address space.
@@ -125,6 +126,7 @@ struct Global {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Const {
     Int(i64),
+    Half(u16),
     Float(u32),
     Undef,
     Aggregate(Vec<u32>),
@@ -171,6 +173,7 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    FpTrunc = 7,
     Bitcast = 11,
 }
 
@@ -287,8 +290,19 @@ pub(crate) struct Module {
     ty_void: Option<Ty>,
     ty_i1: Option<Ty>,
     ty_i8: Option<Ty>,
+    ty_i16: Option<Ty>,
     ty_i32: Option<Ty>,
+    ty_f16: Option<Ty>,
     ty_f32: Option<Ty>,
+    /// Whether the module declares SM 6.2 native 16-bit types (`i8:8-i16:16-f16:16`
+    /// data layout instead of `i8:32-i16:32-f16:32`; adapted from upstream larp PR #3656, GPL-3.0-or-later).
+    pub(crate) native_low_precision: bool,
+    /// `waveReadLaneFirst` instruction ids emitted for AMD `heap_first_lane` that
+    /// `fold_uniform_wave_reads` must preserve for the driver.
+    pub(crate) pinned_wave_reads: std::collections::HashSet<u32>,
+    /// `createHandleFromHeap` instruction ids forced non-uniform by AMD `heap_nonuniform`
+    /// that `fold_uniform_wave_reads` must keep marked non-uniform.
+    pub(crate) pinned_nonuniform_handles: std::collections::HashSet<u32>,
     consts: Vec<(Ty, Const)>,
     const_ids: FxHashMap<(Ty, Const), u32>,
     globals: Vec<Global>,
@@ -310,7 +324,9 @@ impl Module {
             TypeDef::Void => self.ty_void = Some(t),
             TypeDef::Int(1) => self.ty_i1 = Some(t),
             TypeDef::Int(8) => self.ty_i8 = Some(t),
+            TypeDef::Int(16) => self.ty_i16 = Some(t),
             TypeDef::Int(32) => self.ty_i32 = Some(t),
+            TypeDef::Half => self.ty_f16 = Some(t),
             TypeDef::Float => self.ty_f32 = Some(t),
             _ => {}
         }
@@ -337,6 +353,11 @@ impl Module {
                     return t;
                 }
             }
+            16 => {
+                if let Some(t) = self.ty_i16 {
+                    return t;
+                }
+            }
             32 => {
                 if let Some(t) = self.ty_i32 {
                     return t;
@@ -345,6 +366,12 @@ impl Module {
             _ => {}
         }
         self.ty(TypeDef::Int(bits))
+    }
+    pub fn half(&mut self) -> Ty {
+        if let Some(t) = self.ty_f16 {
+            return t;
+        }
+        self.ty(TypeDef::Half)
     }
     pub fn float(&mut self) -> Ty {
         if let Some(t) = self.ty_f32 {
@@ -400,6 +427,10 @@ impl Module {
     pub fn bool(&mut self, v: bool) -> V {
         let t = self.int(1);
         self.int_const(t, -i64::from(v))
+    }
+    pub fn f16(&mut self, bits: u16) -> V {
+        let t = self.half();
+        self.constant(t, Const::Half(bits))
     }
     pub fn f32(&mut self, bits: u32) -> V {
         let t = self.float();
@@ -1487,6 +1518,7 @@ impl Module {
                 TypeDef::Void => w.record(2, &[]),
                 TypeDef::Float => w.record(3, &[]),
                 TypeDef::Double => w.record(4, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
                 TypeDef::Ptr(p, space) => w.record(8, &[u64::from(p.0), u64::from(*space)]),
                 TypeDef::Array(n, e) => w.record(11, &[u64::from(*n), u64::from(e.0)]),
@@ -1516,7 +1548,11 @@ impl Module {
         w.record_bytes(
             3,
             &[],
-            b"e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64",
+            if self.native_low_precision {
+                b"e-m:e-p:32:32-i1:32-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-n8:16:32:64"
+            } else {
+                b"e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64"
+            },
         );
         let first_const = (self.globals.len() + self.funcs.len()) as u64;
         for g in &self.globals {
@@ -1578,6 +1614,7 @@ impl Module {
             match c {
                 Const::Undef => w.record(3, &[]),
                 Const::Int(v) => w.record(4, &[signed(*v)]),
+                Const::Half(bits) => w.record(6, &[u64::from(*bits)]),
                 Const::Float(bits) => w.record(6, &[u64::from(*bits)]),
                 Const::Aggregate(ids) => {
                     r.clear();

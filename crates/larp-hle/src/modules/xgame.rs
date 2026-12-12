@@ -87,8 +87,7 @@ extern "system" fn launch_new_game(
         super::lifecycle::end_title(
             "XLaunchNewGame",
             Box::new(move || {
-                larp_gpu::pipeline::save_pipeline_cache();
-                std::process::exit(code);
+                super::lifecycle::end_process_cleanly(code);
             }),
         );
         loop {

@@ -85,6 +85,19 @@ pub const SHIFT_STRUCTURE: u32 = 0x80;
 /// of them.
 pub const SLOT_TABLES: u8 = 252;
 
+/// `t<SLOT_DIRECT_BASE + k>` in [`ROOT_CBV_SPACE`]: a root SRV the host
+/// binds at the constants of a table's constant view the shader reads only
+/// at offsets fixed in its code (`emit::DirectConstant`), in place of
+/// that view's dword in the lists ([`SLOT_TABLES`]).
+pub const SLOT_DIRECT_BASE: u8 = 128;
+/// How many [`SLOT_DIRECT_BASE`] slots a shader may take.
+pub const MAX_DIRECT_SLOTS: u8 = 16;
+
+/// Whether root SRV `slot` is a table constant view's ([`SLOT_DIRECT_BASE`]).
+pub const fn is_direct_constant_slot(slot: u8) -> bool {
+    slot >= SLOT_DIRECT_BASE && slot < SLOT_DIRECT_BASE + MAX_DIRECT_SLOTS
+}
+
 /// The bit of a constant view's dword in a table's list ([`SLOT_TABLES`])
 /// that says its constants lie in title memory the card reads in place.
 pub const CONSTANTS_IN_HEAP: u32 = 1 << 31;
@@ -220,6 +233,8 @@ pub(crate) mod flags {
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
+    /// Native SM 6.2 16-bit types: `LowPrecisionPresent` (bit 5) + `UseNativeLowPrecision` (bit 23).
+    pub const NATIVE_LOW_PRECISION: u64 = (1 << 5) | (1 << 23);
     pub const INT64: u64 = 1 << 20;
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
@@ -713,22 +728,25 @@ impl Shader {
             super::lower::HeapFirstLane::Pixel => self.pixel,
             super::lower::HeapFirstLane::All => !super::lower::in_lane_pairs(),
         };
-        let (index, nonuniform) = if nonuniform || matches!(index, V::Const(_)) {
-            (index, nonuniform)
+        let (index, nonuniform, forced_nonuniform) = if nonuniform || matches!(index, V::Const(_)) {
+            (index, nonuniform, false)
         } else if match super::lower::heap_nonuniform() {
             super::lower::HeapNonuniform::None => false,
             super::lower::HeapNonuniform::Compute => compute,
             super::lower::HeapNonuniform::All => true,
             super::lower::HeapNonuniform::Programs(list) => list.contains(&super::by_hash::current_hash()),
         } {
-            (index, true)
+            (index, true, true)
         } else if first_lane {
             self.flags |= flags::WAVE_OPS;
             let i32t = self.t.i32;
             let first = self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[index]);
-            (first, false)
+            if let V::Inst(id) = first {
+                self.m.pinned_wave_reads.insert(id);
+            }
+            (first, false, false)
         } else {
-            (index, false)
+            (index, false, false)
         };
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
@@ -765,6 +783,9 @@ impl Shader {
             218,
             &[index, s, n],
         );
+        if forced_nonuniform && let V::Inst(id) = h {
+            self.m.pinned_nonuniform_handles.insert(id);
+        }
         // a UAV (bit 12) of a program of ordered views: rasterizer ordered (bit 13)
         let props0 = if self.ordered_views && props.0 & 0x1000 != 0 {
             self.flags |= flags::ROVS;
@@ -880,7 +901,17 @@ impl Shader {
     }
 
     /// The finished container.
-    pub fn finish(mut self) -> Vec<u8> {
+    pub fn finish(self) -> Vec<u8> {
+        self.finish_observing(|_| {})
+    }
+
+    /// As `finish`, observing the cleaned module before metadata/DXIL emission.
+    #[cfg(test)]
+    pub(super) fn finish_with(self, inspect: impl FnOnce(&Self)) -> Vec<u8> {
+        self.finish_observing(inspect)
+    }
+
+    fn finish_observing(mut self, inspect: impl FnOnce(&Self)) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a
@@ -893,6 +924,7 @@ impl Shader {
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
                 (flags::INT64, used.int64),
+                (flags::NATIVE_LOW_PRECISION, used.native_low_precision),
                 (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
                 (flags::RESOURCE_HEAP, used.heap_views),
                 (flags::SAMPLER_HEAP, used.heap_samplers),
@@ -905,7 +937,27 @@ impl Shader {
         }
         // Adaptive Wave32 Mesh LocalSize=32 folding (must run after optimise() and before
         // metadata/PSV0 emission so declared threads match the folded module).
-        self.try_fold_mesh_wave32();
+        // When folding succeeds, run one post-fold optimise pass so LICM hoists group-invariant
+        // descriptor handles, table lookups, and CBV/matrix loads out of the folded 2..4-pass loop.
+        if self.try_fold_mesh_wave32() && passes != 0 {
+            self.m.optimise(passes);
+            let used = self.m.usage();
+            for (flag, used) in [
+                (flags::WAVE_OPS, used.wave_ops),
+                (flags::INT64, used.int64),
+                (flags::NATIVE_LOW_PRECISION, used.native_low_precision),
+                (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
+                (flags::RESOURCE_HEAP, used.heap_views),
+                (flags::SAMPLER_HEAP, used.heap_samplers),
+                (flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64, used.atomic64),
+            ] {
+                if !used {
+                    self.flags &= !flag;
+                }
+            }
+        }
+        inspect(&self);
+        self.m.native_low_precision = self.flags & flags::NATIVE_LOW_PRECISION != 0;
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
@@ -1255,6 +1307,9 @@ impl Shader {
         }
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;
+        }
+        if self.flags & flags::NATIVE_LOW_PRECISION != 0 {
+            features |= 0x4_0000;
         }
         if self.flags & flags::RESOURCE_HEAP != 0 {
             features |= 0x200_0000;

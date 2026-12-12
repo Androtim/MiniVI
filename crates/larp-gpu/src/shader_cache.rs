@@ -18,7 +18,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use larp_pipeline::{Cache, Converter};
-use larp_shader::emit::{HostShader, StaticSampler, UserData};
+use larp_shader::emit::{DirectConstant, HostShader, StaticSampler, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
@@ -53,7 +53,7 @@ pub(crate) fn counts() -> (u64, u64) {
 ///
 /// Bump ONLY when the binary format of `HostShader` changes so editing comments,
 /// telemetry, logging, or unrelated code in this file never invalidates cached shaders.
-const SHADER_CACHE_ENCODE_VERSION: u32 = 1;
+const SHADER_CACHE_ENCODE_VERSION: u32 = 2;
 
 /// Explicit cache epoch for translated shaders.
 ///
@@ -70,6 +70,7 @@ struct BuildInputs<'a> {
     view_heap_limit: u32,
     view_title_limit: u32,
     host_uses_wave32: bool,
+    w32_barrier_opt: bool,
     host_nvidia: bool,
     host_amd: bool,
     mesh_ls32: u8,
@@ -82,6 +83,7 @@ struct BuildInputs<'a> {
     join_edges: bool,
     early_depth: bool,
     loop_limit_keep: bool,
+    host_uses_native_f16: bool,
     host_rdna_float: u32,
     heap_nonuniform: &'a str,
     switches: &'a [(&'a str, Option<&'a [u8]>)],
@@ -107,6 +109,7 @@ fn build_key(inputs: &BuildInputs<'_>) -> [u8; 32] {
     // (NVIDIA leaves every AMD workaround off).
     hash.update(&[
         u8::from(inputs.host_uses_wave32),
+        u8::from(inputs.host_uses_wave32 && inputs.w32_barrier_opt),
         u8::from(inputs.host_nvidia),
         u8::from(inputs.host_amd),
         inputs.mesh_ls32,
@@ -118,6 +121,7 @@ fn build_key(inputs: &BuildInputs<'_>) -> [u8; 32] {
         u8::from(inputs.join_edges),
         u8::from(inputs.early_depth),
         u8::from(inputs.loop_limit_keep),
+        u8::from(inputs.host_uses_native_f16),
     ]);
     hash.update(&inputs.host_rdna_float.to_le_bytes());
     hash.update(&(inputs.heap_first_lane.len() as u32).to_le_bytes());
@@ -171,6 +175,7 @@ fn build_with(sources: &[&str], encode_version: u32, epoch: u32) -> [u8; 32] {
         view_heap_limit: larp_shader::emit::view_heap_limit(),
         view_title_limit: larp_shader::emit::view_title_limit(),
         host_uses_wave32: larp_shader::emit::host_uses_wave32(),
+        w32_barrier_opt: larp_shader::emit::w32_barrier_opt(),
         host_nvidia: larp_shader::emit::host_nvidia(),
         host_amd: larp_shader::emit::host_amd(),
         mesh_ls32: larp_shader::emit::mesh_ls32() as u8,
@@ -183,6 +188,7 @@ fn build_with(sources: &[&str], encode_version: u32, epoch: u32) -> [u8; 32] {
         join_edges: larp_shader::emit::join_edges(),
         early_depth: larp_shader::emit::early_depth_on(),
         loop_limit_keep: larp_shader::emit::loop_limit_keep(),
+        host_uses_native_f16: larp_shader::emit::host_uses_native_f16(),
         host_rdna_float: larp_shader::emit::host_rdna_float(),
         heap_nonuniform: &nonuniform,
         switches: &switches,
@@ -208,12 +214,28 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     translation(container, "shader.dxil", translate)
 }
 
+/// The translation of a console shader container with every table constant
+/// view read through the lists (`larp_shader::emit::translate_with_lists`).
+pub(crate) fn host_shader_with_lists(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| larp_shader::emit::translate_with_lists(c).map_err(|e| e.to_string());
+    translation(container, "shader-lists.dxil", translate)
+}
+
 /// The quad mask variant of a pixel program's translation
 /// (`larp_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
     translation(container, "shader-quad-mask.dxil", translate)
+}
+
+/// The quad mask variant with every table constant view read through the lists
+/// (`larp_shader::emit::translate_quad_masked_with_lists`), for quad-masked
+/// pipelines whose direct constant root SRVs would exceed 64 root dwords.
+pub(crate) fn host_shader_quad_masked_with_lists(container: &[u8]) -> Result<HostShader, String> {
+    let translate =
+        |c: &[u8]| larp_shader::emit::translate_quad_masked_with_lists(c).map_err(|e| e.to_string());
+    translation(container, "shader-quad-lists.dxil", translate)
 }
 
 fn translation(
@@ -251,8 +273,8 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
         self.id
     }
     fn version(&self) -> u32 {
-        // Version 1 did not distinguish translations made for 32-lane hosts.
-        2
+        // Version 1 did not distinguish translations made for 32-lane hosts; 2 had no direct_constants.
+        3
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
@@ -426,6 +448,12 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    word(&mut out, s.direct_constants.len() as u32);
+    for d in &s.direct_constants {
+        for value in [u32::from(d.root_slot), u32::from(d.table_param), d.entry, d.end] {
+            word(&mut out, value);
+        }
+    }
     out
 }
 
@@ -511,6 +539,18 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let n = r.word()? as usize;
+    let mut direct_constants = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        direct_constants.push(DirectConstant {
+            root_slot: u8::try_from(r.word()?)
+                .ok()
+                .filter(|&s| larp_shader::emit::is_direct_constant_slot(s))?,
+            table_param: u8::try_from(r.word()?).ok()?,
+            entry: r.word()?,
+            end: r.word().filter(|end| (1..=1 << 16).contains(end))?,
+        });
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -526,6 +566,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         lds_meetings,
         constant_reads,
         slot_views,
+        direct_constants,
     })
 }
 
@@ -545,6 +586,7 @@ mod tests {
             view_heap_limit: 1_500_000,
             view_title_limit: 1_400_000,
             host_uses_wave32: true,
+            w32_barrier_opt: true,
             host_nvidia: false,
             host_amd: false,
             mesh_ls32: 1,
@@ -557,6 +599,7 @@ mod tests {
             join_edges: false,
             early_depth: true,
             loop_limit_keep: false,
+            host_uses_native_f16: false,
             host_rdna_float: 0,
             heap_nonuniform: "none",
             switches,
@@ -630,6 +673,10 @@ mod tests {
         let mut changed_coherent = sample_inputs(&["translator_a", "translator_b"], &switches);
         changed_coherent.coherent_views = true;
         assert_ne!(base, build_key(&changed_coherent));
+
+        let mut changed_f16 = sample_inputs(&["translator_a", "translator_b"], &switches);
+        changed_f16.host_uses_native_f16 = true;
+        assert_ne!(base, build_key(&changed_f16));
     }
 
     #[test]
@@ -683,6 +730,12 @@ mod tests {
             lds_meetings: [3, 1],
             constant_reads: vec![(0, 0, 4, 1)],
             slot_views: vec![(7, 9)],
+            direct_constants: vec![DirectConstant {
+                root_slot: larp_shader::emit::SLOT_DIRECT_BASE,
+                table_param: 1,
+                entry: 2,
+                end: 64,
+            }],
         }
     }
 

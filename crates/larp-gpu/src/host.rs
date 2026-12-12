@@ -1035,7 +1035,8 @@ mod copy_runs_tests {
 pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
-    if c.iter().all(|&v| v == 0) && waits == [0, 0] {
+    let skips = early_feed::take_early_skips();
+    if c.iter().all(|&v| v == 0) && waits == [0, 0] && skips == [0, 0] {
         return;
     }
     let n = |v: u64| v as f64 / frames;
@@ -1045,7 +1046,7 @@ pub(crate) fn copy_line(frames: f64) {
     tracing::debug!(
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
          ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
-         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached",
+         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached; early feed skipped: busy {:.2}, live {:.2}",
         h.0,
         h.1,
         o.0,
@@ -1058,6 +1059,8 @@ pub(crate) fn copy_line(frames: f64) {
         n(c[COPY_SIGNAL_COUNT]),
         n(waits[0]),
         n(waits[1]),
+        n(skips[0]),
+        n(skips[1]),
     );
 }
 
@@ -2615,10 +2618,15 @@ fn windows_pipeline_identity_uses_device_instance_across_luid_changes() {
     assert!(adapter_identity(&desc, &[65, 0], 0, false).is_none());
 }
 
+static HOST: OnceLock<Option<Host>> = OnceLock::new();
+
+pub(crate) fn host_if_initialized() -> Option<&'static Host> {
+    HOST.get().and_then(Option::as_ref)
+}
+
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
-    static HOST: OnceLock<Option<Host>> = OnceLock::new();
     let host = HOST
         .get_or_init(|| match create() {
             Ok(host) => {
@@ -2910,9 +2918,28 @@ fn create() -> windows::core::Result<Host> {
         let card = adapter_desc.map(|d| (d.VendorId, d.DeviceId));
         // NVIDIA's graphics stages read user data at rows the driver cannot know
         // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen.
-        larp_shader::emit::set_host_nvidia(card.is_some_and(|(vendor, _)| vendor == 0x10de));
+        let is_nvidia = card.is_some_and(|(vendor, _)| vendor == 0x10de);
+        larp_shader::emit::set_host_nvidia(is_nvidia);
         let is_amd = card.is_some_and(|(vendor, _)| vendor == 0x1002);
         larp_shader::emit::set_host_amd(is_amd);
+        // SM 6.2 native 16-bit shader ops (adapted from upstream larp PR #3656, GPL-3.0-or-later).
+        let is_software = adapter_desc.as_ref().is_some_and(crate::adapter::is_software_desc);
+        let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+        let hw_native_f16 = device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, (&raw mut o4).cast(), size_of_val(&o4) as u32)
+            .is_ok()
+            && o4.Native16BitShaderOpsSupported.as_bool();
+        let native_f16_override = larp_shader::emit::host_native_f16_override();
+        let native_f16 =
+            larp_shader::emit::resolve_host_native_f16(hw_native_f16, is_nvidia, is_software, native_f16_override);
+        larp_shader::emit::set_host_uses_native_f16(native_f16);
+        tracing::info!(
+            native_f16,
+            hw_native_f16,
+            is_nvidia,
+            override_env = ?native_f16_override,
+            "host device: native 16-bit shader ops"
+        );
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
@@ -3082,8 +3109,9 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
         })
 }
 
-/// Places of a list's `held_lately`.
-const HELD_LATELY: usize = 8;
+/// Places of a list's `held_lately` (widened from 8 -> 256 with top-byte Fibonacci hash
+/// to avoid eviction thrash on repeated table entries; adapted from MiniXS PR #635).
+const HELD_LATELY: usize = 256;
 
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
@@ -3285,7 +3313,11 @@ struct Named {
 
 impl Named {
     fn of(copy: &std::sync::Arc<crate::resource::HostTexture>) -> Named {
-        Named { _copy: copy.clone(), last: 0, seen: 0, write: false }
+        Self::owned(copy.clone())
+    }
+
+    fn owned(copy: std::sync::Arc<crate::resource::HostTexture>) -> Named {
+        Named { _copy: copy, last: 0, seen: 0, write: false }
     }
 }
 
@@ -7780,7 +7812,7 @@ impl Host {
                 list,
                 list7,
                 deferred: Mutex::default(),
-                held_lately: Default::default(),
+                held_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; HELD_LATELY],
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
@@ -8647,7 +8679,6 @@ impl Host {
     /// list that can read it).
     fn mips_send(&self, number: u64) {
         use crate::mips::Op;
-        use crate::texevents::Hosted;
         // The kept textures' look at the card's memory, once a submission.
         crate::mips::submission();
         let ops = crate::mips::take();
@@ -8655,100 +8686,24 @@ impl Host {
             return;
         }
         let _zone = larp_tracy::zone!("mips: the handles' copies");
-        struct Seen {
-            hosted: std::sync::Arc<Hosted>,
-            texture: ID3D12Resource,
-            state: D3D12_RESOURCE_STATES,
-        }
-        // (A texture the host had no memory for has no copy and no state.)
-        fn find(seen: &mut Vec<Seen>, hosted: &std::sync::Arc<Hosted>) -> Option<usize> {
-            if let Some(i) = seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted)) {
-                return Some(i);
-            }
-            let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
-            let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
-            seen.push(Seen { hosted: hosted.clone(), texture, state });
-            Some(seen.len() - 1)
-        }
-        fn move_to(seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
-            if seen[i].state != state {
-                barriers.push(transition(&seen[i].texture, seen[i].state, state));
-                seen[i].state = state;
-            }
-        }
         self.graphics_send(crate::queues::SEND_MIP_HANDLES, |_| false);
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the mip handles' copies"));
         };
         crate::cardzones::layer(&list, true, "layer: mip handles' copies");
-        let mut seen: Vec<Seen> = Vec::new();
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
-        // SAFETY: the list's last submission finished; live textures and
-        // upload buffers (retired below, held until then), footprints and
-        // subresources inside them.
+        for op in &ops {
+            match op {
+                Op::Upload { buffer, .. } => buffers.push(buffer.clone()),
+                Op::Shows { handle, hosted } => shows.push((*handle, hosted.clone())),
+                Op::Copy { .. } => {}
+            }
+        }
+        let drained = mip_batch::record(&list, &ops);
+        // SAFETY: the list's last submission finished; live textures and upload buffers.
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
-                let mut barriers = Vec::new();
-                for op in &ops {
-                    match op {
-                        Op::Upload { into, buffer, copies } => {
-                            buffers.push(buffer.clone());
-                            let Some(i) = find(&mut seen, into) else { continue };
-                            move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
-                            if !barriers.is_empty() {
-                                list.ResourceBarrier(&std::mem::take(&mut barriers));
-                            }
-                            for &(subresource, footprint) in copies {
-                                let to = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(&seen[i].texture),
-                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
-                                };
-                                let from = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(buffer),
-                                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
-                                };
-                                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-                            }
-                        }
-                        Op::Copy { from, into, subresources } => {
-                            let (Some(f), Some(i)) = (find(&mut seen, from), find(&mut seen, into)) else {
-                                continue;
-                            };
-                            move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
-                            move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
-                            if !barriers.is_empty() {
-                                list.ResourceBarrier(&std::mem::take(&mut barriers));
-                            }
-                            for &(source, destination) in subresources {
-                                let to = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(&seen[i].texture),
-                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: destination },
-                                };
-                                let from = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(&seen[f].texture),
-                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: source },
-                                };
-                                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-                            }
-                        }
-                        Op::Shows { handle, hosted } => {
-                            let _ = find(&mut seen, hosted);
-                            shows.push((*handle, hosted.clone()));
-                        }
-                    }
-                }
-                for i in 0..seen.len() {
-                    let rest = seen[i].hosted.rest();
-                    move_to(&mut seen, i, rest, &mut barriers);
-                }
-                if !barriers.is_empty() {
-                    list.ResourceBarrier(&barriers);
-                }
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
@@ -8761,24 +8716,17 @@ impl Host {
         if let Err(e) = sent {
             fail(format_args!("the mip handles' copies could not be sent ({e})"));
         }
-        for s in &seen {
-            s.hosted.drained();
+        for hosted in drained {
+            hosted.drained();
         }
         for (handle, hosted) in &shows {
             hosted.set_sent(number);
-            // One exchanged with no drain's copies behind it waited behind
-            // the handle's entry: it is the entry from here on, before the
-            // handle's slots are made again below.
             crate::texevents::handle_sent(*handle, hosted);
-            // A loaded handle's upload is on the queue ahead of anything
-            // sent from here on (`crate::mips::level_image`).
             crate::mips::sent(*handle);
         }
         keep_small(number, (lease, list), Vec::new());
         self.ahead_sent();
-        // Until this submission has finished (it is counted started).
         retire_unique_upload_buffers(buffers);
-        drop(seen);
         drop(ops);
         let handles: Vec<u64> = shows.into_iter().map(|(handle, _)| handle).collect();
         let slots = crate::texevents::slots_showing_batch(&handles);
@@ -10753,6 +10701,7 @@ impl Host {
     /// air, or after [`SWEEP_SETTLE_MS`] while flights stay in the air
     /// (settling in-air flights first so `memory::sweep_idle()` stays safe).
     fn sweep(&self, submitted: &mut [u64; 2], late: bool) {
+        early_feed::release_early(self);
         tick();
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
@@ -11190,6 +11139,8 @@ impl Host {
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
         crate::sparse::send(self);
+        // Chunks of the pieces' buffers moved into fuller heaps (`larpcity/larp#5692`).
+        self.tiles_move(this_submission);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let card = self.card_before(runs, flown);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
@@ -12116,6 +12067,41 @@ impl HostList {
         true
     }
 
+    /// Batched read-only `SHADER_READ` variant of [`Self::uses`] for non-placed
+    /// title textures (`copy.rest().is_none()`) in non-diagnostics builds: updates
+    /// `self.named` for every texture in `copies` under a single mutex lock
+    /// (adapted from upstream larp PR #4241, GPL-3.0-or-later).
+    #[cfg(not(feature = "diagnostics"))]
+    pub(crate) fn uses_shader_read_batch(
+        &self,
+        copies: &mut Vec<std::sync::Arc<crate::resource::HostTexture>>,
+    ) {
+        if copies.is_empty() {
+            return;
+        }
+        const SHADER_READ: u32 = 0x40 | 0x80;
+        let class = use_class(SHADER_READ);
+        let mut changed = 0u64;
+        {
+            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            for copy in copies.drain(..) {
+                debug_assert!(copy.rest().is_none());
+                let n = named
+                    .entry(std::sync::Arc::as_ptr(&copy) as usize)
+                    .or_insert_with(|| Named::owned(copy));
+                let before = std::mem::replace(&mut n.last, class);
+                if before != class {
+                    n.seen = 0;
+                    changed += 1;
+                }
+                n.seen |= SHADER_READ;
+            }
+        }
+        if changed > 0 {
+            self.uses_changed.fetch_add(changed, Ordering::Relaxed);
+        }
+    }
+
     /// How often a texture the list names went from another use to one
     /// that writes it (a target, unordered access, a copy or resolve
     /// destination, a clear): while it and [`HostList::id`] stand, what a
@@ -12203,6 +12189,26 @@ impl HostList {
             std::sync::Arc::ptr_eq(held, copy).then_some((*sub, *stated))
         });
         crate::barriers::resolve_subresource_layout(shape, initial, relevant, subresource)
+    }
+
+    /// Per-subresource host layouts of `copy` inside a title list for bracketing
+    /// an in-list layer copy-read (adapted from upstream larp PR #5502, GPL-3.0-or-later).
+    pub(crate) fn layouts_for_read_copy(
+        &self,
+        copy: &crate::resource::HostTexture,
+        fallback_layout: u32,
+    ) -> Vec<([u32; 6], u32)> {
+        let in_list: Vec<([u32; 6], u32)> = {
+            let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            entries
+                .iter()
+                .filter(|(held, _, _)| std::ptr::eq(std::sync::Arc::as_ptr(held), copy))
+                .map(|(_, sub, stated)| (*sub, *stated))
+                .collect()
+        };
+        let needs_submitted = in_list.is_empty() || !(in_list[0].0[1] == 0 && in_list[0].0[0] == u32::MAX);
+        let submitted = if needs_submitted { copy.layouts() } else { Vec::new() };
+        crate::barriers::resolve_layouts_for_read_copy(copy.shape(), &submitted, &in_list, fallback_layout)
     }
 
     /// A texture of the layer's own (`crate::resource::HostTexture::rest`)
@@ -13209,8 +13215,10 @@ impl HostList {
     /// and the heap pass ask at their every use).
     pub(crate) fn hold_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
-        // (A copy is its own line of memory at least: the bits above 6.)
-        let lately = &self.held_lately[(copy >> 6) % HELD_LATELY];
+        // Shift past alignment bits, then take the top 8 bits of a 64-bit Fibonacci hash
+        // so all 256 slots are uniformly populated.
+        let slot = (((copy >> 6) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize;
+        let lately = &self.held_lately[slot];
         let first = if lately.load(Ordering::Relaxed) == copy {
             false
         } else {
@@ -14796,6 +14804,7 @@ impl Meter {
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
             self.intervals_line();
+            crate::submitahead::line(frames);
             crate::reflex::line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
@@ -17055,6 +17064,9 @@ fn pump() {
 
 mod adapter;
 pub(crate) use adapter::*;
+mod early_feed;
+pub(crate) use early_feed::heap_early;
+mod mip_batch;
 
 #[cfg(test)]
 mod ram_leak_and_telemetry_tests;

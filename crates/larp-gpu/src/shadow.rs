@@ -1957,8 +1957,7 @@ fn let_go_idle_with(now_ms: u64, avail: Option<u64>) {
 
     // Prune dead Weak<Shadow> entries from CARDED even when card_dirty is inactive,
     // so dead control blocks and backing Vec capacity do not accumulate indefinitely.
-    {
-        let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Ok(mut carded) = CARDED.try_lock() {
         carded.retain(|w| w.strong_count() > 0);
         let target = carded.len().saturating_add(64);
         if carded.capacity() > carded.len().saturating_mul(4).saturating_add(256) {

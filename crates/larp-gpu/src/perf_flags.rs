@@ -1,12 +1,13 @@
 //! Environment-variable feature flags for experimental post-`v1.1.2` GPU
 //! CPU-overhead fast paths.
 //!
-//! High-risk flags (`LARP_FAST_HEAP_TABLES`, `LARP_OPT_COPY_BATCH`) default to
+//! High-risk flags (`LARP_OPT_COPY_BATCH`) default to
 //! **OFF** (`=1` to opt in) to prevent upstream regressions (such as all-black
 //! world textures reported in `larp` #285 / #252). Verified flags
-//! (`LARP_OPT_VIEW_MIRROR`, `LARP_OPT_LIST_REUSE`, `LARP_OPT_RELEASE_HELD`,
-//! `LARP_OPT_SKIP_UNTOUCHED_LISTS`, `LARP_OPT_FENCE_WAIT`) default to **ON**
-//! (`=0`/`off`/`false` to disable for A/B testing without rebuilding):
+//! (`LARP_FAST_HEAP_TABLES`, `LARP_OPT_VIEW_MIRROR`, `LARP_OPT_LIST_REUSE`,
+//! `LARP_OPT_RELEASE_HELD`, `LARP_OPT_SKIP_UNTOUCHED_LISTS`,
+//! `LARP_OPT_FENCE_WAIT`) default to **ON** (`=0`/`off`/`false` to disable
+//! for A/B testing without rebuilding):
 //! - `LARP_FAST_HEAP_TABLES`: early `(list.id(), heaps)` cache check in
 //!   `draw::State::heap_buffers` and `view_shifts`.
 //! - `LARP_OPT_COPY_BATCH`: unified `small_and_heap_send` + sorted/coalesced
@@ -24,7 +25,7 @@
 use std::sync::OnceLock;
 
 #[inline]
-fn parse_opt_in_flag(value: Option<&std::ffi::OsStr>) -> bool {
+pub(crate) fn parse_opt_in_flag(value: Option<&std::ffi::OsStr>) -> bool {
     let Some(raw) = value.and_then(|v| v.to_str()) else {
         return false;
     };
@@ -63,12 +64,13 @@ fn env_bool_default_on(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     })
 }
 
-/// Opt-in (`LARP_FAST_HEAP_TABLES=1`): early `(list.id(), heaps)` cache check
-/// in `draw::State::heap_buffers` and `view_shifts`. Default: OFF.
+/// Default ON (`LARP_FAST_HEAP_TABLES=0|off|false` to disable): early
+/// `(list.id(), heaps)` cache check in `draw::State::heap_buffers` and
+/// `view_shifts`.
 #[inline]
 pub(crate) fn fast_heap_tables() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "LARP_FAST_HEAP_TABLES", "fast heap table cache")
+    env_bool_default_on(&ON, "LARP_FAST_HEAP_TABLES", "fast heap table cache")
 }
 
 /// Opt-in (`LARP_OPT_COPY_BATCH=1`): unified copy-upload batching and

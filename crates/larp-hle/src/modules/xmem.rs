@@ -1546,6 +1546,20 @@ pub extern "system" fn XMemMapPhysicalPages(
             }
         }
     };
+    // Validate every page handle before unmapping `[base, base + len)` so an
+    // invalid page array never leaves the previous virtual range torn down.
+    if let Some(pages) = expanded.as_deref() {
+        for &page in pages {
+            let valid = match physical.pages.get(&page) {
+                Some(p) => !clustered || p.place.is_some(),
+                None => false,
+            };
+            if !valid {
+                tracing::warn!(page, "XMemMapPhysicalPages: unknown page");
+                return std::ptr::null_mut();
+            }
+        }
+    }
     unmap(&mut physical, base, len);
     let Some(pages) = expanded.as_deref() else {
         return address;

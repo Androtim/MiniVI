@@ -1212,13 +1212,10 @@ pub(crate) fn flush_and_stop(timeout: Duration) {
     }
 }
 
-/// At the end (`end_title`): waits up to 2 s for the
-/// writer's queue to be written, then says the counts.
+/// At the end (`end_title` / clean exit): drains queued blob writes up to 2 s,
+/// closes and joins writer shards + catalog writer, then says the counts.
 pub(crate) fn end() {
-    let began = Instant::now();
-    while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(2) {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    flush_and_stop(Duration::from_secs(2));
     say("the end");
 }
 

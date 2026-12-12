@@ -868,7 +868,10 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     }
     add(READS, 1);
     add(READ_BYTES, len);
-    with_mips(|m| {
+    // Made (and zeroed) before the lock: every way through below keeps it,
+    // and zeroing megabytes under `MIPS` held up the other threads.
+    let memory = Memory::zeroed(len as usize);
+    with_mips(move |m| {
         let mut check = None;
         let change = match mip_record(m, handle) {
             Err(kind) => {
@@ -920,7 +923,6 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                 }
             }
         };
-        let memory = Memory::zeroed(len as usize);
         let at = memory.at;
         m.buffers.insert(
             at as usize,
@@ -947,6 +949,24 @@ fn issued_in(m: &mut Mips, handle: u64) {
 /// ([`read_into`]): the change is complete when they have all landed, at
 /// once if there is none.
 pub fn issued(handle: u64) {
+    // When a validated change has no pending storage reads (e.g. a mip-level
+    // drop that only copies kept levels on the GPU), queue eager off-submit
+    // host texture creation ahead of `Op::Copy` (`larpcity/larp#2694`).
+    let precreate = with_mips(|m| {
+        if mip_record(m, handle).is_err() {
+            return None;
+        }
+        let Ok(r) = record_in(&mut m.slots, handle) else { return None };
+        let c = r.changes.iter().rev().find(|c| !c.issued)?;
+        if c.open == 0 && !c.found {
+            c.hosted.as_ref().filter(|h| h.made().is_none()).cloned()
+        } else {
+            None
+        }
+    });
+    if let Some(hosted) = precreate {
+        made_ahead(&hosted);
+    }
     with_mips(|m| issued_in(m, handle));
 }
 

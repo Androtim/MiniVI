@@ -47,7 +47,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
 use larp_shader::emit::{
     HostShader, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler, USER_DATA_SPACE,
-    USER_GROUP_BASE, UserData,
+    USER_GROUP_BASE, USER_QUAD_MASK, USER_ZERO, UserData,
 };
 use larp_shader::{Container, DxilProgram, FourCC, HwStage, NativeProgram, ResourceType, RootType, ShaderKind};
 
@@ -269,6 +269,14 @@ struct Interface {
     group_base: Option<u32>,
     strides: bool,
     samplers: Vec<([u32; 4], bool)>,
+}
+
+/// Whether the folder has a replacement for program `hash` of `stage`, which
+/// [`apply`] may put in place of its translation: its code reads the
+/// translation's table constant views through the lists
+/// (`larp_shader::emit::translate_with_lists`).
+pub(crate) fn has(hash: &str, stage: &str) -> bool {
+    file(hash, stage).is_some()
 }
 
 /// The usable file for program `hash` of `stage`.
@@ -643,12 +651,20 @@ fn parse_interface(text: &str) -> Result<Interface, String> {
     Ok(f)
 }
 
+fn dxil_key(name: &str) -> Option<(ReplacementHash, &'static str, ShaderKind)> {
+    if let Some(k) = key(name, ".dxil") {
+        return Some(k);
+    }
+    let hash = name.strip_suffix(".pixel.quad.dxil")?;
+    Some((ReplacementHash::parse(hash)?, "pixel.quad", ShaderKind::Pixel))
+}
+
 /// One `.dxil` entry (from disk or embedded table): its key (hash, stage) and parsed [`File`].
 fn load_entry(entry: &SourceEntry) -> Result<((ReplacementHash, &'static str), File), String> {
     let name = entry.file_name();
-    let Some((hash, stage, kind)) = key(name, ".dxil") else {
+    let Some((hash, stage, kind)) = dxil_key(name) else {
         return Err(
-            "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, a declaration)".to_owned()
+            "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .pixel.quad.dxil / .views)".to_owned()
         );
     };
     let mut bytes = entry.read_bytes()?;
@@ -938,6 +954,56 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     Some(&file.path)
 }
 
+/// Quad-mask variant (`<hash>.pixel.quad.dxil`) for a replaced pixel shader,
+/// cloning `base`, stripping NVIDIA-only `USER_ZERO` so `USER_QUAD_MASK` lands
+/// at `host.user_data_dwords()` (`ud[4].x` = dword 16) identically across vendors.
+pub fn apply_quad(hash: &str, base: &HostShader) -> Option<HostShader> {
+    if switched_off() {
+        return None;
+    }
+    let parsed = ReplacementHash::parse(hash)?;
+    let file = files().get(&(parsed, "pixel.quad"))?;
+    let mut host = base.clone();
+    host.user_data.retain(|u| u.root != RootType::Other(USER_ZERO));
+    let quad_index = host.user_data_dwords();
+    host.user_data.push(UserData {
+        index: quad_index,
+        slot: 0,
+        root: RootType::Other(USER_QUAD_MASK),
+        dword: 0,
+    });
+    let undeclared = file.bindings.iter().find_map(|b| {
+        let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
+        (unbounded || (b.lower..=b.upper).any(|r| !declared(&host, b, r))).then_some(b)
+    });
+    if let Some(b) = undeclared {
+        REFUSED.fetch_add(1, Relaxed);
+        tracing::warn!(
+            hash,
+            stage = "pixel.quad",
+            file = %file.path.display(),
+            "shader replacement refused: it binds {b}, which the host does not declare (it declares: {})",
+            interface(&host)
+        );
+        return None;
+    }
+    host.dxil = file.bytes.clone();
+    host.half_views.clear();
+    host.half_accesses = 0;
+    host.lds_meetings = [0; 2];
+    REPLACED.fetch_add(1, Relaxed);
+    tracing::info!(
+        hash,
+        stage = "pixel.quad",
+        file = %file.path.display(),
+        size = file.bytes.len(),
+        quad_mask_dword = quad_index,
+        interface = %interface(&host),
+        "shader replaced (quad mask variant)"
+    );
+    Some(host)
+}
+
 /// Program `hash` of `stage` does not translate: said if the folder has a
 /// replacement for it, which then is not used.
 pub fn untranslated(hash: &str, stage: &str) {
@@ -999,6 +1065,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        direct_constants: Vec::new(),
     };
     for p in &native.layout {
         match p.root {

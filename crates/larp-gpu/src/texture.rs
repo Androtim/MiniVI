@@ -162,7 +162,11 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // a layout shaders read it in, which holds a copy's read
     // (`crate::barriers`); the view's own texture is one the title does
     // not track, in the common layout, which holds the copy's write.
-    let written = crate::resource::host_side(source).is_some_and(|(copy, _)| list.uses(source, &copy, COPY_SOURCE));
+    let source_copy = crate::resource::host_side(source).map(|(copy, _)| copy);
+    let written = source_copy.as_ref().is_some_and(|copy| {
+        const SHADER_READ: u32 = 0x40 | 0x80;
+        list.uses(source, copy, if copy.rest().is_some() { COPY_SOURCE } else { SHADER_READ })
+    });
     if !first && !written {
         return true;
     }
@@ -224,15 +228,27 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             ),
         );
     }
+    let (to_copy, back_from_copy) = if let Some(copy) = &source_copy {
+        crate::barriers::bracket_in_list(
+            list,
+            copy,
+            crate::barriers::LAYOUT_SHADER_RESOURCE,
+            crate::barriers::ACCESS_COPY_SOURCE,
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
     // SAFETY: an open list and live resources; the buffer is as big as
     // the footprints and rests in the common state between copies.
     unsafe {
+        crate::barriers::record_textures(&list.list, &to_copy);
         list.list
             .ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
         for (index, (of_written, _)) in through.parts.iter().enumerate() {
             list.list
                 .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
         }
+        crate::barriers::record_textures(&list.list, &back_from_copy);
         list.list
             .ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
         crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);

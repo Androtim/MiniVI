@@ -821,13 +821,13 @@ pub fn XAsyncComplete(block: *mut AsyncBlock, result: HRESULT, required_size: us
         (q, routine)
     };
     let (status, size) = words(block);
-    if result < 0 || required_size == 0 {
-        release(block);
-    }
     size.store(required_size, Ordering::Release);
     status.store(result as u32 as usize, Ordering::Release);
     *done = true;
     call.finished.notify_all();
+    if result < 0 || required_size == 0 {
+        release(block);
+    }
     drop(done);
     if let Some(routine) = routine {
         let task = Task::completion(block, routine);

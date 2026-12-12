@@ -76,8 +76,11 @@ use windows::core::Interface;
 /// D3D12's tile.
 const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
-/// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
+/// How long a mapped chunk stands with no user before it is unmapped, in microseconds:
+/// 2 s normally (matches upstream `larpcity/larp#5692` to avoid tile-map churn),
+/// tightening to 250 ms once card VRAM passes its target (`cardmem::room() == 0`).
 const IDLE_US: u64 = 2_000_000;
+const IDLE_PRESSURE_US: u64 = 250_000;
 
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -100,6 +103,15 @@ impl Class {
         match self {
             Class::Positions | Class::Structures => crate::hostmem::Pool::RayTracing,
             Class::Geometry => crate::hostmem::Pool::Geometry,
+        }
+    }
+
+    /// The kind of heap its chunks lie in: chunks that move ([`moves`]) apart
+    /// from those that never do (`larpcity/larp#5692`).
+    fn heaps(self) -> crate::heaps::Kind {
+        match self {
+            Class::Positions | Class::Structures => crate::heaps::Kind::CardTilesFixed,
+            Class::Geometry => crate::heaps::Kind::CardTiles,
         }
     }
 
@@ -346,16 +358,23 @@ impl Sparse {
         &self.resource
     }
 
+    /// The first of `ranges` (bytes at, length) whose every chunk has memory now (taken or
+    /// mapped): a span of it maps nothing new. One look under the lock for all of them.
+    pub(crate) fn first_held(&self, ranges: &[(u64, u64)]) -> Option<usize> {
+        let r = registry();
+        let entry = r.buffers.get(&self.id)?;
+        ranges.iter().position(|&(at, len)| {
+            span_chunks(self.width, self.chunk, at, len)
+                .is_some_and(|(first, last)| (first..=last).all(|c| entry.chunks.contains_key(&c)))
+        })
+    }
+
     /// A span of the `len` bytes at `at` (from its start): every chunk they touch counts a user
     /// more, and one with no memory takes a piece of a heap now. `None` (counted, said once)
     /// where a piece cannot be had: nothing is taken. `None` too for bytes past its end (not
     /// reached: its users' ranges lie in it).
     pub(crate) fn span(self: &Arc<Self>, at: u64, len: u64) -> Option<Span> {
-        if at >= self.width {
-            return None;
-        }
-        let end = (at + len.max(1)).min(self.width);
-        let (first, last) = ((at / self.chunk) as u32, ((end - 1) / self.chunk) as u32);
+        let (first, last) = span_chunks(self.width, self.chunk, at, len)?;
         let host = crate::host::host()?;
         let mut r = registry();
         let Registry { buffers, to_map, .. } = &mut *r;
@@ -366,7 +385,7 @@ impl Sparse {
                 k.idle_at = None;
                 continue;
             }
-            match crate::heaps::tiles(&host.device, crate::heaps::Kind::Card, self.class.pool(), self.chunk) {
+            match crate::heaps::tiles(&host.device, self.class.heaps(), self.class.pool(), self.chunk) {
                 Some(tiles) => {
                     entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
                     to_map.insert((self.id, c));
@@ -394,6 +413,15 @@ impl Sparse {
         }
         Some(Span { sparse: self.clone(), first, last })
     }
+}
+
+/// The inclusive chunk range covering `[at, at + len)` within `[0, width)`.
+fn span_chunks(width: u64, chunk: u64, at: u64, len: u64) -> Option<(u32, u32)> {
+    if at >= width {
+        return None;
+    }
+    let end = at.saturating_add(len.max(1)).min(width);
+    Some(((at / chunk) as u32, ((end - 1) / chunk) as u32))
 }
 
 impl Drop for Sparse {
@@ -482,6 +510,7 @@ pub(crate) fn send(host: &crate::host::Host) {
         return;
     }
     let now = crate::host::now_us();
+    let idle_us = if crate::cardmem::room() == 0 { IDLE_PRESSURE_US } else { IDLE_US };
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
     let mut geometry = false;
@@ -512,7 +541,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            if at + idle_us > now {
                 break;
             }
             idle.pop_front();
@@ -576,6 +605,148 @@ pub(crate) fn send(host: &crate::host::Host) {
 fn tiles_after_copies() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_TILES_AFTER_COPIES").map_or(true, |v| v.trim() != "0"))
+}
+
+// Moving chunks (the pieces' buffers only, `larpcity/larp#5692`): compacts live
+// geometry chunks out of sparsely-used 16 MiB tile heaps into fuller ones so
+// empty tile heaps return to the OS/driver.
+const MOVE_MOST: u64 = 16 << 20;
+const MOVE_SLACK: u64 = 48 << 20;
+const MOVE_SPARSE_MILLI: u64 = 750;
+const MOVE_EVERY: u64 = 2;
+const MOVE_MOST_REFUSED: u32 = 16;
+
+static MOVED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn move_from(heaps: &[(usize, u64, u64)], card_over: bool) -> Option<Vec<(usize, u64)>> {
+    let (free, size) = heaps.iter().fold((0, 0), |(f, s), &(_, free, size)| (f + free, s + size));
+    if free < MOVE_SLACK || (!card_over && free * 4 < size) {
+        return None;
+    }
+    let from: Vec<(usize, u64)> = heaps
+        .iter()
+        .filter(|&&(_, free, size)| free < size && (size - free) * 1000 <= size * MOVE_SPARSE_MILLI)
+        .map(|&(i, free, _)| (i, free))
+        .collect();
+    (!from.is_empty()).then_some(from)
+}
+
+struct Scratch(Option<ID3D12Resource>);
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Scratch {}
+// SAFETY: as above.
+unsafe impl Sync for Scratch {}
+
+fn scratch() -> Option<ID3D12Resource> {
+    static SCRATCH: std::sync::OnceLock<Scratch> = std::sync::OnceLock::new();
+    SCRATCH
+        .get_or_init(|| {
+            let made = (|| {
+                let host = crate::host::host()?;
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: MOVE_MOST,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                };
+                let mut made: Option<ID3D12Resource> = None;
+                // SAFETY: plain creation of a reserved buffer.
+                unsafe { host.device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made) }.ok()?;
+                made
+            })();
+            Scratch(made)
+        })
+        .0
+        .clone()
+}
+
+pub(crate) struct Moves {
+    moves: Vec<Op>,
+    pub(crate) old: Vec<crate::heaps::Tiles>,
+    scratch: ID3D12Resource,
+}
+
+impl Moves {
+    /// # Safety
+    /// `list` is open; the buffers are live.
+    pub(crate) unsafe fn record(&self, list: &ID3D12GraphicsCommandList) {
+        let mut at = 0;
+        for m in &self.moves {
+            let bytes = u64::from(m.tiles) * TILE;
+            // SAFETY: the caller's; both ranges lie in their buffers.
+            unsafe { list.CopyBufferRegion(&self.scratch, at, &m.resource, u64::from(m.tile) * TILE, bytes) };
+            at += bytes;
+        }
+    }
+
+    pub(crate) fn send(&self, queue: &ID3D12CommandQueue, list: &ID3D12CommandList) {
+        let mut scratch_maps = Vec::with_capacity(self.moves.len());
+        let mut at = 0;
+        for m in &self.moves {
+            scratch_maps.push(Op { resource: self.scratch.clone(), tile: at, tiles: m.tiles, heap: m.heap.clone() });
+            at += m.tiles;
+        }
+        update(queue, &mut scratch_maps);
+        // SAFETY: a closed list of ours.
+        unsafe { queue.ExecuteCommandLists(&[Some(list.clone())]) };
+        let mut chunks: Vec<Op> = self
+            .moves
+            .iter()
+            .map(|m| Op { resource: m.resource.clone(), tile: m.tile, tiles: m.tiles, heap: m.heap.clone() })
+            .collect();
+        update(queue, &mut chunks);
+        update(queue, &mut [Op { resource: self.scratch.clone(), tile: 0, tiles: at, heap: None }]);
+    }
+}
+
+pub(crate) fn moves() -> Option<Moves> {
+    static LOOKS: AtomicU64 = AtomicU64::new(0);
+    if !LOOKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(MOVE_EVERY) {
+        return None;
+    }
+    let card_over = crate::cardmem::figures().is_some_and(|f| f.used + (256 << 20) > f.target());
+    let from = move_from(&crate::heaps::tile_heaps(), card_over)?;
+    let scratch = scratch()?;
+    let mut r = registry();
+    let (mut moves, mut old, mut bytes, mut refused) = (Vec::new(), Vec::new(), 0, 0);
+    'buffers: for e in r.buffers.values_mut().filter(|e| e.class == Class::Geometry && !e.dead) {
+        let tiles = (e.chunk / TILE) as u32;
+        for (&c, k) in &mut e.chunks {
+            if bytes + e.chunk > MOVE_MOST {
+                break 'buffers;
+            }
+            if !k.mapped || k.users == 0 {
+                continue;
+            }
+            let Some(&(_, free)) = from.iter().find(|&&(i, _)| i == k.tiles.number()) else { continue };
+            let Some(new) = crate::heaps::tiles_fuller(e.class.pool(), e.chunk, free) else {
+                refused += 1;
+                if refused >= MOVE_MOST_REFUSED {
+                    break 'buffers;
+                }
+                continue;
+            };
+            moves.push(Op {
+                resource: e.resource.clone(),
+                tile: c * tiles,
+                tiles,
+                heap: Some((new.heap().clone(), (new.at() / TILE) as u32)),
+            });
+            old.push(std::mem::replace(&mut k.tiles, new));
+            bytes += e.chunk;
+        }
+    }
+    drop(r);
+    if moves.is_empty() {
+        return None;
+    }
+    MOVED[0].fetch_add(moves.len() as u64, Ordering::Relaxed);
+    MOVED[1].fetch_add(bytes, Ordering::Relaxed);
+    Some(Moves { moves, old, scratch })
 }
 
 /// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer).

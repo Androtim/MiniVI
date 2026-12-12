@@ -828,7 +828,13 @@ pub(crate) mod drawstat {
     pub(crate) const UNORDERED_DECLARED: usize = 74;
     pub(crate) const RESOLVED_FED: usize = 75;
     pub(crate) const TEXTURE_KEPT: usize = 76;
-    const N: usize = 77;
+    /// Asks `readable` answered for a view without a staged slot, those a
+    /// list's memo answered (`crate::draw`'s `looked`), and the answers it
+    /// kept.
+    pub(crate) const LOOKED_ASKS: usize = 77;
+    pub(crate) const LOOKED_HITS: usize = 78;
+    pub(crate) const LOOKED_MADE: usize = 79;
+    const N: usize = 80;
 
     static TOTAL: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
     /// The fewest dynamic slots free after some were taken (`u64::MAX`:
@@ -900,7 +906,7 @@ pub(crate) mod drawstat {
         });
         let ms = |i: usize| v[i] * per_tick;
         tracing::debug!(
-            "  views for draws per frame, all recording threads: {:.0} binds' tables {:.1} ms; {:.0} entries looked at in the title's slots, {:.0} of them made anew ({:.0} buffer views, {:.1} ms), {:.0} waits for the heap's lock {:.1} ms; {:.0} asks that a view's memory be readable {:.1} ms: buffer views of memory the layer owns {:.0}, with a refresh step {:.0}, with no host copy {:.0}, texture views {:.0}, unordered texture views {:.0}, others {:.0}",
+            "  views for draws per frame, all recording threads: {:.0} binds' tables {:.1} ms; {:.0} entries looked at in the title's slots, {:.0} of them made anew ({:.0} buffer views, {:.1} ms), {:.0} waits for the heap's lock {:.1} ms; {:.0} asks that a view's memory be readable {:.1} ms: buffer views of memory the layer owns {:.0}, with a refresh step {:.0}, with no host copy {:.0}, texture views {:.0}, unordered texture views {:.0}, others {:.0}; asked of a list for a view without a staged slot {:.0}, answered by the list's memo {:.0} ({:.0} answers kept)",
             v[TABLES],
             ms(TABLES_T),
             v[LOOKED],
@@ -917,6 +923,9 @@ pub(crate) mod drawstat {
             v[TEXTURE],
             v[TEXTURE_UNORDERED],
             v[OTHER],
+            v[LOOKED_ASKS],
+            v[LOOKED_HITS],
+            v[LOOKED_MADE],
         );
         tracing::debug!(
             "  texture reads on the bind path per frame: {:.0} with their host side found; {:.0} asks answered by a \

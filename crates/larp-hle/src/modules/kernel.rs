@@ -234,12 +234,10 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 }
 
 /// The CRT's `exit`, through which the title's entry point returns: logs
-/// the code and the caller, then exits on the host.
+/// the code and the caller, then exits cleanly without triggering `detach_all`.
 pub extern "C" fn exit(code: i32) -> ! {
     tracing::info!(code, from = %host::callers(), "title: exits");
-    larp_gpu::pipeline::save_pipeline_cache();
-    super::gameinput::shutdown();
-    host::exit(code)
+    super::lifecycle::end_process_cleanly(code)
 }
 
 /// The CRT's `abort` (also reached from `terminate`): logged like [`exit`].
@@ -564,8 +562,6 @@ mod host {
     use windows_sys::Win32::System::Threading::{SetThreadPriority, TerminateProcess};
 
     unsafe extern "C" {
-        #[link_name = "exit"]
-        fn crt_exit(code: i32) -> !;
         #[link_name = "abort"]
         fn crt_abort() -> !;
     }
@@ -628,11 +624,6 @@ mod host {
             // SAFETY: see above.
             None => unsafe { DisableThreadLibraryCalls(module) },
         }
-    }
-
-    pub(super) fn exit(code: i32) -> ! {
-        // SAFETY: see above.
-        unsafe { crt_exit(code) }
     }
 
     pub(super) fn abort() -> ! {

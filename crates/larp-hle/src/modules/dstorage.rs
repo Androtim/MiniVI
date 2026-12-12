@@ -1039,10 +1039,21 @@ fn close_lane(id: u64) {
         return;
     };
     lane.closed = true;
+    let mut aborted: Vec<Destination> = Vec::new();
     for command in lane.unsubmitted.drain(..) {
-        if let Command::Read(r, ..) = command { destinations.remove(r.address_destination()); }
+        if let Command::Read(r, dest, ..) = command {
+            destinations.remove(r.address_destination());
+            if let Some(d) = dest {
+                aborted.push(d);
+            }
+        }
     }
-    for (_, r, ..) in lane.reads.drain(..) { destinations.remove(r.address_destination()); }
+    for (_, r, _, dest, _) in lane.reads.drain(..) {
+        destinations.remove(r.address_destination());
+        if let Some(d) = dest {
+            aborted.push(d);
+        }
+    }
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
@@ -1052,6 +1063,10 @@ fn close_lane(id: u64) {
     }
     lanes.lanes.remove(&id);
     scheduler.finished.notify_all();
+    drop(lanes);
+    for dest in aborted {
+        larp_gpu::mips::landed(dest, false);
+    }
 }
 
 /// A read request as the title builds it, 0x48 bytes.
@@ -1234,6 +1249,10 @@ fn queue(this: QueueRef, command: Command) {
     let mut lanes = scheduler.lock();
     loop {
         let Some(lane) = lanes.lanes.get(&id).filter(|l| !l.closed) else {
+            drop(lanes);
+            if let Command::Read(_, Some(dest), ..) = command {
+                larp_gpu::mips::landed(dest, false);
+            }
             return; // closed: dropped (a status releases its array)
         };
         // One slot stays free, as the console's count of empty slots says.

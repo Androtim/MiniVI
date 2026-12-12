@@ -367,6 +367,13 @@ const RELAUNCHED_FROM: &str = "LARP_RELAUNCHED_FROM";
 /// Starts `larp` again with `args` (after the title has suspended); the
 /// new process waits until this one has ended.
 pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
+    let _ = relaunch_without_env(args, &[]);
+}
+
+/// Starts `larp` again with `args`, removing `remove_env` variables so the
+/// restarted run re-reads settings from disk, and passing an inherited handle
+/// (`LARP_RELAUNCHED_FROM`) so the child waits for this process to end first.
+pub(crate) fn relaunch_without_env(args: Vec<std::ffi::OsString>, remove_env: &[&str]) -> bool {
     use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
     let mut me: HANDLE = std::ptr::null_mut();
     // SAFETY: an inheritable duplicate of our own process handle.
@@ -384,14 +391,23 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
     let spawned = std::env::current_exe().and_then(|exe| {
         let mut command = std::process::Command::new(exe);
         command.args(&args);
+        for var in remove_env {
+            command.env_remove(var);
+        }
         if duplicated {
             command.env(RELAUNCHED_FROM, (me as usize).to_string());
         }
         command.spawn()
     });
     match spawned {
-        Ok(child) => tracing::info!(pid = child.id(), ?args, "relaunch: started"),
-        Err(e) => tracing::warn!(%e, "relaunch: failed, the title just ends"),
+        Ok(child) => {
+            tracing::info!(pid = child.id(), ?args, "relaunch: started");
+            true
+        }
+        Err(e) => {
+            tracing::warn!(%e, "relaunch: failed, the title just ends");
+            false
+        }
     }
 }
 
@@ -416,13 +432,25 @@ pub fn wait_for_previous() {
     }
 }
 
-fn end() {
+/// Cleanly flushes controller state and compiled pipeline caches, then ends
+/// this process via `TerminateProcess(GetCurrentProcess(), code)` so CRT
+/// `atexit(detach_all)` never `TerminateThread`s live GPU/driver threads or
+/// trips the 5-second detach watchdog with exit code `1`.
+pub fn end_process_cleanly(code: i32) -> ! {
     // Release any stiff DualSense triggers and stop pad rumble before terminating.
     super::gameinput::shutdown();
-    // Compiled host pipelines kept for the next run.
+    // Compiled host pipelines kept for the next run (drains & joins writer threads).
     larp_gpu::pipeline::save_pipeline_cache();
-    // SAFETY: ends this process, as the console ends a suspended title.
-    unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    // SAFETY: intentional clean process termination with `code`.
+    unsafe { TerminateProcess(GetCurrentProcess(), code as u32) };
+    #[allow(clippy::empty_loop)]
+    loop {
+        std::thread::park();
+    }
+}
+
+fn end() {
+    end_process_cleanly(0);
 }
 
 pub(crate) fn module() -> HleModule {

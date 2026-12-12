@@ -73,21 +73,31 @@ fn choose_heap_size(kind: Kind, budget: u64) -> u64 {
 }
 
 fn heap_size_for(kind: Kind) -> u64 {
-    if kind != Kind::Card {
-        return HEAP_LARGE;
+    match kind {
+        Kind::CardTilesFixed => FIXED_TILE_HEAP,
+        Kind::CardTiles => TILE_HEAP,
+        Kind::Card => {
+            static CARD_HEAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+            *CARD_HEAP.get_or_init(|| {
+                let budget = crate::cardmem::figures().map_or(0, |f| f.budget);
+                let size = choose_heap_size(Kind::Card, budget);
+                tracing::info!(
+                    heap_mb = size >> 20,
+                    budget_mb = budget >> 20,
+                    "placed buffers: card heap block size selected"
+                );
+                size
+            })
+        }
+        _ => HEAP_LARGE,
     }
-    static CARD_HEAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *CARD_HEAP.get_or_init(|| {
-        let budget = crate::cardmem::figures().map_or(0, |f| f.budget);
-        let size = choose_heap_size(Kind::Card, budget);
-        tracing::info!(
-            heap_mb = size >> 20,
-            budget_mb = budget >> 20,
-            "placed buffers: card heap block size selected"
-        );
-        size
-    })
 }
+/// A heap's size for [`Kind::CardTiles`] (movable 1 MiB geometry chunks, `larpcity/larp#5692`).
+/// Kept at 4 MiB (4x 1 MiB chunks) instead of 16 MiB so 8 GB GPUs avoid +150-300 MiB partial-heap over-allocation.
+const TILE_HEAP: u64 = 4 << 20;
+/// A heap's size for [`Kind::CardTilesFixed`] (immovable RT structure/position chunks).
+const FIXED_TILE_HEAP: u64 = 4 << 20;
+const KINDS: usize = 6;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
 
@@ -104,12 +114,21 @@ pub(crate) enum Kind {
     /// System memory the CPU maps (write-back) and shaders read and write
     /// (`Host::shared_buffer`'s).
     Shared = 3,
+    /// The card's memory for movable [`Tiles`] only (`Class::Geometry` chunks).
+    CardTiles = 4,
+    /// The card's memory for immovable [`Tiles`] (`Class::Positions` / `Class::Structures`).
+    CardTilesFixed = 5,
 }
 
 impl Kind {
+    /// Whether its heaps are in the card's own memory.
+    fn on_card(self) -> bool {
+        matches!(self, Kind::Card | Kind::CardTiles | Kind::CardTilesFixed)
+    }
+
     /// Where its heaps lie, for `crate::hostmem`.
     fn place(self) -> crate::hostmem::Place {
-        if self == Kind::Card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
+        if self.on_card() { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
     }
 }
 
@@ -138,7 +157,9 @@ struct Pool {
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
-static POOLS: Mutex<[Pool; 4]> = Mutex::new([
+static POOLS: Mutex<[Pool; KINDS]> = Mutex::new([
+    Pool { heaps: Vec::new(), refused: false },
+    Pool { heaps: Vec::new(), refused: false },
     Pool { heaps: Vec::new(), refused: false },
     Pool { heaps: Vec::new(), refused: false },
     Pool { heaps: Vec::new(), refused: false },
@@ -149,7 +170,7 @@ static POOLS: Mutex<[Pool; 4]> = Mutex::new([
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
+fn pools() -> std::sync::MutexGuard<'static, [Pool; KINDS]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -199,7 +220,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: heap_bytes,
         Properties: match kind {
-            Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Kind::Card | Kind::CardTiles | Kind::CardTilesFixed => {
+                D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
+            }
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
             Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
             Kind::Shared => D3D12_HEAP_PROPERTIES {
@@ -274,7 +297,9 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             len += n;
         }
         h.free.insert(at, len);
-        let tight_card_pressure = kind == Kind::Card as usize
+        let on_card =
+            kind == Kind::Card as usize || kind == Kind::CardTiles as usize || kind == Kind::CardTilesFixed as usize;
+        let tight_card_pressure = on_card
             && crate::cardmem::figures()
                 .is_some_and(|f| f.budget > 0 && f.budget < HEAP_TIGHT_UNDER && f.used > f.target());
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
@@ -286,7 +311,9 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
     };
     // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
-        let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
+        let on_card =
+            kind == Kind::Card as usize || kind == Kind::CardTiles as usize || kind == Kind::CardTilesFixed as usize;
+        let place = if on_card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
         crate::hostmem::heap_of_pieces_gone(place, h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
@@ -459,6 +486,54 @@ impl Tiles {
     pub(crate) fn at(&self) -> u64 {
         self.at
     }
+
+    /// The number of the heap it lies in, among its kind's.
+    pub(crate) fn number(&self) -> usize {
+        self.number
+    }
+}
+
+/// The card's movable chunk heaps ([`Kind::CardTiles`]): each one's number, free
+/// bytes and size.
+pub(crate) fn tile_heaps() -> Vec<(usize, u64, u64)> {
+    pools()[Kind::CardTiles as usize]
+        .heaps
+        .iter()
+        .enumerate()
+        .filter_map(|(i, h)| h.as_ref().map(|h| (i, h.free_bytes, h.size)))
+        .collect()
+}
+
+/// A piece of `len` bytes of a movable chunk heap ([`Kind::CardTiles`]) with
+/// fewer than `than_free` bytes free, the fullest such heap; no heap is made.
+pub(crate) fn tiles_fuller(pool: crate::hostmem::Pool, len: u64, than_free: u64) -> Option<Tiles> {
+    if len == 0 || !len.is_multiple_of(STEP) {
+        return None;
+    }
+    let kind = Kind::CardTiles;
+    let (heap, number, at) = {
+        let mut pools = pools();
+        let p = &mut pools[kind as usize];
+        let (_, i, at, n) = p
+            .heaps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, h)| {
+                let h = h.as_ref().filter(|h| h.free_bytes < than_free)?;
+                let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
+                Some((h.free_bytes, i, at, n))
+            })
+            .min_by_key(|&(free, ..)| free)?;
+        let h = p.heaps[i].as_mut()?;
+        h.free.remove(&at);
+        if n > len {
+            h.free.insert(at + len, n - len);
+        }
+        h.free_bytes -= len;
+        (h.heap.clone(), i, at)
+    };
+    crate::hostmem::piece(pool, kind.place(), len);
+    Some(Tiles { heap, number, at, len, kind, pool })
 }
 
 impl Drop for Tiles {
@@ -475,6 +550,12 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
         return None;
     }
+    let kind = match kind {
+        Kind::Card | Kind::CardTiles if len <= TILE_HEAP => Kind::CardTiles,
+        Kind::CardTilesFixed if len <= FIXED_TILE_HEAP => Kind::CardTilesFixed,
+        Kind::CardTiles | Kind::CardTilesFixed => Kind::Card,
+        kind => kind,
+    };
     let (heap, number, at) = take(device, kind, len)?;
     crate::hostmem::piece(pool, kind.place(), len);
     Some(Tiles { heap, number, at, len, kind, pool })

@@ -2,9 +2,10 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use super::opt::{Effect, map_operands};
+use super::opt::{Effect, WriteKind, map_operands, write_kind};
 use super::uniformity::{Control, uniform};
-use super::{Bin, Const, Module, Op, V};
+use super::{Bin, Const, Module, Op, V, pred};
+use crate::emit::shader::CONSTANTS_REACH;
 
 /// A descriptor index made of group-uniform values. Keep the leaves as SSA
 /// values, so different reads or different dynamic definitions never match.
@@ -345,6 +346,10 @@ fn is_biased_raw_base(m: &Module, v: V) -> bool {
     ok(a, b) || ok(b, a)
 }
 
+fn is_bounded_4b_raw_base(m: &Module, v: V) -> bool {
+    m.even_low_bits(v, 8) >= 2 && m.u32_max_bound(v, 8).is_some_and(|b| b <= CONSTANTS_REACH as u32)
+}
+
 fn decompose_raw_offset(m: &Module, mut offset: V) -> Option<(RawBase, u64)> {
     for _ in 0..8 {
         if let Some((inner, 0)) = add_const_parts(m, offset) {
@@ -356,7 +361,7 @@ fn decompose_raw_offset(m: &Module, mut offset: V) -> Option<(RawBase, u64)> {
     if let Some((32, k)) = m.int_k(offset) {
         return Some((RawBase::Const, k));
     }
-    if m.even_low_bits(offset, 8) >= 4 {
+    if m.even_low_bits(offset, 8) >= 4 || is_bounded_4b_raw_base(m, offset) {
         return Some((RawBase::Value(offset), 0));
     }
     let mut cur = offset;
@@ -366,7 +371,7 @@ fn decompose_raw_offset(m: &Module, mut offset: V) -> Option<(RawBase, u64)> {
             break;
         };
         delta = delta.checked_add(k)?;
-        if m.even_low_bits(inner, 8) >= 4 {
+        if m.even_low_bits(inner, 8) >= 4 || is_bounded_4b_raw_base(m, inner) {
             return Some((RawBase::Value(inner), delta));
         }
         if is_biased_raw_base(m, inner) && add_const_parts(m, inner).is_none() {
@@ -380,78 +385,191 @@ fn decompose_raw_offset(m: &Module, mut offset: V) -> Option<(RawBase, u64)> {
     None
 }
 
-fn flush_raw_loads(
+/// Unwraps `Lower::shifted`'s wrap-guarded view shift:
+/// `select(icmp ult(add(x, shift), shift), x, add(x, shift))`
+/// when `shift` is provably `<= CONSTANTS_REACH` (`0x7fff_0000`, i.e., `listed_shift`
+/// or `SLOT_SHIFTS`). Combined with a `0x7fff_ffc0` `UMin` clamp and a 16-byte-aligned
+/// base `B`, every dword `B + 16*k + r` (`r in {0, 4, 8, 12}`) in the same 16-byte block
+/// agrees bit-for-bit on both in-bounds and out-of-bounds outcomes.
+fn unwrap_raw_shift(m: &Module, v: V) -> (V, Option<V>) {
+    let V::Inst(id) = v else { return (v, None) };
+    let Op::Select(c, t, f) = m.insts[id as usize].op else {
+        return (v, None);
+    };
+    let (V::Inst(cid), V::Inst(fid)) = (c, f) else {
+        return (v, None);
+    };
+    let Op::Bin(Bin::Add, a1, a2) = m.insts[fid as usize].op else {
+        return (v, None);
+    };
+    let shift = if a1 == t {
+        a2
+    } else if a2 == t {
+        a1
+    } else {
+        return (v, None);
+    };
+    let is_wrap_cmp = match m.insts[cid as usize].op {
+        Op::Cmp(pred::IULT, x, y) => x == f && (y == shift || y == t),
+        Op::Cmp(pred::IUGT, x, y) => y == f && (x == shift || x == t),
+        _ => false,
+    };
+    if is_wrap_cmp && m.u32_max_bound(shift, 8).is_some_and(|b| b <= CONSTANTS_REACH as u32) {
+        (t, Some(shift))
+    } else {
+        (v, None)
+    }
+}
+
+/// Unwraps `dx.op.binary.i32(40 /* UMin */, inner, limit)` when `limit` is a
+/// 64-byte-aligned buffer clamp (`Shader::op`'s `0x7fff_ffc0` MMU-fault guard)
+/// below `u32::MAX - 16`. For any 16-byte-aligned base (or biased base staying
+/// within its 16-byte block), `UMin(base + delta, limit)` and
+/// `UMin(base, limit) + delta` agree both in-bounds (`base < limit`) and
+/// out-of-bounds (`base >= limit`, past every host buffer without wrapping).
+fn unwrap_raw_umin(m: &Module, v: V) -> (V, Option<(u32, u32)>) {
+    let V::Inst(id) = v else { return (v, None) };
+    let Op::Call(f, args) = &m.insts[id as usize].op else {
+        return (v, None);
+    };
+    if m.funcs[*f as usize].name != "dx.op.binary.i32" || args.len() != 3 {
+        return (v, None);
+    }
+    if m.int_k(args[0]).map(|k| k.1) != Some(40) {
+        return (v, None);
+    }
+    const RAW_UMIN_GUARD: u64 = 0x7fff_ffc0;
+    if let Some((32, limit)) = m.int_k(args[2])
+        && limit == RAW_UMIN_GUARD
+    {
+        return (args[1], Some((*f, limit as u32)));
+    }
+    if let Some((32, limit)) = m.int_k(args[1])
+        && limit == RAW_UMIN_GUARD
+    {
+        return (args[2], Some((*f, limit as u32)));
+    }
+    (v, None)
+}
+
+type RawLoadKey = (u32, V, RawBase, Option<V>, Option<(u32, u32)>);
+
+fn coalesce_raw_run(
     m: &mut Module,
     body: &[u32],
-    group_order: &mut Vec<(u32, V, RawBase)>,
-    groups: &mut HashMap<(u32, V, RawBase), Vec<RawLoadCand>>,
+    key: RawLoadKey,
+    cands: &mut [RawLoadCand],
+    max_end: u64,
     moved: &mut HashMap<u32, (u32, u32)>,
     inserts: &mut Vec<(usize, u32)>,
 ) {
-    for key in group_order.drain(..) {
-        let Some(mut cands) = groups.remove(&key) else {
-            continue;
-        };
-        if cands.len() < 2 {
-            continue;
+    if cands.len() < 2 {
+        return;
+    }
+    cands.sort_by_key(|c| (c.delta, c.pos));
+    let mut run_start_idx = 0usize;
+    while run_start_idx < cands.len() {
+        let run_start = cands[run_start_idx].delta;
+        let mut run_end = run_start + cands[run_start_idx].width;
+        let mut run_end_idx = run_start_idx + 1;
+        while run_end_idx < cands.len() {
+            let next = &cands[run_end_idx];
+            let next_end = next.delta + next.width;
+            let merged_end = run_end.max(next_end);
+            if next.delta <= run_end && merged_end - run_start <= 16 && merged_end <= max_end {
+                run_end = merged_end;
+                run_end_idx += 1;
+            } else {
+                break;
+            }
         }
-        let max_end = match key.2 {
-            RawBase::Const => 1u64 << 32,
-            RawBase::Value(_) => raw_base_bound(m, key.2).min(16),
-        };
-        cands.retain(|c| c.delta + c.width <= max_end);
-        if cands.len() < 2 {
-            continue;
-        }
-        cands.sort_by_key(|c| (c.delta, c.pos));
-        let mut run_start_idx = 0usize;
-        while run_start_idx < cands.len() {
-            let run_start = cands[run_start_idx].delta;
-            let mut run_end = run_start + cands[run_start_idx].width;
-            let mut run_end_idx = run_start_idx + 1;
-            while run_end_idx < cands.len() {
-                let next = &cands[run_end_idx];
-                let next_end = next.delta + next.width;
-                let merged_end = run_end.max(next_end);
-                if next.delta <= run_end && merged_end - run_start <= 16 && merged_end <= max_end {
-                    run_end = merged_end;
-                    run_end_idx += 1;
-                } else {
-                    break;
+        let run = &cands[run_start_idx..run_end_idx];
+        if run.len() >= 2 {
+            let mut target = &run[0];
+            for c in &run[1..] {
+                if c.pos < target.pos {
+                    target = c;
                 }
             }
-            let run = &cands[run_start_idx..run_end_idx];
-            if run.len() >= 2 {
-                let mut target = &run[0];
-                for c in &run[1..] {
-                    if c.pos < target.pos {
-                        target = c;
-                    }
+            let width_dwords = ((run_end - run_start) / 4) as u8;
+            let shift_v = key.3;
+            let clamp = key.4;
+            let mut can_emit = true;
+            let new_offset = match key.2 {
+                RawBase::Const => {
+                    let off = match clamp {
+                        Some((_, limit)) => (run_start as u32).min(limit),
+                        None => run_start as u32,
+                    };
+                    m.i32(off)
                 }
-                let width_dwords = ((run_end - run_start) / 4) as u8;
-                let new_offset = match key.2 {
-                    RawBase::Const => m.i32(run_start as u32),
-                    RawBase::Value(base_v) if run_start == 0 => base_v,
-                    RawBase::Value(base_v) => {
-                        let reusable = match run[0].offset {
-                            V::Inst(oi) => !body[target.pos..].contains(&oi),
-                            _ => true,
-                        };
-                        if reusable {
-                            run[0].offset
+                RawBase::Value(base_v) => {
+                    let reusable = match run[0].offset {
+                        V::Inst(oi) => !body[target.pos..].contains(&oi),
+                        _ => true,
+                    };
+                    if reusable {
+                        run[0].offset
+                    } else {
+                        let base_ok = !matches!(base_v, V::Inst(bi) if body[target.pos..].contains(&bi));
+                        let shift_ok =
+                            !matches!(shift_v, Some(V::Inst(si)) if body[target.pos..].contains(&si));
+                        if !base_ok || !shift_ok {
+                            can_emit = false;
+                            base_v
                         } else {
-                            let k = m.i32(run_start as u32);
                             let ty = m.type_of(base_v);
-                            let new_id = m.insts.len() as u32;
-                            m.insts.push(super::Inst {
-                                ty,
-                                op: Op::Bin(Bin::Add, base_v, k),
-                            });
-                            inserts.push((target.pos, new_id));
-                            V::Inst(new_id)
+                            let mut cur_off = if run_start == 0 {
+                                base_v
+                            } else {
+                                let k = m.i32(run_start as u32);
+                                let new_id = m.insts.len() as u32;
+                                m.insts.push(super::Inst {
+                                    ty,
+                                    op: Op::Bin(Bin::Add, base_v, k),
+                                });
+                                inserts.push((target.pos, new_id));
+                                V::Inst(new_id)
+                            };
+                            if let Some(sv) = shift_v {
+                                let sum_id = m.insts.len() as u32;
+                                m.insts.push(super::Inst {
+                                    ty,
+                                    op: Op::Bin(Bin::Add, cur_off, sv),
+                                });
+                                inserts.push((target.pos, sum_id));
+                                let i1t = m.int(1);
+                                let cmp_id = m.insts.len() as u32;
+                                m.insts.push(super::Inst {
+                                    ty: i1t,
+                                    op: Op::Cmp(pred::IULT, V::Inst(sum_id), sv),
+                                });
+                                inserts.push((target.pos, cmp_id));
+                                let sel_id = m.insts.len() as u32;
+                                m.insts.push(super::Inst {
+                                    ty,
+                                    op: Op::Select(V::Inst(cmp_id), cur_off, V::Inst(sum_id)),
+                                });
+                                inserts.push((target.pos, sel_id));
+                                cur_off = V::Inst(sel_id);
+                            }
+                            if let Some((umin_f, limit)) = clamp {
+                                let op_k = m.i32(40);
+                                let lim_k = m.i32(limit);
+                                let clamp_id = m.insts.len() as u32;
+                                m.insts.push(super::Inst {
+                                    ty,
+                                    op: Op::Call(umin_f, vec![op_k, cur_off, lim_k]),
+                                });
+                                inserts.push((target.pos, clamp_id));
+                                cur_off = V::Inst(clamp_id);
+                            }
+                            cur_off
                         }
                     }
-                };
+                }
+            };
+            if can_emit {
                 let new_mask = m.i8((1u8 << width_dwords) - 1);
                 let Op::Call(_, target_args) = &mut m.insts[target.inst as usize].op else {
                     unreachable!()
@@ -465,7 +583,77 @@ fn flush_raw_loads(
                     }
                 }
             }
-            run_start_idx = run_end_idx;
+        }
+        run_start_idx = run_end_idx;
+    }
+}
+
+fn flush_raw_loads(
+    m: &mut Module,
+    body: &[u32],
+    group_order: &mut Vec<RawLoadKey>,
+    groups: &mut HashMap<RawLoadKey, Vec<RawLoadCand>>,
+    moved: &mut HashMap<u32, (u32, u32)>,
+    inserts: &mut Vec<(usize, u32)>,
+) {
+    for key in group_order.drain(..) {
+        let Some(mut cands) = groups.remove(&key) else {
+            continue;
+        };
+        if cands.len() < 2 {
+            continue;
+        }
+        match key.2 {
+            RawBase::Const => {
+                if key.3.is_some() {
+                    continue;
+                }
+                coalesce_raw_run(m, body, key, &mut cands, 1u64 << 32, moved, inserts);
+            }
+            RawBase::Value(base_v) => {
+                // Case 1: Unshifted, unclamped bounded base (`base_v <= CONSTANTS_REACH`, e.g.,
+                // `listed_shift` after `opt::simplify` stripped `UMin`): `base_v + delta` cannot
+                // wrap 2^32 for any `delta <= u32::MAX - max_bound`, so any contiguous 16-byte
+                // run at any offset coalesces freely.
+                if key.3.is_none()
+                    && key.4.is_none()
+                    && let Some(max_b) = m.u32_max_bound(base_v, 8)
+                {
+                    let max_end = (1u64 << 32) - u64::from(max_b);
+                    cands.retain(|c| c.delta + c.width <= max_end);
+                    coalesce_raw_run(m, body, key, &mut cands, max_end, moved, inserts);
+                    continue;
+                }
+                // Case 2: 16-byte-aligned base (with or without `Lower::shifted` wrap guard and/or
+                // `UMin(..., 0x7fff_ffc0)` clamp): every 16-byte block `16*k + r` (`r in {0,4,8,12}`)
+                // has an aligned block start `(base_v + 16*k) % 16 == 0`, so coalescing within
+                // each 16-byte block is bit-exact for both in-bounds and out-of-bounds offsets.
+                if m.even_low_bits(base_v, 8) >= 4 {
+                    cands.retain(|c| (c.delta % 16) + c.width <= 16);
+                    cands.sort_by_key(|c| (c.delta / 16, c.delta, c.pos));
+                    let mut start = 0usize;
+                    while start < cands.len() {
+                        let blk = cands[start].delta / 16;
+                        let mut end = start + 1;
+                        while end < cands.len() && cands[end].delta / 16 == blk {
+                            end += 1;
+                        }
+                        if end - start >= 2 {
+                            let blk_end = (blk + 1) * 16;
+                            coalesce_raw_run(m, body, key, &mut cands[start..end], blk_end, moved, inserts);
+                        }
+                        start = end;
+                    }
+                    continue;
+                }
+                // Case 3: Biased aligned base (`aligned + bias`, `bias <= 12`, unshifted).
+                if key.3.is_some() {
+                    continue;
+                }
+                let max_end = raw_base_bound(m, key.2).min(16);
+                cands.retain(|c| c.delta + c.width <= max_end);
+                coalesce_raw_run(m, body, key, &mut cands, max_end, moved, inserts);
+            }
         }
     }
 }
@@ -474,9 +662,12 @@ fn raw_base_bound(m: &Module, base: RawBase) -> u64 {
     match base {
         RawBase::Const => 1u64 << 32,
         RawBase::Value(v) => {
+            let bound_headroom = m
+                .u32_max_bound(v, 8)
+                .map_or(0, |b| (1u64 << 32) - u64::from(b));
             let align = m.even_low_bits(v, 8);
             if align >= 4 {
-                return 1u64 << align.min(31);
+                return (1u64 << align.min(31)).max(bound_headroom);
             }
             if let V::Inst(i) = v
                 && let Op::Bin(Bin::Add, a, b) = m.insts[i as usize].op
@@ -492,9 +683,9 @@ fn raw_base_bound(m: &Module, base: RawBase) -> u64 {
                         0
                     }
                 };
-                return headroom(a, b).max(headroom(b, a));
+                return headroom(a, b).max(headroom(b, a)).max(bound_headroom);
             }
-            0
+            bound_headroom
         }
     }
 }
@@ -673,13 +864,19 @@ pub(super) fn raw_loads(m: &mut Module) {
     let mut moved = HashMap::new();
     for b in 0..m.blocks.len() {
         let mut group_order = Vec::new();
-        let mut groups = HashMap::<(u32, V, RawBase), Vec<RawLoadCand>>::new();
+        let mut groups = HashMap::<RawLoadKey, Vec<RawLoadCand>>::new();
         let mut inserts = Vec::new();
         let body = std::mem::take(&mut m.blocks[b].body);
         for (pos, &i) in body.iter().enumerate() {
             if m.class(&effects, i) == Effect::Writes {
-                flush_raw_loads(m, &body, &mut group_order, &mut groups, &mut moved, &mut inserts);
-                continue;
+                let output_only = matches!(
+                    m.insts[i as usize].op,
+                    Op::Call(f, _) if write_kind(&m.funcs[f as usize]) == WriteKind::OutputOnly
+                );
+                if !output_only {
+                    flush_raw_loads(m, &body, &mut group_order, &mut groups, &mut moved, &mut inserts);
+                    continue;
+                }
             }
             let Op::Call(f, args) = &m.insts[i as usize].op else {
                 continue;
@@ -701,14 +898,20 @@ pub(super) fn raw_loads(m: &mut Module) {
             {
                 continue;
             }
-            let Some((base, delta)) = decompose_raw_offset(m, offset) else {
+            let (inner_offset, clamp) = unwrap_raw_umin(m, offset);
+            let (base_off, shift_v) = if clamp.is_some() {
+                unwrap_raw_shift(m, inner_offset)
+            } else {
+                (inner_offset, None)
+            };
+            let Some((base, delta)) = decompose_raw_offset(m, base_off) else {
                 continue;
             };
             if !delta.is_multiple_of(4) {
                 continue;
             }
             let width = u64::from(mask.count_ones()) * 4;
-            let key = (*f, handle, base);
+            let key = (*f, handle, base, shift_v, clamp);
             let list = groups.entry(key).or_insert_with(|| {
                 group_order.push(key);
                 Vec::new()
@@ -1191,6 +1394,75 @@ mod tests {
         assert_eq!(ext_comp(&m, b1), (l_biased, 1));
 
         assert_eq!(m.int_k(args_of(&m, l_status)[4]), Some((8, 15)));
+        m.write();
+    }
+
+    #[test]
+    fn umin_clamped_raw_loads_coalesce_preserving_clamp() {
+        let mut m = Module::default();
+        let i8t = m.int(8);
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+
+        let props_ty = m.named_struct("test.properties", vec![i32t; 2]);
+        let ret_ty = m.named_struct("test.load", vec![f32t, f32t, f32t, f32t, i32t]);
+
+        let annotate_ty = m.func_ty(i32t, vec![i32t, i32t, props_ty]);
+        m.ptr(annotate_ty);
+        let annotate = m.function("dx.op.annotateHandle", annotate_ty, Some(Attr::ReadNone), false);
+        let umin_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        m.ptr(umin_ty);
+        let umin_fn = m.function("dx.op.binary.i32", umin_ty, Some(Attr::ReadNone), false);
+        let raw_ty = m.func_ty(ret_ty, vec![i32t, i32t, i32t, i32t, i8t, i32t]);
+        m.ptr(raw_ty);
+        let raw_fn = m.function("dx.op.rawBufferLoad.f32", raw_ty, Some(Attr::ReadOnly), false);
+        let input = function(&mut m, "input", vec![], false);
+        let sink = function(&mut m, "sink4", vec![f32t, f32t, f32t, f32t], true);
+
+        let b = m.new_block();
+        let (k0, k4, k11, k139, k216) = (m.i32(0), m.i32(4), m.i32(11), m.i32(139), m.i32(216));
+        let props = m.aggregate(props_ty, &[k11, k0]);
+        let h = m.call(b, annotate, vec![k216, k0, props]);
+        let tid = m.call(b, input, vec![]);
+        let aligned = m.bin(b, Bin::Shl, tid, k4);
+        let limit = m.i32(0x7fff_ffc0);
+        let umin_op = m.i32(40);
+        let iu = m.undef(i32t);
+        let m1 = m.i8(1);
+        let a4 = m.i32(4);
+
+        let mut loads = Vec::new();
+        let mut exts = Vec::new();
+        for d in [0u32, 4, 8, 12] {
+            let off = if d == 0 {
+                aligned
+            } else {
+                let kd = m.i32(d);
+                m.bin(b, Bin::Add, aligned, kd)
+            };
+            let clamped = m.call(b, umin_fn, vec![umin_op, off, limit]);
+            let l = m.call(b, raw_fn, vec![k139, h, clamped, iu, m1, a4]);
+            loads.push((l, clamped));
+            exts.push(m.extract(b, l, 0));
+        }
+        m.call(b, sink, exts.clone());
+        m.terminate(b, Term::Ret);
+
+        raw_loads(&mut m);
+
+        let V::Inst(l0_id) = loads[0].0 else { panic!() };
+        let Op::Call(_, args) = &m.insts[l0_id as usize].op else { panic!() };
+        assert_eq!(args[2], loads[0].1, "coalesced load must preserve UMin clamp");
+        assert_eq!(m.int_k(args[4]), Some((8, 15)), "4 scalar UMin-clamped loads must coalesce into mask=15");
+        for (idx, e) in exts.iter().enumerate() {
+            let V::Inst(eid) = *e else { panic!() };
+            let Op::Extract(base, comp) = m.insts[eid as usize].op else { panic!() };
+            assert_eq!((base, comp), (loads[0].0, idx as u32));
+        }
         m.write();
     }
 }
