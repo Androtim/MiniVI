@@ -134,7 +134,7 @@ mod cullfirst;
 mod pickwatch;
 #[cfg(feature = "diagnostics")]
 mod texlevels;
-mod tdr;
+pub mod tdr;
 mod texture;
 mod thread_hooks;
 mod titleviews;
