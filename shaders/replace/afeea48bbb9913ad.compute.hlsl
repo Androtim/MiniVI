@@ -664,11 +664,13 @@ void comp_main()
                             float3 rq2_origin = float3(_4042, _4041, _4039);
                             float3 rq2_direction = float3(_691, _671, _674);
                             bool rq2_hit = false;
-                            if ((_3962 < _4058) && !isnan(_3962) && !isnan(_4058) && !any(isnan(rq2_origin)) && !any(isnan(rq2_direction)))
+                            // As #3586 does in the translator: a negative t min (from the record) is undefined in TraceRayInline; clamp it to +0. NaN is kept, so the checks still skip it.
+                            float _3962c = (_3962 > 0.0f || isnan(_3962)) ? _3962 : 0.0f;
+                            if ((_3962c < _4058) && !isnan(_3962) && !isnan(_4058) && !any(isnan(rq2_origin)) && !any(isnan(rq2_direction)))
                             {
                                 uint rq2_count = 0u;
                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq2;
-                                RayDesc rq2_ray = { rq2_origin, _3962, rq2_direction, _4058 };
+                                RayDesc rq2_ray = { rq2_origin, _3962c, rq2_direction, _4058 };
                                 rq2.TraceRayInline(scene_p, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq2_ray);
                                 while (rq2.Proceed())
                                 {
@@ -900,11 +902,13 @@ void comp_main()
                                     float3 rq3_direction = float3(_691, _671, _674);
                                     bool rq3_hit = false;
                                     float rq3_t = 0.0f;
-                                    if ((_4045 < _7492) && !isnan(_4045) && !isnan(_7492) && !any(isnan(rq3_origin)) && !any(isnan(rq3_direction)))
+                                    // As #3586 does in the translator: a negative t min (from the record) is undefined in TraceRayInline; clamp it to +0. NaN is kept, so the checks still skip it.
+                                    float _4045c = (_4045 > 0.0f || isnan(_4045)) ? _4045 : 0.0f;
+                                    if ((_4045c < _7492) && !isnan(_4045) && !isnan(_7492) && !any(isnan(rq3_origin)) && !any(isnan(rq3_direction)))
                                     {
                                         uint rq3_count = 0u;
                                         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq3;
-                                        RayDesc rq3_ray = { rq3_origin, _4045, rq3_direction, _7492 };
+                                        RayDesc rq3_ray = { rq3_origin, _4045c, rq3_direction, _7492 };
                                         rq3.TraceRayInline(scene_q, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq3_ray);
                                         while (rq3.Proceed())
                                         {

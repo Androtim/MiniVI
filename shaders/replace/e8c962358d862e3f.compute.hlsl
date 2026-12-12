@@ -781,7 +781,7 @@ void comp_main()
                         // the query (below); _7137 (v32, the t max) the committed t, else its value at E.
                         float3 rq2_origin = float3(_3971, _3968, _3965);
                         float3 rq2_direction = float3(_716, _625, _628);
-                        float rq2_tmin = _3933;
+                        float rq2_tmin = (_3933 > 0.0f || isnan(_3933)) ? _3933 : 0.0f; // As #3586 does in the translator: a negative t min (from the record) is undefined in TraceRayInline; clamp it to +0. NaN is kept, so the checks still skip it.
                         float rq2_tmax = 4096.0f - _3933;
                         bool rq2_hit = false;
                         float rq2_t = 0.0f;
@@ -928,7 +928,7 @@ void comp_main()
                                 // value at E.
                                 float3 rq3_origin = float3(_3971, _3968, _3965);
                                 float3 rq3_direction = float3(_716, _625, _628);
-                                float rq3_tmin = _3972;
+                                float rq3_tmin = (_3972 > 0.0f || isnan(_3972)) ? _3972 : 0.0f; // As #3586 does in the translator: a negative t min (from the record) is undefined in TraceRayInline; clamp it to +0. NaN is kept, so the checks still skip it.
                                 float rq3_tmax = asfloat(_7388);
                                 bool rq3_hit = false;
                                 float rq3_t = 0.0f;
@@ -1390,7 +1390,7 @@ void comp_main()
                                         // else its value at E.
                                         float3 rq4_origin = float3(_11148, _11146, _11144);
                                         float3 rq4_direction = float3(_716, _625, _628);
-                                        float rq4_tmin = _11117;
+                                        float rq4_tmin = (_11117 > 0.0f || isnan(_11117)) ? _11117 : 0.0f; // As #3586 does in the translator: a negative t min (from the record) is undefined in TraceRayInline; clamp it to +0. NaN is kept, so the checks still skip it.
                                         float rq4_tmax = 4096.0f - _11117;
                                         bool rq4_hit = false;
                                         float rq4_t = 0.0f;
@@ -1537,7 +1537,7 @@ void comp_main()
                                                 // position's t after X.
                                                 float3 rq5_origin = float3(_11148, _11146, _11144);
                                                 float3 rq5_direction = float3(_716, _625, _628);
-                                                float rq5_tmin = _11149;
+                                                float rq5_tmin = (_11149 > 0.0f || isnan(_11149)) ? _11149 : 0.0f; // As #3586 does in the translator: a negative t min (from the record) is undefined in TraceRayInline; clamp it to +0. NaN is kept, so the checks still skip it.
                                                 float rq5_tmax = asfloat(_14545);
                                                 bool rq5_hit = false;
                                                 float rq5_t = 0.0f;

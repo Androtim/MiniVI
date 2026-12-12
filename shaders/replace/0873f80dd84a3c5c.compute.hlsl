@@ -398,7 +398,9 @@ void comp_main()
                 uint _1135 = min(_1134, 999999u);
                 uint _1144 = asuint(asfloat(view_shifts.Load<uint>((min((min(_1134, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
                 precise float _1145 = 0.00999999977648258209228515625f * _883;
-                float _1148 = (_883 == 0.0f) ? 0.0f : _1145;
+                // As #3586 does in the translator: a negative or -0 t min (h from the pixel's
+                // record) is undefined in TraceRayInline; clamp it to +0. NaN is kept, so the t min <= t max check below still skips it.
+                float _1148 = (_1145 > 0.0f || isnan(_1145)) ? _1145 : 0.0f;
                 float _1149 = float(_117.x);
                 uint _1150 = 272u + _1144;
                 uint _1159 = 276u + _1144;
