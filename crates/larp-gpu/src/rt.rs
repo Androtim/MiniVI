@@ -2212,10 +2212,9 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     Some(resource)
 }
 
-/// The top level at `dest` was built on `l` into `gpu` (its name), its bytes' span `span`: if
-/// the slots of `dest` do not show it yet (its first build), they show it once `l`'s
-/// submission has finished ([`Remake`]), the empty top level until then; else they keep what
-/// it holds now.
+/// The top level at `dest` was built on `l` into `gpu` (its name), its bytes' span `span`:
+/// deferred through `l`'s submission so `Shown` updates (`holds`/`span` replacements included)
+/// never retire BLAS/TLAS backing spans early at record time before GPU submission.
 fn shown_built(
     l: &HostList,
     dest: u64,
@@ -2224,28 +2223,6 @@ fn shown_built(
     span: &Option<Arc<Span>>,
     holds: &Option<Arc<Holds>>,
 ) {
-    {
-        let mut s = heap_slots();
-        if let Some(s) = s.as_mut()
-            && s.built.get(&dest).is_some_and(|b| b.gpu == gpu)
-        {
-            // Built in place: the slots show this buffer already, and keep what it holds now
-            // (the bottom levels of before go once the submissions running now have finished;
-            // a list that binds the slots keeps them too, `heap_structures`).
-            let shown = s.built.get_mut(&dest).into_iter().chain(
-                s.by_handle.values_mut().filter(|(t, _)| *t == dest).filter_map(|(_, now)| now.as_mut()),
-            );
-            for now in shown.filter(|n| n.gpu == gpu) {
-                if let Some(old) = std::mem::replace(&mut now.holds, holds.clone()) {
-                    crate::host::retire(old);
-                }
-                if let Some(old) = std::mem::replace(&mut now.span, span.clone()) {
-                    crate::host::retire(old);
-                }
-            }
-            return;
-        }
-    }
     let shown = Shown { resource: resource.clone(), gpu, span: span.clone(), holds: holds.clone() };
     l.defer_host(move || {
         H[H_RETIRED].fetch_add(1, Ordering::Relaxed);
@@ -2263,18 +2240,45 @@ impl Drop for Remake {
     fn drop(&mut self) {
         let Some(shown) = self.shown.take() else { return };
         H[H_RUN].fetch_add(1, Ordering::Relaxed);
+        // Never resurrect a destroyed or replaced TLAS after `ended()` removed it from `MAP`.
+        let live = map()
+            .as_ref()
+            .and_then(|m| m.get(&self.dest))
+            .is_some_and(|st| st.top && st.gpu == shown.gpu);
+        if !live {
+            crate::host::retire(shown);
+            return;
+        }
         let handles: Vec<u64> = {
             let mut s = heap_slots();
             let s = s.get_or_insert_with(Slots::default);
             let gpu = shown.gpu;
+            let holds_new = shown.holds.clone();
+            let span_new = shown.span.clone();
             if let Some(old) = s.built.insert(self.dest, shown) {
                 crate::host::retire(old);
             }
-            s.by_handle
-                .iter()
-                .filter(|(_, (title, now))| *title == self.dest && now.as_ref().is_none_or(|n| n.gpu != gpu))
-                .map(|(&h, _)| h)
-                .collect()
+            // Refresh same-GPU `by_handle` entries in place (updating holds/span safely
+            // after submission completion) and collect any entries needing a descriptor remake.
+            let mut to_remake = Vec::new();
+            for (&h, (title, now)) in &mut s.by_handle {
+                if *title != self.dest {
+                    continue;
+                }
+                if let Some(n) = now.as_mut()
+                    && n.gpu == gpu
+                {
+                    if let Some(old) = std::mem::replace(&mut n.holds, holds_new.clone()) {
+                        crate::host::retire(old);
+                    }
+                    if let Some(old) = std::mem::replace(&mut n.span, span_new.clone()) {
+                        crate::host::retire(old);
+                    }
+                } else {
+                    to_remake.push(h);
+                }
+            }
+            to_remake
         };
         // Only a slot that still holds a view of this top level: one the title wrote with
         // another view since leaves the registry.
@@ -2662,7 +2666,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
         #[cfg(not(feature = "diagnostics"))]
         let _ = i;
         if let Some(mut job) = job(dest, d + 8) {
-            job.flags = effective_build_flags(job.top, job.flags & !PERFORM_UPDATE);
+            job.flags &= !PERFORM_UPDATE;
             size_job(ready, &mut job);
             #[cfg(feature = "diagnostics")]
             leaf_flags(&job, d, cpu as u64, i);
@@ -3032,7 +3036,7 @@ fn header(at: u64) -> Result<Header, Refusal> {
         return Err(Refusal::Layout);
     }
     let top = kind == 0;
-    let flags = effective_build_flags(top, flags);
+    let flags = flags & 0x3F;
     Ok(Header { top, flags, count, descs })
 }
 
@@ -3895,31 +3899,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     passes
 }
 
-/// D3D12's (and the title's build descriptions') AS build flags
-/// (adapted from upstream larp PR #5498, GPL-3.0-or-later).
-const ALLOW_UPDATE: u32 =
-    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+/// D3D12's (and the title's build descriptions') AS build flags.
 const ALLOW_COMPACTION: u32 =
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
-const PREFER_FAST_TRACE: u32 =
-    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
-const PREFER_FAST_BUILD: u32 =
-    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
 const PERFORM_UPDATE: u32 =
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
-
-/// Normalizes title AS build flags for host D3D12: static / non-updating BLASes
-/// (including rehydrated world geometry) use `PREFER_FAST_TRACE` (clearing
-/// `PREFER_FAST_BUILD`, as D3D12 forbids combining the two), while TLASes and
-/// `ALLOW_UPDATE` / `PERFORM_UPDATE` dynamic BLASes keep their original flags.
-fn effective_build_flags(top: bool, flags: u32) -> u32 {
-    let mut f = flags & 0x3F;
-    if !top && (f & (ALLOW_UPDATE | PERFORM_UPDATE)) == 0 {
-        f = (f & !PREFER_FAST_BUILD) | PREFER_FAST_TRACE;
-        debug_assert!(f & (PREFER_FAST_TRACE | PREFER_FAST_BUILD) == PREFER_FAST_TRACE);
-    }
-    f
-}
 
 /// Whether a structure stays eligible for `COMPACT` copies after a build or in-place update.
 /// An in-place update's D3D12 call has `ALLOW_COMPACTION` stripped (no post-build query on an
@@ -3932,10 +3916,7 @@ fn compactable_after_build(flags: u32, updating: bool, prev_compactable: bool) -
 
 #[cfg(test)]
 mod compaction_tests {
-    use super::{
-        ALLOW_COMPACTION, ALLOW_UPDATE, PERFORM_UPDATE, PREFER_FAST_BUILD, PREFER_FAST_TRACE,
-        compactable_after_build, effective_build_flags,
-    };
+    use super::{ALLOW_COMPACTION, compactable_after_build};
 
     #[test]
     fn in_place_update_preserves_prior_compactability() {
@@ -3943,31 +3924,6 @@ mod compaction_tests {
         assert!(compactable_after_build(0, true, true));
         assert!(!compactable_after_build(0, true, false));
         assert!(!compactable_after_build(0, false, true));
-    }
-
-    #[test]
-    fn prefer_fast_trace_applies_only_to_static_blases_and_never_combines_fast_build() {
-        assert_eq!(effective_build_flags(false, 0), PREFER_FAST_TRACE);
-        assert_eq!(effective_build_flags(false, PREFER_FAST_BUILD), PREFER_FAST_TRACE);
-        assert_eq!(
-            effective_build_flags(false, ALLOW_COMPACTION | PREFER_FAST_BUILD),
-            ALLOW_COMPACTION | PREFER_FAST_TRACE
-        );
-        for raw in 0u32..=0x3F {
-            let out = effective_build_flags(false, raw | 0xFF00);
-            assert_eq!(out & !0x3F, 0);
-            if raw & (ALLOW_UPDATE | PERFORM_UPDATE) == 0 {
-                assert_eq!(out & (PREFER_FAST_TRACE | PREFER_FAST_BUILD), PREFER_FAST_TRACE);
-            } else {
-                assert_eq!(out, raw);
-            }
-        }
-        assert_eq!(
-            effective_build_flags(false, ALLOW_UPDATE | PREFER_FAST_BUILD),
-            ALLOW_UPDATE | PREFER_FAST_BUILD
-        );
-        assert_eq!(effective_build_flags(true, PREFER_FAST_BUILD), PREFER_FAST_BUILD);
-        assert_eq!(effective_build_flags(true, 0), 0);
     }
 }
 

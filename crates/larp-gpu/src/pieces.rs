@@ -129,12 +129,12 @@ const UNIT: u64 = 256;
 const UNITS: u32 = ((LARGE - TAIL) / UNIT) as u32;
 /// A piece over this many bytes gets a buffer of its own.
 const OWN: u64 = LARGE / 2;
-/// The bytes of a large buffer that get their memory together: large enough
-/// that the pieces made and released each frame map and unmap few of them
-/// (a mapping is an operation on the graphics queue, which the copy queue
-/// then waits for: `Host::copies_behind_tiles`), small against what a
-/// buffer holds.
-const CHUNK: u64 = 4 << 20;
+/// The bytes of a large buffer that get their memory together (`larpcity/larp#5692`):
+/// 1 MiB minimizes stranded tail-chunk VRAM vs 4 MiB while idle unmaps keep churn low.
+const CHUNK: u64 = 1 << 20;
+/// Free runs of a large buffer looked at for room in chunks that already have memory
+/// ([`State::held_fit`]) before falling back to first-fit.
+const FIT_LOOK: usize = 128;
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const UPLOAD: u64 = 32 << 20;
@@ -541,12 +541,14 @@ impl State {
             return Some((slot, 0, None));
         }
         let n = (len / UNIT) as u32;
-        let mut found = None;
-        for (&slot, b) in &mut self.buffers {
-            let Some(free) = b.free.as_mut() else { continue };
-            if let Some(first) = take_units(free, n) {
-                found = Some((slot, first));
-                break;
+        let mut found = self.held_fit(n);
+        if found.is_none() {
+            for (&slot, b) in &mut self.buffers {
+                let Some(free) = b.free.as_mut() else { continue };
+                if let Some(first) = take_units(free, n) {
+                    found = Some((slot, first));
+                    break;
+                }
             }
         }
         let (slot, first) = match found {
@@ -575,6 +577,27 @@ impl State {
             None => None,
         };
         Some((slot, offset, span))
+    }
+
+    /// Room for `n` units in chunks of a reserved large buffer that already
+    /// have memory (`larpcity/larp#5692`), avoiding mapping empty chunks when
+    /// partially-used chunks have space.
+    fn held_fit(&mut self, n: u32) -> Option<(u32, u32)> {
+        let len = u64::from(n) * UNIT;
+        for (&slot, b) in &mut self.buffers {
+            let (Some(free), Some(sparse)) = (b.free.as_mut(), b.sparse.as_ref()) else { continue };
+            let tries = fit_tries(free, n, FIT_LOOK);
+            if tries.is_empty() {
+                continue;
+            }
+            let ranges: Vec<(u64, u64)> = tries.iter().map(|&(_, at)| (u64::from(at) * UNIT, len)).collect();
+            if let Some(i) = sparse.first_held(&ranges) {
+                let (run, at) = tries[i];
+                take_at(free, run, at, n);
+                return Some((slot, at));
+            }
+        }
+        None
     }
 
     /// The piece at `address` is released: its space rests until the
@@ -709,6 +732,31 @@ fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
         free.insert(first + n, len - n);
     }
     Some(first)
+}
+
+/// Where `n` units may go, from the first `most` free runs that hold them:
+/// (the run's first unit, the first unit taken), at the run's start and end.
+fn fit_tries(free: &BTreeMap<u32, u32>, n: u32, most: usize) -> Vec<(u32, u32)> {
+    let mut tries = Vec::new();
+    for (&run, &len) in free.iter().filter(|&(_, &len)| len >= n).take(most) {
+        tries.push((run, run));
+        if len > n {
+            tries.push((run, run + len - n));
+        }
+    }
+    tries
+}
+
+/// Units `[at, at + n)` taken from the free run that starts at `run`.
+fn take_at(free: &mut BTreeMap<u32, u32>, run: u32, at: u32, n: u32) {
+    let Some(len) = free.remove(&run) else { return };
+    debug_assert!(run <= at && at + n <= run + len);
+    if at > run {
+        free.insert(run, at - run);
+    }
+    if run + len > at + n {
+        free.insert(at + n, run + len - at - n);
+    }
 }
 
 /// Units `[first, first + n)` free again, joined with their neighbours.

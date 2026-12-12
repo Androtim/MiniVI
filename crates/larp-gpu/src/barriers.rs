@@ -400,32 +400,65 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
 }
 
 /// Pure subresource-layout resolver backing [`HostList::layouts_for_read_copy`].
+/// Preserves submitted read layouts per subresource (falling back to `fallback_layout`
+/// only for stale unsubmitted write layouts) and applies `in_list` transitions with
+/// checked/saturating subresource bounds (`ALL_REMAINING` = `u32::MAX` safe).
 pub(crate) fn resolve_layouts_for_read_copy(
     shape: [u32; 3],
     submitted: &[([u32; 6], u32)],
     in_list: &[([u32; 6], u32)],
     fallback_layout: u32,
 ) -> Vec<([u32; 6], u32)> {
+    let submitted_or_fallback = |l: u32| if is_read_layout(l) { l } else { fallback_layout };
     if in_list.is_empty() {
-        if !submitted.is_empty() && submitted.iter().all(|&(_, l)| is_read_layout(l)) {
-            return submitted.to_vec();
+        if submitted.is_empty() {
+            return vec![(WHOLE, fallback_layout)];
         }
-        return vec![(WHOLE, fallback_layout)];
+        return submitted.iter().map(|&(sub, l)| (sub, submitted_or_fallback(l))).collect();
     }
     let [mips, slices, planes] = shape;
-    let total = (mips * slices * planes) as usize;
+    let Some(total) = mips
+        .checked_mul(slices)
+        .and_then(|n| n.checked_mul(planes))
+        .map(|n| n as usize)
+    else {
+        return vec![(WHOLE, fallback_layout)];
+    };
+    let apply_sub = |each: &mut [u32], sub: [u32; 6], layout: u32| {
+        if sub[1] == 0 {
+            if let Some(slot) = each.get_mut(sub[0] as usize) {
+                *slot = layout;
+            }
+        } else {
+            let p_end = sub[4].saturating_add(sub[5]).min(planes);
+            let s_end = sub[2].saturating_add(sub[3]).min(slices);
+            let m_end = sub[0].saturating_add(sub[1]).min(mips);
+            for plane in sub[4]..p_end {
+                for slice in sub[2]..s_end {
+                    for mip in sub[0]..m_end {
+                        let idx = (mip + slice * mips + plane * mips * slices) as usize;
+                        if let Some(slot) = each.get_mut(idx) {
+                            *slot = layout;
+                        }
+                    }
+                }
+            }
+        }
+    };
     let mut all: Option<u32> = None;
     let mut each: Vec<u32> = Vec::new();
     let starts_whole = in_list[0].0[1] == 0 && in_list[0].0[0] == u32::MAX;
     if !starts_whole {
         if submitted.len() == 1 && submitted[0].0 == WHOLE {
-            let seed = if is_read_layout(submitted[0].1) { submitted[0].1 } else { fallback_layout };
-            all = Some(seed);
-        } else {
+            all = Some(submitted_or_fallback(submitted[0].1));
+        } else if !submitted.is_empty() {
             each = vec![fallback_layout; total];
             for &(sub, l) in submitted {
-                if sub[1] == 0 && (sub[0] as usize) < each.len() && is_read_layout(l) {
-                    each[sub[0] as usize] = l;
+                let seed = submitted_or_fallback(l);
+                if sub[1] == 0 && sub[0] == u32::MAX {
+                    each.fill(seed);
+                } else {
+                    apply_sub(&mut each, sub, seed);
                 }
             }
         }
@@ -444,22 +477,7 @@ pub(crate) fn resolve_layouts_for_read_copy(
             each = vec![base; total];
             all = None;
         }
-        if sub[1] == 0 {
-            if let Some(slot) = each.get_mut(sub[0] as usize) {
-                *slot = layout;
-            }
-        } else {
-            for plane in sub[4]..(sub[4] + sub[5]).min(planes) {
-                for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
-                    for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
-                        let idx = (mip + slice * mips + plane * mips * slices) as usize;
-                        if let Some(slot) = each.get_mut(idx) {
-                            *slot = layout;
-                        }
-                    }
-                }
-            }
-        }
+        apply_sub(&mut each, sub, layout);
     }
     if !each.is_empty() {
         each.into_iter().enumerate().map(|(i, l)| ([i as u32, 0, 0, 0, 0, 0], l)).collect()

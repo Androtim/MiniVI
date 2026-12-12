@@ -525,22 +525,19 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
 /// variables `larp run` set from the menu's file are left out, so the new
 /// run reads that file again. False if the new run could not be started.
 pub(super) fn restart() -> bool {
-    let Ok(exe) = std::env::current_exe() else { return false };
-    let mut cmd = std::process::Command::new(exe);
-    cmd.args(std::env::args_os().skip(1));
-    for var in SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-        cmd.env_remove(var);
-    }
-    match cmd.spawn() {
-        Ok(_) => {
-            println!("settings       menu: restarting");
-            crate::modules::gameinput::shutdown();
-            std::process::exit(0);
-        }
-        Err(e) => {
-            println!("settings       menu: restart not started ({e})");
-            false
-        }
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let remove: Vec<&'static str> = SET_BY_MENU
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .copied()
+        .collect();
+    if crate::modules::lifecycle::relaunch_without_env(args, &remove) {
+        println!("settings       menu: restarting");
+        crate::modules::lifecycle::end_process_cleanly(0);
+    } else {
+        println!("settings       menu: restart not started");
+        false
     }
 }
 

@@ -3550,14 +3550,9 @@ fn smooth_mouse_stick(dx: f32, dy: f32, sens: f32, invert_y: bool) -> (f32, f32)
         if dx != 0.0 || dy != 0.0 {
             f.last_motion = Some(now);
         }
-        if f.last_motion
-            .is_none_or(|t| now.duration_since(t).as_millis() >= 40)
-        {
-            f.vx = 0.0;
-            f.vy = 0.0;
-            return (0.0, 0.0);
-        }
-        // Exponential smoothing (~20 ms tau, matching Darner's mnk.rs)
+        // Smooth exponential velocity decay (~20 ms tau, matching Darner's mnk.rs)
+        // without an abrupt 40 ms hard-zero cutoff so slow/careful analog stick
+        // turning (e.g. safe dial minigames, #644) decays cleanly instead of snapping.
         let weight = 1.0 - (-dt / 0.020).exp();
         // Scale so `sensitivity = 1.0` maps ~800 counts/sec to full stick deflection
         // (responsive PC-like feel; scales linearly with `sensitivity` in controls.ini).
@@ -3567,6 +3562,16 @@ fn smooth_mouse_stick(dx: f32, dy: f32, sens: f32, invert_y: bool) -> (f32, f32)
         let target_y = dy * y_sign * scale;
         f.vx += weight * (target_x - f.vx);
         f.vy += weight * (target_y - f.vy);
+        if dx == 0.0
+            && dy == 0.0
+            && f.last_motion
+                .is_none_or(|t| now.duration_since(t).as_millis() >= 180)
+            && f.vx.hypot(f.vy) < 0.015
+        {
+            f.vx = 0.0;
+            f.vy = 0.0;
+            return (0.0, 0.0);
+        }
         (f.vx, f.vy)
     };
 
@@ -3574,9 +3579,11 @@ fn smooth_mouse_stick(dx: f32, dy: f32, sens: f32, invert_y: bool) -> (f32, f32)
     if length <= 0.001 {
         return (0.0, 0.0);
     }
-    // Darner radial deadzone clear (0.24 floor, linear to 1.0) preserving exact angle.
-    let gain = (0.24 + 0.76 * length.min(1.0)) / length;
-    ((vx * gain).clamp(-1.0, 1.0), (vy * gain).clamp(-1.0, 1.0))
+    // Darner radial deadzone clear (0.24 floor, linear to 1.0) preserving exact angle
+    // and clamping radially onto the unit circle (`hypot <= 1.0`).
+    let mag = (0.24 + 0.76 * length.min(1.0)).min(1.0);
+    let gain = mag / length;
+    (vx * gain, vy * gain)
 }
 
 fn bound_vk_held(keys: &[KeyState], mb: u32, vk: u8) -> bool {
@@ -3703,10 +3710,18 @@ fn apply_driving_overrides(
             0.0
         }
     };
+    let on_bound = |vk: u8| -> f32 {
+        if bound_vk_held(keys, mb, vk) {
+            1.0
+        } else {
+            0.0
+        }
+    };
     // Move up / down are gas / brake, Shift / Ctrl lean, and the handbrake key
     // sends A (in `eval_buttons`). In normal driving, LMB fires RB without RMB
-    // strobing the LB wheel; in Cinematic Camera, RMB / LMB stay LT / RT so
-    // `SPEED 1 / 2 / 3 [RMB] [LMB]` prompts work directly alongside W / S.
+    // strobing the LB wheel (unless LMB is explicitly bound to LT/RT); in
+    // Cinematic Camera, RMB / LMB stay LT / RT so `SPEED 1 / 2 / 3 [RMB] [LMB]`
+    // prompts work directly alongside W / S.
     // While the radial wheel is open, leave the on-foot LT / RT triggers
     // (RMB / LMB) intact for cycling items inside a slot without letting W / S
     // latch the triggers or LMB fire RB.
@@ -3715,9 +3730,12 @@ fn apply_driving_overrides(
             *left_trigger = (*left_trigger).max(on(cfg.move_down));
             *right_trigger = (*right_trigger).max(on(cfg.move_up));
         } else {
-            *left_trigger = on(cfg.left_trigger_vk).max(on(cfg.move_down));
-            *right_trigger = on(cfg.right_trigger_vk).max(on(cfg.move_up));
-            if (mb & MB_LEFT) != 0 {
+            *left_trigger = on_bound(cfg.left_trigger_vk).max(on(cfg.move_down));
+            *right_trigger = on_bound(cfg.right_trigger_vk).max(on(cfg.move_up));
+            if (mb & MB_LEFT) != 0
+                && cfg.left_trigger_vk != 0x01
+                && cfg.right_trigger_vk != 0x01
+            {
                 *buttons |= RIGHT_SHOULDER;
             }
         }

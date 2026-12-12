@@ -1449,6 +1449,136 @@ impl Seen {
     }
 }
 
+/// Whether `readable`'s answer for a view without a staged slot (a view a
+/// list names by a single slot of its own, or one a record names outside
+/// the staged region) is remembered for the list ([`looked`]); `false`
+/// asks as before.
+const LOOKED: bool = true;
+
+/// The answers `readable` gave for a view without a staged slot, per host
+/// list and kind: what a later use in the same list needs ([`Steady`]),
+/// while the list and the epochs the answer stands under do. [`Seen`]'s
+/// bits are for numbered staged slots, which these views have none of.
+mod looked {
+    use super::*;
+    use std::cell::RefCell;
+
+    struct Looked {
+        live: u64,
+        list: u64,
+        refresh: u64,
+        textures: u64,
+        entries: Vec<(View, u16, Steady)>,
+    }
+
+    const MOST: usize = 4096;
+
+    impl Looked {
+        const fn new() -> Looked {
+            Looked { live: 0, list: 0, refresh: 0, textures: 0, entries: Vec::new() }
+        }
+
+        fn clear(&mut self) {
+            (self.live, self.list, self.refresh, self.textures) = (0, 0, 0, 0);
+            self.entries.clear();
+        }
+
+        fn begin(&mut self, list: &HostList, live: u64) {
+            if self.live != live {
+                self.clear();
+                self.live = live;
+            }
+            self.when(list);
+        }
+
+        fn when(&mut self, list: &HostList) {
+            let id = list.id();
+            if self.list != id {
+                self.list = id;
+                self.entries.clear();
+                self.refresh = list.refresh_key().1;
+                self.textures = list.texture_writes();
+                return;
+            }
+            let refresh = list.refresh_key().1;
+            let textures = list.texture_writes();
+            if refresh != self.refresh || textures != self.textures {
+                self.refresh = refresh;
+                self.textures = textures;
+                self.entries.retain(|(_, _, steady)| matches!(steady, Steady::Held { .. }));
+            }
+        }
+
+        fn find(&self, view: &View, word: u16) -> Option<Steady> {
+            let at = self.entries.binary_search_by(|(v, k, _)| v.cmp(view).then_with(|| k.cmp(&word))).ok()?;
+            Some(self.entries[at].2)
+        }
+
+        fn add(&mut self, view: &View, word: u16, steady: Steady) -> bool {
+            if self.entries.len() >= MOST {
+                return false;
+            }
+            match self.entries.binary_search_by(|(v, k, _)| v.cmp(view).then_with(|| k.cmp(&word))) {
+                Ok(at) => self.entries[at].2 = steady,
+                Err(at) => self.entries.insert(at, (view.clone(), word, steady)),
+            }
+            true
+        }
+    }
+
+    thread_local! {
+        static MEMO: RefCell<Looked> = const { RefCell::new(Looked::new()) };
+    }
+
+    fn kind_word(kind: ResourceType) -> u16 {
+        match kind {
+            ResourceType::Srv => 0,
+            ResourceType::Sampler => 1,
+            ResourceType::Cbv => 2,
+            ResourceType::Uav => 3,
+            ResourceType::Other(n) => 4 + u16::from(n),
+        }
+    }
+
+    pub(super) fn begin(list: &HostList, live: u64) {
+        if LOOKED {
+            MEMO.with_borrow_mut(|m| m.begin(list, live));
+        }
+    }
+
+    pub(super) fn clear() {
+        if LOOKED {
+            MEMO.with_borrow_mut(Looked::clear);
+        }
+    }
+
+    pub(super) fn ready(list: &HostList, view: &View, kind: ResourceType) -> Option<Steady> {
+        if !LOOKED {
+            return None;
+        }
+        MEMO.with_borrow_mut(|m| {
+            m.when(list);
+            m.find(view, kind_word(kind))
+        })
+    }
+
+    pub(super) fn done(list: &HostList, view: &View, kind: ResourceType, steady: Steady) {
+        if !LOOKED || matches!(steady, Steady::Object) {
+            return;
+        }
+        let kept = MEMO.with_borrow_mut(|m| {
+            m.when(list);
+            m.add(view, kind_word(kind), steady)
+        });
+        #[cfg(feature = "diagnostics")]
+        if kept {
+            crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::LOOKED_MADE, 1);
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = kept;
+    }
+}
+
 /// A staged entry of a list, for the report's counts (diagnostics builds):
 /// its slot answered by the kept views' table, by the slot its record
 /// carried, by the fallback (the binding thread's views of per-frame
@@ -1810,6 +1940,14 @@ struct Picks<T = crate::shadow::Shadow> {
     by_entry: std::collections::BTreeSet<(u32, u32)>,
     /// The slots of each watched range.
     by_watch: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
+    /// Spatial bucket index (1 MiB buckets) of active keys in `by_watch` with
+    /// `end - start <= WATCH_LARGE` (`larpcity/larp#2252`).
+    by_bucket: std::collections::BTreeMap<u64, crate::host::FastSet<(u64, u64)>>,
+    /// Active keys in `by_watch` with `end - start > WATCH_LARGE`.
+    large_watches: crate::host::FastSet<(u64, u64)>,
+    /// Reusable scratch set for deduplicating watched ranges visited across
+    /// multiple buckets or disjoint `changes` intervals in [`Picks::slots_meeting`].
+    seen_watches: crate::host::FastSet<(u64, u64)>,
     /// Per host copy that slots' views read (by the copy's address): what
     /// they read of it ([`Span`]). Kept as slots are taken and put: a pass
     /// refreshes each copy over the span its views cover, and working the
@@ -1841,6 +1979,9 @@ impl<T> Default for Picks<T> {
             slots: Default::default(),
             by_entry: Default::default(),
             by_watch: Default::default(),
+            by_bucket: Default::default(),
+            large_watches: Default::default(),
+            seen_watches: Default::default(),
             spans: Default::default(),
             published: std::sync::Arc::from([]),
             spans_bytes: 0,
@@ -1907,7 +2048,120 @@ impl<'a> HeapPass<'a> {
     }
 }
 
+/// Bucket granularity (1 MiB) and large-range threshold (4 MiB) for `Picks::by_bucket`.
+const WATCH_BUCKET_SHIFT: u32 = 20;
+const WATCH_LARGE: u64 = 4 << WATCH_BUCKET_SHIFT;
+
 impl<T> Picks<T> {
+    fn index_watch(&mut self, watch: (u64, u64)) {
+        let (start, end) = watch;
+        if end <= start {
+            return;
+        }
+        if end - start > WATCH_LARGE {
+            self.large_watches.insert(watch);
+        } else {
+            let b0 = start >> WATCH_BUCKET_SHIFT;
+            let b1 = (end - 1) >> WATCH_BUCKET_SHIFT;
+            for b in b0..=b1 {
+                self.by_bucket.entry(b).or_default().insert(watch);
+            }
+        }
+    }
+
+    fn unindex_watch(&mut self, watch: (u64, u64)) {
+        let (start, end) = watch;
+        if end <= start {
+            return;
+        }
+        if end - start > WATCH_LARGE {
+            self.large_watches.remove(&watch);
+        } else {
+            let b0 = start >> WATCH_BUCKET_SHIFT;
+            let b1 = (end - 1) >> WATCH_BUCKET_SHIFT;
+            for b in b0..=b1 {
+                let empty = if let Some(set) = self.by_bucket.get_mut(&b) {
+                    set.remove(&watch);
+                    set.is_empty()
+                } else {
+                    false
+                };
+                if empty {
+                    self.by_bucket.remove(&b);
+                }
+            }
+        }
+    }
+
+    fn slots_meeting(&mut self, changes: &[(u64, u64)], out: &mut Vec<u32>) {
+        if changes.is_empty() || self.by_watch.is_empty() {
+            return;
+        }
+        for &watch in &self.large_watches {
+            if meets(changes, watch)
+                && let Some(at) = self.by_watch.get(&watch)
+            {
+                out.extend(at.iter().copied());
+            }
+        }
+        if self.by_bucket.is_empty() {
+            return;
+        }
+        if let &[(c_start, c_end)] = changes {
+            if c_end <= c_start {
+                return;
+            }
+            let b0 = c_start >> WATCH_BUCKET_SHIFT;
+            let b1 = (c_end - 1) >> WATCH_BUCKET_SHIFT;
+            if b0 == b1 {
+                if let Some(set) = self.by_bucket.get(&b0) {
+                    for &watch in set {
+                        if watch.0 < c_end
+                            && watch.1 > c_start
+                            && let Some(at) = self.by_watch.get(&watch)
+                        {
+                            out.extend(at.iter().copied());
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        self.seen_watches.clear();
+        for &(c_start, c_end) in changes {
+            if c_end <= c_start {
+                continue;
+            }
+            let b0 = c_start >> WATCH_BUCKET_SHIFT;
+            let b1 = (c_end - 1) >> WATCH_BUCKET_SHIFT;
+            if b0 == b1 {
+                if let Some(set) = self.by_bucket.get(&b0) {
+                    for &watch in set {
+                        if watch.0 < c_end
+                            && watch.1 > c_start
+                            && self.seen_watches.insert(watch)
+                            && let Some(at) = self.by_watch.get(&watch)
+                        {
+                            out.extend(at.iter().copied());
+                        }
+                    }
+                }
+            } else {
+                for (_, set) in self.by_bucket.range(b0..=b1) {
+                    for &watch in set {
+                        if watch.0 < c_end
+                            && watch.1 > c_start
+                            && self.seen_watches.insert(watch)
+                            && let Some(at) = self.by_watch.get(&watch)
+                        {
+                            out.extend(at.iter().copied());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn take(&mut self, slot: u32) -> Option<Picked<T>> {
         let was = self.slots.remove(&slot)?;
         if let Some(entry) = was.entry {
@@ -1948,11 +2202,19 @@ impl<T> Picks<T> {
                 self.views -= 1;
             }
         }
-        if let Some(at) = self.by_watch.get_mut(&was.watch) {
+        let emptied = if let Some(at) = self.by_watch.get_mut(&was.watch) {
             at.remove(&slot);
             if at.is_empty() {
                 self.by_watch.remove(&was.watch);
+                true
+            } else {
+                false
             }
+        } else {
+            false
+        };
+        if emptied {
+            self.unindex_watch(was.watch);
         }
         Some(was)
     }
@@ -1993,7 +2255,22 @@ impl<T> Picks<T> {
             }
             self.views += 1;
         }
-        self.by_watch.entry(picked.watch).or_default().insert(slot);
+        let watch = picked.watch;
+        let is_new = match self.by_watch.entry(watch) {
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                o.get_mut().insert(slot);
+                false
+            }
+            std::collections::hash_map::Entry::Vacant(v) => {
+                let mut set = std::collections::BTreeSet::new();
+                set.insert(slot);
+                v.insert(set);
+                true
+            }
+        };
+        if is_new {
+            self.index_watch(watch);
+        }
         self.slots.insert(slot, picked);
     }
 
@@ -2446,6 +2723,7 @@ impl State {
         held.reuse();
         live.end();
         seen.clear();
+        looked::clear();
         root_uav_slots.reuse();
         // (Kept with bounded vectors' room: a list reset forgets them.)
         table_slots.iter_mut().flatten().for_each(SlotTable::forget);
@@ -3500,6 +3778,7 @@ impl State {
                         };
                         let live = self.live.begin();
                         self.seen.begin(list, live);
+                        looked::begin(list, live);
                         (heap, host, heap_key, staged_here, list.id(), self.live.serial())
                     })
                 }
@@ -4043,11 +4322,7 @@ impl State {
                 let released = slots.len();
                 if !changes.is_empty() {
                     let changes = joined(changes);
-                    for (watch, at) in &picks.by_watch {
-                        if meets(&changes, *watch) {
-                            slots.extend(at.iter().copied());
-                        }
-                    }
+                    picks.slots_meeting(&changes, &mut slots);
                 }
                 why[0] = written as u64;
                 why[1] = (released - written) as u64;
@@ -8141,6 +8416,19 @@ fn readable(
 ) -> Option<Steady> {
     #[cfg(feature = "diagnostics")]
     use crate::descriptor::host::drawstat;
+    let unnumbered = staged.is_none();
+    if unnumbered
+        && let Some(steady) = looked::ready(list, view, kind)
+    {
+        #[cfg(feature = "diagnostics")]
+        drawstat::add(drawstat::LOOKED_HITS, 1);
+        return Some(steady);
+    }
+    #[cfg(feature = "diagnostics")]
+    if unnumbered {
+        drawstat::add(drawstat::LOOKED_ASKS, 1);
+    }
+    let key_view = unnumbered.then(|| view.clone());
     #[cfg(feature = "diagnostics")]
     let _timed = drawstat::span(drawstat::READABLE, drawstat::READABLE_T);
     #[cfg(feature = "diagnostics")]
@@ -8159,6 +8447,9 @@ fn readable(
     if crate::descriptor::stage::of_nothing(view) {
         #[cfg(feature = "diagnostics")]
         drawstat::add(found, 1);
+        if let Some(key) = &key_view {
+            looked::done(list, key, kind, Steady::Any);
+        }
         return Some(Steady::Any);
     }
     let mut steady = None;
@@ -8392,6 +8683,11 @@ fn readable(
     }
     #[cfg(feature = "diagnostics")]
     drawstat::add(found, 1);
+    if let Some(key) = &key_view
+        && let Some(steady) = steady
+    {
+        looked::done(list, key, kind, steady);
+    }
     steady
 }
 

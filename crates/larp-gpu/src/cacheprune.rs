@@ -22,8 +22,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, SystemTime};
 
-const DEFAULT_PIPELINE_MAX_GB: u64 = 3;
-const DEFAULT_SHADER_MAX_GB: u64 = 2;
+const DEFAULT_PIPELINE_MAX_GB: u64 = 8;
+const DEFAULT_SHADER_MAX_GB: u64 = 4;
 /// Never evict cache entries modified within the last 10 minutes so active
 /// sessions and concurrent compiles are never raced.
 const MIN_PRUNE_AGE: Duration = Duration::from_secs(10 * 60);

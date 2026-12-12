@@ -319,7 +319,7 @@ pub fn run(
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     drop(_title_watchdog);
     larp_core::logging::out_line(&format!("title exited with {code}"));
-    Ok(())
+    larp_hle::modules::lifecycle::end_process_cleanly(code as i32);
 }
 
 /// The title's calls into the console's ray-tracing structure builder
