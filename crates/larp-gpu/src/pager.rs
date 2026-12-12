@@ -302,7 +302,7 @@ pub fn compute_auto_stream_budget_bytes(
 ) -> u64 {
     const MIB: u128 = 1 << 20;
     const BASE_FIXED: u128 = 2200 * MIB;
-    const RT_OVERHEAD: u128 = 850 * MIB;
+    const RT_OVERHEAD: u128 = 450 * MIB;
     const SAFETY_MARGIN: u128 = 512 * MIB;
     /// Tier-aware minimum auto stream-pool floor:
     /// - 6–8 GB cards (`< 9000 MiB` available): `1800 MiB` avoids `+0x2279daa`
@@ -1622,17 +1622,17 @@ mod tests {
         let b_8g_1080_rt = compute_auto_stream_budget_bytes(7181 * MIB, true, px_1080);
         let b_8g_4k_rtoff = compute_auto_stream_budget_bytes(7181 * MIB, false, px_4k);
         let b_8g_4k_rt = compute_auto_stream_budget_bytes(7181 * MIB, true, px_4k);
-        assert_eq!(b_8g_1080_rt >> 20, 2404);
+        assert_eq!(b_8g_1080_rt >> 20, 2692);
         assert_eq!(b_8g_4k_rtoff >> 20, 2411);
-        assert_eq!(b_8g_4k_rt >> 20, 1800);
+        assert_eq!(b_8g_4k_rt >> 20, 2087);
 
-        // 12 GB @ 4K RT-On (process = 10591 MiB, 850 MiB RT overhead) -> 4254 MiB
+        // 12 GB @ 4K RT-On (process = 10591 MiB, 450 MiB RT overhead) -> 4542 MiB
         let b_12g_4k_rt = compute_auto_stream_budget_bytes(10591 * MIB, true, px_4k);
-        assert_eq!(b_12g_4k_rt >> 20, 4254);
+        assert_eq!(b_12g_4k_rt >> 20, 4542);
 
-        // 16 GB+ @ 4K RT-On (process = 14800 MiB, 850 MiB RT overhead) -> 7285 MiB >= 6236 MiB (uncapped)
+        // 16 GB+ @ 4K RT-On (process = 14800 MiB, 450 MiB RT overhead) -> 7573 MiB >= 6236 MiB (uncapped)
         let b_16g_4k_rt = compute_auto_stream_budget_bytes(14800 * MIB, true, px_4k);
-        assert_eq!(b_16g_4k_rt >> 20, 7285);
+        assert_eq!(b_16g_4k_rt >> 20, 7573);
         assert!(b_16g_4k_rt >= 6236 * MIB);
 
         // Unknown pixels (`0`) defaults to 1080p; extreme pressure floors at 1800 MiB; no u64::MAX overflow.

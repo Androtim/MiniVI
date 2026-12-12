@@ -761,11 +761,11 @@ mod tests {
         let b_8_4k = resolve_run_auto_stream_budget_res(true, true, true, Some(3840 * 2160), None, None, vram_8gb).0.unwrap();
         let b_8_1440 = resolve_run_auto_stream_budget_res(true, true, true, Some(2560 * 1440), None, None, vram_8gb).0.unwrap();
         let b_8_1080 = resolve_run_auto_stream_budget_res(true, true, true, Some(1920 * 1080), None, None, vram_8gb).0.unwrap();
-        assert!(b_8_1080 > b_8_1440 && b_8_1440 > b_8_4k && b_8_4k == 1800);
+        assert!(b_8_1080 > b_8_1440 && b_8_1440 > b_8_4k && b_8_4k == 1930);
         assert_eq!(
             resolve_run_auto_stream_budget_res(true, true, true, Some(3840 * 2160), None, None, vram_12gb)
                 .0,
-            Some(4149)
+            Some(4437)
         );
         assert_eq!(
             resolve_run_auto_stream_budget_res(true, true, false, Some(3840 * 2160), None, None, vram_12gb)
