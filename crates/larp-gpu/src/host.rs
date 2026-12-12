@@ -3082,8 +3082,11 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
         })
 }
 
-/// Places of a list's `held_lately`.
-const HELD_LATELY: usize = 8;
+/// Places of a list's `held_lately`: a list's table entries ask a handful of
+/// copies again and again, and eight places collide for them (the copies
+/// evict each other and the ask takes the lock). Back to `8` restores the
+/// behaviour before the widening.
+const HELD_LATELY: usize = 256;
 
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
@@ -7657,7 +7660,7 @@ impl Host {
                 list,
                 list7,
                 deferred: Mutex::default(),
-                held_lately: Default::default(),
+                held_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; HELD_LATELY],
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
@@ -12926,8 +12929,10 @@ impl HostList {
     /// and the heap pass ask at their every use).
     pub(crate) fn hold_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
-        // (A copy is its own line of memory at least: the bits above 6.)
-        let lately = &self.held_lately[(copy >> 6) % HELD_LATELY];
+        // (A copy is its own line of memory at least: the bits above 6. The
+        // multiply spreads copies of one size class, whose addresses differ
+        // in the bits a plain shift would keep, over every place.)
+        let lately = &self.held_lately[copy.wrapping_mul(0x9E37_79B9_7F4A_7C15) % HELD_LATELY];
         let first = if lately.load(Ordering::Relaxed) == copy {
             false
         } else {
