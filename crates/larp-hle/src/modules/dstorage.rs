@@ -483,6 +483,13 @@ impl Drop for Queue {
 
 type QueueRef = *const Instance<Queue>;
 
+/// What a request reports when running it panicked on a worker
+/// ([`execute_guarded`], [`landed_guarded`]): the worker fails it rather than
+/// dying with the job's staging still charged, its status unwritten and
+/// `close_lane` waiting on its `running` set forever. `E_FAIL`: a fault on
+/// our side, not a malformed request.
+const WORKER_PANICKED: HRESULT = 0x8000_4005_u32 as i32;
+
 /// Every queue's requests, run by a pool of workers.
 struct Scheduler {
     lanes: Mutex<Lanes>,
@@ -713,39 +720,107 @@ fn work(scheduler: &'static Scheduler) {
     let _ = init_worker_priority();
     let mut lanes = scheduler.lock();
     loop {
-        let Some(mut job) = lanes.start() else {
+        let Some(job) = lanes.start() else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
         drop(lanes);
-        stats::started(job.queued);
-        let result = execute(&job.request, job.into.as_ref());
-        // Once execute() returns, staging bytes are no longer needed; release
-        // them before detile/copy work in mips::landed() so queued lanes can proceed.
-        if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
-            let mut lanes = scheduler.lock();
-            lanes.release_staging(&mut job);
-            if std::mem::take(&mut lanes.starved) {
-                scheduler.work.notify_all();
-            }
-        }
-        // A read into a mip handle's transient buffer: its bytes are in
-        // (or failed), and the buffer it completes is detiled and its copy
-        // queued here, before the status entry after it is written
-        // (`Lanes::finish`): a view the title writes after the status never
-        // names a level whose copy is not queued. Its hold on the buffer's
-        // memory goes with it.
-        if let Some(into) = job.into.take() {
-            larp_gpu::mips::landed(into, result.is_ok());
-        }
-        stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
-        lanes = stats::locked(|| scheduler.lock());
-        lanes.finish(&job, result.map(drop));
+        lanes = run_job(scheduler, job, execute, larp_gpu::mips::landed);
+    }
+}
+
+/// Runs one started job to its finish: the request, the early staging
+/// release for a buffer destination, the mip landing, then `finish`.
+/// A panic in the request or the landing fails the request
+/// ([`WORKER_PANICKED`]) instead of killing this worker, so `finish` runs on
+/// every path and the job's staging is released exactly once (the early
+/// release zeroes `job.staging`, or `finish` subtracts it). Returns the lock `finish` left held, which `work` takes its next job under.
+fn run_job<'a>(
+    scheduler: &'a Scheduler,
+    mut job: Job,
+    execute: fn(&Request, Option<&Destination>) -> Result<Served, HRESULT>,
+    landed: fn(Destination, bool),
+) -> MutexGuard<'a, Lanes> {
+    stats::started(job.queued);
+    let mut result = execute_guarded(&job, execute);
+    // Once execute() returns, staging bytes are no longer needed; release
+    // them before detile/copy work in mips::landed() so queued lanes can proceed.
+    if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
+        let mut lanes = scheduler.lock();
+        lanes.release_staging(&mut job);
         if std::mem::take(&mut lanes.starved) {
             scheduler.work.notify_all();
         }
-        scheduler.finished.notify_all();
     }
+    // A read into a mip handle's transient buffer: its bytes are in
+    // (or failed), and the buffer it completes is detiled and its copy
+    // queued here, before the status entry after it is written
+    // (`Lanes::finish`): a view the title writes after the status never
+    // names a level whose copy is not queued. Its hold on the buffer's
+    // memory goes with it.
+    if let Some(into) = job.into.take()
+        && landed_guarded(&job, into, result.is_ok(), landed)
+        && result.is_ok()
+    {
+        result = Err(WORKER_PANICKED);
+    }
+    stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+    let mut lanes = stats::locked(|| scheduler.lock());
+    lanes.finish(&job, result.map(drop));
+    if std::mem::take(&mut lanes.starved) {
+        scheduler.work.notify_all();
+    }
+    scheduler.finished.notify_all();
+    lanes
+}
+
+/// `execute` with its panic caught and said: the request fails
+/// ([`WORKER_PANICKED`]). It runs without the scheduler lock and only reads
+/// the job, so unwinding leaves nothing locked or borrowed.
+fn execute_guarded(
+    job: &Job,
+    execute: fn(&Request, Option<&Destination>) -> Result<Served, HRESULT>,
+) -> Result<Served, HRESULT> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(&job.request, job.into.as_ref())))
+        .unwrap_or_else(|payload| {
+            tracing::error!(
+                lane = job.lane,
+                seq = job.seq,
+                offset = job.request.offset,
+                source_size = job.request.source_size,
+                destination_size = job.request.destination_size,
+                name = text(job.request.name),
+                panic = panic_text(&*payload),
+                "dstorage: a read panicked; failing the request and keeping the worker"
+            );
+            Err(WORKER_PANICKED)
+        })
+}
+
+/// `landed` with its panic caught and said; true if it panicked.
+fn landed_guarded(job: &Job, into: Destination, ok: bool, landed: fn(Destination, bool)) -> bool {
+    let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| landed(into, ok))) else {
+        return false;
+    };
+    tracing::error!(
+        lane = job.lane,
+        seq = job.seq,
+        ok,
+        destination_size = job.request.destination_size,
+        name = text(job.request.name),
+        panic = panic_text(&*payload),
+        "dstorage: landing a read panicked; failing the request and keeping the worker"
+    );
+    true
+}
+
+/// A caught panic's message, for the log.
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("unknown")
 }
 
 impl Lanes {
@@ -2012,6 +2087,63 @@ mod queue_tests {
             tag: 0,
             name: std::ptr::null(),
         }
+    }
+
+    fn panicking_execute(_request: &Request, _into: Option<&Destination>) -> Result<Served, HRESULT> {
+        panic!("injected execute panic");
+    }
+
+    fn succeeding_execute(_request: &Request, _into: Option<&Destination>) -> Result<Served, HRESULT> {
+        Ok(Served::Plain)
+    }
+
+    fn panicking_landed(_into: Destination, _ok: bool) {
+        panic!("injected landed panic");
+    }
+
+    fn quiet_landed(_into: Destination, _ok: bool) {}
+
+    /// A scheduler of one lane with its one read started (16 staging bytes
+    /// held, the job in `running`), for `run_job`.
+    fn scheduler_with_started_read(into: Option<Destination>) -> (Scheduler, Job) {
+        let mut lanes = test_lanes(32 << 20);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        lanes.lanes.get_mut(&1).unwrap().unsubmitted.push(Command::Read(test_req(16, 0), into));
+        lanes.submit(1);
+        let scheduler = Scheduler { lanes: Mutex::new(lanes), work: Condvar::new(), finished: Condvar::new() };
+        let job = scheduler.lock().start().expect("the submitted read");
+        assert_eq!(scheduler.lock().staged, 16);
+        (scheduler, job)
+    }
+
+    /// What `run_job` leaves on every path: no staging held, nothing running
+    /// (the set `close_lane` waits on), the request's result recorded.
+    fn assert_lane_freed(scheduler: &Scheduler, failure: Option<HRESULT>) {
+        let lanes = scheduler.lock();
+        assert_eq!(lanes.staged, 0, "the job's staging is released exactly once");
+        assert!(lanes.lanes[&1].running.is_empty(), "close_lane would wait forever");
+        assert_eq!(lanes.lanes[&1].failures.values().next().copied(), failure);
+    }
+
+    #[test]
+    fn a_panicking_execute_fails_the_request_and_frees_its_staging() {
+        let (scheduler, job) = scheduler_with_started_read(None);
+        drop(run_job(&scheduler, job, panicking_execute, quiet_landed));
+        assert_lane_freed(&scheduler, Some(WORKER_PANICKED));
+    }
+
+    #[test]
+    fn a_panicking_landing_fails_the_request_and_frees_its_staging() {
+        let (scheduler, job) = scheduler_with_started_read(Some(Destination::Title));
+        drop(run_job(&scheduler, job, succeeding_execute, panicking_landed));
+        assert_lane_freed(&scheduler, Some(WORKER_PANICKED));
+    }
+
+    #[test]
+    fn a_job_that_runs_and_lands_reports_success() {
+        let (scheduler, job) = scheduler_with_started_read(Some(Destination::Title));
+        drop(run_job(&scheduler, job, succeeding_execute, quiet_landed));
+        assert_lane_freed(&scheduler, None);
     }
 
     fn push_read(lanes: &mut Lanes, id: u64, source_size: u32) {
