@@ -18,6 +18,7 @@
 
 use std::collections::HashMap;
 use std::mem::offset_of;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
@@ -1270,10 +1271,34 @@ pub fn feed_watchdog_at(at: usize) {
     make::feed_watchdog_at(at);
 }
 
+// Set once, before title code starts, only for builds with a verified loading
+// barrier (`frame_render_phases_create`). An unknown build or a failed hook
+// retains the original menu input hold.
+static PHASE_WAIT_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+pub fn render_phase_wait_installed() {
+    PHASE_WAIT_INSTALLED.store(true, Ordering::Release);
+}
+
+fn gate_menu_input(startup: bool, phase_wait_installed: bool) -> bool {
+    startup && !phase_wait_installed
+}
+
 /// Whether the title is kept at its menu while its pipelines are made
-/// (`make::holding_input`).
+/// (`make::holding_input`). When `frame_render_phases_create` is hooked,
+/// menu input stays responsive while startup workers continue in burst mode
+/// and the render-phase barrier holds before entering the world.
 pub fn holding_input() -> bool {
-    make::holding_input()
+    gate_menu_input(make::holding_input(), PHASE_WAIT_INSTALLED.load(Ordering::Acquire))
+}
+
+#[test]
+fn only_a_working_render_phase_barrier_allows_input_during_startup() {
+    assert!(gate_menu_input(true, false));
+    assert!(!gate_menu_input(true, true));
+    for installed in [false, true] {
+        assert!(!gate_menu_input(false, installed));
+    }
 }
 
 /// Whether pipeline workers are shutting down (`--preload` teardown).
