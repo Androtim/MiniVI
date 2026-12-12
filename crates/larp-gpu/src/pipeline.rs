@@ -439,14 +439,31 @@ impl Shader {
         timed(
             &self.quad,
             || {
-                if self.stage != "pixel" || self.translated()?.replaced {
-                    if self.stage == "pixel" {
-                        tracing::warn!(
-                            hash = %self.hash,
-                            "quad mask variant: none for a replaced pixel program, its draws with a quad sample \
-                             mask are drawn whole"
-                        );
+                if self.stage != "pixel" {
+                    return None;
+                }
+                let base = self.translated()?;
+                if base.replaced {
+                    if let Some(host) = crate::shader_replace::apply_quad(&self.hash, &base.host) {
+                        let mut t = Translated {
+                            host,
+                            used: base.used.clone(),
+                            stores: base.stores,
+                            stores_images: base.stores_images,
+                            stores_by_address: base.stores_by_address,
+                            threads: base.threads,
+                            replaced: true,
+                            dxil: Mutex::new(None),
+                            plan: OnceLock::new(),
+                        };
+                        t.store_dxil();
+                        return Some(t);
                     }
+                    tracing::warn!(
+                        hash = %self.hash,
+                        "quad mask variant: none for a replaced pixel program, its draws with a quad sample \
+                         mask are drawn whole"
+                    );
                     return None;
                 }
                 let container = self.bytes_for_translation("quad mask variant")?;

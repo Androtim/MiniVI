@@ -22,7 +22,11 @@
 
 cbuffer UserData : register(b0, space0)
 {
+#ifdef LARP_QUAD_MASK
+    uint4 ud[5]; // ud[4].x = USER_QUAD_MASK
+#else
     uint4 ud[4];
+#endif
 };
 
 ByteAddressBuffer t_tables : register(t252, space1);
@@ -97,6 +101,15 @@ struct PSOutput
 
 PSOutput main(PSInput input)
 {
+#ifdef LARP_QUAD_MASK
+    {
+        uint qbit = (uint(input.pos.x) & 1u) | ((uint(input.pos.y) & 1u) << 1u);
+        if (((ud[4].x >> qbit) & 1u) == 0u)
+        {
+            discard;
+        }
+    }
+#endif
     const uint tabA   = ud[2].x;
     const uint tabB   = ud[2].y;
     const uint tabC   = ud[2].z;

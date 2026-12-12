@@ -2662,7 +2662,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
         #[cfg(not(feature = "diagnostics"))]
         let _ = i;
         if let Some(mut job) = job(dest, d + 8) {
-            job.flags &= !0x20;
+            job.flags = effective_build_flags(job.top, job.flags & !PERFORM_UPDATE);
             size_job(ready, &mut job);
             #[cfg(feature = "diagnostics")]
             leaf_flags(&job, d, cpu as u64, i);
@@ -3031,7 +3031,9 @@ fn header(at: u64) -> Result<Header, Refusal> {
     if count > 0 && layout != 0 {
         return Err(Refusal::Layout);
     }
-    Ok(Header { top: kind == 0, flags: flags & 0x3F, count, descs })
+    let top = kind == 0;
+    let flags = effective_build_flags(top, flags);
+    Ok(Header { top, flags, count, descs })
 }
 
 /// A geometry description as the host builds it, from its 56 bytes alone ([`describe`]), and
@@ -3893,8 +3895,31 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     passes
 }
 
-/// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
-const ALLOW_COMPACTION: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
+/// D3D12's (and the title's build descriptions') AS build flags
+/// (adapted from upstream larp PR #5498, GPL-3.0-or-later).
+const ALLOW_UPDATE: u32 =
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+const ALLOW_COMPACTION: u32 =
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
+const PREFER_FAST_TRACE: u32 =
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+const PREFER_FAST_BUILD: u32 =
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+const PERFORM_UPDATE: u32 =
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
+
+/// Normalizes title AS build flags for host D3D12: static / non-updating BLASes
+/// (including rehydrated world geometry) use `PREFER_FAST_TRACE` (clearing
+/// `PREFER_FAST_BUILD`, as D3D12 forbids combining the two), while TLASes and
+/// `ALLOW_UPDATE` / `PERFORM_UPDATE` dynamic BLASes keep their original flags.
+fn effective_build_flags(top: bool, flags: u32) -> u32 {
+    let mut f = flags & 0x3F;
+    if !top && (f & (ALLOW_UPDATE | PERFORM_UPDATE)) == 0 {
+        f = (f & !PREFER_FAST_BUILD) | PREFER_FAST_TRACE;
+        debug_assert!(f & (PREFER_FAST_TRACE | PREFER_FAST_BUILD) == PREFER_FAST_TRACE);
+    }
+    f
+}
 
 /// Whether a structure stays eligible for `COMPACT` copies after a build or in-place update.
 /// An in-place update's D3D12 call has `ALLOW_COMPACTION` stripped (no post-build query on an
@@ -3907,7 +3932,10 @@ fn compactable_after_build(flags: u32, updating: bool, prev_compactable: bool) -
 
 #[cfg(test)]
 mod compaction_tests {
-    use super::{ALLOW_COMPACTION, compactable_after_build};
+    use super::{
+        ALLOW_COMPACTION, ALLOW_UPDATE, PERFORM_UPDATE, PREFER_FAST_BUILD, PREFER_FAST_TRACE,
+        compactable_after_build, effective_build_flags,
+    };
 
     #[test]
     fn in_place_update_preserves_prior_compactability() {
@@ -3915,6 +3943,31 @@ mod compaction_tests {
         assert!(compactable_after_build(0, true, true));
         assert!(!compactable_after_build(0, true, false));
         assert!(!compactable_after_build(0, false, true));
+    }
+
+    #[test]
+    fn prefer_fast_trace_applies_only_to_static_blases_and_never_combines_fast_build() {
+        assert_eq!(effective_build_flags(false, 0), PREFER_FAST_TRACE);
+        assert_eq!(effective_build_flags(false, PREFER_FAST_BUILD), PREFER_FAST_TRACE);
+        assert_eq!(
+            effective_build_flags(false, ALLOW_COMPACTION | PREFER_FAST_BUILD),
+            ALLOW_COMPACTION | PREFER_FAST_TRACE
+        );
+        for raw in 0u32..=0x3F {
+            let out = effective_build_flags(false, raw | 0xFF00);
+            assert_eq!(out & !0x3F, 0);
+            if raw & (ALLOW_UPDATE | PERFORM_UPDATE) == 0 {
+                assert_eq!(out & (PREFER_FAST_TRACE | PREFER_FAST_BUILD), PREFER_FAST_TRACE);
+            } else {
+                assert_eq!(out, raw);
+            }
+        }
+        assert_eq!(
+            effective_build_flags(false, ALLOW_UPDATE | PREFER_FAST_BUILD),
+            ALLOW_UPDATE | PREFER_FAST_BUILD
+        );
+        assert_eq!(effective_build_flags(true, PREFER_FAST_BUILD), PREFER_FAST_BUILD);
+        assert_eq!(effective_build_flags(true, 0), 0);
     }
 }
 

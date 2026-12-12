@@ -76,8 +76,12 @@ use windows::core::Interface;
 /// D3D12's tile.
 const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
-/// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
-const IDLE_US: u64 = 2_000_000;
+/// How long a mapped chunk stands with no user before it is unmapped, in microseconds:
+/// 500 ms normally (absorbs frame-to-frame BLAS/geometry reuse with zero map churn),
+/// tightening to 100 ms once card VRAM passes its target (`cardmem::room() == 0`) so
+/// freed RT/geometry chunks return before DXGI spills or trips the 2 s VRAM governor.
+const IDLE_US: u64 = 500_000;
+const IDLE_PRESSURE_US: u64 = 100_000;
 
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -482,6 +486,7 @@ pub(crate) fn send(host: &crate::host::Host) {
         return;
     }
     let now = crate::host::now_us();
+    let idle_us = if crate::cardmem::room() == 0 { IDLE_PRESSURE_US } else { IDLE_US };
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
     let mut geometry = false;
@@ -512,7 +517,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            if at + idle_us > now {
                 break;
             }
             idle.pop_front();

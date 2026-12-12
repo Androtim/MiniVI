@@ -179,7 +179,7 @@ fn dxc() -> PathBuf {
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), String> {
+fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, extra_args: &[&str]) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let run = Command::new(dxc)
         .args([
@@ -193,6 +193,7 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), Stri
             "-O3",
             "-Qstrip_reflect",
         ])
+        .args(extra_args)
         .arg(from)
         .arg("-Fo")
         .arg(&part)
@@ -220,6 +221,31 @@ fn parallel_jobs() -> usize {
         return n.clamp(1, 16);
     }
     std::thread::available_parallelism().map_or(2, |n| n.get().min(4))
+}
+
+fn supports_quad_mask(path: &Path) -> bool {
+    let Ok(src) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    if src.contains("LARP_QUAD_MASK") {
+        return true;
+    }
+    let Some(dir) = path.parent() else {
+        return false;
+    };
+    for line in src.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("#include")
+            && let Some(start) = rest.find('"')
+            && let Some(end) = rest[start + 1..].find('"')
+        {
+            let inc = dir.join(&rest[start + 1..start + 1 + end]);
+            if std::fs::read_to_string(&inc).is_ok_and(|s| s.contains("LARP_QUAD_MASK")) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn copy_if_newer(from: &Path, to: &Path) -> Result<(), String> {
@@ -253,7 +279,7 @@ fn replacements() {
         let mut include = None;
         newest_include(&shaders, &mut include);
         let mut failed: Vec<String> = Vec::new();
-        let mut jobs: Vec<(&Path, PathBuf, &'static str)> = Vec::new();
+        let mut jobs: Vec<(&Path, PathBuf, &'static str, &'static [&'static str])> = Vec::new();
         let mut embed_dxil: Vec<(PathBuf, String)> = Vec::new();
         for path in &files {
             let (Some(name), Some(kind)) = (
@@ -294,9 +320,19 @@ fn replacements() {
             let up_to_date =
                 modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include);
             if !up_to_date {
-                jobs.push((path.as_path(), to.clone(), profile));
+                jobs.push((path.as_path(), to.clone(), profile, &[]));
             }
             embed_dxil.push((to, file_name));
+            if profile == "ps_6_6" && supports_quad_mask(path) {
+                let quad_name = format!("{name}.quad.dxil");
+                let quad_to = out.join(&quad_name);
+                let quad_up = modified(&quad_to)
+                    .is_some_and(|made| Some(made) >= from && Some(made) >= include);
+                if !quad_up {
+                    jobs.push((path.as_path(), quad_to.clone(), profile, &["-DLARP_QUAD_MASK=1"]));
+                }
+                embed_dxil.push((quad_to, quad_name));
+            }
         }
         if !jobs.is_empty() {
             let compiler = dxc();
@@ -305,9 +341,9 @@ fn replacements() {
             const HEAVY_SHADER_BYTES: u64 = 150 * 1024;
             let (serial_jobs, parallel_jobs_list): (Vec<_>, Vec<_>) = jobs
                 .into_iter()
-                .partition(|(from, _, _)| std::fs::metadata(from).is_ok_and(|m| m.len() > HEAVY_SHADER_BYTES));
-            for (from, to, profile) in serial_jobs {
-                if let Err(e) = compile(&compiler, from, &to, profile) {
+                .partition(|(from, _, _, _)| std::fs::metadata(from).is_ok_and(|m| m.len() > HEAVY_SHADER_BYTES));
+            for (from, to, profile, extra) in serial_jobs {
+                if let Err(e) = compile(&compiler, from, &to, profile, extra) {
                     failed.push(e);
                 }
             }
@@ -320,10 +356,10 @@ fn replacements() {
                         scope.spawn(|| {
                             loop {
                                 let index = next.fetch_add(1, Ordering::Relaxed);
-                                let Some(&(from, ref to, profile)) = parallel_jobs_list.get(index) else {
+                                let Some(&(from, ref to, profile, extra)) = parallel_jobs_list.get(index) else {
                                     break;
                                 };
-                                if let Err(e) = compile(&compiler, from, to, profile) {
+                                if let Err(e) = compile(&compiler, from, to, profile, extra) {
                                     compile_failed.lock().unwrap().push((index, e));
                                 }
                             }
