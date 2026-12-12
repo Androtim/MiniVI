@@ -1360,6 +1360,161 @@ impl Seen {
     }
 }
 
+/// Whether `readable`'s answer for a view without a staged slot (a view a
+/// list names by a single slot of its own, or one a record names outside
+/// the staged region) is remembered for the list ([`looked`]); `false`
+/// asks as before.
+const LOOKED: bool = true;
+
+/// The answers `readable` gave for a view without a staged slot, per host
+/// list and kind: what a later use in the same list needs ([`Steady`]),
+/// while the list and the epochs the answer stands under do. [`Seen`]'s
+/// bits are for numbered staged slots, which these views have none of.
+mod looked {
+    use super::*;
+    use std::cell::RefCell;
+
+    /// The answers remembered for the list standing now, by view and kind
+    /// word ([`kind_word`]), sorted by them (`View`'s order).
+    struct Looked {
+        /// The state's serial (`Seen`'s), the list's id, and the epochs the
+        /// answers were given under: the list's refreshes and texture
+        /// writes.
+        live: u64,
+        list: u64,
+        refresh: u64,
+        textures: u64,
+        entries: Vec<(View, u16, Steady)>,
+    }
+
+    /// The most answers kept for a list: a list that asks more is answered
+    /// as before past this.
+    const MOST: usize = 4096;
+
+    impl Looked {
+        const fn new() -> Looked {
+            Looked { live: 0, list: 0, refresh: 0, textures: 0, entries: Vec::new() }
+        }
+
+        fn clear(&mut self) {
+            (self.live, self.list, self.refresh, self.textures) = (0, 0, 0, 0);
+            self.entries.clear();
+        }
+
+        /// Before a bind of `list`'s tables, the state live with serial
+        /// `live`.
+        fn begin(&mut self, list: &HostList, live: u64) {
+            if self.live != live {
+                self.clear();
+                self.live = live;
+            }
+            self.when(list);
+        }
+
+        /// The list standing now, whose answers the memo holds: emptied at
+        /// another list, and of the answers only its refreshes or texture
+        /// writes stood under when those are emptied.
+        fn when(&mut self, list: &HostList) {
+            let id = list.id();
+            if self.list != id {
+                self.list = id;
+                self.entries.clear();
+                self.refresh = list.refresh_key().1;
+                self.textures = list.texture_writes();
+                return;
+            }
+            let refresh = list.refresh_key().1;
+            let textures = list.texture_writes();
+            if refresh != self.refresh || textures != self.textures {
+                self.refresh = refresh;
+                self.textures = textures;
+                // (A held copy's answer is the list's, which stands while
+                // it does; the others stood under an epoch now past.)
+                self.entries.retain(|(_, _, steady)| matches!(steady, Steady::Held { .. }));
+            }
+        }
+
+        fn find(&self, view: &View, word: u16) -> Option<Steady> {
+            let at = self.entries.binary_search_by(|(v, k, _)| v.cmp(view).then_with(|| k.cmp(&word))).ok()?;
+            Some(self.entries[at].2)
+        }
+
+        /// `steady` for `view` as `kind`, in place of an answer the list
+        /// had; false if the list's room is taken.
+        fn add(&mut self, view: &View, word: u16, steady: Steady) -> bool {
+            if self.entries.len() >= MOST {
+                return false;
+            }
+            match self.entries.binary_search_by(|(v, k, _)| v.cmp(view).then_with(|| k.cmp(&word))) {
+                Ok(at) => self.entries[at].2 = steady,
+                Err(at) => self.entries.insert(at, (view.clone(), word, steady)),
+            }
+            true
+        }
+    }
+
+    thread_local! {
+        static MEMO: RefCell<Looked> = const { RefCell::new(Looked::new()) };
+    }
+
+    /// The kind's word in the memo's order: a view has an answer per kind.
+    fn kind_word(kind: ResourceType) -> u16 {
+        match kind {
+            ResourceType::Srv => 0,
+            ResourceType::Sampler => 1,
+            ResourceType::Cbv => 2,
+            ResourceType::Uav => 3,
+            ResourceType::Other(n) => 4 + u16::from(n),
+        }
+    }
+
+    /// Before a bind of `list`'s tables, the state live with serial `live`
+    /// ([`Seen::begin`]'s).
+    pub(super) fn begin(list: &HostList, live: u64) {
+        if LOOKED {
+            MEMO.with_borrow_mut(|m| m.begin(list, live));
+        }
+    }
+
+    /// The state's list ended ([`Seen::clear`]'s).
+    pub(super) fn clear() {
+        if LOOKED {
+            MEMO.with_borrow_mut(Looked::clear);
+        }
+    }
+
+    /// What `readable` answered for `view` as `kind` in `list`, while it
+    /// still stands.
+    pub(super) fn ready(list: &HostList, view: &View, kind: ResourceType) -> Option<Steady> {
+        if !LOOKED {
+            return None;
+        }
+        MEMO.with_borrow_mut(|m| {
+            m.when(list);
+            m.find(view, kind_word(kind))
+        })
+    }
+
+    /// `readable` made `view` readable as `kind` in `list`, `steady` so.
+    pub(super) fn done(list: &HostList, view: &View, kind: ResourceType, steady: Steady) {
+        if !LOOKED || matches!(steady, Steady::Object) {
+            // (A buffer object's copy: `crate::bufobj::opened` moves its
+            // answer, not the list's epochs.)
+            return;
+        }
+        let kept = MEMO.with_borrow_mut(|m| {
+            m.when(list);
+            m.add(view, kind_word(kind), steady)
+        });
+        #[cfg(feature = "diagnostics")]
+        if kept {
+            crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::LOOKED_MADE, 1);
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = kept;
+    }
+}
+
 /// A staged entry of a list, for the report's counts (diagnostics builds):
 /// its slot answered by the kept views' table, by the slot its record
 /// carried, by the fallback (the binding thread's views of per-frame
@@ -2254,6 +2409,7 @@ impl State {
         held.reuse();
         live.end();
         seen.clear();
+        looked::clear();
         root_uav_slots.reuse();
         // (Kept with bounded vectors' room: a list reset forgets them.)
         table_slots.iter_mut().flatten().for_each(SlotTable::forget);
@@ -5695,6 +5851,7 @@ impl State {
         // readable stands while the state stays live.
         let live = self.live.begin();
         self.seen.begin(list, live);
+        looked::begin(list, live);
         // The counts the lists stand under, before any record's slot is
         // loaded: a count that moves after this is found moved at the next
         // bind.
@@ -7759,6 +7916,9 @@ fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_
 /// gets its refresh step, which stands until the list's refreshes are
 /// emptied. Shaders' writes through a copy whose writes do not stay are
 /// declared at every use.
+///
+/// A view without a staged slot (`staged`: none) whose answer this list
+/// gave before is not asked again ([`looked`]).
 fn readable(
     list: &HostList,
     kind: ResourceType,
@@ -7767,6 +7927,22 @@ fn readable(
 ) -> Option<Steady> {
     #[cfg(feature = "diagnostics")]
     use crate::descriptor::host::drawstat;
+    // A view without a staged slot (a table's entry at a single slot of the
+    // list's own, one its record names outside the staged region): an
+    // answer this list gave before stands ([`looked`]).
+    let unnumbered = staged.is_none();
+    if unnumbered
+        && let Some(steady) = looked::ready(list, view, kind)
+    {
+        #[cfg(feature = "diagnostics")]
+        drawstat::add(drawstat::LOOKED_HITS, 1);
+        return Some(steady);
+    }
+    #[cfg(feature = "diagnostics")]
+    if unnumbered {
+        drawstat::add(drawstat::LOOKED_ASKS, 1);
+    }
+    let key_view = unnumbered.then(|| view.clone());
     #[cfg(feature = "diagnostics")]
     let _timed = drawstat::span(drawstat::READABLE, drawstat::READABLE_T);
     #[cfg(feature = "diagnostics")]
@@ -7785,6 +7961,9 @@ fn readable(
     if crate::descriptor::stage::of_nothing(view) {
         #[cfg(feature = "diagnostics")]
         drawstat::add(found, 1);
+        if let Some(key) = &key_view {
+            looked::done(list, key, kind, Steady::Any);
+        }
         return Some(Steady::Any);
     }
     let mut steady = None;
@@ -7997,6 +8176,11 @@ fn readable(
     }
     #[cfg(feature = "diagnostics")]
     drawstat::add(found, 1);
+    if let Some(key) = &key_view
+        && let Some(steady) = steady
+    {
+        looked::done(list, key, kind, steady);
+    }
     steady
 }
 
