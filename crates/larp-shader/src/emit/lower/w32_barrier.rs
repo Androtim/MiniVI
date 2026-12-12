@@ -402,9 +402,7 @@ mod tests {
 
         // Same-block same-guard constant def + ds_write2_b32 coalesces; mismatched guard rejected.
         let mut st_same_guard = st.clone();
-        for slot in &mut st_same_guard.guards[0] {
-            *slot = Some(Bool::TRUE);
-        }
+        st_same_guard.guards[0].fill(Some(Bool::TRUE));
         let left_guarded = lds_left_out(&p, &st_same_guard, &all, None, true);
         assert!(left_guarded.reads.contains(&(0, 3)));
         let mut st_mismatch = st_same_guard;

@@ -229,6 +229,15 @@ pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, St
     translation(container, "shader-quad-mask.dxil", translate)
 }
 
+/// The quad mask variant with every table constant view read through the lists
+/// (`larp_shader::emit::translate_quad_masked_with_lists`), for quad-masked
+/// pipelines whose direct constant root SRVs would exceed 64 root dwords.
+pub(crate) fn host_shader_quad_masked_with_lists(container: &[u8]) -> Result<HostShader, String> {
+    let translate =
+        |c: &[u8]| larp_shader::emit::translate_quad_masked_with_lists(c).map_err(|e| e.to_string());
+    translation(container, "shader-quad-lists.dxil", translate)
+}
+
 fn translation(
     container: &[u8],
     id: &'static str,

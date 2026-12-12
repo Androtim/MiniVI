@@ -1473,12 +1473,11 @@ fn code_slice<'a>(code: &D3D12_SHADER_BYTECODE) -> &'a [u8] {
 }
 
 fn translation(s: &Shader, quad: bool, lists: bool) -> Option<&Translated> {
-    if quad {
-        s.quad_translated()
-    } else if lists {
-        s.lists_translated()
-    } else {
-        s.translated()
+    match (quad, lists) {
+        (true, true) => s.quad_lists_translated(),
+        (true, false) => s.quad_translated(),
+        (false, true) => s.lists_translated(),
+        (false, false) => s.translated(),
     }
 }
 

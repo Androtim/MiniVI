@@ -643,6 +643,13 @@ pub fn translate_with_lists(container: &[u8]) -> Result<HostShader, ShaderError>
     lower::with_lists(|| translate(container))
 }
 
+/// [`translate_quad_masked`] with every table's constant view read through the
+/// lists ([`SLOT_TABLES`]), for quad-masked graphics pipelines whose direct
+/// constant root SRVs would otherwise exceed 64 root dwords.
+pub fn translate_quad_masked_with_lists(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::with_quad_mask(|| lower::with_lists(|| translate(container)))
+}
+
 /// The pixel stage of the quad mask variant of a pipeline that has none (depth or
 /// stencil only): it reads the position the first stage writes (`first`, its
 /// translation's container, at the same row of its signature), kills the pixels

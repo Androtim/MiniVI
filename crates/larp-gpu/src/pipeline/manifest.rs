@@ -635,6 +635,7 @@ fn translation_settings() -> [u8; 32] {
         u8::from(larp_shader::emit::early_depth_on()),
         u8::from(larp_shader::emit::loop_limit_keep()),
         u8::from(larp_shader::emit::host_uses_native_f16()),
+        u8::from(larp_shader::emit::w32_barrier_opt()),
     ]);
     hash.update(&larp_shader::emit::host_rdna_float().to_le_bytes());
     let first_lane = larp_shader::emit::heap_first_lane().describe();

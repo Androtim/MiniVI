@@ -69,6 +69,9 @@ pub(crate) struct Shader {
     /// Its translation that reads every table constant view through the lists
     /// ([`Shader::lists_translated`]).
     lists: OnceLock<Option<Translated>>,
+    /// Its quad mask variant with every table constant view read through the lists
+    /// ([`Shader::quad_lists_translated`]).
+    quad_lists: OnceLock<Option<Translated>>,
     /// The indirect-light role of a compute program ([`crate::ambient`]), never cached on disk.
     pub(crate) ambient: Option<crate::ambient::Role>,
     /// Part of the title's culling chain, by its program's name (`crate::cullfirst`).
@@ -156,7 +159,7 @@ pub(crate) fn shed_dxil() {
     let mut count = 0u64;
     let mut freed = 0u64;
     for s in &snapshot {
-        for (quad, lists) in [(false, false), (true, false), (false, true)] {
+        for (quad, lists) in [(false, false), (true, false), (false, true), (true, true)] {
             if let Some(bytes) = s.shed_dxil_if_safe(quad, lists) {
                 count += 1;
                 freed += bytes;
@@ -214,6 +217,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
                 lists: OnceLock::new(),
+                quad_lists: OnceLock::new(),
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 cull: crate::cullfirst::of_container(stage, bytes),
             })
@@ -525,26 +529,51 @@ impl Shader {
         })
     }
 
+    /// The quad mask variant that reads every table constant view through the
+    /// lists (`larp_shader::emit::translate_quad_masked_with_lists`), for
+    /// quad-masked graphics pipelines exceeding 64 root dwords (`host::bindings`).
+    pub(crate) fn quad_lists_translated(&self) -> Option<&Translated> {
+        timed(&self.quad_lists, || {
+            if self.stage != "pixel" {
+                return None;
+            }
+            let base = self.translated()?;
+            if base.replaced {
+                // Replaced pixel shaders already have empty `direct_constants`.
+                return None;
+            }
+            let container = self.bytes_for_translation("quad lists translation")?;
+            let mut done = catch_translation(self.stage, &self.hash, true, || {
+                translate(&container, true, true)
+            });
+            if let Ok(t) = &mut done {
+                t.store_dxil();
+            }
+            done.inspect_err(|e| {
+                tracing::warn!(hash = %self.hash, error = %e, "shader: no quad mask translation through the lists")
+            })
+            .ok()
+        })
+    }
+
     /// Host DXIL bytecode for pipeline creation: returns the held buffer, or
     /// reloads it from the on-disk shader cache once shed (without re-pinning).
     pub(crate) fn dxil_bytes(&self, quad: bool, lists: bool) -> Option<Arc<[u8]>> {
-        let t = if quad {
-            self.quad_translated()?
-        } else if lists {
-            self.lists_translated()?
-        } else {
-            self.translated()?
+        let t = match (quad, lists) {
+            (true, true) => self.quad_lists_translated()?,
+            (true, false) => self.quad_translated()?,
+            (false, true) => self.lists_translated()?,
+            (false, false) => self.translated()?,
         };
         if let Some(bytes) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             return Some(Arc::clone(bytes));
         }
         let container = self.bytes_for_translation("dxil reload")?;
-        let reloaded = if quad {
-            crate::shader_cache::host_shader_quad_masked(&container)
-        } else if lists {
-            crate::shader_cache::host_shader_with_lists(&container)
-        } else {
-            crate::shader_cache::host_shader(&container)
+        let reloaded = match (quad, lists) {
+            (true, true) => crate::shader_cache::host_shader_quad_masked_with_lists(&container),
+            (true, false) => crate::shader_cache::host_shader_quad_masked(&container),
+            (false, true) => crate::shader_cache::host_shader_with_lists(&container),
+            (false, false) => crate::shader_cache::host_shader(&container),
         };
         match reloaded {
             Ok(host) => Some(Arc::from(host.dxil)),
@@ -568,12 +597,11 @@ impl Shader {
         if self.container.len == 0 || !shed_dxil_enabled() || crate::shader_cache::dir().is_none() {
             return None;
         }
-        let slot = if quad {
-            &self.quad
-        } else if lists {
-            &self.lists
-        } else {
-            &self.translated
+        let slot = match (quad, lists) {
+            (true, true) => &self.quad_lists,
+            (true, false) => &self.quad,
+            (false, true) => &self.lists,
+            (false, false) => &self.translated,
         };
         let t = slot.get()?.as_ref()?;
         if t.replaced {
@@ -666,6 +694,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         translated,
         quad: OnceLock::new(),
         lists: OnceLock::new(),
+        quad_lists: OnceLock::new(),
         ambient: None,
         cull: first.cull,
     }))
@@ -712,12 +741,11 @@ fn translate(container: &[u8], quad_masked: bool, lists: bool) -> Result<Transla
         Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
-    } else if lists {
-        crate::shader_cache::host_shader_with_lists(container)?
-    } else {
-        crate::shader_cache::host_shader(container)?
+    let host = match (quad_masked, lists) {
+        (true, true) => crate::shader_cache::host_shader_quad_masked_with_lists(container)?,
+        (true, false) => crate::shader_cache::host_shader_quad_masked(container)?,
+        (false, true) => crate::shader_cache::host_shader_with_lists(container)?,
+        (false, false) => crate::shader_cache::host_shader(container)?,
     };
     Ok(native_half(host, programs))
 }

@@ -438,17 +438,14 @@ fn unwrap_raw_umin(m: &Module, v: V) -> (V, Option<(u32, u32)>) {
     if m.int_k(args[0]).map(|k| k.1) != Some(40) {
         return (v, None);
     }
+    const RAW_UMIN_GUARD: u64 = 0x7fff_ffc0;
     if let Some((32, limit)) = m.int_k(args[2])
-        && limit >= 64
-        && limit <= u64::from(u32::MAX - 16)
-        && limit % 64 == 0
+        && limit == RAW_UMIN_GUARD
     {
         return (args[1], Some((*f, limit as u32)));
     }
     if let Some((32, limit)) = m.int_k(args[1])
-        && limit >= 64
-        && limit <= u64::from(u32::MAX - 16)
-        && limit % 64 == 0
+        && limit == RAW_UMIN_GUARD
     {
         return (args[2], Some((*f, limit as u32)));
     }

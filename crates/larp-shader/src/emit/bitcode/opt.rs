@@ -5467,9 +5467,7 @@ impl Uniform<'_> {
                     )
                 {
                     true
-                } else if name == "createHandleFromBinding" {
-                    arg(1) && arg(2)
-                } else if name.starts_with("cbufferLoadLegacy.") {
+                } else if name == "createHandleFromBinding" || name.starts_with("cbufferLoadLegacy.") {
                     arg(1) && arg(2)
                 } else if name == "createHandleFromHeap" || name == "annotateHandle" {
                     arg(1)
