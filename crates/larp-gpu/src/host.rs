@@ -14104,15 +14104,22 @@ unsafe extern "system" {
     ) -> i32;
 }
 
-/// Whether we run under Wine (ntdll exports `wine_get_version`).
+/// Whether we run under Wine. `HideWineExports` can hide the version exports
+/// from `ntdll`, so also check Wine's path-conversion exports in `kernel32`.
 pub(crate) fn on_wine() -> bool {
     static WINE: OnceLock<bool> = OnceLock::new();
     *WINE.get_or_init(|| {
         use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-        // SAFETY: plain lookups in ntdll, always loaded.
+        // SAFETY: plain lookups in ntdll and kernel32, both always loaded.
         unsafe {
             let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
-            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+            let kernel32 = GetModuleHandleA(c"kernel32.dll".as_ptr().cast());
+            let version_export =
+                !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some();
+            let path_export = !kernel32.is_null()
+                && (GetProcAddress(kernel32, c"wine_get_unix_file_name".as_ptr().cast()).is_some()
+                    || GetProcAddress(kernel32, c"wine_get_dos_file_name".as_ptr().cast()).is_some());
+            larp_core::wine::is_wine(version_export, path_export)
         }
     })
 }
