@@ -1074,6 +1074,83 @@ thread_local! {
     pub(super) static WIDENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// The refusal text of [`BARRIER_IN_WIDE`].
+const BARRIER_IN_WIDE_WHAT: &str =
+    "a group barrier in a wave-wide branch in a thread group of several console waves";
+
+/// What [`widen`] stops with for a group barrier in a widened branch's region in a thread group
+/// of several console waves.
+const BARRIER_IN_WIDE: ShaderError = ShaderError::Unsupported {
+    offset: 0,
+    what: BARRIER_IN_WIDE_WHAT,
+};
+
+/// Whether a group barrier (`s_barrier`) is in a widened branch's region or its loop header
+/// reached again from that region. With an indirect exit, any group barrier is considered guarded.
+fn barrier_in_wide(
+    p: &ir::Program,
+    st: &structure::Structured,
+    wide: &std::collections::HashSet<usize>,
+) -> bool {
+    let barrier = |blk: &ir::Block| blk.insts.iter().any(|i| i.name() == "s_barrier");
+    if wide.is_empty() || !p.blocks.iter().any(barrier) {
+        return false;
+    }
+    let Some(regions) = lower::branch_regions(st, true) else {
+        return true;
+    };
+    let can_reach = |starts: &[usize], target: usize| -> bool {
+        let mut seen = vec![false; st.exits.len()];
+        let mut stack = Vec::new();
+        for &from in starts {
+            match st.exits.get(from) {
+                Some(&structure::LaneExit::Jump(t)) => stack.push(t),
+                Some(&structure::LaneExit::Branch { taken, not_taken, .. }) => {
+                    stack.push(taken);
+                    stack.push(not_taken);
+                }
+                Some(&structure::LaneExit::Indirect) => return true,
+                _ => {}
+            }
+        }
+        while let Some(u) = stack.pop() {
+            if u == target {
+                return true;
+            }
+            if u >= seen.len() {
+                return true;
+            }
+            if seen[u] {
+                continue;
+            }
+            seen[u] = true;
+            match st.exits[u] {
+                structure::LaneExit::Jump(t) => stack.push(t),
+                structure::LaneExit::Branch { taken, not_taken, .. } => {
+                    stack.push(taken);
+                    stack.push(not_taken);
+                }
+                structure::LaneExit::Indirect => return true,
+                _ => {}
+            }
+        }
+        false
+    };
+    regions.into_iter().filter(|(b, _)| wide.contains(b)).any(|(d, region)| {
+        region
+            .iter()
+            .enumerate()
+            .any(|(blk, &inside)| inside && p.blocks.get(blk).is_some_and(barrier))
+            || (p.blocks.get(d).is_some_and(barrier)
+                && (region.get(d).copied().unwrap_or(true) || {
+                    let starts: Vec<usize> = (0..st.exits.len())
+                        .filter(|&b| b == d || region.get(b).copied().unwrap_or(true))
+                        .collect();
+                    can_reach(&starts, d)
+                }))
+    })
+}
+
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
 /// branches around its cross-lane code taken wave-wide ([`structure::structure_wide`]): the
 /// lowering names the blocks where the two host waves must meet and could not
@@ -1115,12 +1192,21 @@ fn widen_with(
         offset: 0,
         what: "wave-wide branches in a thread group of several console waves",
     };
+    #[cfg(test)]
+    WIDENED.set(0);
     match native.io {
         // (a program whose waves are the host's meets no one: no barrier, any group)
         crate::native::StageIo::Cs(_) if !(native.wave64 && host_uses_wave32()) => {}
         crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
         _ => return Err(NOT),
     }
+    // (a thread group of several console waves: see `widen`)
+    let several_waves = match native.io {
+        crate::native::StageIo::Cs(cs) => {
+            cs.threads.iter().product::<u32>() > if native.wave64 { 64 } else { 32 }
+        }
+        _ => false,
+    };
     let mut wide: std::collections::HashSet<usize> = initial_wide.into_iter().collect();
     let per_lane = if per_lane_resources {
         let st = structure::structure(p)?;
@@ -1147,6 +1233,11 @@ fn widen_with(
                 (&made_st, &made_io, res)
             }
         };
+        if several_waves && barrier_in_wide(p, st, &wide) {
+            #[cfg(test)]
+            WIDENED.set(0);
+            return Err(BARRIER_IN_WIDE);
+        }
         lower::take_needs();
         let r = emit_program(c, native, p, st, io, res);
         let needs = lower::take_needs();
