@@ -69,6 +69,10 @@ pub(crate) struct Pending {
     /// Present in `used-pipelines.txt` from an earlier run so warmup can
     /// keep its host PSO resident up to the residency cap.
     used: AtomicBool,
+    /// Queued in the background lane ([`Queue::push_background`]) under
+    /// `LARP_PIPELINE_HOLD=drawn`: counted in [`BACKGROUND_WAITING`] until made,
+    /// so the menu hold and [`wait_until_all_made`] do not wait for it.
+    background: AtomicBool,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -114,6 +118,7 @@ impl Pending {
             dropped_once: AtomicBool::new(false),
             skip_from: OnceLock::new(),
             used: AtomicBool::new(false),
+            background: AtomicBool::new(false),
             base: None,
         }
     }
@@ -136,6 +141,7 @@ impl Pending {
             dropped_once: AtomicBool::new(false),
             skip_from: OnceLock::new(),
             used: AtomicBool::new(false),
+            background: AtomicBool::new(false),
             base: Some(base.clone()),
         }
     }
@@ -1441,7 +1447,7 @@ fn make_here(p: &Pending) {
     super::blobs::in_play(|| p.make());
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
-    finished();
+    finished(p);
 }
 
 /// Pipelines made by the title's threads that waited for them ([`claim`]).
@@ -1624,10 +1630,14 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// keys a previous draw requested. Many pipelines share render targets
 /// with fading draws but never use the mask. A first request for a new
 /// variant is handled by [`ready`], including its usual cache lookup.
+///
+/// With `background` (`LARP_PIPELINE_HOLD=drawn`), those no earlier run drew
+/// (not [`Pending::used`]) go to the background lane ([`Queue::push_background`]).
 fn flush_listed_batch(
     batch: &mut Vec<(Pending, bool, bool)>,
     used_keys: &std::collections::HashSet<String>,
     has_workers: bool,
+    background: bool,
     queued: &mut u64,
     variants: &mut u64,
 ) {
@@ -1684,18 +1694,27 @@ fn flush_listed_batch(
     if SHUTDOWN.load(Ordering::Acquire) {
         return;
     }
-    let mut added = 0u64;
+    let [mut added, mut added_background] = [0u64; 2];
     for p in candidates {
-        if queue.push(&p, QUEUED) == Some(true) {
+        if background && !p.used.load(Ordering::Relaxed) {
+            if queue.push_background(&p) == Some(true) {
+                added += 1;
+                added_background += 1;
+            }
+        } else if queue.push(&p, QUEUED) == Some(true) {
             added += 1;
         }
     }
-    drop(queue);
+    // Counted under the lock, before a worker can take one and count it made.
     if added > 0 {
         let prev = WAITING.fetch_add(added, Ordering::Relaxed);
+        BACKGROUND_WAITING.fetch_add(added_background, Ordering::Relaxed);
         let peak = prev + added;
         PEAK.fetch_max(peak, Ordering::Relaxed);
         HOLD_PEAK.fetch_max(peak, Ordering::Relaxed);
+    }
+    drop(queue);
+    if added > 0 {
         AVAILABLE.notify_all();
     }
 }
@@ -1739,6 +1758,11 @@ fn listed() {
         let mut stored = super::created::ListedShaders::new(&catalog.shader_bytes);
         let mut states = super::created::GraphicsStates::default();
         let has_workers = workers();
+        // `LARP_PIPELINE_HOLD=drawn`: what no earlier run drew is made in the
+        // background lane. Not without a record of draws (a first run, a cache
+        // of another build), nor for `--preload`, which makes everything.
+        let background = has_workers
+            && hold_drawn_with(hold_drawn(), preload_active(), catalog.used.len());
         let mut disk_keys = std::collections::HashSet::new();
         let [mut listed_total, mut queued, mut variants, mut without_shader] = [0u64; 4];
 
@@ -1770,7 +1794,7 @@ fn listed() {
             if is_compute {
                 batch.push((p_new, is_used, want_quad));
                 if batch.len() >= LISTED_BATCH {
-                    flush_listed_batch(&mut batch, &catalog.used, has_workers, &mut queued, &mut variants);
+                    flush_listed_batch(&mut batch, &catalog.used, has_workers, false, &mut queued, &mut variants);
                 }
             } else if is_used {
                 used_graphics.push((p_new, true, want_quad));
@@ -1780,19 +1804,21 @@ fn listed() {
         });
         drop(states);
         drop(catalog.list_bytes);
-        flush_listed_batch(&mut batch, &catalog.used, has_workers, &mut queued, &mut variants);
+        flush_listed_batch(&mut batch, &catalog.used, has_workers, false, &mut queued, &mut variants);
 
-        for list in [&mut used_graphics, &mut other_graphics] {
+        // Compute programs and drawn graphics are always waited for; the rest
+        // go to the background lane when it is on.
+        for (list, lane) in [(&mut used_graphics, false), (&mut other_graphics, background)] {
             for item in list.drain(..) {
                 if SHUTDOWN.load(Ordering::Acquire) {
                     break;
                 }
                 batch.push(item);
                 if batch.len() >= LISTED_BATCH {
-                    flush_listed_batch(&mut batch, &catalog.used, has_workers, &mut queued, &mut variants);
+                    flush_listed_batch(&mut batch, &catalog.used, has_workers, lane, &mut queued, &mut variants);
                 }
             }
-            flush_listed_batch(&mut batch, &catalog.used, has_workers, &mut queued, &mut variants);
+            flush_listed_batch(&mut batch, &catalog.used, has_workers, lane, &mut queued, &mut variants);
         }
 
         if super::blobs::dir().is_some() && !SHUTDOWN.load(Ordering::Acquire) {
@@ -1816,6 +1842,7 @@ fn listed() {
             queued,
             quad_mask_variants = variants,
             without_a_stored_shader = without_shader,
+            in_background = BACKGROUND_WAITING.load(Ordering::Relaxed),
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
@@ -1878,6 +1905,45 @@ fn preload_active() -> bool {
     preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref())
 }
 
+/// `LARP_PIPELINE_HOLD=drawn` (off unless set; issue #617): the menu hold and
+/// [`wait_until_all_made`] wait only for the listed pipelines an earlier run
+/// drew, every compute program, and what the title creates; the other listed
+/// graphics pipelines are made in the background lane ([`Queue::push_background`])
+/// by the same workers, after everything else. A draw that asks for one moves
+/// it ahead as before ([`ready`]).
+fn parse_hold_drawn(raw: Option<&str>) -> Option<bool> {
+    let raw = raw.map(str::trim).filter(|v| !v.is_empty())?;
+    Some(raw.eq_ignore_ascii_case("drawn"))
+}
+
+fn hold_drawn() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("LARP_PIPELINE_HOLD").ok();
+        match parse_hold_drawn(raw.as_deref()) {
+            Some(on) => {
+                if !on {
+                    tracing::warn!(
+                        value = raw.as_deref().unwrap_or_default(),
+                        "LARP_PIPELINE_HOLD: only `drawn` is known; waiting for every queued pipeline"
+                    );
+                }
+                on
+            }
+            None => false,
+        }
+    })
+}
+
+/// Whether the background lane is used: asked for, not a preload, and with a
+/// record of the pipelines earlier runs drew (`drawn`, how many it names).
+fn hold_drawn_with(asked: bool, preload: bool, drawn: usize) -> bool {
+    if asked && !preload && drawn == 0 {
+        tracing::info!("LARP_PIPELINE_HOLD=drawn: no record of drawn pipelines yet; waiting for every queued one");
+    }
+    asked && !preload && drawn > 0
+}
+
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
 /// Maximum remaining queue depth eligible for stuck-compile timeout release.
 const STUCK_LEFT: u64 = 16;
@@ -1934,15 +2000,16 @@ fn set_at_phases(on: bool) {
 /// list named the batch ([`listed`]) the queue is empty by then, and this
 /// returns at once; in a first run the title stands on its loading screen
 /// until the batch is made, the count at the top ([`progress`]).
+/// The background lane is not waited for (`LARP_PIPELINE_HOLD=drawn`).
 pub fn wait_until_all_made() {
     let began = Instant::now();
-    let waiting = WAITING.load(Ordering::Relaxed);
+    let waiting = foreground_waiting();
     feeder();
     set_at_phases(true);
-    let mut stuck = StuckTracker::new(FINISHED.load(Ordering::Relaxed), Instant::now());
-    while WAITING.load(Ordering::Relaxed) > 0 {
-        let waiting_now = WAITING.load(Ordering::Relaxed);
-        if stuck.observe(FINISHED.load(Ordering::Relaxed), waiting_now, Instant::now()) {
+    let mut stuck = StuckTracker::new(foreground_finished(), Instant::now());
+    while foreground_waiting() > 0 {
+        let waiting_now = foreground_waiting();
+        if stuck.observe(foreground_finished(), waiting_now, Instant::now()) {
             tracing::warn!(
                 waiting = waiting_now,
                 busy = BUSY.load(Ordering::Relaxed),
@@ -1956,6 +2023,7 @@ pub fn wait_until_all_made() {
     set_at_phases(false);
     tracing::info!(
         queued_at_its_start = waiting,
+        in_background = BACKGROUND_WAITING.load(Ordering::Relaxed),
         ms = began.elapsed().as_millis() as u64,
         "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
     );
@@ -1964,8 +2032,33 @@ pub fn wait_until_all_made() {
 /// Pipelines made of those ever queued (by workers and by title threads).
 static FINISHED: AtomicU64 = AtomicU64::new(0);
 
-/// One left the queue made.
-fn finished() {
+/// Of [`WAITING`], those queued in the background lane ([`Pending::background`]).
+static BACKGROUND_WAITING: AtomicU64 = AtomicU64::new(0);
+/// Of [`FINISHED`], those that were queued in the background lane.
+static BACKGROUND_FINISHED: AtomicU64 = AtomicU64::new(0);
+
+/// Queued or being made, the background lane left out: what the menu hold
+/// and [`wait_until_all_made`] wait for. All of [`WAITING`] without
+/// `LARP_PIPELINE_HOLD=drawn`. The lane's count is read before [`WAITING`],
+/// added after it ([`flush_listed_batch`]) and given back before it
+/// ([`finished`]): a race reads one too many, never one too few.
+fn foreground_waiting() -> u64 {
+    let background = BACKGROUND_WAITING.load(Ordering::Relaxed);
+    WAITING.load(Ordering::Relaxed).saturating_sub(background)
+}
+
+/// Of [`FINISHED`], those not queued in the background lane.
+fn foreground_finished() -> u64 {
+    let background = BACKGROUND_FINISHED.load(Ordering::Relaxed);
+    FINISHED.load(Ordering::Relaxed).saturating_sub(background)
+}
+
+/// `p` left the queue made.
+fn finished(p: &Pending) {
+    if p.background.load(Ordering::Relaxed) {
+        BACKGROUND_WAITING.fetch_sub(1, Ordering::Relaxed);
+        BACKGROUND_FINISHED.fetch_add(1, Ordering::Relaxed);
+    }
     FINISHED.fetch_add(1, Ordering::Relaxed);
     if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
         say_drained();
@@ -2114,7 +2207,7 @@ fn progress() {
     }
     let spawned = std::thread::Builder::new().name("larp-pipelines-progress".into()).spawn(|| {
         let mut state = ProgressState::new(
-            FINISHED.load(Ordering::Relaxed),
+            foreground_finished(),
             super::blobs::cached_hits(),
             super::blobs::cache_misses(),
             Instant::now(),
@@ -2125,14 +2218,17 @@ fn progress() {
                 break;
             }
             let now = Instant::now();
-            let waiting = WAITING.load(Ordering::Relaxed);
             // Sample the card's memory while a batch is being made (every 250 ms;
             // the look is per frame), so a warmup that fills it stops preloading
             // used pipelines and quad mask variants within a quarter of a second.
-            if waiting > 0 {
+            // The background lane's pipelines fill it too.
+            if WAITING.load(Ordering::Relaxed) > 0 {
                 refresh_drawn_vram_guard();
             }
-            let finished_total = FINISHED.load(Ordering::Relaxed);
+            // The bar and the hold follow what is waited for: the background
+            // lane is made beside the title, unshown (`LARP_PIPELINE_HOLD=drawn`).
+            let waiting = foreground_waiting();
+            let finished_total = foreground_finished();
             let hits_total = super::blobs::cached_hits();
             let misses_total = super::blobs::cache_misses();
             let hold = HOLD.load(Ordering::Acquire);
@@ -2186,6 +2282,7 @@ fn progress() {
                             shader_cache_hits,
                             shader_cache_misses,
                             worker_priority_boosts = BOOSTS.load(Ordering::Relaxed),
+                            in_background = BACKGROUND_WAITING.load(Ordering::Relaxed),
                             "pipelines: every queued one is made, the title gets its input"
                         );
                     }
@@ -2378,6 +2475,9 @@ const GRAPHICS_SCAN: usize = 256;
 struct Queue {
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    /// Listed pipelines no earlier run drew (`LARP_PIPELINE_HOLD=drawn`):
+    /// popped only when nothing is asked for or queued ([`Queue::pop`]).
+    background: VecDeque<Arc<Pending>>,
     /// Every shader a popped pipeline had ([`Pending::stage_keys`]): the
     /// first pipeline with one has the driver compile it.
     started: BTreeSet<usize>,
@@ -2391,6 +2491,7 @@ impl Queue {
         Self {
             queued: VecDeque::new(),
             requested: VecDeque::new(),
+            background: VecDeque::new(),
             started: BTreeSet::new(),
             compiling: Vec::new(),
         }
@@ -2427,6 +2528,20 @@ impl Queue {
         self.push_at(p, priority, false)
     }
 
+    /// Queues a pipeline not queued yet in the background lane, marked
+    /// [`Pending::background`]; `None` if it was queued already. A draw that
+    /// asks for it later moves it among the asked for ([`Queue::push_at`]),
+    /// and the entry left here is passed over.
+    fn push_background(&mut self, p: &Arc<Pending>) -> Option<bool> {
+        if p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED {
+            return None;
+        }
+        p.queue_state.store(QUEUED, Ordering::Relaxed);
+        p.background.store(true, Ordering::Relaxed);
+        self.background.push_back(p.clone());
+        Some(true)
+    }
+
     /// The next pipeline for worker `worker` to make, marked as being made
     /// by it ([`Pending::maker`]) under the queue's lock.
     fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
@@ -2434,7 +2549,7 @@ impl Queue {
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
-        let p = requested.or_else(|| self.pop_graphics())?;
+        let p = requested.or_else(|| self.pop_graphics()).or_else(|| self.pop_background())?;
         for key in p.stage_keys() {
             if self.started.insert(key) {
                 self.compiling.push((worker, key));
@@ -2450,16 +2565,23 @@ impl Queue {
     /// else the front one. Avoids duplicate cold shader compiles across
     /// workers when the title submits a material's variants consecutively.
     fn pop_graphics(&mut self) -> Option<Arc<Pending>> {
+        Self::pop_lane(&mut self.queued, &self.compiling)
+    }
+
+    /// As [`Queue::pop_graphics`], from the background lane.
+    fn pop_background(&mut self) -> Option<Arc<Pending>> {
+        Self::pop_lane(&mut self.background, &self.compiling)
+    }
+
+    fn pop_lane(lane: &mut VecDeque<Arc<Pending>>, compiling: &[(usize, usize)]) -> Option<Arc<Pending>> {
         // A queued entry can have been asked for since, and claimed.
-        while self.queued.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != QUEUED) {
-            self.queued.pop_front();
+        while lane.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != QUEUED) {
+            lane.pop_front();
         }
-        let compiling = &self.compiling;
         let at = if compiling.is_empty() {
             0
         } else {
-            self.queued
-                .iter()
+            lane.iter()
                 .take(GRAPHICS_SCAN)
                 .position(|p| {
                     p.queue_state.load(Ordering::Relaxed) == QUEUED
@@ -2467,7 +2589,7 @@ impl Queue {
                 })
                 .unwrap_or(0)
         };
-        self.queued.remove(at)
+        lane.remove(at)
     }
 }
 
@@ -2742,7 +2864,7 @@ fn worker_loop(worker_index: usize, in_world_cap: usize) {
         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
         WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
-        finished();
+        finished(&p);
     }
     QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(worker_index);
     WORKERS.fetch_sub(1, Ordering::AcqRel);
@@ -4596,6 +4718,70 @@ mod tests {
         let [base, variant] = [a1.stage_keys().collect::<Vec<_>>(), quad.stage_keys().collect::<Vec<_>>()];
         assert_eq!(base[0], variant[0]);
         assert_ne!(base[1], variant[1]);
+    }
+
+    #[test]
+    fn the_background_lane_is_made_after_everything_else() {
+        let [fg, bg1, bg2, asked] = ["fg", "bg1", "bg2", "asked"].map(|n| pending("pixel", n));
+        let mut queue = Queue::new();
+        assert_eq!(queue.push_background(&bg1), Some(true));
+        assert_eq!(queue.push_background(&bg2), Some(true));
+        assert!(bg1.background.load(Ordering::Relaxed));
+        queue.push(&fg, QUEUED);
+        queue.push(&asked, REQUESTED);
+        assert_eq!(took(&mut queue, 0), "asked");
+        assert_eq!(took(&mut queue, 0), "fg");
+        assert_eq!(took(&mut queue, 0), "bg1");
+        assert_eq!(took(&mut queue, 0), "bg2");
+        assert!(queue.pop(0).is_none());
+    }
+
+    #[test]
+    fn a_background_pipeline_a_draw_asks_for_goes_first_and_once() {
+        let [fg, bg] = ["fg", "bg"].map(|n| pending("pixel", n));
+        let mut queue = Queue::new();
+        queue.push_background(&bg);
+        queue.push(&fg, QUEUED);
+        // Asked for: among the asked for, not new to the queue.
+        assert_eq!(queue.push(&bg, REQUESTED), Some(false));
+        assert_eq!(took(&mut queue, 0), "bg");
+        assert_eq!(took(&mut queue, 0), "fg");
+        // Its entry left in the background lane is passed over.
+        assert!(queue.pop(0).is_none());
+        // Still counted as the lane's until it is made.
+        assert!(bg.background.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn only_a_pipeline_not_queued_yet_goes_to_the_background_lane() {
+        let [queued, claimed] = ["queued", "claimed"].map(|n| pending("pixel", n));
+        let mut queue = Queue::new();
+        queue.push(&queued, QUEUED);
+        assert_eq!(queue.push_background(&queued), None);
+        assert!(!queued.background.load(Ordering::Relaxed));
+        queue.push_background(&claimed);
+        claimed.queue_state.store(MAKING, Ordering::Relaxed);
+        assert_eq!(took(&mut queue, 0), "queued");
+        assert!(queue.pop(0).is_none());
+    }
+
+    #[test]
+    fn pipeline_hold_takes_only_drawn() {
+        assert_eq!(parse_hold_drawn(None), None);
+        assert_eq!(parse_hold_drawn(Some("")), None);
+        assert_eq!(parse_hold_drawn(Some("  ")), None);
+        assert_eq!(parse_hold_drawn(Some("drawn")), Some(true));
+        assert_eq!(parse_hold_drawn(Some(" DRAWN ")), Some(true));
+        assert_eq!(parse_hold_drawn(Some("all")), Some(false));
+        assert_eq!(parse_hold_drawn(Some("1")), Some(false));
+    }
+
+    #[test]
+    fn the_background_lane_needs_a_record_of_draws_and_no_preload() {
+        assert!(hold_drawn_with(true, false, 5565));
+        assert!(!hold_drawn_with(false, false, 5565));
+        assert!(!hold_drawn_with(true, true, 5565));
+        assert!(!hold_drawn_with(true, false, 0));
     }
 
     #[test]
