@@ -1,4 +1,6 @@
 # Asks for the logs when a new issue has none: no attached file and no pasted log lines.
+# Asks for a description when the issue's "Description" / "What happened?" section is
+# still empty or the template's placeholder (launcher reports often attach the zip only).
 name: needs-logs
 on:
   issues:
@@ -23,14 +25,39 @@ jobs:
             - **MiniXS preset / launcher flags** (`--series-s`, `--res`, `--dlss`, `--framegen`, `--fps`, custom `VICTORY_*` / `LARP_*` vars) and **commit SHA**
 
             *(Clean-room policy: please only attach text logs/screenshots — do not upload copyrighted game files or executables.)*
+          REPLY_DESCRIPTION: |
+            Thanks for the report! The **What happened?** section is still empty, so we can't tell what went wrong from the attachment alone. Please edit the issue and add:
+
+            - **What you saw**: crash (and when: startup, loading, in-world), black screen, rendering glitch, low FPS, stutter, input problem, ...
+            - **Where**: the scene or mission, and whether it happens every time
+            - **What you already tried**: other settings (RT, upscaler, frame generation, stream budget), driver update
+          LABEL: 'triage: needs info'
         with:
           script: |
             const body = context.payload.issue.body || '';
             // An attached file (GitHub's upload links) or pasted log/telemetry lines count as logs.
             const attached = /https:\/\/github\.com\/(user-attachments\/files|[^\/\s]+\/[^\/\s]+\/files)\//.test(body);
             const pasted = /victory_gpu::|victory_hle::|victory[-_]shader|larp_gpu::|larp_hle::|larp[-_]shader|minixs-play|minivi-play|unhandled exception|crashes\.log:|DXGI_ERROR_DEVICE|\bDRED\b|\bF3\b[^\n]{0,40}\b(FPS|VRAM)\b|\b(INFO|WARN|ERROR)\s+(victory|larp)|\.(dll|exe)\+0x[0-9a-f]+|\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d/i.test(body);
-            if (attached || pasted) return;
+            // The text under "## Description" (bug_report.md) or "### What happened?" (launcher
+            // report), without HTML comments, the launcher's placeholder and upload links.
+            const section = body.replace(/<!--[\s\S]*?-->/g, '')
+              .match(/^#{2,3}\s*(?:Description|What happened\?)[^\n]*\n([\s\S]*?)(?=^#{2,3}\s|$(?![\s\S]))/im);
+            const described = !section || section[1]
+              .replace('(Describe steps to reproduce or observed behavior)', '')
+              .replace(/!?\[[^\]]*\]\(https:\/\/github\.com\/[^)]*\)/g, '')
+              .replace(/<img[^>]*>/gi, '')
+              .trim().length >= 25;
+            const replies = [];
+            if (!attached && !pasted) replies.push(process.env.REPLY);
+            if (!described) replies.push(process.env.REPLY_DESCRIPTION);
+            if (replies.length === 0) return;
             await github.rest.issues.createComment({
               owner: context.repo.owner, repo: context.repo.repo,
-              issue_number: context.issue.number, body: process.env.REPLY,
+              issue_number: context.issue.number, body: replies.join('\n---\n\n'),
             });
+            if (!described) {
+              await github.rest.issues.addLabels({
+                owner: context.repo.owner, repo: context.repo.repo,
+                issue_number: context.issue.number, labels: [process.env.LABEL],
+              });
+            }
