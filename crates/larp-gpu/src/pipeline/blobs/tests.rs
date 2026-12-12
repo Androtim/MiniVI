@@ -462,3 +462,19 @@ fn unless_on_disk_resets_warming_state_if_make_panics() {
     assert!(!passed_over());
     assert_eq!(WARMING.get(), (false, false));
 }
+
+#[test]
+fn raw_blob_bytes_handles_null_empty_oversize_and_valid_slices() {
+    let payload = b"vkd3d-cached-pso";
+    // SAFETY: null, zero and oversize inputs return `&[]` without dereferencing `ptr`; the
+    // last call reads `payload`, a static of `payload.len()` bytes.
+    unsafe {
+        assert!(raw_blob_bytes(std::ptr::null(), 0).is_empty());
+        assert!(raw_blob_bytes(std::ptr::null(), 64).is_empty());
+        assert!(raw_blob_bytes(payload.as_ptr(), 0).is_empty());
+        assert!(raw_blob_bytes(payload.as_ptr(), usize::MAX).is_empty());
+        // The first length over the bound: the bound is `isize::MAX`, not anything above it.
+        assert!(raw_blob_bytes(payload.as_ptr(), isize::MAX as usize + 1).is_empty());
+        assert_eq!(raw_blob_bytes(payload.as_ptr(), payload.len()), payload);
+    }
+}

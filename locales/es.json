@@ -25,6 +25,7 @@
     "look.default.title": "Por defecto: el valor que usa el juego por su cuenta.",
     "look.default.title_name": "Por defecto (Juego)",
     "look.display.borderless": "Pantalla completa",
+    "look.display.borderless_windowed": "Ventana sin bordes",
     "look.display.windowed": "Ventana",
     "look.foot.back": "Volver",
     "look.foot.new": "Menú nuevo",

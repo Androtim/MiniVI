@@ -27,6 +27,7 @@
     "look.default.title": "默认：游戏自身使用的值。",
     "look.default.title_name": "默认（游戏）",
     "look.display.borderless": "全屏",
+    "look.display.borderless_windowed": "无边框窗口",
     "look.display.windowed": "窗口",
     "look.foot.back": "返回",
     "look.foot.new": "新菜单",

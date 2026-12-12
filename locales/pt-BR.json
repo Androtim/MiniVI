@@ -23,6 +23,7 @@
     "look.default.title": "Padrão: o valor que o jogo usa por conta própria.",
     "look.default.title_name": "Padrão (Jogo)",
     "look.display.borderless": "Tela cheia",
+    "look.display.borderless_windowed": "Janela sem bordas",
     "look.display.windowed": "Janela",
     "look.foot.back": "Voltar",
     "look.foot.new": "Menu novo",

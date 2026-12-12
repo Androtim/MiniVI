@@ -369,6 +369,39 @@ mod lower_tests {
 
 #[cfg(windows)]
 mod gpu {
+    mod lds_meet_all_tests {
+        /// Restores the previous `LARP_LDS_MEET_ALL` test override on drop.
+        struct ResetMeetAll(Option<bool>);
+        impl Drop for ResetMeetAll {
+            fn drop(&mut self) {
+                crate::emit::lower::set_test_lds_meet_all(self.0);
+            }
+        }
+
+        /// The test seam drives `lds_meet_all_enabled`, so translation tests can force the flag
+        /// on or off without touching the process environment (its `OnceLock` reads the env once).
+        #[test]
+        fn test_seam_overrides_enabled() {
+            let prev = crate::emit::lower::set_test_lds_meet_all(Some(true));
+            let _guard = ResetMeetAll(prev);
+            assert!(crate::emit::lower::lds_meet_all_enabled());
+            crate::emit::lower::set_test_lds_meet_all(Some(false));
+            assert!(!crate::emit::lower::lds_meet_all_enabled());
+        }
+
+        /// `LARP_LDS_MEET_ALL` changes translation output, so it must be in `SWITCHES`: that is
+        /// what folds it into the shader-cache key (`shader_cache`'s `build_key`). Without it, a
+        /// warm cache serves DXIL translated under the other setting and toggling the flag does
+        /// nothing until caches are cleared.
+        #[test]
+        fn in_switches_so_cache_key_covers_it() {
+            assert!(
+                crate::SWITCHES.contains(&"LARP_LDS_MEET_ALL"),
+                "LARP_LDS_MEET_ALL must stay in SWITCHES or a warm cache serves stale DXIL when it is toggled",
+            );
+        }
+    }
+
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
@@ -464,10 +497,10 @@ mod gpu {
     fn build_cs_with_table_entry(
         body: &[u32],
         heap: bool,
-        extra_uav: Option<u32>,
+        extra_view: Option<(u32, ResourceType)>,
         check: impl FnOnce(&lower::Lowered),
     ) -> HostShader {
-        build_cs_full(body, heap, [1, 1, 1], false, true, false, extra_uav, check)
+        build_cs_full(body, heap, [1, 1, 1], false, true, false, extra_view, check)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -478,7 +511,7 @@ mod gpu {
         wave64: bool,
         tail_store: bool,
         emitted: bool,
-        extra_uav: Option<u32>,
+        extra_view: Option<(u32, ResourceType)>,
         check: impl FnOnce(&lower::Lowered),
     ) -> HostShader {
         let mut words = vec![s_mov_b32(5, 0x80)];
@@ -529,8 +562,8 @@ mod gpu {
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
-        if let Some(table_offset_dwords) = extra_uav {
-            native.used.push(UsedResource { table_offset_dwords, ..native.used[0] });
+        if let Some((table_offset_dwords, kind)) = extra_view {
+            native.used.push(UsedResource { table_offset_dwords, kind, ..native.used[0] });
         }
         if heap {
             native.layout.push(RootParam {
@@ -596,6 +629,39 @@ mod gpu {
     }
 
     #[test]
+    fn scalar_table_srv_reads_at_computed_offsets_take_a_bounded_view_by_hash() {
+        use super::super::by_hash::{Lowering, enter_lowering};
+
+        let mut descriptor = s_load_dwordx4(12, 4);
+        descriptor[1] |= 32; // table slot 1, entry 1
+        // s_buffer_load_dwordx2 s[16:17], s[12:15], immediate 8 or register s0.
+        for listed in [false, true] {
+            let _lowering = enter_lowering(Lowering {
+                bounded_scalar_reads: listed,
+                ..Lowering::default()
+            });
+            for (offset, computed) in [((125 << 25) | 8, false), (0, true)] {
+                let mut body = descriptor.to_vec();
+                body.extend([0xf424_0406, offset]);
+                body.push(vop1(0x001, 0, sgpr(17)));
+                build_cs_with_table_entry(&body, false, Some((8, ResourceType::Srv)), |lowered| {
+                    // Only a read the code places may pass the view's end, and only a
+                    // program `by_hash` names is bound by it: every other keeps the heap form.
+                    assert_eq!(
+                        lowered.slot_views.contains(&(1, 1)),
+                        listed && computed,
+                        "listed {listed}, computed {computed}"
+                    );
+                });
+                build_cs_with_table_entry(&body, false, Some((8, ResourceType::Cbv)), |lowered| {
+                    assert!(!lowered.slot_views.contains(&(1, 1)));
+                });
+            }
+        }
+    }
+
+
+    #[test]
     fn scalar_uint_table_uav_emits_integer_load_and_full_mask_store() {
         use super::super::by_hash::{Lowering, enter_lowering};
 
@@ -611,7 +677,7 @@ mod gpu {
             body.extend(mubuf(0x07, 1, 5, 12, true, 0));
             body.extend(mubuf(0x00, 0, 5, 12, true, 0));
             // Put the next descriptor inside the same declared UAV range; it is not the UINT view.
-            build_cs_with_table_entry(&body, false, Some(480), |lowered| {
+            build_cs_with_table_entry(&body, false, Some((480, ResourceType::Uav)), |lowered| {
                 assert_eq!(
                     lowered.typed_buffer_accesses,
                     [

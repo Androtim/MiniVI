@@ -969,6 +969,30 @@ Upstream Foundations & Attributions
       * `larpcity/larp@443a1fa` (#5011): Exempt `LARP_INPUT_SCRIPT` (plus runtime-only core/input flags) from `warm-manifest-v1.bin` identity (`crates/larp-gpu/src/pipeline/manifest.rs`, `docs/environment-variables.md`).
       * `CaullenOmdahl` (Issue #607): Multi-CCD symmetric L3 affinity fix (`LARP_CORES=fast|ccd0`) and overflow-core (`LARP_CORES_BG`) background worker offload for Intel hybrid E-cores and secondary Ryzen CCDs (`crates/larp-hle/src/modules/{placement.rs,dstorage.rs}`, `crates/larp-gpu/src/{thread_hooks.rs,pipeline/make.rs,pipeline/blobs.rs,cacheprune.rs}`).
 
+47. MiniXS community PRs (#562, #586, #600, #613, #619, #622, #623, #626, #627, #628, #629), gamingwithhomie/larp (upstream #1837, #2095, #2259, #2903, #3518, #3586, #3641, #4195, #4550, #4774, #4871, #4916, #4990, #5329, #5604, #5918, #5980, #6007), and skuza-oss/vodka (`v0.6.3`: `b4193766`)
+    - License: GPL-3.0-or-later
+    - Repositories:
+      * https://github.com/Androtim/MiniXS
+      * https://github.com/gamingwithhomie/larp
+      * https://github.com/skuza-oss/vodka
+    - Contributions (`v2.2.0-rc.1` shader, RT, Wine/Linux, DirectStorage, HDR, display & CPU batch):
+      * MiniXS PR #626 (`PEVsufferer`): Keep warm manifest across controller, library-path, and texture-placement changes (`crates/larp-gpu/src/pipeline/manifest.rs`).
+      * MiniXS PR #627 (`PEVsufferer`): Prevent older-frame threads from consuming newer-frame `WAIT_BUDGET` (`crates/larp-gpu/src/pipeline/make.rs`).
+      * MiniXS PR #628 & #629 (`PEVsufferer`): Fail panicking DirectStorage requests cleanly without losing worker/staging and keep queued `IDStorageFile` refs alive until read completion (`crates/larp-hle/src/modules/dstorage.rs`).
+      * MiniXS PR #623 (`mario-ttide`): Clean-room HLSL replacement for `CS_FormulaOperation` fixing melted cutscene faces on Linux RADV (`shaders/replace/0aa7934094794dbf.compute.hlsl`, `shaders/replace/view_heap_layout.hlsli`).
+      * MiniXS PR #600 (`arthurvanl`): Fix mirror makeup dark/glossy face shading (`crates/larp-shader/src/emit/bounded_scalar_reads.rs` and tests).
+      * MiniXS PR #619 (`lauriys`): Make HDR HUD respect paper-white setting and blend F3 overlay properly (`crates/larp-gpu/src/{hdr.rs,overlay.rs,planes.rs}`, `crates/larp-hle/src/settings.rs`).
+      * MiniXS PR #613 (`lauriys`): Borderless windowed display mode (`LARP_DISPLAY_MODE=borderless`).
+      * MiniXS PR #562 (`baron-of-binary`): `LARP_LDS_MEET_ALL=1` wave64 cross-half LDS meetings (`crates/larp-shader/src/`).
+      * MiniXS PR #622 (`KevRojo` / upstream #4990): `tdr` CLI subcommand to inspect and raise Windows GPU TDR timeout.
+      * MiniXS PR #586 (`yavuzgta1`): `LARP_CAPTURE_NATIVE=1` native-resolution armed capture bursts.
+      * `gamingwithhomie/larp` #5329, #3641, #5604, #6007: Guard idle LDS reads in static sphere emitter, fix `_g16` image address count & `ds_wrap_rtn_b32`, rewrite ballot extracts in conditional regions & wrap `WAVE_READ_AT` lane mod 64, and detect Wine when version exports are hidden.
+      * `gamingwithhomie/larp` #4871 (`35746f06`), #3586 & #4550 (`3c5225dc`): Clamp negative `TMin` to `+0.0` (preserving `NaN`) in all seven hand-written ray-query replacements and order inline ray extents at bit level for subnormals (`shaders/replace/*.compute.hlsl`, `crates/larp-shader/src/emit/rayquery.rs`).
+      * `gamingwithhomie/larp` #3518 (`013de34b`), #2259 (`2447376c`), #4195 (`54dff60f`): Guard `GetCachedBlob` null/zero/oversize pointers, fail closed on out-of-range subresource in `copy_into_block`, and set `WS_POPUP` on Wine borderless fullscreen while preserving `WS_VISIBLE` on restore (`crates/larp-gpu/src/{pipeline/blobs.rs,list.rs,host.rs}`).
+      * `gamingwithhomie/larp` #2903 (`96932eb1`), #4774 (`8c61cff6`): Batch unchanged unity-pitch APU interpolation and add leaf SSE2 fast path for `<= 1 KiB` `safecopy` reads (`crates/larp-hle/src/modules/apu.rs`, `crates/larp-gpu/src/safecopy.rs`).
+      * `gamingwithhomie/larp` #2095 (`d09d7bbb`), #4916 (`1b239079`), #5918 (`2d9f0628`), #5980 (`5abd782a`), #1837 (`ebee99cf`): RDNA2 bitwise abs/neg, `v_cvt_rpi_i32_f32` exact floor, `image_get_lod` spatial coord count, 16-bit integer / 64-bit double inline float constants, refuse wave-wide widening around `s_barrier` in multi-wave groups, and signed-overflow SCC for `s_add_i32`/`s_sub_i32`/`s_addk_i32` (`crates/larp-shader/src/emit/{mod.rs,lower.rs}`).
+      * `skuza-oss/vodka@b4193766` (`v0.6.3`, `skuzadev`): Keep startup menu input responsive when `frame_render_phases_create` is hooked while background workers finish in burst mode, and preserve exact native output resolution for DLSS DLAA (`scale == 1.0`) while keeping 16-pixel tile alignment for scaled modes (`apps/larp/src/hooks.rs`, `crates/larp-gpu/src/{dlss.rs,pipeline.rs}`).
+
 Third-Party Code Included in Source Tree
 ----------------------------------------
 

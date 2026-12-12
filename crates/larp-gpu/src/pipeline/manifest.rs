@@ -50,7 +50,7 @@ const MAX_MANIFEST_BYTES: u64 = 64 << 20;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 22] = [
+const RUNTIME_ONLY: [&str; 38] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -73,9 +73,46 @@ const RUNTIME_ONLY: [&str; 22] = [
     "LARP_CORES",
     "LARP_CORES_BG",
     "LARP_MOUSE_RAW_THREAD",
+    "LARP_FSR_VERSION",
+    "LARP_STALL_S",
+    "LARP_STACKS",
+    "LARP_STACKS_AT_KILL",
+    // Input mapping, prompts and pad feedback (`larp_hle` `gameinput`): the
+    // launcher and F10 switch these between mnk and pad, and keeping them in
+    // the identity threw the manifest away on every change of controller.
+    "LARP_CONTROLS",
+    "LARP_PROMPTS",
+    "LARP_MOUSE_CAMERA",
+    "LARP_KEYBOARD_DRIVING",
+    "LARP_VEHICLE_AUTO_CENTER",
+    "LARP_KEYBOARD_LAYOUT",
+    "LARP_DS_HAPTICS",
+    "LARP_DS_LIGHTBAR",
+    "LARP_DS_TRIGGERS",
+    "LARP_DS_TRIGGER_STRENGTH",
+    "LARP_HAPTICS_GAIN_DB",
+    // Placed-texture alignment (`d3d12ma/shim.cpp`): heaps only, no pipeline.
+    "LARP_TIGHT_ALIGNMENT",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_CAPTURE_"];
+/// Nor these folders and files: where larp keeps or finds things outside the
+/// title's pipelines (its data, the blobs' folder, which is in the identity as
+/// the folder itself, controls, and the upscaler, frame-generation and pad
+/// libraries). Not `LARP_SHADER_REPLACE` nor `LARP_GAME_DIR`.
+const PLACES: [&str; 11] = [
+    "LARP_DATA_DIR",
+    "LARP_CACHE_DIR",
+    "LARP_CONTROLS_INI",
+    "LARP_DLSS_PATH",
+    "LARP_FSR_PATH",
+    "LARP_DITTOSR_PATH",
+    "LARP_XESS_PATH",
+    "LARP_STREAMLINE_DIR",
+    "LARP_SDL_PATH",
+    "LARP_MFG_UNLOCKER",
+    "LARP_MFG_UNLOCKER_DLL",
+];
 
 /// `LARP_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -627,6 +664,7 @@ fn affects_blobs(key: &OsStr) -> bool {
     let key = key.to_string_lossy().to_ascii_uppercase();
     (key.starts_with("LARP_") || key.starts_with("VKD3D_"))
         && !RUNTIME_ONLY.contains(&key.as_str())
+        && !PLACES.contains(&key.as_str())
         && !RUNTIME_ONLY_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
 }
 
@@ -742,6 +780,37 @@ mod tests {
         }
     }
 
+    /// Switching controller, prompts, pad feedback, an upscaler/frame-generation
+    /// library's folder, or texture placement keeps the warm manifest.
+    #[test]
+    fn changing_controls_places_or_texture_placement_reuses_the_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for (key, value) in [
+            ("LARP_CONTROLS", "pad"),
+            ("LARP_PROMPTS", "playstation"),
+            ("LARP_MOUSE_CAMERA", "0"),
+            ("LARP_KEYBOARD_DRIVING", "1"),
+            ("LARP_KEYBOARD_LAYOUT", "azerty"),
+            ("LARP_DS_TRIGGERS", "0"),
+            ("LARP_HAPTICS_GAIN_DB", "-6"),
+            ("LARP_DATA_DIR", "D:\\Larp\\data"),
+            ("LARP_CACHE_DIR", "D:\\Larp\\cache"),
+            ("LARP_DLSS_PATH", "D:\\Dlss\\310.2"),
+            ("LARP_FSR_PATH", "D:\\Fsr"),
+            ("LARP_XESS_PATH", "D:\\Xess"),
+            ("LARP_STREAMLINE_DIR", "D:\\Streamline"),
+            ("LARP_MFG_UNLOCKER", "1"),
+            ("LARP_TIGHT_ALIGNMENT", "0"),
+        ] {
+            let mut run = base.clone();
+            run.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+            let entries =
+                decode(&bytes, &run.identity()).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
+            assert_eq!(entries.get(&name(1)), Some(&name(2)));
+        }
+    }
+
     /// No runtime knob, by name or prefix, leaves out of the identity a
     /// variable a blob's name follows from: the translator's switches, the
     /// shader replacements, or the blobs' own switch.
@@ -755,8 +824,9 @@ mod tests {
         for input in inputs {
             assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");
             assert!(!RUNTIME_ONLY.contains(&input), "{input} is listed as runtime-only");
+            assert!(!PLACES.contains(&input), "{input} is listed as a place");
         }
-        for knob in RUNTIME_ONLY {
+        for knob in RUNTIME_ONLY.iter().chain(PLACES.iter()) {
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
         }
     }

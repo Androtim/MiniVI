@@ -16,7 +16,7 @@ Console titles target a 16 GB **Unified Memory Architecture (UMA)** where CPU an
 - **Resolution:**
   - `--series-s` targets a `1920x1080` console output profile (upscaled internally via DLSS/FSR/title upscaler).
   - Default (Series X) targets a `3840x2160` (4K) output profile (upscaled internally via DLSS/FSR/title upscaler).
-  - Press **`Alt + Enter`** (or set `--set LARP_DISPLAY_MODE=borderless` / `VICTORY_FULLSCREEN=borderless`) for borderless fullscreen.
+  - Press **`Alt + Enter`** (or set `--set LARP_DISPLAY_MODE=borderless` / `VICTORY_FULLSCREEN=borderless`) for borderless fullscreen, or `--set LARP_DISPLAY_MODE=borderless-windowed` for a frameless window at the picture's resolution, centered on the monitor.
 
 ---
 

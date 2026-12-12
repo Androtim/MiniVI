@@ -50,6 +50,7 @@ struct Ray {
     origin: [V; 3],
     direction: [V; 3],
     tmin: V,
+    clamp_tmin: bool,
     /// As dwords: origin, direction, t min, t max.
     ray: [V; 8],
 }
@@ -114,25 +115,20 @@ impl<'a> Lower<'a> {
     /// The query of site `s` in the lanes `guard` lets through ([`Traced`]). Ends in a block
     /// of its own (`self.cur`).
     fn ray_query(&mut self, inst: &Inst, s: Synthetic, site: &sites::Site, guard: Option<V>) -> Result<Traced, Why> {
-        let Ray { handle, tmax, origin, direction, tmin, ray: _ } = self.site_ray(inst, s, site)?;
-        let (i1, i32t, f32t, void) = (self.s.t.i1, self.s.t.i32, self.s.t.f32, self.s.t.void);
+        let Ray { handle, tmax, origin, direction, tmin, clamp_tmin, ray: _ } = self.site_ray(inst, s, site)?;
+        let (i1, i32t, f32t) = (self.s.t.i1, self.s.t.i32, self.s.t.f32);
         let fls = self.s.m.bool(false);
         let no_t = self.s.m.f32(0);
         let gate = self.begin_guarded(guard);
         let c = self.cur;
-        let valid = self.ray_valid(tmin, tmax, origin, direction);
+        let (valid, tmin) = self.ray_valid(tmin, clamp_tmin, tmax, origin, direction);
         let (trace, walk, done, join) =
             (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::CondBr(valid, trace, join));
         let flags = self.s.m.i32(site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
         let rq = self.s.op(trace, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
         let mask = self.s.m.i32(site.mask);
-        let mut args = vec![rq, handle, flags, mask];
-        args.extend(origin);
-        args.push(tmin);
-        args.extend(direction);
-        args.push(tmax);
-        self.s.op(trace, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
+        emit_trace_ray_inline(&mut self.s, trace, rq, handle, flags, mask, origin, tmin, direction, tmax);
         self.s.m.terminate(trace, Term::Br(walk));
         // Every candidate is an opaque triangle: nothing to decide between the steps.
         let more = self.s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
@@ -180,6 +176,7 @@ impl<'a> Lower<'a> {
                 self.i32_of(v)?
             }
         };
+        let clamp_tmin = !matches!(site.tmin, Tmin::Const(f) if !f.is_nan() && f >= 0.0 && !f.is_sign_negative());
         bits.push(tmin_bits);
         let x: Vec<V> = bits.iter().map(|&b| self.as_float(b)).collect();
         Ok(Ray {
@@ -188,20 +185,16 @@ impl<'a> Lower<'a> {
             origin: [x[1], x[2], x[3]],
             direction: [x[4], x[5], x[6]],
             tmin: x[7],
+            clamp_tmin,
             // (as samples keep it: origin, direction, t min, t max)
             ray: [bits[1], bits[2], bits[3], bits[4], bits[5], bits[6], bits[7], bits[0]],
         })
     }
 
-    /// Whether the ray is valid: every input ordered, t min <= t max (in `self.cur`).
-    fn ray_valid(&mut self, tmin: V, tmax: V, origin: [V; 3], direction: [V; 3]) -> V {
-        let c = self.cur;
-        let mut valid = self.s.m.cmp(c, pred::OLE, tmin, tmax);
-        for &v in origin.iter().chain(&direction) {
-            let ordered = self.s.m.cmp(c, pred::ORD, v, v);
-            valid = self.s.m.bin(c, Bin::And, valid, ordered);
-        }
-        valid
+    /// Whether the ray is valid: every input ordered and its non-negative lower bound fits inside
+    /// TMax (in `self.cur`). Returns `(valid, clamped_tmin)`.
+    fn ray_valid(&mut self, tmin: V, clamp_tmin: bool, tmax: V, origin: [V; 3], direction: [V; 3]) -> (V, V) {
+        emit_ray_valid(&mut self.s, self.cur, tmin, clamp_tmin, tmax, origin, direction)
     }
 
     /// The root parameter slot and table dword of the structure view the scalar load at
@@ -227,12 +220,12 @@ impl<'a> Lower<'a> {
     /// lanes of the guard whose ray is valid; diagnostics builds count them.
     fn ray_trace(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
         let guard = self.guard(b, i)?;
-        let Ray { handle, tmax, origin, direction, tmin, ray } = self.site_ray(inst, s, site)?;
-        let (i32t, void) = (self.s.t.i32, self.s.t.void);
+        let Ray { handle, tmax, origin, direction, tmin, clamp_tmin, ray } = self.site_ray(inst, s, site)?;
+        let i32t = self.s.t.i32;
         let c = self.cur;
         let flags = self.s.m.i32(site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
         let rq = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
-        let valid = self.ray_valid(tmin, tmax, origin, direction);
+        let (valid, tmin) = self.ray_valid(tmin, clamp_tmin, tmax, origin, direction);
         let traced = match guard {
             Some(g) => self.s.m.bin(c, Bin::And, g, valid),
             None => valid,
@@ -240,12 +233,7 @@ impl<'a> Lower<'a> {
         let (trace, join) = (self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::CondBr(traced, trace, join));
         let mask = self.s.m.i32(site.mask);
-        let mut args = vec![rq, handle, flags, mask];
-        args.extend(origin);
-        args.push(tmin);
-        args.extend(direction);
-        args.push(tmax);
-        self.s.op(trace, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
+        emit_trace_ray_inline(&mut self.s, trace, rq, handle, flags, mask, origin, tmin, direction, tmax);
         if sites::counted() {
             self.body_count(trace, s, 0);
         }
@@ -531,4 +519,70 @@ impl<'a> Lower<'a> {
         self.s.m.terminate(store, Term::Br(join));
         self.cur = join;
     }
+}
+
+/// Emits `dx.op.rayQuery_TraceRayInline` (op 179) in `block` with `(rq, handle, flags, mask,
+/// origin, clamped_tmin, direction, tmax)`.
+#[allow(clippy::too_many_arguments)]
+fn emit_trace_ray_inline(
+    s: &mut crate::emit::shader::Shader,
+    block: usize,
+    rq: V,
+    handle: V,
+    flags: V,
+    mask: V,
+    origin: [V; 3],
+    clamped_tmin: V,
+    direction: [V; 3],
+    tmax: V,
+) {
+    let mut args = vec![rq, handle, flags, mask];
+    args.extend(origin);
+    args.push(clamped_tmin);
+    args.extend(direction);
+    args.push(tmax);
+    s.op(block, "rayQuery_TraceRayInline", Attr::NoUnwind, s.t.void, 179, &args);
+}
+
+/// Checks that the ray is ordered and its non-negative lower bound fits inside TMax.
+/// Compares the endpoint bits so the guard agrees with the range passed to TraceRayInline
+/// even when floating-point comparisons flush subnormals.
+fn emit_ray_valid(
+    s: &mut crate::emit::shader::Shader,
+    c: usize,
+    tmin: V,
+    clamp_tmin: bool,
+    tmax: V,
+    origin: [V; 3],
+    direction: [V; 3],
+) -> (V, V) {
+    let inf = s.m.i32(f32::INFINITY.to_bits());
+    let max_bits = s.m.cast(c, Cast::Bitcast, tmax, s.t.i32);
+    let neg_zero = s.m.i32((-0.0_f32).to_bits());
+    let max_is_neg_zero = s.m.cmp(c, pred::EQ, max_bits, neg_zero);
+    let (mut valid, clamped_tmin) = if !clamp_tmin && s.m.float_k(tmin).is_some_and(|v| v.to_bits() == 0) {
+        // Most sites start at literal +0. The allowed TMax encodings are +0 through +inf, plus -0.
+        let non_negative = s.m.cmp(c, pred::IULE, max_bits, inf);
+        (s.m.bin(c, Bin::Or, non_negative, max_is_neg_zero), tmin)
+    } else {
+        let zero = s.m.i32(0);
+        let min_bits = s.m.cast(c, Cast::Bitcast, tmin, s.t.i32);
+        let (bits, clamped) = if clamp_tmin {
+            let non_negative = s.m.cmp(c, pred::IULE, min_bits, inf);
+            let bits = s.m.select(c, non_negative, min_bits, zero);
+            (bits, s.m.cast(c, Cast::Bitcast, bits, s.t.f32))
+        } else {
+            (min_bits, tmin)
+        };
+        // A signed comparison rejects negative TMax, except that -0 is the same endpoint as +0.
+        let max_key = s.m.select(c, max_is_neg_zero, zero, max_bits);
+        let in_order = s.m.cmp(c, pred::SLE, bits, max_key);
+        let ordered = s.m.cmp(c, pred::ORD, tmin, tmax);
+        (s.m.bin(c, Bin::And, ordered, in_order), clamped)
+    };
+    for &v in origin.iter().chain(&direction) {
+        let ordered = s.m.cmp(c, pred::ORD, v, v);
+        valid = s.m.bin(c, Bin::And, valid, ordered);
+    }
+    (valid, clamped_tmin)
 }

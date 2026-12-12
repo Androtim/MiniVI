@@ -812,6 +812,27 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
     }
 }
 
+/// `graphics.hdrIntensity` in the title's settings block: its "paper white
+/// brightness" slider, 0 to 100 in steps of 5 (default 50). It scales the
+/// title's HDR scene; the interface plane, which the console's display lays
+/// over the scene, is brightened to match (`larp_gpu::hdr::paper_white`).
+/// The fields around it, in the order of `settings.xml`: `hdr` 0x470,
+/// `hdrPeakBrightnessManuallyChanged` 0x480, `hdrBlackLevels` 0x488,
+/// `gamma` 0x490.
+const HDR_INTENSITY_AT: usize = 0x474;
+
+/// Hands the title's paper white slider to the HDR output.
+///
+/// # Safety
+/// `block` must be a settings block of [`BLOCK_SIZE`] bytes.
+unsafe fn give_hdr_intensity(block: *const u8) {
+    // SAFETY: the caller's block; the offset lies inside it.
+    let v = unsafe { read(block, HDR_INTENSITY_AT, Kind::I32) };
+    if (0.0..=100.0).contains(&v) {
+        larp_gpu::hdr::set_title_intensity(v as u32);
+    }
+}
+
 /// At the entry of `frame_settings_mgr_apply(manager, block, flag)`: our
 /// values into `block`, which the title is about to make current; the
 /// title's own values read from it first where ours are not in it.
@@ -820,6 +841,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
 /// `block` must be the title's settings block, [`BLOCK_SIZE`] bytes,
 /// writable, and not read by another thread meanwhile.
 pub unsafe fn applying(block: *mut u8) {
+    // SAFETY: the caller's block, BLOCK_SIZE bytes.
+    unsafe { give_hdr_intensity(block) };
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
