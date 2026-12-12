@@ -187,10 +187,11 @@ impl Under {
             return Some(texture.clone());
         }
         let mut made: Option<ID3D12Resource> = None;
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         // SAFETY: plain resource creation from live descriptions.
         let result = unsafe {
             device.CreateCommittedResource(
-                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                &heap,
                 D3D12_HEAP_FLAG_NONE,
                 &D3D12_RESOURCE_DESC {
                     Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -223,6 +224,7 @@ impl Under {
                 return None;
             }
         };
+        crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, &made);
         self.retired = self.now.take().map(|(texture, _, _)| texture);
         self.now = Some((made.clone(), size, format.0));
         Some(made)
