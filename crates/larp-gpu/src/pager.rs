@@ -352,19 +352,29 @@ fn env_hw_rt_enabled() -> bool {
 }
 
 pub(crate) fn resolved_output_pixels() -> u64 {
-    ["LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE", "LARP_RESOLUTION"]
+    let env = ["LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE", "LARP_RESOLUTION"]
         .into_iter()
         .find_map(|key| {
             std::env::var(key)
                 .ok()
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
-        })
-        .and_then(|res| parse_resolution_pixels(&res))
+        });
+    output_pixels(
+        env.as_deref(),
+        larp_core::NATIVE_OUTPUT.get().copied(),
+        larp_core::OUTPUT_SIZE.get().copied(),
+    )
+}
+
+/// The output pixels from an env override, else the native (ultrawide) mode,
+/// else the settings' requested mode (stock 4K is only ever known from that).
+fn output_pixels(env: Option<&str>, native: Option<(u32, u32)>, requested: Option<(u32, u32)>) -> u64 {
+    env.and_then(parse_resolution_pixels)
         .or_else(|| {
-            larp_core::NATIVE_OUTPUT
-                .get()
-                .map(|&(w, h)| u64::from(w).saturating_mul(u64::from(h)))
+            native
+                .or(requested)
+                .map(|(w, h)| u64::from(w).saturating_mul(u64::from(h)))
                 .filter(|&px| px > 0)
         })
         .unwrap_or(0)
@@ -1595,6 +1605,28 @@ mod tests {
     use super::*;
 
     const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn stock_settings_resolution_resolves_to_its_pixels() {
+        let px_4k = 3840 * 2160;
+        // Stock 4K picked in settings: no env, no native (ultrawide) mode.
+        assert_eq!(output_pixels(None, None, Some((3840, 2160))), px_4k);
+        assert!(output_pixels(None, None, Some((3840, 2160))) > 4_000_000, "must clear the tight-4K thresholds");
+        assert_eq!(output_pixels(None, None, Some((2560, 1440))), 2560 * 1440);
+        // Nothing known stays 0.
+        assert_eq!(output_pixels(None, None, None), 0);
+    }
+
+    #[test]
+    fn ultrawide_and_env_overrides_keep_precedence() {
+        // Ultrawide: the runner sets both to the same mode.
+        assert_eq!(output_pixels(None, Some((5120, 1440)), Some((5120, 1440))), 5120 * 1440);
+        // The native mode wins over the requested one.
+        assert_eq!(output_pixels(None, Some((3440, 1440)), Some((1920, 1080))), 3440 * 1440);
+        // An env override wins over both; a malformed one falls through.
+        assert_eq!(output_pixels(Some("1920x1080"), Some((5120, 1440)), Some((3840, 2160))), 1920 * 1080);
+        assert_eq!(output_pixels(Some("4k"), None, Some((3840, 2160))), 3840 * 2160);
+    }
 
     #[test]
     fn continuous_dxgi_physics_formula_scales_smoothly_across_gpus_resolutions_and_rt() {
