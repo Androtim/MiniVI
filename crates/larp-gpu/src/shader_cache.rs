@@ -82,6 +82,7 @@ struct BuildInputs<'a> {
     join_edges: bool,
     early_depth: bool,
     loop_limit_keep: bool,
+    host_uses_native_f16: bool,
     host_rdna_float: u32,
     heap_nonuniform: &'a str,
     switches: &'a [(&'a str, Option<&'a [u8]>)],
@@ -118,6 +119,7 @@ fn build_key(inputs: &BuildInputs<'_>) -> [u8; 32] {
         u8::from(inputs.join_edges),
         u8::from(inputs.early_depth),
         u8::from(inputs.loop_limit_keep),
+        u8::from(inputs.host_uses_native_f16),
     ]);
     hash.update(&inputs.host_rdna_float.to_le_bytes());
     hash.update(&(inputs.heap_first_lane.len() as u32).to_le_bytes());
@@ -183,6 +185,7 @@ fn build_with(sources: &[&str], encode_version: u32, epoch: u32) -> [u8; 32] {
         join_edges: larp_shader::emit::join_edges(),
         early_depth: larp_shader::emit::early_depth_on(),
         loop_limit_keep: larp_shader::emit::loop_limit_keep(),
+        host_uses_native_f16: larp_shader::emit::host_uses_native_f16(),
         host_rdna_float: larp_shader::emit::host_rdna_float(),
         heap_nonuniform: &nonuniform,
         switches: &switches,
@@ -557,6 +560,7 @@ mod tests {
             join_edges: false,
             early_depth: true,
             loop_limit_keep: false,
+            host_uses_native_f16: false,
             host_rdna_float: 0,
             heap_nonuniform: "none",
             switches,
@@ -630,6 +634,10 @@ mod tests {
         let mut changed_coherent = sample_inputs(&["translator_a", "translator_b"], &switches);
         changed_coherent.coherent_views = true;
         assert_ne!(base, build_key(&changed_coherent));
+
+        let mut changed_f16 = sample_inputs(&["translator_a", "translator_b"], &switches);
+        changed_f16.host_uses_native_f16 = true;
+        assert_ne!(base, build_key(&changed_f16));
     }
 
     #[test]

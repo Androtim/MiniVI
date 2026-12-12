@@ -64,6 +64,12 @@ pub(crate) struct Lowered {
     pub dxil: Vec<u8>,
     #[cfg(all(test, windows))]
     pub(super) typed_buffer_accesses: Vec<(String, [i64; 2], Option<i64>)>,
+    #[cfg(test)]
+    pub(super) table_lshr5: usize,
+    #[cfg(test)]
+    pub(super) entry_base_lshr5: usize,
+    #[cfg(test)]
+    pub(super) shared_base_offsets: Vec<u32>,
     /// For tests: each user-data `cbufferLoadLegacy` of the lowered IR, before clean-up, as
     /// (constant row, the value added to it if any; see `bitcode::Module::cbuffer_rows`).
     #[cfg(test)]
@@ -664,6 +670,10 @@ struct Lower<'a> {
     /// The handle and first byte of a table's constant view
     /// ([`Self::table_constants`]), by block and descriptor load.
     constants: HashMap<(usize, Site, u8), (V, V)>,
+    /// Pre-shifted byte base `((user_data[param] >> 5) << 2)` in `t<SLOT_TABLES>`,
+    /// emitted once in the entry block per `RootType::Table` root parameter
+    /// (adapted from upstream larp PR #2805, GPL-3.0-or-later).
+    table_byte_bases: HashMap<usize, V>,
     /// Blocks splitting the edge from one IR block to another.
     edges: HashMap<(usize, usize), usize>,
     /// Per IR block: a `done` export is behind every lane entering it.
@@ -2434,6 +2444,10 @@ static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 static HOST_RDNA2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Whether the host GPU is AMD RDNA 4 (RX 9000, device ID 0x75xx), see [`set_host_rdna4`].
 static HOST_RDNA4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether the host GPU supports SM 6.2 native 16-bit floating-point shader ops
+/// (`D3D12_FEATURE_DATA_D3D12_OPTIONS4::Native16BitShaderOpsSupported`) on real
+/// hardware (adapted from upstream larp PR #3656, GPL-3.0-or-later).
+static HOST_NATIVE_F16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(test)]
 thread_local! {
@@ -2455,6 +2469,8 @@ thread_local! {
     pub(super) static TEST_HEAP_NONUNIFORM: std::cell::Cell<Option<HeapNonuniform>> = const { std::cell::Cell::new(None) };
     /// Per-thread test override for [`quad_live_on`].
     pub(super) static TEST_QUAD_LIVE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Per-thread test override for [`host_uses_native_f16`].
+    pub(super) static TEST_HOST_NATIVE_F16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Tells the translator whether the host GPU is AMD (`VendorId == 0x1002`),
@@ -2688,6 +2704,65 @@ pub(super) fn in_lane_pairs() -> bool {
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
 pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Parses `LARP_HOST_NATIVE_F16` (adapted from upstream larp PR #3656, GPL-3.0-or-later):
+/// - `"0"` / `"false"` / `"off"` / `"no"` -> `Some(false)`
+/// - `"1"` / `"true"` / `"on"` / `"yes"` -> `Some(true)`
+/// - unset or any other value -> `None` (automatic)
+pub fn parse_host_native_f16_env(raw: Option<&str>) -> Option<bool> {
+    let s = raw?.trim();
+    if s.eq_ignore_ascii_case("0")
+        || s.eq_ignore_ascii_case("false")
+        || s.eq_ignore_ascii_case("off")
+        || s.eq_ignore_ascii_case("no")
+    {
+        Some(false)
+    } else if s.eq_ignore_ascii_case("1")
+        || s.eq_ignore_ascii_case("true")
+        || s.eq_ignore_ascii_case("on")
+        || s.eq_ignore_ascii_case("yes")
+    {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Reads the `LARP_HOST_NATIVE_F16` environment override, if set.
+pub fn host_native_f16_override() -> Option<bool> {
+    parse_host_native_f16_env(std::env::var("LARP_HOST_NATIVE_F16").ok().as_deref())
+}
+
+/// Resolves whether runtime shader lowering enables SM 6.2 native `half` ops
+/// for the verified bit-exact add/sub/mul and conversion subset.
+pub fn resolve_host_native_f16(
+    hw_supported: bool,
+    is_nvidia: bool,
+    is_software: bool,
+    env_override: Option<bool>,
+) -> bool {
+    match env_override {
+        Some(false) => false,
+        Some(true) => !is_software && hw_supported,
+        None => !is_software && is_nvidia && hw_supported,
+    }
+}
+
+/// Enables or disables SM 6.2 native `half` (`f16`) lowering for round-to-nearest-even
+/// 16-bit floating-point add/sub/mul and conversions (`mad`/`mac`/`fma` remain on
+/// the two-rounding f32 path).
+pub fn set_host_uses_native_f16(enabled: bool) {
+    HOST_NATIVE_F16.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether lowering emits SM 6.2 native `half` (`f16`) operations.
+pub fn host_uses_native_f16() -> bool {
+    #[cfg(test)]
+    if let Some(native) = TEST_HOST_NATIVE_F16.get() {
+        return native;
+    }
+    HOST_NATIVE_F16.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 thread_local! {
@@ -3561,6 +3636,7 @@ impl<'a> Lower<'a> {
             strides: HashMap::new(),
             shifts: HashMap::new(),
             constants: HashMap::new(),
+            table_byte_bases: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
@@ -4140,6 +4216,11 @@ impl<'a> Lower<'a> {
     /// ([`Self::f16_narrow`]).
     fn add_halves(&mut self, a: V, b: V) -> V {
         let c = self.cur;
+        if host_uses_native_f16() && self.mode16 != Some(3) {
+            let (ha, hb) = (self.i32_to_half(a), self.i32_to_half(b));
+            let r = self.s.m.bin(c, Bin::Add, ha, hb);
+            return self.half_to_i32(r);
+        }
         let f32t = self.s.t.f32;
         let low = self.s.m.i32(0xFFFF);
         let wide = |l: &mut Self, x: V| {
@@ -4282,13 +4363,47 @@ impl<'a> Lower<'a> {
             .collect();
         #[cfg(test)]
         let user_rows = self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h));
+        #[cfg(test)]
+        let mut stats = (0, 0, Vec::new());
+        #[cfg(test)]
+        let inspect_tables = |shader: &Shader| {
+            let table_handle = shader
+                .root_srvs
+                .iter()
+                .find(|r| r.0 == super::shader::SLOT_TABLES)
+                .map(|&(_, h)| h);
+            let lshr5 = shader.m.bin_const_count(Bin::LShr, 5);
+            let (entry_lshr, offs) = self.table_byte_bases.values().fold(
+                (0usize, Vec::new()),
+                |(acc_lshr, mut acc_offs), &base_byte| {
+                    let (lshr, o) = shader.m.entry_table_base_stats(base_byte, table_handle);
+                    acc_offs.extend(o);
+                    acc_offs.sort_unstable();
+                    acc_offs.dedup();
+                    (acc_lshr + lshr, acc_offs)
+                },
+            );
+            stats = (lshr5, entry_lshr, offs);
+        };
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
-            self.s.finish()
+            #[cfg(test)]
+            let dxil = self.s.finish_with(inspect_tables);
+            #[cfg(not(test))]
+            let dxil = self.s.finish();
+            dxil
         };
+        #[cfg(test)]
+        let (table_lshr5, entry_base_lshr5, shared_base_offsets) = stats;
         Ok(Lowered {
             #[cfg(all(test, windows))]
             typed_buffer_accesses,
+            #[cfg(test)]
+            table_lshr5,
+            #[cfg(test)]
+            entry_base_lshr5,
+            #[cfg(test)]
+            shared_base_offsets,
             #[cfg(test)]
             user_rows,
             wave_size,
@@ -6020,7 +6135,55 @@ impl<'a> Lower<'a> {
     /// toward zero; NVIDIA's, AMD's and WARP's do). f32 denormals read as zero (they round
     /// to a zero either way); an overflow is infinity to nearest, the largest half toward
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
+    fn i32_to_half(&mut self, x: V) -> V {
+        let c = self.cur;
+        self.s.flags |= flags::NATIVE_LOW_PRECISION;
+        let i16t = self.s.m.int(16);
+        let f16t = self.s.m.half();
+        let lo = self.s.m.cast(c, Cast::Trunc, x, i16t);
+        self.s.m.cast(c, Cast::Bitcast, lo, f16t)
+    }
+
+    fn half_to_i32(&mut self, h: V) -> V {
+        let c = self.cur;
+        self.s.flags |= flags::NATIVE_LOW_PRECISION;
+        let i16t = self.s.m.int(16);
+        let i32t = self.s.t.i32;
+        let bits = self.s.m.cast(c, Cast::Bitcast, h, i16t);
+        self.s.m.cast(c, Cast::ZExt, bits, i32t)
+    }
+
+    fn unary_f16(&mut self, op: u32, h: V) -> V {
+        let f16t = self.s.m.half();
+        self.s.op(self.cur, "unary.f16", Attr::ReadNone, f16t, op, &[h])
+    }
+
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
+        if !rtz && host_uses_native_f16() {
+            let c = self.cur;
+            let x = self.as_int(f);
+            let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+            let (k13, k16) = (k(self, 13), k(self, 16));
+            let t = self.s.m.bin(c, Bin::LShr, x, k16);
+            let m = k(self, 0x8000);
+            let sign = self.s.m.bin(c, Bin::And, t, m);
+            let m = k(self, 0x7FFF_FFFF);
+            let a = self.s.m.bin(c, Bin::And, x, m);
+            let infinity = k(self, 0x7F80_0000);
+            self.s.flags |= flags::NATIVE_LOW_PRECISION;
+            let f16t = self.s.m.half();
+            let h = self.s.m.cast(c, Cast::FpTrunc, f, f16t);
+            let r = self.half_to_i32(h);
+            // Hardware `fptrunc` canonicalizes NaNs; preserve the sign and top
+            // quieted payload bits to match RDNA2 and the software path below.
+            let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
+            let payload = self.s.m.bin(c, Bin::LShr, a, k13);
+            let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
+            let payload = self.s.m.bin(c, Bin::And, payload, low10);
+            let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
+            let nan = self.s.m.bin(c, Bin::Or, nan, sign);
+            return self.s.m.select(c, is_nan, nan, r);
+        }
         let c = self.cur;
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -6092,39 +6255,55 @@ impl<'a> Lower<'a> {
         self.s.m.bin(c, Bin::Or, r, sign)
     }
 
-    /// `(a >> off[4:0]) & ((1 << width) - 1)`, sign-extended from the field's
-    /// top bit when `signed`; widths from 32 on take every bit. A signed
-    /// field that runs past bit 31 extends from bit 31, as the hardware
-    /// does: the shift is arithmetic then.
-    fn bfe(&mut self, a: V, off: V, width: V, signed: bool) -> V {
+    /// Native 1-op DXIL `Ibfe` (51) / `Ubfe` (52): extracts `width[4:0]` bits
+    /// starting at `off[4:0]` from `a`, sign-extended when `signed` (0 when
+    /// `width[4:0] == 0`; arithmetic/logical shift by `off[4:0]` when
+    /// `width[4:0] + off[4:0] >= 32`). Bit-exact with RDNA2 `v_bfe_u32/i32`
+    /// (adapted from upstream larp PR #5516, GPL-3.0-or-later).
+    fn bfe_op(&mut self, a: V, off: V, width: V, signed: bool) -> V {
+        let op = if signed { 51 } else { 52 };
+        self.s
+            .op(self.cur, "tertiary.i32", Attr::ReadNone, self.s.t.i32, op, &[width, off, a])
+    }
+
+    /// `s_bfe_u32`/`s_bfe_i32`: `b` holds the offset in bits 0-4 and the width in bits
+    /// 16-22 (0..127). Widths from 32 on take all remaining bits, which
+    /// [`Self::bfe_op`] alone does not (it reads `width[4:0]`).
+    fn s_bfe(&mut self, a: V, b: V, signed: bool) -> V {
         let c = self.cur;
-        let (k31, k32, zero, one, ones) = (
-            self.s.m.i32(31),
-            self.s.m.i32(32),
-            self.s.m.i32(0),
-            self.s.m.i32(1),
-            self.s.m.i32(u32::MAX),
-        );
-        let off = self.s.m.bin(c, Bin::And, off, k31);
-        let shift = if signed { Bin::AShr } else { Bin::LShr };
-        let shifted = self.s.m.bin(c, shift, a, off);
-        let full = self.s.m.cmp(c, pred::IUGE, width, k32);
-        let w = self.s.m.bin(c, Bin::And, width, k31);
-        let mask = self.s.m.bin(c, Bin::Shl, one, w);
-        let mask = self.s.m.bin(c, Bin::Sub, mask, one);
-        let mask = self.s.m.select(c, full, ones, mask);
-        let r = self.s.m.bin(c, Bin::And, shifted, mask);
-        if !signed {
-            return r;
+        if let Some(bk) = self.s.m.int_value(b) {
+            let bk = bk as u32;
+            let off_k = bk & 31;
+            let w_k = (bk >> 16) & 0x7F;
+            if w_k == 0 {
+                self.s.m.i32(0)
+            } else if w_k >= 32 {
+                let sh = self.s.m.i32(off_k);
+                self.s
+                    .m
+                    .bin(c, if signed { Bin::AShr } else { Bin::LShr }, a, sh)
+            } else {
+                let (wk, ok) = (self.s.m.i32(w_k), self.s.m.i32(off_k));
+                self.bfe_op(a, ok, wk, signed)
+            }
+        } else {
+            let (k16, k127, k31, k32) = (
+                self.s.m.i32(16),
+                self.s.m.i32(0x7F),
+                self.s.m.i32(31),
+                self.s.m.i32(32),
+            );
+            let w = self.s.m.bin(c, Bin::LShr, b, k16);
+            let w = self.s.m.bin(c, Bin::And, w, k127);
+            let full = self.s.m.cmp(c, pred::IUGE, w, k32);
+            let off = self.s.m.bin(c, Bin::And, b, k31);
+            let all = self
+                .s
+                .m
+                .bin(c, if signed { Bin::AShr } else { Bin::LShr }, a, off);
+            let part = self.bfe_op(a, off, w, signed);
+            self.s.m.select(c, full, all, part)
         }
-        // Sign-extend a field narrower than 32 bits (none for width 0).
-        let left = self.s.m.bin(c, Bin::Sub, k32, w);
-        let left = self.s.m.bin(c, Bin::And, left, k31);
-        let t = self.s.m.bin(c, Bin::Shl, r, left);
-        let t = self.s.m.bin(c, Bin::AShr, t, left);
-        let is0 = self.s.m.cmp(c, pred::EQ, w, zero);
-        let keep = self.s.m.bin(c, Bin::Or, full, is0);
-        self.s.m.select(c, keep, r, t)
     }
 
     /// Whether an f32 value is NaN, tested in integer arithmetic so host
@@ -9168,12 +9347,11 @@ impl<'a> Lower<'a> {
                 (r, None)
             }
             "s_bfe_u32" | "s_bfe_i32" => {
-                // src1: offset in bits 0-4, width in bits 16-22.
+                // src1: offset in bits 0-4, width in bits 16-22 (0..127; widths >= 32
+                // take all remaining bits, so keep the `w >= 32` guard for `s_bfe`).
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
-                let (k16, k127) = (self.s.m.i32(16), self.s.m.i32(0x7F));
-                let w = self.s.m.bin(c, Bin::LShr, b, k16);
-                let w = self.s.m.bin(c, Bin::And, w, k127);
-                (self.bfe(a, b, w, name == "s_bfe_i32"), None)
+                let r = self.s_bfe(a, b, name == "s_bfe_i32");
+                (r, None)
             }
             "s_and_b32" | "s_or_b32" | "s_xor_b32" | "s_andn2_b32" | "s_orn2_b32"
             | "s_nand_b32" | "s_nor_b32" | "s_xnor_b32" => {
@@ -11172,6 +11350,42 @@ impl<'a> Lower<'a> {
         Ok(self.heap_slot(root, at, sampler))
     }
 
+    /// The byte offset of a `RootType::Table` parameter's list in `t<SLOT_TABLES>`,
+    /// computed once in the entry block as `((user_data >> 5) << 2)`
+    /// (adapted from upstream larp PR #2805, GPL-3.0-or-later).
+    fn table_byte_base(&mut self, param: usize, u: V) -> V {
+        if let Some(&v) = self.table_byte_bases.get(&param) {
+            return v;
+        }
+        let entry = self.s.entry;
+        let five = self.s.m.i32(5);
+        let two = self.s.m.i32(2);
+        let slot = self.s.m.bin(entry, Bin::LShr, u, five);
+        let base_byte = self.s.m.bin(entry, Bin::Shl, slot, two);
+        self.table_byte_bases.insert(param, base_byte);
+        base_byte
+    }
+
+    /// Reads one host view slot dword from `t<SLOT_TABLES>` at byte offset `byte`.
+    fn load_table_slot(&mut self, byte: V) -> V {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let h = self.s.root_srv_handle(super::shader::SLOT_TABLES);
+        let iu = self.s.m.undef(i32t);
+        let mask = self.s.m.i8(1);
+        let align = self.s.m.i32(4);
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, byte, iu, mask, align],
+        );
+        let f = self.s.m.extract(c, r, 0);
+        self.as_int(f)
+    }
+
     /// The heap index of the descriptor at dword `first` of what the scalar
     /// load at `load` reads, computed in the current block.
     fn heap_index(&mut self, load: Site, first: u8, sampler: bool) -> Result<V, Why> {
@@ -11183,6 +11397,24 @@ impl<'a> Lower<'a> {
             Some(root @ (RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap)) => root,
             _ => return Err("a descriptor outside the heaps"),
         };
+        if root == RootType::Table
+            && !sampler
+            && a.dynamic.is_none()
+            && let Some(total) = a.offset.checked_add(4 * u32::from(first))
+            && (total & 31) == 0
+            && total <= 0x0100_0000
+            && let Val::I32(u) = self.user(a.param, 0)
+        {
+            let base_byte = self.table_byte_base(a.param, u);
+            let byte_off = (total >> 5) << 2;
+            let byte = if byte_off == 0 {
+                base_byte
+            } else {
+                let k = self.s.m.i32(byte_off);
+                self.s.m.bin(self.cur, Bin::Add, base_byte, k)
+            };
+            return Ok(self.load_table_slot(byte));
+        }
         let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
         let Fields::Smem {
             base,
@@ -11230,20 +11462,7 @@ impl<'a> Lower<'a> {
             RootType::Table => {
                 let two = self.s.m.i32(2);
                 let byte = self.s.m.bin(c, Bin::Shl, index, two);
-                let h = self.s.root_srv_handle(super::shader::SLOT_TABLES);
-                let iu = self.s.m.undef(i32t);
-                let mask = self.s.m.i8(1);
-                let align = self.s.m.i32(4);
-                let r = self.s.op(
-                    c,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, byte, iu, mask, align],
-                );
-                let f = self.s.m.extract(c, r, 0);
-                self.as_int(f)
+                self.load_table_slot(byte)
             }
             RootType::ResourceHeap => match super::shader::view_title_limit() {
                 0 => index,
@@ -12635,6 +12854,23 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.bin(c, Bin::And, x, m))
     }
 
+    /// An f16 source as a native `half`, with its abs/neg modifiers.
+    fn half_f16_src(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        let raw = self.half_src(inst, k)?;
+        let mut h = self.i32_to_half(raw);
+        if v.abs >> k & 1 != 0 {
+            h = self.unary_f16(6, h);
+        }
+        if v.neg >> k & 1 != 0 {
+            let neg_zero = self.s.m.f16(0x8000);
+            h = self.s.m.bin(self.cur, Bin::Sub, neg_zero, h);
+        }
+        Ok(h)
+    }
+
     /// An f16 source as an f32 (exact), with its abs/neg modifiers.
     fn half_fsrc(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
         let Fields::Valu(v) = &inst.fields else {
@@ -12797,9 +13033,34 @@ impl<'a> Lower<'a> {
             let h = l.f16_narrow(f);
             l.write_half(inst, h, guard)
         };
+        // Keep the f32 path whenever `v.omod != 0` so output-modifier scaling
+        // happens in f32 before final half narrowing.
+        let native_f16 = host_uses_native_f16() && self.mode16 != Some(3) && v.omod == 0;
+        let half_result = |l: &mut Self, mut h: V| -> Result<(), Why> {
+            if v.clamp {
+                h = l.unary_f16(7, h);
+            }
+            let r = l.half_to_i32(h);
+            l.write_half(inst, r, guard)
+        };
         if name == "v_cvt_f16_f32" {
             let f = self.fsrc(inst, 0)?;
             return float_result(self, f);
+        }
+        if native_f16
+            && matches!(
+                name,
+                "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16"
+            )
+        {
+            let (a, b) = (self.half_f16_src(inst, 0)?, self.half_f16_src(inst, 1)?);
+            let r = match name {
+                "v_add_f16" => self.s.m.bin(c, Bin::Add, a, b),
+                "v_sub_f16" => self.s.m.bin(c, Bin::Sub, a, b),
+                "v_subrev_f16" => self.s.m.bin(c, Bin::Sub, b, a),
+                _ => self.s.m.bin(c, Bin::Mul, a, b),
+            };
+            return half_result(self, r);
         }
         if float2.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
@@ -13092,6 +13353,44 @@ impl<'a> Lower<'a> {
             return Err("modifiers on a packed integer operation");
         }
         let c = self.cur;
+        // Keep `v_pk_fma_f16` on the two-rounding f32 path; only bit-exact
+        // `add_f16` / `mul_f16` use native SM 6.2 `half`.
+        let native_f16 = float
+            && host_uses_native_f16()
+            && self.mode16 != Some(3)
+            && matches!(op, "add_f16" | "mul_f16");
+        if native_f16 {
+            let mut halves = Vec::new();
+            for high in [false, true] {
+                let mut xs = Vec::new();
+                for k in 0..n {
+                    let raw = self.packed_src(inst, k, high, true)?;
+                    let mut h = self.i32_to_half(raw);
+                    let neg = if high { v.neg_hi } else { v.neg };
+                    if neg >> k & 1 != 0 {
+                        let z = self.s.m.f16(0x8000);
+                        h = self.s.m.bin(c, Bin::Sub, z, h);
+                    }
+                    xs.push(h);
+                }
+                let mut r = match op {
+                    "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
+                    _ => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
+                };
+                if v.clamp {
+                    r = self.unary_f16(7, r);
+                }
+                halves.push(self.half_to_i32(r));
+            }
+            let k16 = self.s.m.i32(16);
+            let hi = self.s.m.bin(c, Bin::Shl, halves[1], k16);
+            let r = self.s.m.bin(c, Bin::Or, halves[0], hi);
+            let Some(Operand::Vector { reg, .. }) = v.dst else {
+                return Err("a packed result outside a VGPR");
+            };
+            self.write(inst, Reg::V(reg), r, guard);
+            return Ok(());
+        }
         let f32t = self.s.t.f32;
         let mut halves = Vec::new();
         for high in [false, true] {
@@ -13282,8 +13581,7 @@ impl<'a> Lower<'a> {
             }
             "v_bfe_u32" | "v_bfe_i32" => {
                 let (a, off, w) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                let w = m31(self, w);
-                self.bfe(a, off, w, name == "v_bfe_i32")
+                self.bfe_op(a, off, w, name == "v_bfe_i32")
             }
             "v_bfi_b32" => {
                 let (m, a, b) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
@@ -17093,3 +17391,7 @@ mod color_output_tests {
         assert_eq!(super::inline64(255), None);
     }
 }
+
+#[cfg(test)]
+#[path = "lower_wave4_tests.rs"]
+mod lower_wave4_tests;

@@ -2910,9 +2910,28 @@ fn create() -> windows::core::Result<Host> {
         let card = adapter_desc.map(|d| (d.VendorId, d.DeviceId));
         // NVIDIA's graphics stages read user data at rows the driver cannot know
         // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen.
-        larp_shader::emit::set_host_nvidia(card.is_some_and(|(vendor, _)| vendor == 0x10de));
+        let is_nvidia = card.is_some_and(|(vendor, _)| vendor == 0x10de);
+        larp_shader::emit::set_host_nvidia(is_nvidia);
         let is_amd = card.is_some_and(|(vendor, _)| vendor == 0x1002);
         larp_shader::emit::set_host_amd(is_amd);
+        // SM 6.2 native 16-bit shader ops (adapted from upstream larp PR #3656, GPL-3.0-or-later).
+        let is_software = adapter_desc.as_ref().is_some_and(crate::adapter::is_software_desc);
+        let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+        let hw_native_f16 = device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, (&raw mut o4).cast(), size_of_val(&o4) as u32)
+            .is_ok()
+            && o4.Native16BitShaderOpsSupported.as_bool();
+        let native_f16_override = larp_shader::emit::host_native_f16_override();
+        let native_f16 =
+            larp_shader::emit::resolve_host_native_f16(hw_native_f16, is_nvidia, is_software, native_f16_override);
+        larp_shader::emit::set_host_uses_native_f16(native_f16);
+        tracing::info!(
+            native_f16,
+            hw_native_f16,
+            is_nvidia,
+            override_env = ?native_f16_override,
+            "host device: native 16-bit shader ops"
+        );
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
