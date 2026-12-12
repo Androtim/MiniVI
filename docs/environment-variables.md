@@ -198,3 +198,6 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | Variable | Values | Default | Description |
 |---|---|---|---|
 | `LARP_WEATHER_FIX` | `1` to install | `0` (off) | Opt-in runtime fixes for the title's dynamic weather progression and seasonal schedule (also toggleable directly in `F1` / `F10 → Display`): a weather override's `persist_after_overtime` no longer outlives the preset it belongs to; a hold timer cleared mid-overtime is not re-armed by the following frames; a save whose persisted season fell behind the story's progression is re-synced once the title's own tables are up; and the day-0 pattern lookup no longer wraps to the previous day. All ten hook sites and the one byte patch are verified against the loaded image before anything is placed, so a build with no weather hook table, or a different image, installs nothing. Ported from [sov87/larp-weather-fix](https://github.com/sov87/larp-weather-fix) (GPL-3.0-or-later). |
+
+- `LARP_CAPTURE_NATIVE`: Set to `1` to write armed numbered capture bursts at native resolution instead of half-size sampling (PR #586).
+
