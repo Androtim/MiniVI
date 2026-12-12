@@ -50,7 +50,7 @@ const MAX_MANIFEST_BYTES: u64 = 64 << 20;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 38] = [
+const RUNTIME_ONLY: [&str; 39] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -77,6 +77,9 @@ const RUNTIME_ONLY: [&str; 38] = [
     "LARP_STALL_S",
     "LARP_STACKS",
     "LARP_STACKS_AT_KILL",
+    // The indirect clamp (`crate::indirect`) is a compute pipeline of its own,
+    // made the same either way; the title's pipelines do not change.
+    "LARP_INDIRECT_GUARD",
     // Input mapping, prompts and pad feedback (`larp_hle` `gameinput`): the
     // launcher and F10 switch these between mnk and pad, and keeping them in
     // the identity threw the manifest away on every change of controller.

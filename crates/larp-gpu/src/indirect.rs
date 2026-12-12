@@ -448,9 +448,15 @@ pub(crate) fn guard(shaders: &str) {
     }
 }
 
-/// Whether [`guard`] has been called.
+/// Whether [`guard`] has been called, or `LARP_INDIRECT_GUARD=1` (off unless set) bounds
+/// every indirect execution's records from the start. A hang that the clamp ends is then
+/// one of runaway counts, not of the pipelines that read them; a hang that stays is not
+/// told apart by leaving a compute program out (`LARP_LEAVE_OUT`), which turns the clamp on
+/// with its first dropped dispatch.
 pub(crate) fn guarded() -> bool {
+    static FROM_START: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     GUARDED.load(std::sync::atomic::Ordering::Relaxed)
+        || crate::perf_flags::env_bool(&FROM_START, "LARP_INDIRECT_GUARD", "indirect records bounded from the start")
 }
 
 /// Records, in `list`, the clamp of the `records` records of PC kind `kind`
