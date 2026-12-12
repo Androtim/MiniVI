@@ -16657,7 +16657,7 @@ fn centered_rect(hwnd: HWND, m: RECT) -> Option<RECT> {
         // its own DPI's units (96 for a window that declared nothing, which
         // Windows then scales up), so 1:1 on screen means scaling down here.
         let (own, screen) = window_and_monitor_dpi(hwnd);
-        (pw * own / screen, ph * own / screen)
+        ((pw * own / screen).max(1), (ph * own / screen).max(1))
     } else {
         client_size(hwnd)?
     };
@@ -16980,6 +16980,9 @@ fn client_size(hwnd: HWND) -> Option<(i32, i32)> {
 /// of it (Win+arrows, snapping, the title asking for another size) becomes
 /// one to its pinned place. `lparam` is a `WM_WINDOWPOSCHANGING`'s.
 fn pin(hwnd: *mut std::ffi::c_void, lparam: isize) {
+    if lparam == 0 {
+        return;
+    }
     let Some(r) = WINDOWED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
